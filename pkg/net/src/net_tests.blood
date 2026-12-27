@@ -1,5 +1,14 @@
-/// Unit tests for `crimson.net` (data URLs, stubbed HTTPS, bounded LRU cache, SSRF guard).
+/// Unit tests for `crimson.net` (data URLs, stubbed HTTPS, bounded LRU cache, hardened SSRF guard,
+/// redirect-safe fetch, RFC 6265 CookieJar, RequestOptions/ETag 304, and CDP JSON-RPC codec).
 namespace crimson.net
+
+priv fn make_stub_headers(pairs: [HeaderPair]) -> http.ClientHeaders {
+    let hdrs = http.ClientHeaders.new()
+    for i in 0..pairs.len() {
+        let _ = try { hdrs.append(pairs[i].name, pairs[i].value)? }
+    }
+    hdrs
+}
 
 test "fetch data url, stubbed https, and lru cache hit" {
     provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
@@ -27,4 +36,374 @@ test "ssrf private target detector blocks loopback and cloud metadata" {
     assert is_private_target("http://localhost:3000/")
     assert is_private_target("http://10.0.0.5/")
     assert !is_private_target("https://example.com/")
+}
+
+test "ssrf detector blocks ipv6 loopback, link-local, ula, and ipv4-mapped ipv6" {
+    assert is_private_target("http://[::1]/")
+    assert is_private_target("http://[::1]:8080/admin")
+    assert is_private_target("[::1]")
+    assert is_private_target("::1")
+    assert is_private_target("http://[0:0:0:0:0:0:0:1]/")
+    assert is_private_target("http://[::]/")
+    assert is_private_target("http://[fe80::1]/")
+    assert is_private_target("http://[fe80::1%25en0]/")
+    assert is_private_target("http://[fc00::1]/")
+    assert is_private_target("http://[fd12:3456:789a::1]/")
+    assert is_private_target("http://[::ffff:127.0.0.1]/")
+    assert is_private_target("http://[::ffff:7f00:1]/")
+    assert is_private_target("http://[::ffff:169.254.169.254]/")
+    assert is_private_target("http://[::ffff:10.0.0.1]/")
+    // Public global IPv6 address must be allowed
+    assert !is_private_target("http://[2606:2800:220:1:248:1893:25c8:1946]/")
+}
+
+test "ssrf detector blocks obfuscated ipv4, trailing dots, internal hosts, and non-http schemes" {
+    // Hex, decimal integer, octal, and shorthand IPv4 obfuscations
+    assert is_private_target("http://0x7f000001/")
+    assert is_private_target("http://0x7F.0.0.1/")
+    assert is_private_target("http://2130706433/")
+    assert is_private_target("http://0177.0.0.1/")
+    assert is_private_target("http://017700000001/")
+    assert is_private_target("http://127.1/")
+    assert is_private_target("http://127.0.1/")
+    assert is_private_target("http://2852039166/")          // 169.254.169.254
+    assert is_private_target("http://0.0.0.0/")
+    assert is_private_target("http://172.16.0.1/")
+    assert is_private_target("http://172.31.255.254/")
+    assert is_private_target("http://100.64.0.1/")          // CGNAT RFC 6598
+
+    // Trailing dot localhost, .local, .internal, userinfo trick
+    assert is_private_target("http://localhost./")
+    assert is_private_target("http://LOCALHOST./secret")
+    assert is_private_target("http://sub.localhost/")
+    assert is_private_target("http://printer.local/")
+    assert is_private_target("http://metadata.google.internal/computeMetadata/v1/")
+    assert is_private_target("http://service.internal./")
+    assert is_private_target("http://example.com@127.0.0.1/")
+
+    // Non-http/https schemes
+    assert is_private_target("file:///etc/passwd")
+    assert is_private_target("file:/etc/passwd")
+    assert is_private_target("/etc/passwd")
+    assert is_private_target("gopher://127.0.0.1:70/_GET")
+    assert is_private_target("gopher://example.com/")
+    assert is_private_target("ftp://example.com/archive.tar")
+    assert is_private_target("javascript:alert(1)")
+
+    // Legitimate public targets remain allowed
+    assert !is_private_target("https://example.com/path?q=1")
+    assert !is_private_target("http://172.15.0.1/")
+    assert !is_private_target("http://172.32.0.1/")
+    assert !is_private_target("https://1.1.1.1/")
+}
+
+test "fetch_safe blocks open-redirect ssrf targets before following redirects" {
+    provide { http.Client.Stub(.empty()) } {
+        // Direct private target blocked with 0 HTTP requests sent
+        let direct = fetch_safe("http://127.0.0.1:9000/internal", 5u32)
+        assert direct.status == 403u16
+        assert direct.error.is_some()
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Redirect from public host -> IPv4 loopback must be blocked before contacting 127.0.0.1
+        let redir_v4_hdrs = make_stub_headers([HeaderPair { name: "Location", value: "http://127.0.0.1:8080/secret" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/bounce-v4" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move redir_v4_hdrs, body: [] }
+        })
+        let r_v4 = fetch_safe("https://public.example/bounce-v4", 5u32)
+        assert r_v4.status == 403u16
+        assert r_v4.error.is_some()
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Redirect from public host -> IPv6 loopback [::1] must also be blocked
+        http.ClientStubCtrl.clear_requests()
+        let redir_v6_hdrs = make_stub_headers([HeaderPair { name: "Location", value: "http://[::1]:8080/admin" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/bounce-v6" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move redir_v6_hdrs, body: [] }
+        })
+        let r_v6 = fetch_safe("https://public.example/bounce-v6", 5u32)
+        assert r_v6.status == 403u16
+        assert r_v6.error.is_some()
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Safe relative redirect follows cleanly to 200 OK
+        let safe_hdrs = make_stub_headers([HeaderPair { name: "Location", value: "/final" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/start" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move safe_hdrs, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/final", 200u16, "Safe Destination")
+        let r_ok = fetch_safe("https://public.example/start", 5u32)
+        assert r_ok.status == 200u16
+        assert r_ok.error.is_none()
+        assert r_ok.body_text() == "Safe Destination"
+    }
+}
+
+test "cookie jar enforces domain suffix, path prefix, secure flag, max-age deletion, and cap" {
+    let jar = CookieJar.new()
+    assert jar.len() == 0u64
+
+    // Domain suffix cookie + Secure flag
+    jar.store_set_cookie("https://app.example.com/dash", "sid=xyz123; Domain=.example.com; Path=/; Secure; HttpOnly")
+    // Host-only cookie scoped to /app
+    jar.store_set_cookie("https://app.example.com/app/home", "theme=dark; Path=/app")
+    // Cross-domain supercookie attempt MUST be rejected
+    jar.store_set_cookie("https://evil.test/", "steal=1; Domain=example.com")
+    assert jar.len() == 2u64
+
+    // HTTPS on matching subdomain + path receives both (longer path `/app` ordered first)
+    let hdr_https = jar.cookie_header_for("https://app.example.com/app/settings")
+    assert hdr_https == "theme=dark; sid=xyz123"
+
+    // Sibling subdomain receives Domain=.example.com cookie, NOT host-only theme cookie
+    assert jar.cookie_header_for("https://api.example.com/v1") == "sid=xyz123"
+
+    // Unrelated suffix domain `notexample.com` MUST NOT match
+    assert jar.cookie_header_for("https://notexample.com/") == ""
+
+    // Path boundary check: `/apple` must NOT match `Path=/app`
+    assert jar.cookie_header_for("https://app.example.com/apple") == "sid=xyz123"
+
+    // Secure flag check: plain HTTP omits `sid`, still sends non-secure `theme`
+    assert jar.cookie_header_for("http://app.example.com/app") == "theme=dark"
+
+    // Max-Age=0 deletes matching cookie
+    jar.store_set_cookie("https://app.example.com/dash", "sid=; Domain=.example.com; Path=/; Max-Age=0")
+    assert jar.len() == 1u64
+    assert jar.cookie_header_for("https://api.example.com/v1") == ""
+
+    // Bounded max cookie cap evicts oldest entries cleanly
+    let tiny = CookieJar.with_max(3u64)
+    tiny.store_set_cookie("https://example.com/", "c1=1; Path=/")
+    tiny.store_set_cookie("https://example.com/", "c2=2; Path=/")
+    tiny.store_set_cookie("https://example.com/", "c3=3; Path=/")
+    tiny.store_set_cookie("https://example.com/", "c4=4; Path=/")
+    tiny.store_set_cookie("https://example.com/", "c5=5; Path=/")
+    assert tiny.len() == 3u64
+    let ch = tiny.cookie_header_for("https://example.com/")
+    assert !ch.contains("c1=1")
+    assert ch.contains("c5=5")
+
+    tiny.clear()
+    assert tiny.len() == 0u64
+}
+
+test "fetch_with_options supports custom headers, POST body, CookieJar, and ETag 304 conditional cache" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let login_hdrs = make_stub_headers([
+            HeaderPair { name: "Set-Cookie", value: "session=tok99; Path=/; Secure" }
+            HeaderPair { name: "Content-Type", value: "application/json" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/api/login" }
+            reply: http.StubReply.Ok {
+                status: 200u16
+                headers: move login_hdrs
+                body: std.bytes.of_str("{\"ok\":true}")
+            }
+        })
+
+        let post_opts = RequestOptions.post_json("{\"user\":\"luke\"}")
+        post_opts.headers.push(HeaderPair { name: "X-Token", value: "abc" })
+        let login_resp = fetch_with_options("https://app.example/api/login", post_opts, mut jar)
+        assert login_resp.status == 200u16
+        assert login_resp.body_text() == "{\"ok\":true}"
+        assert jar.len() == 1u64
+
+        // Verify POST request carried custom header and Content-Type
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].method == http.Method.Post
+        assert (reqs[0u64].headers.get("x-token") ?? "") == "abc"
+        assert (reqs[0u64].headers.get("content-type") ?? "") == "application/json"
+
+        // Conditional ETag caching: 200 with ETag -> cached -> 304 revalidation returns cached body
+        let cache = ResourceCache.new(1024u64 * 1024u64, 16u64)
+        let data_hdrs = make_stub_headers([
+            HeaderPair { name: "ETag", value: "\"etag-v1\"" }
+            HeaderPair { name: "Content-Type", value: "text/plain" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/data" }
+            reply: http.StubReply.Ok {
+                status: 200u16
+                headers: move data_hdrs
+                body: std.bytes.of_str("Payload V1")
+            }
+        })
+        let c1 = fetch_cached_conditional("https://app.example/data", mut cache, mut jar)
+        assert c1.status == 200u16
+        assert !c1.from_cache
+        assert c1.etag == "\"etag-v1\""
+        assert c1.body_text() == "Payload V1"
+
+        // Confirm automatic Cookie header was sent on GET /data
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert (reqs2[1u64].headers.get("cookie") ?? "") == "session=tok99"
+
+        // Now server replies 304 Not Modified
+        http.ClientStubCtrl.clear_routes()
+        let nm_hdrs = make_stub_headers([HeaderPair { name: "ETag", value: "\"etag-v1\"" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/data" }
+            reply: http.StubReply.Ok { status: 304u16, headers: move nm_hdrs, body: [] }
+        })
+        let c2 = fetch_cached_conditional("https://app.example/data", mut cache, mut jar)
+        assert c2.from_cache
+        assert c2.not_modified
+        assert c2.body_text() == "Payload V1"
+
+        // Confirm If-None-Match header was sent on revalidation request
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert (reqs3[2u64].headers.get("if-none-match") ?? "") == "\"etag-v1\""
+    }
+}
+
+test "cdp json-rpc codec round-trips requests, typed param extractors, results, errors, and events" {
+    let nav_line = "{\"id\": 42, \"method\": \"Page.navigate\", \"params\": {\"url\": \"https://crimson.dev/docs\"}}"
+    let .Some(nav_req) = parse_cdp_request(nav_line) else {
+        assert false
+        return
+    }
+    assert nav_req.id == 42u64
+    assert nav_req.method == "Page.navigate"
+    assert (cdp_get_url(nav_req.params_json) ?? "") == "https://crimson.dev/docs"
+
+    // Parameter extractors for Runtime.evaluate, viewport, mouse, keyboard, screenshot
+    let eval_req = parse_cdp_request("{\"method\":\"Runtime.evaluate\",\"id\":7,\"params\":{\"expression\":\"1 + \\\"ok\\\"\",\"returnByValue\":true}}")
+    let .Some(er) = eval_req else {
+        assert false
+        return
+    }
+    assert er.id == 7u64
+    assert (cdp_get_expression(er.params_json) ?? "") == "1 + \"ok\""
+    assert (cdp_param_bool(er.params_json, "returnByValue") ?? false)
+
+    let vp_params = "{\"width\":1280,\"height\":720,\"x\":120.5,\"y\":64,\"text\":\"hello\",\"key\":\"Enter\",\"format\":\"png\"}"
+    assert (cdp_get_width(vp_params) ?? 0) == 1280
+    assert (cdp_get_height(vp_params) ?? 0) == 720
+    let x_val = cdp_get_x(vp_params) ?? 0.0
+    let y_val = cdp_get_y(vp_params) ?? 0.0
+    assert x_val > 120.49 && x_val < 120.51
+    assert y_val > 63.99 && y_val < 64.01
+    assert (cdp_get_text(vp_params) ?? "") == "hello"
+    assert (cdp_get_key(vp_params) ?? "") == "Enter"
+    assert (cdp_get_format(vp_params) ?? "") == "png"
+
+    // Missing params defaults cleanly to "{}"
+    let .Some(no_params) = parse_cdp_request("{\"id\":1,\"method\":\"Page.enable\"}") else {
+        assert false
+        return
+    }
+    assert no_params.params_json == "{}"
+
+    // Malformed / incomplete inputs rejected cleanly
+    assert parse_cdp_request("").is_none()
+    assert parse_cdp_request("not json").is_none()
+    assert parse_cdp_request("{\"method\":\"Page.enable\"}").is_none()
+    assert parse_cdp_request("{\"id\":1}").is_none()
+
+    // Encode result, error (with quotes/newlines), and event — verify all are valid RFC 8259 JSON
+    let res_json = encode_cdp_result(42u64, "{\"frameId\":\"F1\"}")
+    let c_res = std.json.Cursor.new(res_json)
+    assert ((try { c_res.field("id")?.as_u64()? }).ok() ?? 0u64) == 42u64
+    assert ((try { c_res.field("result")?.field("frameId")?.as_str()? }).ok() ?? "") == "F1"
+
+    let err_json = encode_cdp_error(99u64, -32601, "Unknown method \"Foo.bar\"\nline2")
+    let c_err = std.json.Cursor.new(err_json)
+    assert ((try { c_err.field("id")?.as_u64()? }).ok() ?? 0u64) == 99u64
+    assert ((try { c_err.field("error")?.field("code")?.as_i64()? }).ok() ?? 0) == -32601
+    assert ((try { c_err.field("error")?.field("message")?.as_str()? }).ok() ?? "") == "Unknown method \"Foo.bar\"\nline2"
+
+    let ev_json = encode_cdp_event("Page.loadEventFired", "{\"timestamp\":123.5}")
+    let c_ev = std.json.Cursor.new(ev_json)
+    assert ((try { c_ev.field("method")?.as_str()? }).ok() ?? "") == "Page.loadEventFired"
+    assert ((try { c_ev.field("params")?.field("timestamp")?.as_f64()? }).ok() ?? 0.0) > 123.0
+}
+
+test "fetch_safe blocks https downgrade, strips cross-origin auth, and caps redirect loops" {
+    provide { http.Client.Stub(.empty()) } {
+        // 1. HTTPS -> HTTP downgrade must be blocked
+        let down_hdrs = make_stub_headers([HeaderPair { name: "Location", value: "http://public.example/insecure" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/downgrade" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move down_hdrs, body: [] }
+        })
+        let r_down = fetch_safe("https://public.example/downgrade", 5u32)
+        assert r_down.status == 403u16
+        assert r_down.error.is_some()
+
+        // 2. Cross-origin redirect strips Authorization header
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let xorig_hdrs = make_stub_headers([HeaderPair { name: "Location", value: "https://other.example/dest" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/jump" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move xorig_hdrs, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/dest", 200u16, "Arrived")
+        let jar = CookieJar.new()
+        let opts = RequestOptions.default()
+        opts.headers.push(HeaderPair { name: "Authorization", value: "Bearer topsecret" })
+        let r_jump = fetch_with_options("https://origin-a.example/jump", opts, mut jar)
+        assert r_jump.status == 200u16
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert (reqs[0u64].headers.get("authorization") ?? "") == "Bearer topsecret"
+        assert reqs[1u64].headers.get("authorization").is_none()
+
+        // 3. Redirect loop stops cleanly at max_redirects
+        http.ClientStubCtrl.clear_routes()
+        let loop_hdrs = make_stub_headers([HeaderPair { name: "Location", value: "/loop" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/loop" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move loop_hdrs, body: [] }
+        })
+        let r_loop = fetch_safe("https://public.example/loop", 2u32)
+        assert r_loop.error.is_some()
+    }
+}
+
+test "cookie jar handles Expires 1970 deletion, Max-Age precedence, and in-place updates" {
+    let jar = CookieJar.new()
+    jar.store_set_cookie("https://shop.example/cart", "cart=v1; Path=/; SameSite=Lax; HttpOnly")
+    assert jar.len() == 1u64
+    // Updating existing cookie replaces in place without duplicating entries
+    jar.store_set_cookie("https://shop.example/cart", "cart=v2; Path=/")
+    assert jar.len() == 1u64
+    assert jar.cookie_header_for("https://shop.example/cart") == "cart=v2"
+
+    // RFC 6265: positive Max-Age takes precedence over an old Expires date
+    jar.store_set_cookie("https://shop.example/cart", "cart=v3; Path=/; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    assert jar.len() == 1u64
+    assert jar.cookie_header_for("https://shop.example/cart") == "cart=v3"
+
+    // Epoch Expires without Max-Age deletes the cookie
+    jar.store_set_cookie("https://shop.example/cart", "cart=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+    assert jar.len() == 0u64
+    assert jar.cookie_header_for("https://shop.example/cart") == ""
+}
+
+test "cdp codec handles empty payloads, negative numbers, and escaping helpers" {
+    let empty_res = encode_cdp_result(5u64, "")
+    assert empty_res == "{\"id\":5,\"result\":{}}"
+    let empty_ev = encode_cdp_event("Network.loadingFinished", "")
+    assert empty_ev == "{\"method\":\"Network.loadingFinished\",\"params\":{}}"
+    assert cdp_json_escape("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+    assert (cdp_param_i64("{\"delta\":-42}", "delta") ?? 0) == -42
+    assert cdp_param_str("{\"x\":1}", "missing").is_none()
+    assert cdp_param_i64("not-json", "x").is_none()
 }

@@ -1,5 +1,6 @@
 /// Network, file, and data URL fetcher (`crimson.net`) with bounded in-memory LRU ResourceCache,
-/// gzip/deflate/zstd/brotli decoding, and SSRF protection for agent mode.
+/// gzip/deflate/zstd/brotli decoding, RFC 6265 CookieJar integration, conditional ETag/304 caching,
+/// POST submission, and hardened SSRF protection (including per-hop redirect validation).
 namespace crimson.net
 
 pub struct FetchResponse {
@@ -9,6 +10,8 @@ pub struct FetchResponse {
     pub body: Vec<u8>
     pub error: Option<str>
     pub from_cache: bool = false
+    pub etag: str = ""
+    pub not_modified: bool = false
 }
 
 pub fn FetchResponse.body_text(resp: FetchResponse) -> str {
@@ -23,6 +26,46 @@ pub fn FetchResponse.clone_resp(resp: FetchResponse) -> FetchResponse {
         body: resp.body.clone()
         error: if resp.error is .Some(e) { .Some(e.clone()) } else { .None }
         from_cache: resp.from_cache
+        etag: resp.etag.clone()
+        not_modified: resp.not_modified
+    }
+}
+
+@derive(Eq, Show)
+pub struct HeaderPair {
+    pub name: str
+    pub value: str
+}
+
+/// Configurable HTTP request options: custom headers, POST body, conditional `If-None-Match` ETag,
+/// redirect ceiling, and SSRF enforcement.
+pub struct RequestOptions {
+    pub method: str = "GET"
+    pub headers: Vec<HeaderPair> = []
+    pub body: Vec<u8> = []
+    pub content_type: str = ""
+    pub if_none_match: str = ""
+    pub max_redirects: u32 = 10u32
+    pub block_private: bool = true
+}
+
+pub fn RequestOptions.default() -> RequestOptions {
+    RequestOptions {}
+}
+
+pub fn RequestOptions.post_form(body: str) -> RequestOptions {
+    RequestOptions {
+        method: "POST"
+        body: std.bytes.of_str(body)
+        content_type: "application/x-www-form-urlencoded"
+    }
+}
+
+pub fn RequestOptions.post_json(body: str) -> RequestOptions {
+    RequestOptions {
+        method: "POST"
+        body: std.bytes.of_str(body)
+        content_type: "application/json"
     }
 }
 
@@ -75,6 +118,19 @@ pub fn ResourceCache.get(mut cache: ResourceCache, url: str) -> Option<FetchResp
         }
     }
     cache.misses += 1u64
+    .None
+}
+
+/// Return the stored ETag for `url` if cached and non-empty (without altering hit/miss counters).
+pub fn ResourceCache.get_etag(cache: ResourceCache, url: str) -> Option<str> {
+    if cache.index.lookup(url) is .Some(idx) {
+        if idx < cache.entries.len() && cache.entries[idx].key == url {
+            let et = cache.entries[idx].resp.etag
+            if !et.is_empty() {
+                return .Some(et.clone())
+            }
+        }
+    }
     .None
 }
 
@@ -150,15 +206,356 @@ pub fn ResourceCache.clear(mut cache: ResourceCache) {
     cache.total_bytes = 0u64
 }
 
-/// Returns `true` if `raw_url` targets a private/loopback/metadata host (SSRF defense for agent mode).
-pub fn is_private_target(raw_url: str) -> bool {
-    let .Some(u) = crimson.core.Url.parse(raw_url) else { return false }
-    let h = u.host
-    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" { return true }
-    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("169.254.") || h.starts_with("192.168.") { return true }
-    if h.ends_with(".local") || h.ends_with(".internal") { return true }
+// ============================================================================
+// Hardened SSRF Guard (IPv4 obfuscations, IPv6, schemes, private hostnames)
+// ============================================================================
+
+priv fn is_private_ipv4_u32(ip: u32) -> bool {
+    let b0 = (ip >> 24u32) & 0xFFu32
+    let b1 = (ip >> 16u32) & 0xFFu32
+    let b2 = (ip >> 8u32) & 0xFFu32
+    if b0 == 0u32 { return true }                          // 0.0.0.0/8 ("this" network)
+    if b0 == 10u32 { return true }                         // 10.0.0.0/8 (RFC 1918)
+    if b0 == 100u32 && b1 >= 64u32 && b1 <= 127u32 { return true } // 100.64.0.0/10 (CGNAT RFC 6598)
+    if b0 == 127u32 { return true }                        // 127.0.0.0/8 (loopback)
+    if b0 == 169u32 && b1 == 254u32 { return true }        // 169.254.0.0/16 (link-local / cloud metadata)
+    if b0 == 172u32 && b1 >= 16u32 && b1 <= 31u32 { return true }  // 172.16.0.0/12 (RFC 1918)
+    if b0 == 192u32 && b1 == 0u32 && b2 == 0u32 { return true }    // 192.0.0.0/24 (IETF protocol)
+    if b0 == 192u32 && b1 == 168u32 { return true }        // 192.168.0.0/16 (RFC 1918)
+    if b0 == 198u32 && (b1 == 18u32 || b1 == 19u32) { return true } // 198.18.0.0/15 (benchmarking)
+    if b0 >= 224u32 { return true }                        // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
     false
 }
+
+priv fn parse_ipv4_number(part: str) -> Option<u64> {
+    let n = part.len()
+    if n == 0u64 { return .None }
+    // Hexadecimal: 0x... / 0X...
+    if n >= 2u64 && part.byte(0u64) == 48u8 && (part.byte(1u64) == 120u8 || part.byte(1u64) == 88u8) {
+        if n == 2u64 { return .None }
+        let acc: u64 = 0u64
+        for i in 2..n {
+            let b = part.byte(i)
+            if !crimson.core.is_ascii_hex(b) { return .None }
+            acc = acc * 16u64 + crimson.core.hex_val(b).to_u64()
+            if acc > 0xFFFFFFFFu64 { return .None }
+        }
+        return .Some(acc)
+    }
+    // Octal: leading 0 with >1 digit
+    if n > 1u64 && part.byte(0u64) == 48u8 {
+        let acc: u64 = 0u64
+        for i in 1..n {
+            let b = part.byte(i)
+            if b < 48u8 || b > 55u8 { return .None }
+            acc = acc * 8u64 + (b - 48u8).to_u64()
+            if acc > 0xFFFFFFFFu64 { return .None }
+        }
+        return .Some(acc)
+    }
+    // Decimal
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let b = part.byte(i)
+        if !crimson.core.is_ascii_digit(b) { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xFFFFFFFFu64 { return .None }
+    }
+    .Some(acc)
+}
+
+/// Parse standard and obfuscated IPv4 literals (`127.0.0.1`, `0177.0.0.1`, `0x7f000001`,
+/// `2130706433`, `127.1`, `127.0.1`).
+priv fn parse_ipv4_obfuscated(host: str) -> Option<u32> {
+    if host.is_empty() { return .None }
+    let parts = host.split(".")
+    let cnt = parts.len()
+    if cnt == 0u64 || cnt > 4u64 { return .None }
+    let vals: Vec<u64> = []
+    for p in parts {
+        let .Some(v) = parse_ipv4_number(p) else { return .None }
+        vals.push(v)
+    }
+    if cnt == 1u64 {
+        return .Some(vals[0u64].to_u32())
+    }
+    if cnt == 2u64 {
+        if vals[0u64] > 0xFFu64 || vals[1u64] > 0xFFFFFFu64 { return .None }
+        return .Some(((vals[0u64] << 24u64) | vals[1u64]).to_u32())
+    }
+    if cnt == 3u64 {
+        if vals[0u64] > 0xFFu64 || vals[1u64] > 0xFFu64 || vals[2u64] > 0xFFFFu64 { return .None }
+        return .Some(((vals[0u64] << 24u64) | (vals[1u64] << 16u64) | vals[2u64]).to_u32())
+    }
+    if vals[0u64] > 0xFFu64 || vals[1u64] > 0xFFu64 || vals[2u64] > 0xFFu64 || vals[3u64] > 0xFFu64 {
+        return .None
+    }
+    .Some(((vals[0u64] << 24u64) | (vals[1u64] << 16u64) | (vals[2u64] << 8u64) | vals[3u64]).to_u32())
+}
+
+priv fn parse_strict_dotted_ipv4(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return .None }
+    let acc: u32 = 0u32
+    for p in parts {
+        if p.is_empty() || p.len() > 3u64 { return .None }
+        let oct: u64 = 0u64
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if !crimson.core.is_ascii_digit(b) { return .None }
+            oct = oct * 10u64 + (b - 48u8).to_u64()
+        }
+        if oct > 255u64 { return .None }
+        acc = (acc << 8u32) | oct.to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 { return .None }
+    let acc: u32 = 0u32
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !crimson.core.is_ascii_hex(b) { return .None }
+        acc = (acc << 4u32) | crimson.core.hex_val(b).to_u32()
+    }
+    .Some(acc.to_u16())
+}
+
+priv fn parse_ipv6_groups(raw: str) -> Option<[u16; 8]> {
+    // Strip optional zone id (`%eth0` / `%25eth0`)
+    let clean = if find_byte_in(raw, 37u8) is .Some(zi) { raw[0..zi].clone() } else { raw.clone() }
+    if clean.is_empty() { return .None }
+
+    let out: [u16; 8] = [0u16; 8]
+    let target_groups: u64 = 8u64
+    let v6_part = clean
+
+    // Handle embedded IPv4 tail (e.g. `::ffff:127.0.0.1`)
+    if v6_part.contains(".") {
+        let last_colon: Option<u64> = .None
+        for i in 0..v6_part.len() {
+            if v6_part.byte(i) == 58u8 { last_colon = .Some(i) }
+        }
+        let .Some(lc) = last_colon else { return .None }
+        let tail = v6_part[lc + 1..v6_part.len()].clone()
+        let .Some(v4) = parse_strict_dotted_ipv4(tail) else { return .None }
+        out[6u64] = ((v4 >> 16u32) & 0xFFFFu32).to_u16()
+        out[7u64] = (v4 & 0xFFFFu32).to_u16()
+        target_groups = 6u64
+        // Keep trailing `::` intact when the prefix ends with `::` (like `::127.0.0.1`)
+        if lc > 0u64 && v6_part.byte(lc - 1u64) == 58u8 {
+            v6_part = v6_part[0..lc + 1].clone()
+        } else {
+            v6_part = v6_part[0..lc].clone()
+        }
+    }
+
+    // Locate optional `::` compression
+    let dbl_pos = try { v6_part.find("::")? }
+    if dbl_pos is .Ok(dp) {
+        let left_s = v6_part[0..dp].clone()
+        let right_s = v6_part[dp + 2..v6_part.len()].clone()
+        // Cannot contain a second `::`
+        if right_s.contains("::") { return .None }
+        let left_vals: Vec<u16> = []
+        if !left_s.is_empty() {
+            let lparts = left_s.split(":")
+            for p in lparts {
+                let .Some(v) = parse_hex_u16(p) else { return .None }
+                left_vals.push(v)
+            }
+        }
+        let right_vals: Vec<u16> = []
+        if !right_s.is_empty() {
+            let rparts = right_s.split(":")
+            for p in rparts {
+                let .Some(v) = parse_hex_u16(p) else { return .None }
+                right_vals.push(v)
+            }
+        }
+        if left_vals.len() + right_vals.len() >= target_groups { return .None }
+        for i in 0..left_vals.len() {
+            out[i] = left_vals[i]
+        }
+        let r_start = target_groups - right_vals.len()
+        for i in 0..right_vals.len() {
+            out[r_start + i] = right_vals[i]
+        }
+        return .Some(out)
+    }
+
+    let parts = v6_part.split(":")
+    if parts.len() != target_groups { return .None }
+    for i in 0..target_groups {
+        let .Some(v) = parse_hex_u16(parts[i]) else { return .None }
+        out[i] = v
+    }
+    .Some(out)
+}
+
+priv fn is_private_ipv6(g: [u16; 8]) -> bool {
+    let all_zero_first_5 = g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16
+        && g[3u64] == 0u16 && g[4u64] == 0u16
+    // ::/128 (unspecified) and ::1/128 (loopback)
+    if all_zero_first_5 && g[5u64] == 0u16 && g[6u64] == 0u16 && (g[7u64] == 0u16 || g[7u64] == 1u16) {
+        return true
+    }
+    // ::ffff:0:0/96 (IPv4-mapped IPv6)
+    if all_zero_first_5 && g[5u64] == 0xFFFFu16 {
+        let v4 = (g[6u64].to_u32() << 16u32) | g[7u64].to_u32()
+        return is_private_ipv4_u32(v4)
+    }
+    // ::/96 (deprecated IPv4-compatible IPv6)
+    if all_zero_first_5 && g[5u64] == 0u16 {
+        let v4 = (g[6u64].to_u32() << 16u32) | g[7u64].to_u32()
+        return is_private_ipv4_u32(v4)
+    }
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if g[0u64] == 0x0064u16 && g[1u64] == 0xFF9Bu16 && g[2u64] == 0u16
+        && g[3u64] == 0u16 && g[4u64] == 0u16 && g[5u64] == 0u16
+    {
+        let v4 = (g[6u64].to_u32() << 16u32) | g[7u64].to_u32()
+        return is_private_ipv4_u32(v4)
+    }
+    // fc00::/7 (Unique Local Address: fc00..fdff)
+    if (g[0u64] & 0xFE00u16) == 0xFC00u16 { return true }
+    // fe80::/10 (Link-Local: fe80..febf)
+    if (g[0u64] & 0xFFC0u16) == 0xFE80u16 { return true }
+    // fec0::/10 (Deprecated Site-Local)
+    if (g[0u64] & 0xFFC0u16) == 0xFEC0u16 { return true }
+    // ff00::/8 (Multicast)
+    if (g[0u64] & 0xFF00u16) == 0xFF00u16 { return true }
+    false
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !crimson.core.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn count_colons(s: str) -> u64 {
+    let c: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == 58u8 { c += 1u64 }
+    }
+    c
+}
+
+/// Returns `true` if `raw_url` targets a private/loopback/link-local/metadata host, uses a
+/// non-HTTP(S) scheme (`file://`, `gopher://`, `ftp://`, ...), uses IPv4/IPv6 obfuscations
+/// (`[::1]`, `::ffff:127.0.0.1`, `fe80::`, `fc00::`, `0x7f000001`, `2130706433`, `0177.0.0.1`),
+/// or is malformed. Fails closed on malformed input.
+pub fn is_private_target(raw_url: str) -> bool {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() { return true }
+
+    // Reject ASCII control characters or embedded whitespace
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    if trimmed.starts_with("/") { return true }
+
+    let rest = trimmed.clone()
+    let scheme_sep = try { trimmed.find("://")? }
+    if scheme_sep is .Ok(sep_idx) {
+        let scheme = crimson.core.ascii_lower(trimmed[0..sep_idx].clone())
+        if scheme != "http" && scheme != "https" {
+            return true
+        }
+        rest = trimmed[sep_idx + 3..trimmed.len()].clone()
+    } else if !trimmed.starts_with("[") && count_colons(trimmed) == 1u64 {
+        // Distinguish non-http opaque schemes (`file:/etc/passwd`, `javascript:...`, `data:...`, `gopher:...`)
+        // from bare `host:port` (where the suffix before `/` is strictly digits).
+        if find_byte_in(trimmed, 58u8) is .Some(ci) {
+            let prefix = trimmed[0..ci].clone()
+            let after_c = trimmed[ci + 1..trimmed.len()].clone()
+            let port_cand = if find_byte_in(after_c, 47u8) is .Some(si) {
+                after_c[0..si].clone()
+            } else {
+                after_c
+            }
+            if !is_all_digits(port_cand) && !prefix.is_empty() && crimson.core.is_ascii_alpha(prefix.byte(0u64)) {
+                return true
+            }
+        }
+    }
+
+    // Extract authority up to `/`, `?`, `#`, or `\`
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0..auth_end].clone()
+    if authority.is_empty() { return true }
+
+    // Strip optional userinfo up to LAST `@`
+    let last_at: Option<u64> = .None
+    for i in 0..authority.len() {
+        if authority.byte(i) == 64u8 { last_at = .Some(i) }
+    }
+    let hostport = if last_at is .Some(at_i) {
+        authority[at_i + 1..authority.len()].clone()
+    } else {
+        authority
+    }
+    if hostport.is_empty() { return true }
+
+    let lower_hp = crimson.core.ascii_lower(hostport)
+
+    // Bracketed IPv6 literal: `[::1]`, `[::1]:8080`, `[::ffff:127.0.0.1]`, `[fe80::1]`
+    if lower_hp.starts_with("[") {
+        let .Some(close_br) = find_byte_in(lower_hp, 93u8) else { return true }
+        let ip6_str = lower_hp[1..close_br].clone()
+        let .Some(groups) = parse_ipv6_groups(ip6_str) else { return true }
+        return is_private_ipv6(groups)
+    }
+
+    // Bare unbracketed IPv6 literal: `::1`, `fe80::1`, `fc00::1`, `::ffff:127.0.0.1`
+    if count_colons(lower_hp) >= 2u64 {
+        let .Some(groups) = parse_ipv6_groups(lower_hp) else { return true }
+        return is_private_ipv6(groups)
+    }
+
+    // Strip optional `:port`
+    let raw_host = if find_byte_in(lower_hp, 58u8) is .Some(ci) {
+        lower_hp[0..ci].clone()
+    } else {
+        lower_hp
+    }
+
+    let host = strip_trailing_dots(raw_host)
+    if host.is_empty() { return true }
+
+    // Block private / local / internal / cloud metadata hostnames
+    if host == "localhost" || host.ends_with(".localhost")
+        || host == "local" || host.ends_with(".local")
+        || host == "internal" || host.ends_with(".internal")
+        || host.ends_with(".localdomain") || host.ends_with(".home.arpa")
+        || host == "metadata" || host == "instance-data"
+    {
+        return true
+    }
+
+    // Block standard & obfuscated IPv4 (decimal integer, hex, octal, shorthand)
+    if parse_ipv4_obfuscated(host) is .Some(ip4) {
+        return is_private_ipv4_u32(ip4)
+    }
+
+    false
+}
+
+// ============================================================================
+// HTTP Execution, Decoding, Redirect-Safe Fetch, Options & Conditional ETag
+// ============================================================================
 
 priv fn decode_body(move raw: Vec<u8>, content_encoding: str) -> Vec<u8> {
     let enc = crimson.core.ascii_lower(content_encoding.trim())
@@ -204,6 +601,312 @@ priv fn parse_data_url(raw_url: str) -> FetchResponse {
     }
 }
 
+priv fn method_from_str(m: str) -> http.Method {
+    let low = crimson.core.ascii_lower(m.trim())
+    if low == "post" { http.Method.Post }
+    else if low == "put" { http.Method.Put }
+    else if low == "delete" { http.Method.Delete }
+    else if low == "patch" { http.Method.Patch }
+    else if low == "head" { http.Method.Head }
+    else if low == "options" { http.Method.Options }
+    else { http.Method.Get }
+}
+
+priv fn url_scheme_lower(u: str) -> str {
+    let sep = try { u.find("://")? }
+    if sep is .Ok(idx) {
+        return crimson.core.ascii_lower(u[0..idx].clone())
+    }
+    ""
+}
+
+priv fn url_origin_key(raw_url: str) -> str {
+    if crimson.core.Url.parse(raw_url) is .Some(u) {
+        return crimson.core.Url.origin(u)
+    }
+    ""
+}
+
+priv fn resolve_redirect_url(cur_url: str, location: str) -> str {
+    let loc = location.trim()
+    if loc.is_empty() { return "" }
+    // Keep absolute URLs with explicit schemes intact (preserves IPv6 literals for SSRF checks)
+    let has_scheme = try { loc.find("://")? }
+    if has_scheme is .Ok(_) { return loc }
+    let low = crimson.core.ascii_lower(loc)
+    if low.starts_with("file:") || low.starts_with("gopher:") || low.starts_with("ftp:")
+        || low.starts_with("javascript:") || low.starts_with("data:")
+    {
+        return loc
+    }
+    if loc.starts_with("//") {
+        let sc = url_scheme_lower(cur_url)
+        let eff_sc = if sc.is_empty() { "https" } else { sc }
+        return "$eff_sc:$loc"
+    }
+    if crimson.core.Url.parse(cur_url) is .Some(base) {
+        if crimson.core.Url.resolve(base, loc) is .Some(resolved) {
+            return crimson.core.Url.to_string(resolved)
+        }
+    }
+    loc
+}
+
+priv fn try_add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest {
+    let r2 = http.ClientRequest {
+        method: req.method
+        url: req.url.clone()
+        headers: req.headers.clone()
+        body: req.body.clone()
+        timeout: req.timeout
+        max_response_bytes: req.max_response_bytes
+    }
+    try {
+        req.with_header(name, value)?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => r2
+    }
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn build_hop_request(
+    method: http.Method
+    url: str
+    headers: [HeaderPair]
+    body_bytes: [u8]
+    content_type: str
+    if_none_match: str
+    cookie_hdr: str
+    cross_origin: bool
+) -> http.ClientRequest {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10000u64, headers_ms: 15000u64, total_ms: 30000u64, idle_ms: 15000u64 })
+        .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+
+    req = try_add_header(move req, "User-Agent", "Mozilla/5.0 (compatible; Crimson/0.3; Blood)")
+    req = try_add_header(move req, "Accept", "text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8")
+    req = try_add_header(move req, "Accept-Encoding", "gzip, br, identity")
+
+    let has_custom_cookie = false
+    let has_custom_ct = false
+    for i in 0..headers.len() {
+        let hname = headers[i].name
+        let low = crimson.core.ascii_lower(hname.trim())
+        if cross_origin && (low == "authorization" || low == "cookie") {
+            continue
+        }
+        if low == "cookie" { has_custom_cookie = true }
+        if low == "content-type" { has_custom_ct = true }
+        req = try_add_header(move req, hname, headers[i].value)
+    }
+
+    if !has_custom_ct && !content_type.is_empty() && !body_bytes.is_empty() {
+        req = try_add_header(move req, "Content-Type", content_type)
+    }
+    if !if_none_match.is_empty() {
+        req = try_add_header(move req, "If-None-Match", if_none_match)
+    }
+    if !has_custom_cookie && !cookie_hdr.is_empty() {
+        req = try_add_header(move req, "Cookie", cookie_hdr)
+    }
+    if !body_bytes.is_empty() {
+        let owned: Vec<u8> = Vec.with_capacity<u8>(body_bytes.len())
+        owned.push_bytes(body_bytes)
+        req = req.with_bytes_body(move owned)
+    }
+    req
+}
+
+/// Execute an HTTP/HTTPS request with full options (method, custom headers, POST body, ETag
+/// `If-None-Match`, RFC 6265 `CookieJar`, and per-hop SSRF redirect validation).
+pub fn fetch_with_options(
+    raw_url: str
+    options: RequestOptions
+    mut jar: CookieJar
+) -> FetchResponse needs { http.Client } {
+    let trimmed = raw_url.trim()
+    if options.block_private && is_private_target(trimmed) {
+        return FetchResponse {
+            url: trimmed
+            status: 403u16
+            content_type: "text/plain"
+            body: []
+            error: .Some("Blocked private/SSRF target: $trimmed")
+        }
+    }
+
+    let cur_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed
+    } else {
+        "https://$trimmed"
+    }
+    let start_origin = url_origin_key(cur_url)
+    let cur_method = method_from_str(options.method)
+    let send_body = !options.body.is_empty()
+    let hops: u32 = 0u32
+
+    loop {
+        let cross_origin = hops > 0u32 && url_origin_key(cur_url) != start_origin
+        let cookie_hdr = jar.cookie_header_for(cur_url)
+        let empty_body: Vec<u8> = []
+        let body_view = if send_body { options.body.view_of() } else { empty_body.view_of() }
+        let inm = if hops == 0u32 { options.if_none_match } else { "" }
+
+        let req = build_hop_request(
+            cur_method
+            cur_url
+            options.headers.view_of()
+            body_view
+            options.content_type
+            inm
+            cookie_hdr
+            cross_origin
+        )
+
+        let res = try { http.Client.execute(req)? }
+        match move res {
+            .Err(err) => return FetchResponse {
+                url: cur_url
+                status: 0u16
+                content_type: "text/plain"
+                body: []
+                error: .Some("HTTP error: $err")
+            }
+            .Ok(resp) => {
+                // Persist every Set-Cookie header into CookieJar on every hop
+                let set_cookies = resp.headers.get_all("set-cookie")
+                for sc in set_cookies {
+                    jar.store_set_cookie(cur_url, sc)
+                }
+
+                let etag = resp.headers.get("etag") ?? ""
+                let ct = resp.headers.get("content-type") ?? "text/html"
+
+                if is_redirect_status(resp.status) {
+                    let .Some(loc) = resp.headers.get("location") else {
+                        let enc = resp.headers.get("content-encoding") ?? ""
+                        let decoded = decode_body(move resp.body, enc)
+                        return FetchResponse {
+                            url: cur_url
+                            status: resp.status
+                            content_type: ct
+                            body: move decoded
+                            error: .None
+                            etag
+                        }
+                    }
+                    if hops >= options.max_redirects {
+                        return FetchResponse {
+                            url: cur_url
+                            status: resp.status
+                            content_type: "text/plain"
+                            body: []
+                            error: .Some("Too many redirects (max ${options.max_redirects})")
+                        }
+                    }
+                    let next_url = resolve_redirect_url(cur_url, loc)
+                    if options.block_private && is_private_target(next_url) {
+                        return FetchResponse {
+                            url: next_url
+                            status: 403u16
+                            content_type: "text/plain"
+                            body: []
+                            error: .Some("Blocked redirect to private/SSRF target: $next_url")
+                        }
+                    }
+                    if options.block_private && url_scheme_lower(cur_url) == "https" && url_scheme_lower(next_url) == "http" {
+                        return FetchResponse {
+                            url: next_url
+                            status: 403u16
+                            content_type: "text/plain"
+                            body: []
+                            error: .Some("Blocked HTTPS-to-HTTP redirect downgrade: $next_url")
+                        }
+                    }
+                    // RFC 9110: 303 (and 301/302 on POST) switches to GET without body
+                    if resp.status == 303u16 || ((resp.status == 301u16 || resp.status == 302u16) && cur_method == http.Method.Post) {
+                        cur_method = http.Method.Get
+                        send_body = false
+                    }
+                    cur_url = next_url
+                    hops += 1u32
+                    continue
+                }
+
+                if resp.status == 304u16 {
+                    return FetchResponse {
+                        url: if resp.url.is_empty() { cur_url } else { resp.url }
+                        status: 304u16
+                        content_type: ct
+                        body: []
+                        error: .None
+                        etag
+                        not_modified: true
+                    }
+                }
+
+                let enc = resp.headers.get("content-encoding") ?? ""
+                let decoded = decode_body(move resp.body, enc)
+                return FetchResponse {
+                    url: if resp.url.is_empty() { cur_url } else { resp.url }
+                    status: resp.status
+                    content_type: ct
+                    body: move decoded
+                    error: .None
+                    etag
+                }
+            }
+        }
+    }
+}
+
+/// Safe HTTP/HTTPS fetch that validates BOTH the initial URL and EVERY redirect target
+/// with `is_private_target` BEFORE sending any request (prevents open-redirect SSRF bypasses).
+pub fn fetch_safe(raw_url: str, max_redirects: u32) -> FetchResponse needs { http.Client } {
+    let jar = CookieJar.new()
+    let opts = RequestOptions { max_redirects, block_private: true }
+    fetch_with_options(raw_url, opts, mut jar)
+}
+
+/// Fetch `raw_url` with ETag conditional validation (`If-None-Match` -> `304 Not Modified`)
+/// backed by `cache` and `jar`. On `304`, returns the cached body with `from_cache = true`
+/// and `not_modified = true` while updating the cache's LRU timestamp.
+pub fn fetch_cached_conditional(
+    raw_url: str
+    mut cache: ResourceCache
+    mut jar: CookieJar
+) -> FetchResponse needs { http.Client } {
+    let etag = cache.get_etag(raw_url) ?? ""
+    let opts = RequestOptions {
+        if_none_match: etag
+        block_private: true
+    }
+    let resp = fetch_with_options(raw_url, opts, mut jar)
+    if resp.status == 304u16 {
+        if cache.get(raw_url) is .Some(cached) {
+            cached.not_modified = true
+            if !resp.etag.is_empty() {
+                cached.etag = resp.etag
+            }
+            return cached
+        }
+        return resp
+    }
+    if resp.error.is_none() && resp.status >= 200u16 && resp.status < 400u16 {
+        cache.put(raw_url, resp)
+        if resp.url != raw_url {
+            cache.put(resp.url, resp)
+        }
+    }
+    resp
+}
+
 /// Fetch `raw_url` (supports `http://`, `https://`, `file://`, and `data:`) using `http.Client` and `std.sys.Fs`.
 pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
     let trimmed = raw_url.trim()
@@ -242,7 +945,7 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
         .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
     let req = try {
         base_req
-            .with_header("User-Agent", "Mozilla/5.0 (compatible; Crimson/0.2; Blood)")?
+            .with_header("User-Agent", "Mozilla/5.0 (compatible; Crimson/0.3; Blood)")?
             .with_header("Accept", "text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8")?
             .with_header("Accept-Encoding", "gzip, br, identity")?
     } catch {
@@ -259,6 +962,7 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
         .Ok(resp) => {
             let ct = resp.headers.get("content-type") ?? "text/html"
             let enc = resp.headers.get("content-encoding") ?? ""
+            let etag = resp.headers.get("etag") ?? ""
             let decoded = decode_body(move resp.body, enc)
             FetchResponse {
                 url: resp.url
@@ -266,6 +970,7 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
                 content_type: ct
                 body: move decoded
                 error: .None
+                etag
             }
         }
         .Err(err) => FetchResponse {

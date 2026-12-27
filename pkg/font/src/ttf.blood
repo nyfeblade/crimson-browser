@@ -36,6 +36,8 @@ pub struct FontFace {
     pub loca_offset: u64
     pub glyf_offset: u64
     pub glyf_len: u64
+    pub kern_pairs_offset: u64 = 0u64
+    pub kern_num_pairs: u64 = 0u64
     pub ascii_gids: [u16; 96]
     pub ascii_adv: [u16; 96]
 }
@@ -148,6 +150,8 @@ pub fn FontFace.parse(bytes: [u8]) -> Option<FontFace> {
     let loca_off: u64 = 0u64
     let glyf_off: u64 = 0u64
     let glyf_len: u64 = 0u64
+    let kern_off: u64 = 0u64
+    let kern_len: u64 = 0u64
 
     for i in 0..num_tables {
         let rec = base_off + 12u64 + i * 16u64
@@ -161,6 +165,7 @@ pub fn FontFace.parse(bytes: [u8]) -> Option<FontFace> {
         else if tag_eq(bytes, rec, 99u8, 109u8, 97u8, 112u8) { cmap_off = t_off }    // cmap
         else if tag_eq(bytes, rec, 108u8, 111u8, 99u8, 97u8) { loca_off = t_off }    // loca
         else if tag_eq(bytes, rec, 103u8, 108u8, 121u8, 102u8) { glyf_off = t_off; glyf_len = t_len } // glyf
+        else if tag_eq(bytes, rec, 107u8, 101u8, 114u8, 110u8) { kern_off = t_off; kern_len = t_len } // kern
     }
 
     if head_off == 0u64 || hhea_off == 0u64 || maxp_off == 0u64 || hmtx_off == 0u64 || cmap_off == 0u64 || loca_off == 0u64 || glyf_off == 0u64 {
@@ -201,6 +206,62 @@ pub fn FontFace.parse(bytes: [u8]) -> Option<FontFace> {
     }
     if best_sub == 0u64 { return .None }
 
+    // Parse optional TrueType `kern` table (Format 0 horizontal pair kerning: OpenType v0 & Apple v1)
+    let kern_pairs_offset: u64 = 0u64
+    let kern_num_pairs: u64 = 0u64
+    if kern_off > 0u64 && kern_len >= 4u64 && kern_off + kern_len <= bytes.len() {
+        let kern_end = kern_off + kern_len
+        let kern_ver16 = be_u16(bytes, kern_off)
+        if kern_ver16 == 0u16 {
+            let n_sub = be_u16(bytes, kern_off + 2u64).to_u64()
+            let pos = kern_off + 4u64
+            let limit = if n_sub > 64u64 { 64u64 } else { n_sub }
+            for _ in 0..limit {
+                if pos + 6u64 > kern_end { break }
+                let sub_len = be_u16(bytes, pos + 2u64).to_u64()
+                let cov = be_u16(bytes, pos + 4u64)
+                let sub_fmt = (cov >> 8u16) & 0xFFu16
+                let is_horiz = (cov & 0x0001u16) != 0u16
+                let is_min = (cov & 0x0002u16) != 0u16
+                let is_cross = (cov & 0x0004u16) != 0u16
+                if sub_fmt == 0u16 && is_horiz && !is_min && !is_cross && pos + 14u64 <= kern_end {
+                    let np = be_u16(bytes, pos + 6u64).to_u64()
+                    let p_off = pos + 14u64
+                    if np > 0u64 && p_off + np * 6u64 <= bytes.len() {
+                        kern_pairs_offset = p_off
+                        kern_num_pairs = np
+                        break
+                    }
+                }
+                if sub_len < 6u64 { break }
+                pos += sub_len
+            }
+        } else if kern_len >= 8u64 && be_u32(bytes, kern_off) == 0x00010000u32 {
+            let n_sub = be_u32(bytes, kern_off + 4u64).to_u64()
+            let pos = kern_off + 8u64
+            let limit = if n_sub > 64u64 { 64u64 } else { n_sub }
+            for _ in 0..limit {
+                if pos + 8u64 > kern_end { break }
+                let sub_len = be_u32(bytes, pos).to_u64()
+                let cov = be_u16(bytes, pos + 4u64)
+                let sub_fmt = cov & 0x00FFu16
+                let is_vert = (cov & 0x8000u16) != 0u16
+                let is_cross = (cov & 0x4000u16) != 0u16
+                if sub_fmt == 0u16 && !is_vert && !is_cross && pos + 16u64 <= kern_end {
+                    let np = be_u16(bytes, pos + 8u64).to_u64()
+                    let p_off = pos + 16u64
+                    if np > 0u64 && p_off + np * 6u64 <= bytes.len() {
+                        kern_pairs_offset = p_off
+                        kern_num_pairs = np
+                        break
+                    }
+                }
+                if sub_len < 8u64 { break }
+                pos += sub_len
+            }
+        }
+    }
+
     let owned: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
     owned.push_bytes(bytes)
 
@@ -229,6 +290,8 @@ pub fn FontFace.parse(bytes: [u8]) -> Option<FontFace> {
         loca_offset: loca_off
         glyf_offset: glyf_off
         glyf_len
+        kern_pairs_offset
+        kern_num_pairs
         ascii_gids
         ascii_adv
     })
@@ -264,28 +327,84 @@ pub fn FontFace.advance_px(face: FontFace, cp: u32, size_px: f32) -> f32 {
     face.advance_px_for_gid(gid, size_px)
 }
 
-/// Measure total horizontal advance width of `text` in CSS pixels using the O(1) ASCII table.
+/// Look up TrueType `kern` Format 0 horizontal kerning adjustment in font design units (FUnits)
+/// using binary search on `(left_gid << 16 | right_gid)`. Zero heap allocations.
+pub fn FontFace.kern_units(face: FontFace, left_gid: u16, right_gid: u16) -> i16 {
+    if face.kern_num_pairs == 0u64 { return 0i16 }
+    let b = face.data.view_of()
+    let target: u32 = (left_gid.to_u32() << 16u32) | right_gid.to_u32()
+    let lo: u64 = 0u64
+    let hi = face.kern_num_pairs
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rec = face.kern_pairs_offset + mid * 6u64
+        let key = be_u32(b, rec)
+        if target < key {
+            hi = mid
+        } else if target > key {
+            lo = mid + 1u64
+        } else {
+            return be_i16(b, rec + 4u64)
+        }
+    }
+    0i16
+}
+
+/// Pair kerning adjustment in CSS pixels between `prev_cp` and `cur_cp` at `size_px`.
+pub fn FontFace.kern_advance_px(face: FontFace, prev_cp: u32, cur_cp: u32, size_px: f32) -> f32 {
+    if face.kern_num_pairs == 0u64 { return 0.0 }
+    let lgid = face.glyph_id(prev_cp)
+    let rgid = face.glyph_id(cur_cp)
+    let ku = face.kern_units(lgid, rgid)
+    if ku == 0i16 { return 0.0 }
+    ku.to_f32() * face.scale_for_px(size_px)
+}
+
+/// Measure total horizontal advance width of `text` in CSS pixels using the O(1) ASCII table
+/// and optional TrueType `kern` Format 0 pair kerning.
 pub fn FontFace.measure_width_px(face: FontFace, text: str, size_px: f32, extra_per_glyph: f32) -> f32 {
     let scale = face.scale_for_px(size_px)
     let has_hmtx = face.num_hmetrics > 0u16
+    let has_kern = face.kern_num_pairs > 0u64
     let fallback_adv = size_px * 0.5
     let bytes: [u8] = text
     let n = bytes.len()
     let w: f32 = 0.0
+    let prev_gid: u16 = 0u16
+    let has_prev = false
     let all_ascii = for i in 0..n {
         let ch = bytes[i]
         if ch >= 128u8 {
             break false
         }
         if ch >= 32u8 && ch <= 126u8 {
+            let ai = (ch - 32u8).to_u64()
             let adv = if has_hmtx {
-                face.ascii_adv[(ch - 32u8).to_u64()].to_f32() * scale
+                face.ascii_adv[ai].to_f32() * scale
             } else {
                 fallback_adv
             }
+            if has_kern {
+                let gid = face.ascii_gids[ai]
+                if has_prev {
+                    let ku = face.kern_units(prev_gid, gid)
+                    if ku != 0i16 { w += ku.to_f32() * scale }
+                }
+                prev_gid = gid
+                has_prev = true
+            }
             w += adv + extra_per_glyph
         } else {
-            w += face.advance_px(ch.to_u32(), size_px) + extra_per_glyph
+            let gid = face.glyph_id(ch.to_u32())
+            if has_kern {
+                if has_prev {
+                    let ku = face.kern_units(prev_gid, gid)
+                    if ku != 0i16 { w += ku.to_f32() * scale }
+                }
+                prev_gid = gid
+                has_prev = true
+            }
+            w += face.advance_px_for_gid(gid, size_px) + extra_per_glyph
         }
     } else {
         true
@@ -294,16 +413,37 @@ pub fn FontFace.measure_width_px(face: FontFace, text: str, size_px: f32, extra_
         return w
     }
     let uw: f32 = 0.0
+    let uprev_gid: u16 = 0u16
+    let uhas_prev = false
     for cp in text.chars() {
         if cp >= 32u32 && cp <= 126u32 {
+            let ai = (cp - 32u32).to_u64()
             let adv = if has_hmtx {
-                face.ascii_adv[(cp - 32u32).to_u64()].to_f32() * scale
+                face.ascii_adv[ai].to_f32() * scale
             } else {
                 fallback_adv
             }
+            if has_kern {
+                let gid = face.ascii_gids[ai]
+                if uhas_prev {
+                    let ku = face.kern_units(uprev_gid, gid)
+                    if ku != 0i16 { uw += ku.to_f32() * scale }
+                }
+                uprev_gid = gid
+                uhas_prev = true
+            }
             uw += adv + extra_per_glyph
         } else {
-            uw += face.advance_px(cp, size_px) + extra_per_glyph
+            let gid = face.glyph_id(cp)
+            if has_kern {
+                if uhas_prev {
+                    let ku = face.kern_units(uprev_gid, gid)
+                    if ku != 0i16 { uw += ku.to_f32() * scale }
+                }
+                uprev_gid = gid
+                uhas_prev = true
+            }
+            uw += face.advance_px_for_gid(gid, size_px) + extra_per_glyph
         }
     }
     uw
