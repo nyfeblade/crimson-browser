@@ -4,12 +4,13 @@
 
 **A blazing-fast, insanely light, cross-platform human web browser engine written completely from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**105,369 lines** of pure Blood across **24 modular packages**. Zero `unsafe`. Zero C/C++ FFI. **21 capability-firewalled (`caps: []`)** core packages. Full multi-tab desktop browser (macOS / Linux / Windows) with persistent live ES2025 JS sessions, live `<form>` submission & `<details>` toggling, `gzip`/`deflate`/`br` HTTP compression, Tabbed Visual DevTools, Reader Mode, Find, Zoom & Bookmarks in **6.38 MB** — rendering at **838 FPS (1×) / 283 FPS (2× Retina)** with **0 heap allocations per warmed frame**, verified live on **Blood-lang.org, Hacker News, Wikipedia, GitHub, and Lobsters**.
+**117,770+ lines** of pure Blood across **24 modular packages**. Zero `unsafe`. Zero C/C++ FFI. **21 capability-firewalled (`caps: []`)** core packages. Full multi-tab desktop browser (macOS / Linux / Windows) with live HTML5 `<canvas>` 2D JS rendering, persistent ES2025 JS + queued `fetch()`, live `GET`/`POST` `<form>` submission & `<details>` toggling, `display: contents` + named CSS Grid lines, `gzip`/`deflate`/`br` compression, Tabbed Visual DevTools (with Accessibility Auditor & Box Model), Reader Mode, Find, Zoom & Bookmarks in **6.70 MB** (`crimson-cli` **5.84 MB**) — verified live on **10 real production websites** (**Blood-lang.org, Rust-lang.org, MDN Web Docs, arXiv, Ziglang.org, Python Docs, Hacker News, Wikipedia, GitHub, and Lobsters**).
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-105%2C369%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-117%2C770%2B%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-700%2F700-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-858%2F858-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Conformance](https://img.shields.io/badge/Test262%20%7C%20html5lib%20%7C%20WPT-138%2F138-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(21%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -26,6 +27,26 @@
 ## Live Web & Rendered Showcase Gallery
 
 <table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/live-rust-lang.png" alt="Live production https://www.rust-lang.org rendered at 2x Retina by Crimson" />
+      <br /><sub><b>Live Web — rust-lang.org:</b> Real <code>www.rust-lang.org</code> at 2× Retina — CSS Flexbox §4.5 column layout, Rust SVG gear, CTA hero &amp; 3-column teal feature grid.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/live-mdn.png" alt="Live production https://developer.mozilla.org/en-US/docs/Web/HTML rendered at 2x Retina by Crimson" />
+      <br /><sub><b>Live Web — MDN Web Docs:</b> Real 3-column MDN layout via CSS <code>display: contents</code> flattening, named grid lines <code>[content-start]</code>, &amp; Media Queries L4 <code>or</code>/<code>calc()</code>.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/live-arxiv.png" alt="Live production https://arxiv.org/abs/1706.03762 rendered at 2x Retina by Crimson" />
+      <br /><sub><b>Live Web — arXiv (Attention Is All You Need):</b> Full academic paper abstract, submission history, and right access/citation sidebar at 2× Retina.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/canvas-js.png" alt="Live HTML5 Canvas 2D bar chart, Bezier curve, arc, and TrueType text rendered from JS getContext(2d) in pure Blood" />
+      <br /><sub><b>Live HTML5 <code>&lt;canvas&gt;</code> 2D + Live DOM:</b> End-to-end JS <code>canvas.getContext("2d")</code> (<code>roundRect</code>, <code>bezierCurveTo</code>, <code>arc</code>, <code>fillText</code>) + <code>createElement</code>/<code>appendChild</code>.</sub>
+    </td>
+  </tr>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/live-blood-lang.png" alt="Live production https://blood-lang.org rendered at 2x Retina by Crimson" />
