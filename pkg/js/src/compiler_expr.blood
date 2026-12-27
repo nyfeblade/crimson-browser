@@ -1,0 +1,1298 @@
+/// ECMAScript recursive-descent expression compiler for `crimson.js` (zero unsafe).
+namespace crimson.js
+
+priv fn comp_parse_expr(mut c: Compiler) {
+    comp_parse_assignment(mut c)
+}
+
+priv fn comp_is_arrow_at(c: Compiler, at: u64) -> bool {
+    let n = c.tokens.len()
+    if at >= n { return false }
+    if c.tokens[at].kind is .Ident && at + 1u64 < n && c.tokens[at + 1u64].kind is .Arrow && !c.tokens[at + 1u64].has_newline_before {
+        return true
+    }
+    if c.tokens[at].kind is .LParen {
+        if comp_find_matching_close(c, at) is .Some(close_pos) {
+            if close_pos + 1u64 < n && c.tokens[close_pos + 1u64].kind is .Arrow && !c.tokens[close_pos + 1u64].has_newline_before {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn comp_is_arrow_fn(c: Compiler) -> bool {
+    if comp_is_arrow_at(c, c.pos) { return true }
+    if comp_peek_kind(c) is .Ident && comp_peek_text(c) == "async" && !comp_peek_nl_at(c, 1u64) {
+        return comp_is_arrow_at(c, c.pos + 1u64)
+    }
+    false
+}
+
+priv fn comp_parse_assignment(mut c: Compiler) {
+    // ES2025 `yield` / `yield*` inside generator functions
+    if c.chunks[c.cur_chunk].is_generator && comp_peek_kind(c) is .Ident && comp_peek_text(c) == "yield" {
+        let _ = comp_advance(mut c)
+        if comp_peek_kind(c) is .Star && !comp_peek_nl(c) {
+            let _ = comp_advance(mut c)
+            comp_parse_assignment(mut c)
+            let _ = comp_emit(mut c, .YieldStar)
+            return
+        }
+        let nk = comp_peek_kind(c)
+        if comp_peek_nl(c) || nk is .Semi || nk is .RBrace || nk is .RParen || nk is .RBracket
+            || nk is .Comma || nk is .Colon || nk is .Eof {
+            let _ = comp_emit(mut c, .PushUndef)
+        } else {
+            comp_parse_assignment(mut c)
+        }
+        let _ = comp_emit(mut c, .Yield)
+        return
+    }
+
+    if comp_is_arrow_fn(c) {
+        let is_async = false
+        if comp_peek_kind(c) is .Ident && comp_peek_text(c) == "async" && !(comp_peek_kind_at(c, 1u64) is .Arrow) {
+            is_async = true
+            let _ = comp_advance(mut c)
+        }
+        if comp_peek_kind(c) is .Ident {
+            let pname = comp_advance(mut c).text
+            let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                name: "<arrow>"
+                is_arrow: true
+                is_named_expr: false
+                is_async
+                is_static: false
+                single_param: .Some(pname)
+            })
+            let _ = comp_emit(mut c, .MakeClosure { fn_id })
+            return
+        }
+        let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+            name: "<arrow>"
+            is_arrow: true
+            is_named_expr: false
+            is_async
+            is_static: false
+            single_param: .None
+        })
+        let _ = comp_emit(mut c, .MakeClosure { fn_id })
+        return
+    }
+
+    // Destructuring assignment: `[a, b] = rhs` or `({x, y} = rhs)`
+    if comp_peek_kind(c) is .LBracket || comp_peek_kind(c) is .LBrace {
+        if comp_find_matching_close(c, c.pos) is .Some(close_pos) {
+            if close_pos + 1u64 < c.tokens.len() && c.tokens[close_pos + 1u64].kind is .Eq {
+                let pat_start = c.pos
+                c.pos = close_pos + 2u64
+                comp_parse_assignment(mut c)
+                let after_rhs = c.pos
+                let _ = comp_emit(mut c, .Dup)
+                c.pos = pat_start
+                comp_compile_binding_pattern(mut c, BIND_ASSIGN)
+                c.pos = after_rhs
+                return
+            }
+        }
+    }
+
+    if comp_peek_kind(c) is .Ident {
+        let next_k = comp_peek_kind_at(c, 1u64)
+        if next_k is .Eq {
+            let name = comp_advance(mut c).text
+            let _ = comp_advance(mut c)
+            comp_parse_assignment(mut c)
+            let nid = comp_intern_name(mut c, name)
+            let _ = comp_emit(mut c, .StoreVar { name_id: nid })
+            return
+        }
+        if is_logical_assign(next_k) {
+            let name = comp_advance(mut c).text
+            let op_k = comp_advance(mut c).kind
+            let nid = comp_intern_name(mut c, name)
+            let _ = comp_emit(mut c, .LoadVar { name_id: nid })
+            let _ = comp_emit(mut c, .Dup)
+            let jskip = emit_logical_short_jump(mut c, op_k)
+            let _ = comp_emit(mut c, .Pop)
+            comp_parse_assignment(mut c)
+            let _ = comp_emit(mut c, .StoreVar { name_id: nid })
+            comp_patch_jump(mut c, jskip, comp_cur_pc(c))
+            return
+        }
+        if compound_op(next_k) is .Some(bin_op) {
+            let name = comp_advance(mut c).text
+            let _ = comp_advance(mut c)
+            let nid = comp_intern_name(mut c, name)
+            let _ = comp_emit(mut c, .LoadVar { name_id: nid })
+            comp_parse_assignment(mut c)
+            let _ = comp_emit(mut c, bin_op)
+            let _ = comp_emit(mut c, .StoreVar { name_id: nid })
+            return
+        }
+    }
+    comp_parse_ternary(mut c)
+}
+
+priv fn comp_parse_ternary(mut c: Compiler) {
+    comp_parse_nullish(mut c)
+    if comp_peek_kind(c) is .Question {
+        let _ = comp_advance(mut c)
+        let jf = comp_emit(mut c, .JumpIfFalse { target: 0u32 })
+        comp_parse_assignment(mut c)
+        let jend = comp_emit(mut c, .Jump { target: 0u32 })
+        if comp_peek_kind(c) is .Colon { let _ = comp_advance(mut c) }
+        comp_patch_jump(mut c, jf, comp_cur_pc(c))
+        comp_parse_assignment(mut c)
+        comp_patch_jump(mut c, jend, comp_cur_pc(c))
+    }
+}
+
+priv fn comp_parse_nullish(mut c: Compiler) {
+    comp_parse_or(mut c)
+    while comp_peek_kind(c) is .QuestionQuestion {
+        let _ = comp_advance(mut c)
+        let _ = comp_emit(mut c, .Dup)
+        let jnn = comp_emit(mut c, .JumpIfNotNullish { target: 0u32 })
+        let _ = comp_emit(mut c, .Pop)
+        comp_parse_or(mut c)
+        comp_patch_jump(mut c, jnn, comp_cur_pc(c))
+    }
+}
+
+priv fn comp_parse_or(mut c: Compiler) {
+    comp_parse_and(mut c)
+    while comp_peek_kind(c) is .OrOr {
+        let _ = comp_advance(mut c)
+        let _ = comp_emit(mut c, .Dup)
+        let jt = comp_emit(mut c, .JumpIfTrue { target: 0u32 })
+        let _ = comp_emit(mut c, .Pop)
+        comp_parse_and(mut c)
+        comp_patch_jump(mut c, jt, comp_cur_pc(c))
+    }
+}
+
+priv fn comp_parse_and(mut c: Compiler) {
+    comp_parse_bit_or(mut c)
+    while comp_peek_kind(c) is .AndAnd {
+        let _ = comp_advance(mut c)
+        let _ = comp_emit(mut c, .Dup)
+        let jf = comp_emit(mut c, .JumpIfFalse { target: 0u32 })
+        let _ = comp_emit(mut c, .Pop)
+        comp_parse_bit_or(mut c)
+        comp_patch_jump(mut c, jf, comp_cur_pc(c))
+    }
+}
+
+priv fn comp_parse_bit_or(mut c: Compiler) {
+    comp_parse_bit_xor(mut c)
+    while comp_peek_kind(c) is .Pipe {
+        let _ = comp_advance(mut c)
+        comp_parse_bit_xor(mut c)
+        let _ = comp_emit(mut c, .BitOr)
+    }
+}
+
+priv fn comp_parse_bit_xor(mut c: Compiler) {
+    comp_parse_bit_and(mut c)
+    while comp_peek_kind(c) is .Caret {
+        let _ = comp_advance(mut c)
+        comp_parse_bit_and(mut c)
+        let _ = comp_emit(mut c, .BitXor)
+    }
+}
+
+priv fn comp_parse_bit_and(mut c: Compiler) {
+    comp_parse_equality(mut c)
+    while comp_peek_kind(c) is .Amp {
+        let _ = comp_advance(mut c)
+        comp_parse_equality(mut c)
+        let _ = comp_emit(mut c, .BitAnd)
+    }
+}
+
+priv fn comp_parse_equality(mut c: Compiler) {
+    comp_parse_comparison(mut c)
+    while comp_peek_kind(c) is .EqEq || comp_peek_kind(c) is .EqEqEq || comp_peek_kind(c) is .NotEq || comp_peek_kind(c) is .NotEqEq {
+        let k = comp_advance(mut c).kind
+        comp_parse_comparison(mut c)
+        match k {
+            .EqEq => { let _ = comp_emit(mut c, .Eq) }
+            .EqEqEq => { let _ = comp_emit(mut c, .StrictEq) }
+            .NotEq => { let _ = comp_emit(mut c, .Neq) }
+            _ => { let _ = comp_emit(mut c, .StrictNeq) }
+        }
+    }
+}
+
+priv fn comp_parse_comparison(mut c: Compiler) {
+    // ES2022 private brand check: `#field in obj`
+    if comp_peek_kind(c) is .PrivateIdent && comp_peek_kind_at(c, 1u64) is .Ident && comp_peek_text_at(c, 1u64) == "in" {
+        let pname = comp_advance(mut c).text
+        let _ = comp_advance(mut c) // `in`
+        let pid = comp_intern_name(mut c, pname)
+        comp_parse_shift(mut c)
+        if comp_resolve_private_brand(c, pname) is .Some(brand_id) {
+            let _ = comp_emit(mut c, .HasPrivate { brand_id, name_id: pid })
+        } else {
+            let _ = comp_emit(mut c, .Pop)
+            let _ = comp_emit(mut c, .ThrowPrivateError { name_id: pid })
+        }
+        return
+    }
+    comp_parse_shift(mut c)
+    while true {
+        let k = comp_peek_kind(c)
+        if k is .Lt || k is .Lte || k is .Gt || k is .Gte {
+            let _ = comp_advance(mut c)
+            comp_parse_shift(mut c)
+            match k {
+                .Lt => { let _ = comp_emit(mut c, .Lt) }
+                .Lte => { let _ = comp_emit(mut c, .Lte) }
+                .Gt => { let _ = comp_emit(mut c, .Gt) }
+                _ => { let _ = comp_emit(mut c, .Gte) }
+            }
+        } else if k is .Ident && comp_peek_text(c) == "instanceof" {
+            let _ = comp_advance(mut c)
+            comp_parse_shift(mut c)
+            let _ = comp_emit(mut c, .InstanceOf)
+        } else if k is .Ident && comp_peek_text(c) == "in" {
+            let _ = comp_advance(mut c)
+            comp_parse_shift(mut c)
+            let _ = comp_emit(mut c, .InOp)
+        } else {
+            break
+        }
+    }
+}
+
+priv fn comp_parse_shift(mut c: Compiler) {
+    comp_parse_additive(mut c)
+    while comp_peek_kind(c) is .Shl || comp_peek_kind(c) is .Shr || comp_peek_kind(c) is .UShr {
+        let k = comp_advance(mut c).kind
+        comp_parse_additive(mut c)
+        match k {
+            .Shl => { let _ = comp_emit(mut c, .Shl) }
+            .Shr => { let _ = comp_emit(mut c, .Shr) }
+            _ => { let _ = comp_emit(mut c, .UShr) }
+        }
+    }
+}
+
+priv fn comp_parse_additive(mut c: Compiler) {
+    comp_parse_multiplicative(mut c)
+    while comp_peek_kind(c) is .Plus || comp_peek_kind(c) is .Minus {
+        let k = comp_advance(mut c).kind
+        comp_parse_multiplicative(mut c)
+        if k is .Plus { let _ = comp_emit(mut c, .Add) } else { let _ = comp_emit(mut c, .Sub) }
+    }
+}
+
+priv fn comp_parse_multiplicative(mut c: Compiler) {
+    comp_parse_exponentiation(mut c)
+    while comp_peek_kind(c) is .Star || comp_peek_kind(c) is .Slash || comp_peek_kind(c) is .Percent {
+        let k = comp_advance(mut c).kind
+        comp_parse_exponentiation(mut c)
+        if k is .Star { let _ = comp_emit(mut c, .Mul) }
+        else if k is .Slash { let _ = comp_emit(mut c, .Div) }
+        else { let _ = comp_emit(mut c, .Mod) }
+    }
+}
+
+priv fn comp_parse_exponentiation(mut c: Compiler) {
+    comp_parse_unary(mut c)
+    if comp_peek_kind(c) is .StarStar {
+        let _ = comp_advance(mut c)
+        comp_parse_exponentiation(mut c)
+        let _ = comp_emit(mut c, .Pow)
+    }
+}
+
+/// Inspect a `(...)` argument list starting at `lparen_pos` to see if any top-level arg uses `...`.
+priv fn comp_call_args_have_spread(c: Compiler, lparen_pos: u64) -> bool {
+    let n = c.tokens.len()
+    let i = lparen_pos + 1u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        let k = c.tokens[i].kind
+        if k is .LParen || k is .LBracket || k is .LBrace {
+            depth += 1u64
+        } else if k is .RParen || k is .RBracket || k is .RBrace {
+            depth -= 1u64
+        } else if depth == 1u64 && k is .DotDotDot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parse `(...)` call arguments.
+/// Returns `.Some(argc)` when pushed directly (no spread), or `.None` when a single args Array was pushed (spread).
+priv fn comp_parse_call_args(mut c: Compiler) -> Option<u32> {
+    let has_spread = comp_call_args_have_spread(c, c.pos)
+    let _ = comp_advance(mut c) // `(`
+    if has_spread {
+        let _ = comp_emit(mut c, .NewArray { count: 0u32 })
+        while !(comp_peek_kind(c) is .RParen) && !(comp_peek_kind(c) is .Eof) && c.error.is_none() {
+            if comp_peek_kind(c) is .DotDotDot {
+                let _ = comp_advance(mut c)
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, .ArraySpreadPush)
+            } else {
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, .ArrayPushElem)
+            }
+            if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+        }
+        if comp_peek_kind(c) is .RParen { let _ = comp_advance(mut c) }
+        return .None
+    }
+    let argc: u32 = 0u32
+    while !(comp_peek_kind(c) is .RParen) && !(comp_peek_kind(c) is .Eof) && c.error.is_none() {
+        comp_parse_assignment(mut c)
+        argc += 1u32
+        if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+    }
+    if comp_peek_kind(c) is .RParen { let _ = comp_advance(mut c) }
+    .Some(argc)
+}
+
+priv fn comp_parse_prefix_update(mut c: Compiler, is_inc: bool) {
+    let step_op: Op = if is_inc { .AddOne } else { .SubOne }
+    if comp_peek_kind(c) is .Ident {
+        let next_k = comp_peek_kind_at(c, 1u64)
+        if !(next_k is .Dot) && !(next_k is .LBracket) && !(next_k is .LParen) {
+            let name = comp_advance(mut c).text
+            let nid = comp_intern_name(mut c, name)
+            let _ = comp_emit(mut c, .LoadVar { name_id: nid })
+            let _ = comp_emit(mut c, .ToNumeric)
+            let _ = comp_emit(mut c, step_op)
+            let _ = comp_emit(mut c, .StoreVar { name_id: nid })
+            return
+        }
+    }
+    comp_parse_primary(mut c)
+    while true {
+        if comp_peek_kind(c) is .Dot {
+            let _ = comp_advance(mut c)
+            if comp_peek_kind(c) is .PrivateIdent {
+                let pname = comp_advance(mut c).text
+                let pid = comp_intern_name(mut c, pname)
+                if comp_resolve_private_brand(c, pname) is .Some(brand_id) {
+                    let nk = comp_peek_kind(c)
+                    if nk is .Dot || nk is .LBracket || nk is .LParen {
+                        if nk is .LParen {
+                            if comp_parse_call_args(mut c) is .Some(argc) {
+                                let _ = comp_emit(mut c, .CallPrivate { brand_id, name_id: pid, argc })
+                            } else {
+                                let _ = comp_emit(mut c, .CallPrivateSpread { brand_id, name_id: pid })
+                            }
+                        } else {
+                            let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                        }
+                    } else {
+                        let _ = comp_emit(mut c, .Dup)
+                        let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                        let _ = comp_emit(mut c, .ToNumeric)
+                        let _ = comp_emit(mut c, step_op)
+                        let _ = comp_emit(mut c, .SetPrivate { brand_id, name_id: pid })
+                        return
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .Pop)
+                    let _ = comp_emit(mut c, .ThrowPrivateError { name_id: pid })
+                    return
+                }
+            } else {
+                let prop = comp_advance(mut c).text
+                let pid = comp_intern_name(mut c, prop)
+                let nk = comp_peek_kind(c)
+                if nk is .Dot || nk is .LBracket || nk is .LParen {
+                    if nk is .LParen {
+                        if comp_parse_call_args(mut c) is .Some(argc) {
+                            let _ = comp_emit(mut c, .CallMethod { name_id: pid, argc })
+                        } else {
+                            let _ = comp_emit(mut c, .CallMethodSpread { name_id: pid })
+                        }
+                    } else {
+                        let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .Dup)
+                    let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                    let _ = comp_emit(mut c, .ToNumeric)
+                    let _ = comp_emit(mut c, step_op)
+                    let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                    return
+                }
+            }
+        } else if comp_peek_kind(c) is .LBracket {
+            let _ = comp_advance(mut c)
+            comp_parse_expr(mut c)
+            if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+            let nk = comp_peek_kind(c)
+            if nk is .Dot || nk is .LBracket || nk is .LParen {
+                let _ = comp_emit(mut c, .GetIndex)
+            } else {
+                let _ = comp_emit(mut c, .Dup2)
+                let _ = comp_emit(mut c, .GetIndex)
+                let _ = comp_emit(mut c, .ToNumeric)
+                let _ = comp_emit(mut c, step_op)
+                let _ = comp_emit(mut c, .SetIndex)
+                return
+            }
+        } else if comp_peek_kind(c) is .LParen {
+            if comp_parse_call_args(mut c) is .Some(argc) {
+                let _ = comp_emit(mut c, .Call { argc })
+            } else {
+                let _ = comp_emit(mut c, .CallSpread)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_literal_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "null" || s == "undefined"
+        || s == "function" || s == "typeof" || s == "void" || s == "new"
+        || s == "delete" || s == "class" || s == "super"
+}
+
+priv fn comp_parse_delete_expr(mut c: Compiler) {
+    comp_parse_primary(mut c)
+    while true {
+        if comp_peek_kind(c) is .Dot {
+            let _ = comp_advance(mut c)
+            let prop = comp_advance(mut c).text
+            let pid = comp_intern_name(mut c, prop)
+            let nk = comp_peek_kind(c)
+            if nk is .Dot || nk is .LBracket || nk is .LParen || nk is .QuestionDot {
+                if nk is .LParen {
+                    if comp_parse_call_args(mut c) is .Some(argc) {
+                        let _ = comp_emit(mut c, .CallMethod { name_id: pid, argc })
+                    } else {
+                        let _ = comp_emit(mut c, .CallMethodSpread { name_id: pid })
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                }
+            } else {
+                let _ = comp_emit(mut c, .DeleteProp { name_id: pid })
+                return
+            }
+        } else if comp_peek_kind(c) is .LBracket {
+            let _ = comp_advance(mut c)
+            comp_parse_expr(mut c)
+            if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+            let nk = comp_peek_kind(c)
+            if nk is .Dot || nk is .LBracket || nk is .LParen || nk is .QuestionDot {
+                let _ = comp_emit(mut c, .GetIndex)
+            } else {
+                let _ = comp_emit(mut c, .DeleteIndex)
+                return
+            }
+        } else if comp_peek_kind(c) is .LParen {
+            if comp_parse_call_args(mut c) is .Some(argc) {
+                let _ = comp_emit(mut c, .Call { argc })
+            } else {
+                let _ = comp_emit(mut c, .CallSpread)
+            }
+        } else {
+            let _ = comp_emit(mut c, .Pop)
+            let _ = comp_emit(mut c, .PushBool { v: true })
+            return
+        }
+    }
+}
+
+priv fn comp_parse_unary(mut c: Compiler) {
+    let k = comp_peek_kind(c)
+    if k is .Bang {
+        let _ = comp_advance(mut c)
+        comp_parse_unary(mut c)
+        let _ = comp_emit(mut c, .Not)
+        return
+    }
+    if k is .Minus {
+        let _ = comp_advance(mut c)
+        comp_parse_unary(mut c)
+        let _ = comp_emit(mut c, .Neg)
+        return
+    }
+    if k is .Plus {
+        let _ = comp_advance(mut c)
+        comp_parse_unary(mut c)
+        let _ = comp_emit(mut c, .Pos)
+        return
+    }
+    if k is .Tilde {
+        let _ = comp_advance(mut c)
+        comp_parse_unary(mut c)
+        let _ = comp_emit(mut c, .BitNot)
+        return
+    }
+    if k is .PlusPlus {
+        let _ = comp_advance(mut c)
+        comp_parse_prefix_update(mut c, true)
+        return
+    }
+    if k is .MinusMinus {
+        let _ = comp_advance(mut c)
+        comp_parse_prefix_update(mut c, false)
+        return
+    }
+    if k is .Ident {
+        let kw = comp_peek_text(c)
+        if kw == "await" && c.chunks[c.cur_chunk].is_async {
+            let _ = comp_advance(mut c)
+            comp_parse_unary(mut c)
+            let _ = comp_emit(mut c, .Await)
+            return
+        }
+        if kw == "delete" {
+            let _ = comp_advance(mut c)
+            comp_parse_delete_expr(mut c)
+            return
+        }
+        if kw == "typeof" {
+            let _ = comp_advance(mut c)
+            if comp_peek_kind(c) is .Ident && !is_literal_keyword(comp_peek_text(c)) {
+                let nk = comp_peek_kind_at(c, 1u64)
+                if !(nk is .Dot) && !(nk is .QuestionDot) && !(nk is .LBracket) && !(nk is .LParen) {
+                    let name = comp_advance(mut c).text
+                    let nid = comp_intern_name(mut c, name)
+                    let _ = comp_emit(mut c, .TypeOfVar { name_id: nid })
+                    return
+                }
+            }
+            comp_parse_unary(mut c)
+            let _ = comp_emit(mut c, .TypeOf)
+            return
+        }
+        if kw == "void" {
+            let _ = comp_advance(mut c)
+            comp_parse_unary(mut c)
+            let _ = comp_emit(mut c, .Pop)
+            let _ = comp_emit(mut c, .PushUndef)
+            return
+        }
+    }
+    comp_parse_postfix(mut c)
+}
+
+priv fn comp_parse_postfix(mut c: Compiler) {
+    // Handle `ident++` / `ident--`
+    if comp_peek_kind(c) is .Ident && !is_literal_keyword(comp_peek_text(c)) {
+        let nk = comp_peek_kind_at(c, 1u64)
+        if (nk is .PlusPlus || nk is .MinusMinus) && !comp_peek_nl_at(c, 1u64) {
+            let name = comp_advance(mut c).text
+            let op_tok = comp_advance(mut c).kind
+            let nid = comp_intern_name(mut c, name)
+            let _ = comp_emit(mut c, .LoadVar { name_id: nid })
+            let _ = comp_emit(mut c, .ToNumeric)
+            let _ = comp_emit(mut c, .Dup)
+            if op_tok is .PlusPlus { let _ = comp_emit(mut c, .AddOne) } else { let _ = comp_emit(mut c, .SubOne) }
+            let _ = comp_emit(mut c, .StoreVar { name_id: nid })
+            let _ = comp_emit(mut c, .Pop)
+            return
+        }
+    }
+
+    comp_parse_primary(mut c)
+    let opt_jumps: Vec<u32> = []
+
+    while true {
+        if comp_peek_kind(c) is .QuestionDot {
+            let _ = comp_advance(mut c) // `?.`
+            // Short-circuit if receiver on top of stack is null or undefined
+            let _ = comp_emit(mut c, .Dup)
+            let jcont = comp_emit(mut c, .JumpIfNotNullish { target: 0u32 })
+            let _ = comp_emit(mut c, .Pop)
+            let _ = comp_emit(mut c, .PushUndef)
+            let jend = comp_emit(mut c, .Jump { target: 0u32 })
+            opt_jumps.push(jend)
+            comp_patch_jump(mut c, jcont, comp_cur_pc(c))
+
+            if comp_peek_kind(c) is .LBracket {
+                let _ = comp_advance(mut c)
+                comp_parse_expr(mut c)
+                if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                if comp_peek_kind(c) is .LParen {
+                    let _ = comp_emit(mut c, .Dup2)
+                    let _ = comp_emit(mut c, .GetIndex)
+                    let _ = comp_emit(mut c, .Rot3)
+                    let _ = comp_emit(mut c, .Pop)
+                    if comp_parse_call_args(mut c) is .Some(argc) {
+                        let _ = comp_emit(mut c, .CallWithThis { argc })
+                    } else {
+                        let _ = comp_emit(mut c, .CallWithThisSpread)
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .GetIndex)
+                }
+            } else if comp_peek_kind(c) is .LParen {
+                if comp_parse_call_args(mut c) is .Some(argc) {
+                    let _ = comp_emit(mut c, .Call { argc })
+                } else {
+                    let _ = comp_emit(mut c, .CallSpread)
+                }
+            } else if comp_peek_kind(c) is .PrivateIdent {
+                let pname = comp_advance(mut c).text
+                let pid = comp_intern_name(mut c, pname)
+                if comp_resolve_private_brand(c, pname) is .Some(brand_id) {
+                    if comp_peek_kind(c) is .LParen {
+                        if comp_parse_call_args(mut c) is .Some(argc) {
+                            let _ = comp_emit(mut c, .CallPrivate { brand_id, name_id: pid, argc })
+                        } else {
+                            let _ = comp_emit(mut c, .CallPrivateSpread { brand_id, name_id: pid })
+                        }
+                    } else {
+                        let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .Pop)
+                    let _ = comp_emit(mut c, .ThrowPrivateError { name_id: pid })
+                }
+            } else {
+                let prop = comp_advance(mut c).text
+                let pid = comp_intern_name(mut c, prop)
+                if comp_peek_kind(c) is .LParen {
+                    if comp_parse_call_args(mut c) is .Some(argc) {
+                        let _ = comp_emit(mut c, .CallMethod { name_id: pid, argc })
+                    } else {
+                        let _ = comp_emit(mut c, .CallMethodSpread { name_id: pid })
+                    }
+                } else if comp_peek_kind(c) is .QuestionDot && comp_peek_kind_at(c, 1u64) is .LParen {
+                    // `a?.m?.(...)` preserving `this`
+                    let _ = comp_advance(mut c) // `?.`
+                    let _ = comp_emit(mut c, .Dup)
+                    let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                    // Stack: [recv, fn]
+                    let _ = comp_emit(mut c, .Dup)
+                    let jcall = comp_emit(mut c, .JumpIfNotNullish { target: 0u32 })
+                    let _ = comp_emit(mut c, .Pop)
+                    let _ = comp_emit(mut c, .Pop)
+                    let _ = comp_emit(mut c, .PushUndef)
+                    let jnull = comp_emit(mut c, .Jump { target: 0u32 })
+                    opt_jumps.push(jnull)
+                    comp_patch_jump(mut c, jcall, comp_cur_pc(c))
+                    let _ = comp_emit(mut c, .Swap) // [fn, recv]
+                    if comp_parse_call_args(mut c) is .Some(argc) {
+                        let _ = comp_emit(mut c, .CallWithThis { argc })
+                    } else {
+                        let _ = comp_emit(mut c, .CallWithThisSpread)
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                }
+            }
+        } else if comp_peek_kind(c) is .Dot {
+            let _ = comp_advance(mut c)
+            if comp_peek_kind(c) is .PrivateIdent {
+                let pname = comp_advance(mut c).text
+                let pid = comp_intern_name(mut c, pname)
+                let nk = comp_peek_kind(c)
+                if comp_resolve_private_brand(c, pname) is .Some(brand_id) {
+                    if nk is .LParen {
+                        if comp_parse_call_args(mut c) is .Some(argc) {
+                            let _ = comp_emit(mut c, .CallPrivate { brand_id, name_id: pid, argc })
+                        } else {
+                            let _ = comp_emit(mut c, .CallPrivateSpread { brand_id, name_id: pid })
+                        }
+                    } else if nk is .Eq {
+                        let _ = comp_advance(mut c)
+                        comp_parse_assignment(mut c)
+                        let _ = comp_emit(mut c, .SetPrivate { brand_id, name_id: pid })
+                        break
+                    } else if is_logical_assign(nk) {
+                        let op_k = comp_advance(mut c).kind
+                        let _ = comp_emit(mut c, .Dup)
+                        let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                        let _ = comp_emit(mut c, .Dup)
+                        let jskip = emit_logical_short_jump(mut c, op_k)
+                        let _ = comp_emit(mut c, .Pop)
+                        comp_parse_assignment(mut c)
+                        let _ = comp_emit(mut c, .SetPrivate { brand_id, name_id: pid })
+                        let jdone = comp_emit(mut c, .Jump { target: 0u32 })
+                        comp_patch_jump(mut c, jskip, comp_cur_pc(c))
+                        let _ = comp_emit(mut c, .Swap)
+                        let _ = comp_emit(mut c, .Pop)
+                        comp_patch_jump(mut c, jdone, comp_cur_pc(c))
+                        break
+                    } else if compound_op(nk) is .Some(bin_op) {
+                        let _ = comp_advance(mut c)
+                        let _ = comp_emit(mut c, .Dup)
+                        let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                        comp_parse_assignment(mut c)
+                        let _ = comp_emit(mut c, bin_op)
+                        let _ = comp_emit(mut c, .SetPrivate { brand_id, name_id: pid })
+                        break
+                    } else if (nk is .PlusPlus || nk is .MinusMinus) && !comp_peek_nl(c) {
+                        let _ = comp_advance(mut c)
+                        let _ = comp_emit(mut c, .Dup)
+                        let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                        let _ = comp_emit(mut c, .ToNumeric)
+                        let _ = comp_emit(mut c, .Dup)
+                        let _ = comp_emit(mut c, .Rot3)
+                        if nk is .PlusPlus { let _ = comp_emit(mut c, .AddOne) } else { let _ = comp_emit(mut c, .SubOne) }
+                        let _ = comp_emit(mut c, .SetPrivate { brand_id, name_id: pid })
+                        let _ = comp_emit(mut c, .Pop)
+                        break
+                    } else {
+                        let _ = comp_emit(mut c, .GetPrivate { brand_id, name_id: pid })
+                    }
+                } else {
+                    if nk is .Eq || is_logical_assign(nk) || compound_op(nk).is_some() {
+                        let _ = comp_advance(mut c)
+                        comp_parse_assignment(mut c)
+                        let _ = comp_emit(mut c, .Pop)
+                    } else if nk is .LParen {
+                        let _ = comp_parse_call_args(mut c)
+                    } else if (nk is .PlusPlus || nk is .MinusMinus) && !comp_peek_nl(c) {
+                        let _ = comp_advance(mut c)
+                    }
+                    let _ = comp_emit(mut c, .Pop)
+                    let _ = comp_emit(mut c, .ThrowPrivateError { name_id: pid })
+                    break
+                }
+                continue
+            }
+            let prop = comp_advance(mut c).text
+            let pid = comp_intern_name(mut c, prop)
+            let nk = comp_peek_kind(c)
+            if nk is .LParen {
+                if comp_parse_call_args(mut c) is .Some(argc) {
+                    let _ = comp_emit(mut c, .CallMethod { name_id: pid, argc })
+                } else {
+                    let _ = comp_emit(mut c, .CallMethodSpread { name_id: pid })
+                }
+            } else if nk is .QuestionDot && comp_peek_kind_at(c, 1u64) is .LParen {
+                // `obj.m?.(...)` preserving `this`
+                let _ = comp_advance(mut c) // `?.`
+                let _ = comp_emit(mut c, .Dup)
+                let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                let _ = comp_emit(mut c, .Dup)
+                let jcall = comp_emit(mut c, .JumpIfNotNullish { target: 0u32 })
+                let _ = comp_emit(mut c, .Pop)
+                let _ = comp_emit(mut c, .Pop)
+                let _ = comp_emit(mut c, .PushUndef)
+                let jnull = comp_emit(mut c, .Jump { target: 0u32 })
+                opt_jumps.push(jnull)
+                comp_patch_jump(mut c, jcall, comp_cur_pc(c))
+                let _ = comp_emit(mut c, .Swap) // [fn, recv]
+                if comp_parse_call_args(mut c) is .Some(argc) {
+                    let _ = comp_emit(mut c, .CallWithThis { argc })
+                } else {
+                    let _ = comp_emit(mut c, .CallWithThisSpread)
+                }
+            } else if nk is .Eq {
+                let _ = comp_advance(mut c)
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                break
+            } else if is_logical_assign(nk) {
+                let op_k = comp_advance(mut c).kind
+                let _ = comp_emit(mut c, .Dup)
+                let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                let _ = comp_emit(mut c, .Dup)
+                let jskip = emit_logical_short_jump(mut c, op_k)
+                let _ = comp_emit(mut c, .Pop)
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                let jdone = comp_emit(mut c, .Jump { target: 0u32 })
+                comp_patch_jump(mut c, jskip, comp_cur_pc(c))
+                let _ = comp_emit(mut c, .Swap)
+                let _ = comp_emit(mut c, .Pop)
+                comp_patch_jump(mut c, jdone, comp_cur_pc(c))
+                break
+            } else if compound_op(nk) is .Some(bin_op) {
+                let _ = comp_advance(mut c)
+                let _ = comp_emit(mut c, .Dup)
+                let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, bin_op)
+                let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                break
+            } else if (nk is .PlusPlus || nk is .MinusMinus) && !comp_peek_nl(c) {
+                let _ = comp_advance(mut c)
+                let _ = comp_emit(mut c, .Dup)
+                let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                let _ = comp_emit(mut c, .ToNumeric)
+                let _ = comp_emit(mut c, .Dup)
+                let _ = comp_emit(mut c, .Rot3)
+                if nk is .PlusPlus { let _ = comp_emit(mut c, .AddOne) } else { let _ = comp_emit(mut c, .SubOne) }
+                let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                let _ = comp_emit(mut c, .Pop)
+                break
+            } else {
+                let _ = comp_emit(mut c, .GetProp { name_id: pid })
+            }
+        } else if comp_peek_kind(c) is .LParen {
+            if comp_parse_call_args(mut c) is .Some(argc) {
+                let _ = comp_emit(mut c, .Call { argc })
+            } else {
+                let _ = comp_emit(mut c, .CallSpread)
+            }
+        } else if comp_peek_kind(c) is .LBracket {
+            let _ = comp_advance(mut c)
+            comp_parse_expr(mut c)
+            if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+            let nk = comp_peek_kind(c)
+            if nk is .Eq {
+                let _ = comp_advance(mut c)
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, .SetIndex)
+                break
+            } else if is_logical_assign(nk) {
+                let op_k = comp_advance(mut c).kind
+                let _ = comp_emit(mut c, .Dup2)
+                let _ = comp_emit(mut c, .GetIndex)
+                let _ = comp_emit(mut c, .Dup)
+                let jskip = emit_logical_short_jump(mut c, op_k)
+                let _ = comp_emit(mut c, .Pop)
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, .SetIndex)
+                let jdone = comp_emit(mut c, .Jump { target: 0u32 })
+                comp_patch_jump(mut c, jskip, comp_cur_pc(c))
+                let _ = comp_emit(mut c, .Rot3)
+                let _ = comp_emit(mut c, .Pop)
+                let _ = comp_emit(mut c, .Pop)
+                comp_patch_jump(mut c, jdone, comp_cur_pc(c))
+                break
+            } else if compound_op(nk) is .Some(bin_op) {
+                let _ = comp_advance(mut c)
+                let _ = comp_emit(mut c, .Dup2)
+                let _ = comp_emit(mut c, .GetIndex)
+                comp_parse_assignment(mut c)
+                let _ = comp_emit(mut c, bin_op)
+                let _ = comp_emit(mut c, .SetIndex)
+                break
+            } else if (nk is .PlusPlus || nk is .MinusMinus) && !comp_peek_nl(c) {
+                let _ = comp_advance(mut c)
+                let _ = comp_emit(mut c, .Dup2)
+                let _ = comp_emit(mut c, .GetIndex)
+                let _ = comp_emit(mut c, .ToNumeric)
+                let _ = comp_emit(mut c, .Dup)
+                let _ = comp_emit(mut c, .Rot4)
+                if nk is .PlusPlus { let _ = comp_emit(mut c, .AddOne) } else { let _ = comp_emit(mut c, .SubOne) }
+                let _ = comp_emit(mut c, .SetIndex)
+                let _ = comp_emit(mut c, .Pop)
+                break
+            } else if nk is .LParen {
+                // `obj[key](args...)` preserving `this = obj`
+                let _ = comp_emit(mut c, .Dup2)
+                let _ = comp_emit(mut c, .GetIndex)
+                let _ = comp_emit(mut c, .Rot3)
+                let _ = comp_emit(mut c, .Pop)
+                if comp_parse_call_args(mut c) is .Some(argc) {
+                    let _ = comp_emit(mut c, .CallWithThis { argc })
+                } else {
+                    let _ = comp_emit(mut c, .CallWithThisSpread)
+                }
+            } else {
+                let _ = comp_emit(mut c, .GetIndex)
+            }
+        } else {
+            break
+        }
+    }
+
+    let end_pc = comp_cur_pc(c)
+    for oj in opt_jumps {
+        comp_patch_jump(mut c, oj, end_pc)
+    }
+}
+
+priv fn comp_array_lit_has_spread(c: Compiler, lbrack_pos: u64) -> bool {
+    let n = c.tokens.len()
+    let i = lbrack_pos + 1u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        let k = c.tokens[i].kind
+        if k is .LBracket || k is .LParen || k is .LBrace {
+            depth += 1u64
+        } else if k is .RBracket || k is .RParen || k is .RBrace {
+            depth -= 1u64
+        } else if depth == 1u64 && k is .DotDotDot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn comp_parse_primary(mut c: Compiler) {
+    let start_pos = c.pos
+    let tok = comp_advance(mut c)
+    match tok.kind {
+        .Num => {
+            let v = parse_num_literal(tok.text)
+            comp_emit_num(mut c, v)
+        }
+        .BigInt => {
+            let bv = match bigint_parse_str(tok.text, true) {
+                .Ok(b) => b
+                .Err(msg) => {
+                    c.error = .Some("SyntaxError: $msg")
+                    BigIntVal.zero()
+                }
+            }
+            let val = c.heap.intern_bigint(bv)
+            let idx = comp_add_const(mut c, val)
+            let _ = comp_emit(mut c, .PushConst { idx })
+        }
+        .PrivateIdent => {
+            let pid = comp_intern_name(mut c, tok.text)
+            let _ = comp_emit(mut c, .ThrowPrivateError { name_id: pid })
+        }
+        .Str => {
+            comp_emit_str(mut c, tok.text)
+        }
+        .RegExp => {
+            let pat_id = comp_intern_name(mut c, tok.text)
+            let flags_id = comp_intern_name(mut c, tok.extra)
+            let _ = comp_emit(mut c, .NewRegExp { pat_id, flags_id })
+        }
+        .TemplateHead => {
+            comp_emit_str(mut c, tok.text)
+            while true {
+                comp_parse_expr(mut c)
+                let _ = comp_emit(mut c, .Add)
+                if comp_peek_kind(c) is .TemplateMiddle {
+                    let mid = comp_advance(mut c).text
+                    if !mid.is_empty() {
+                        comp_emit_str(mut c, mid)
+                        let _ = comp_emit(mut c, .Add)
+                    }
+                } else if comp_peek_kind(c) is .TemplateTail {
+                    let tail = comp_advance(mut c).text
+                    if !tail.is_empty() {
+                        comp_emit_str(mut c, tail)
+                        let _ = comp_emit(mut c, .Add)
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+        }
+        .Ident => {
+            if tok.text == "true" { let _ = comp_emit(mut c, .PushBool { v: true }) }
+            else if tok.text == "false" { let _ = comp_emit(mut c, .PushBool { v: false }) }
+            else if tok.text == "null" { let _ = comp_emit(mut c, .PushNull) }
+            else if tok.text == "undefined" { let _ = comp_emit(mut c, .PushUndef) }
+            else if tok.text == "class" {
+                c.pos = start_pos
+                comp_compile_class(mut c, true)
+            } else if tok.text == "new" {
+                comp_parse_primary(mut c)
+                while comp_peek_kind(c) is .Dot || comp_peek_kind(c) is .LBracket {
+                    if comp_peek_kind(c) is .Dot {
+                        let _ = comp_advance(mut c)
+                        let prop = comp_advance(mut c).text
+                        let pid = comp_intern_name(mut c, prop)
+                        let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                    } else {
+                        let _ = comp_advance(mut c)
+                        comp_parse_expr(mut c)
+                        if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                        let _ = comp_emit(mut c, .GetIndex)
+                    }
+                }
+                if comp_peek_kind(c) is .LParen {
+                    if comp_parse_call_args(mut c) is .Some(argc) {
+                        let _ = comp_emit(mut c, .NewCall { argc })
+                    } else {
+                        let _ = comp_emit(mut c, .NewCallSpread)
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .NewCall { argc: 0u32 })
+                }
+            } else if tok.text == "super" {
+                let super_ctor_id = comp_intern_name(mut c, "__super_ctor")
+                let super_proto_id = comp_intern_name(mut c, "__super_proto")
+                let this_id = comp_intern_name(mut c, "this")
+                let target_id = if c.in_static_method { super_ctor_id } else { super_proto_id }
+                if comp_peek_kind(c) is .LParen {
+                    let _ = comp_emit(mut c, .LoadVar { name_id: super_ctor_id })
+                    let _ = comp_emit(mut c, .LoadVar { name_id: this_id })
+                    if comp_parse_call_args(mut c) is .Some(argc) {
+                        let _ = comp_emit(mut c, .SuperCall { argc })
+                    } else {
+                        let _ = comp_emit(mut c, .SuperCallSpread)
+                    }
+                    if c.in_derived_ctor_fields {
+                        let init_id = comp_intern_name(mut c, "__init_fields")
+                        let _ = comp_emit(mut c, .Dup)
+                        let _ = comp_emit(mut c, .LoadVar { name_id: init_id })
+                        let _ = comp_emit(mut c, .Swap)
+                        let _ = comp_emit(mut c, .CallWithThis { argc: 0u32 })
+                        let _ = comp_emit(mut c, .Pop)
+                    }
+                } else if comp_peek_kind(c) is .Dot {
+                    let _ = comp_advance(mut c)
+                    let prop = comp_advance(mut c).text
+                    let pid = comp_intern_name(mut c, prop)
+                    let _ = comp_emit(mut c, .LoadVar { name_id: target_id })
+                    let _ = comp_emit(mut c, .GetProp { name_id: pid })
+                    if comp_peek_kind(c) is .LParen {
+                        let _ = comp_emit(mut c, .LoadVar { name_id: this_id })
+                        if comp_parse_call_args(mut c) is .Some(argc) {
+                            let _ = comp_emit(mut c, .CallWithThis { argc })
+                        } else {
+                            let _ = comp_emit(mut c, .CallWithThisSpread)
+                        }
+                    }
+                } else if comp_peek_kind(c) is .LBracket {
+                    let _ = comp_advance(mut c)
+                    let _ = comp_emit(mut c, .LoadVar { name_id: target_id })
+                    comp_parse_expr(mut c)
+                    if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                    let _ = comp_emit(mut c, .GetIndex)
+                    if comp_peek_kind(c) is .LParen {
+                        let _ = comp_emit(mut c, .LoadVar { name_id: this_id })
+                        if comp_parse_call_args(mut c) is .Some(argc) {
+                            let _ = comp_emit(mut c, .CallWithThis { argc })
+                        } else {
+                            let _ = comp_emit(mut c, .CallWithThisSpread)
+                        }
+                    }
+                } else {
+                    let _ = comp_emit(mut c, .LoadVar { name_id: target_id })
+                }
+            } else if tok.text == "async" && comp_peek_kind(c) is .Ident && comp_peek_text(c) == "function" && !comp_peek_nl(c) {
+                let _ = comp_advance(mut c) // `function`
+                let fname = ""
+                let is_named = false
+                if comp_peek_kind(c) is .Ident {
+                    fname = comp_advance(mut c).text
+                    is_named = true
+                }
+                let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                    name: fname
+                    is_arrow: false
+                    is_named_expr: is_named
+                    is_async: true
+                    is_static: false
+                    single_param: .None
+                })
+                let _ = comp_emit(mut c, .MakeClosure { fn_id })
+            } else if tok.text == "function" {
+                let is_gen = false
+                if comp_peek_kind(c) is .Star {
+                    is_gen = true
+                    let _ = comp_advance(mut c)
+                }
+                let fname = ""
+                let is_named = false
+                if comp_peek_kind(c) is .Ident {
+                    fname = comp_advance(mut c).text
+                    is_named = true
+                }
+                let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                    name: fname
+                    is_arrow: false
+                    is_named_expr: is_named
+                    is_async: false
+                    is_generator: is_gen
+                    is_static: false
+                    single_param: .None
+                })
+                let _ = comp_emit(mut c, .MakeClosure { fn_id })
+            } else {
+                let nid = comp_intern_name(mut c, tok.text)
+                let _ = comp_emit(mut c, .LoadVar { name_id: nid })
+            }
+        }
+        .LParen => {
+            comp_parse_expr(mut c)
+            if comp_peek_kind(c) is .RParen { let _ = comp_advance(mut c) }
+        }
+        .LBracket => {
+            let has_spread = comp_array_lit_has_spread(c, start_pos)
+            if has_spread {
+                let _ = comp_emit(mut c, .NewArray { count: 0u32 })
+                while !(comp_peek_kind(c) is .RBracket) && !(comp_peek_kind(c) is .Eof) && c.error.is_none() {
+                    if comp_peek_kind(c) is .Comma {
+                        let _ = comp_advance(mut c)
+                        let _ = comp_emit(mut c, .PushUndef)
+                        let _ = comp_emit(mut c, .ArrayPushElem)
+                        continue
+                    }
+                    if comp_peek_kind(c) is .DotDotDot {
+                        let _ = comp_advance(mut c)
+                        comp_parse_assignment(mut c)
+                        let _ = comp_emit(mut c, .ArraySpreadPush)
+                    } else {
+                        comp_parse_assignment(mut c)
+                        let _ = comp_emit(mut c, .ArrayPushElem)
+                    }
+                    if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+                }
+                if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+            } else {
+                let count: u32 = 0u32
+                while !(comp_peek_kind(c) is .RBracket) && !(comp_peek_kind(c) is .Eof) && c.error.is_none() {
+                    if comp_peek_kind(c) is .Comma {
+                        let _ = comp_advance(mut c)
+                        let _ = comp_emit(mut c, .PushUndef)
+                        count += 1u32
+                        continue
+                    }
+                    comp_parse_assignment(mut c)
+                    count += 1u32
+                    if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+                }
+                if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                let _ = comp_emit(mut c, .NewArray { count })
+            }
+        }
+        .LBrace => {
+            let _ = comp_emit(mut c, .NewObject)
+            while !(comp_peek_kind(c) is .RBrace) && !(comp_peek_kind(c) is .Eof) && c.error.is_none() {
+                if comp_peek_kind(c) is .DotDotDot {
+                    let _ = comp_advance(mut c)
+                    let _ = comp_emit(mut c, .Dup)
+                    comp_parse_assignment(mut c)
+                    let _ = comp_emit(mut c, .ObjectSpreadCopy)
+                    if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+                    continue
+                }
+                if comp_peek_kind(c) is .LBracket {
+                    // Computed property key: `{ [expr]: val }` or `{ [expr](args) { ... } }`
+                    let _ = comp_advance(mut c)
+                    let _ = comp_emit(mut c, .Dup)
+                    comp_parse_assignment(mut c)
+                    if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                    if comp_peek_kind(c) is .Colon {
+                        let _ = comp_advance(mut c)
+                        comp_parse_assignment(mut c)
+                    } else if comp_peek_kind(c) is .LParen {
+                        let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                            name: ""
+                            is_arrow: false
+                            is_named_expr: false
+                            is_async: false
+                            is_static: false
+                            single_param: .None
+                        })
+                        let _ = comp_emit(mut c, .MakeClosure { fn_id })
+                    } else {
+                        let _ = comp_emit(mut c, .PushUndef)
+                    }
+                    let _ = comp_emit(mut c, .SetIndex)
+                    let _ = comp_emit(mut c, .Pop)
+                    if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+                    continue
+                }
+                // Getter / Setter accessor in object literal: `{ get prop() { ... }, set prop(v) { ... } }`
+                if comp_peek_kind(c) is .Ident && (comp_peek_text(c) == "get" || comp_peek_text(c) == "set") {
+                    let nk = comp_peek_kind_at(c, 1u64)
+                    if !(nk is .Colon) && !(nk is .Comma) && !(nk is .RBrace) && !(nk is .LParen) {
+                        let is_setter = comp_advance(mut c).text == "set"
+                        let _ = comp_emit(mut c, .Dup)
+                        if comp_peek_kind(c) is .LBracket {
+                            let _ = comp_advance(mut c)
+                            comp_parse_assignment(mut c)
+                            if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                            let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                                name: ""
+                                is_arrow: false
+                                is_named_expr: false
+                                is_async: false
+                                is_static: false
+                                single_param: .None
+                            })
+                            let _ = comp_emit(mut c, .MakeClosure { fn_id })
+                            let _ = comp_emit(mut c, .DefineAccessorKey { is_setter, enumerable: true })
+                            let _ = comp_emit(mut c, .Pop)
+                        } else {
+                            let kname = comp_advance(mut c).text
+                            let pid = comp_intern_name(mut c, kname)
+                            let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                                name: kname
+                                is_arrow: false
+                                is_named_expr: false
+                                is_async: false
+                                is_static: false
+                                single_param: .None
+                            })
+                            let _ = comp_emit(mut c, .MakeClosure { fn_id })
+                            let _ = comp_emit(mut c, .DefineAccessor { name_id: pid, is_setter, enumerable: true })
+                            let _ = comp_emit(mut c, .Pop)
+                        }
+                        if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+                        continue
+                    }
+                }
+                let is_async_m = false
+                let is_gen_m = false
+                if comp_peek_kind(c) is .Ident && comp_peek_text(c) == "async"
+                    && !(comp_peek_kind_at(c, 1u64) is .Colon) && !(comp_peek_kind_at(c, 1u64) is .Comma)
+                    && !(comp_peek_kind_at(c, 1u64) is .RBrace) && !(comp_peek_kind_at(c, 1u64) is .LParen) {
+                    is_async_m = true
+                    let _ = comp_advance(mut c)
+                }
+                if comp_peek_kind(c) is .Star {
+                    is_gen_m = true
+                    let _ = comp_advance(mut c)
+                }
+                if (is_async_m || is_gen_m) && comp_peek_kind(c) is .LBracket {
+                    let _ = comp_advance(mut c)
+                    let _ = comp_emit(mut c, .Dup)
+                    comp_parse_assignment(mut c)
+                    if comp_peek_kind(c) is .RBracket { let _ = comp_advance(mut c) }
+                    let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                        name: ""
+                        is_arrow: false
+                        is_named_expr: false
+                        is_async: is_async_m
+                        is_generator: is_gen_m
+                        is_static: false
+                        single_param: .None
+                    })
+                    let _ = comp_emit(mut c, .MakeClosure { fn_id })
+                    let _ = comp_emit(mut c, .SetIndex)
+                    let _ = comp_emit(mut c, .Pop)
+                    if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+                    continue
+                }
+                let ktok = comp_advance(mut c)
+                let k = ktok.text
+                let pid = comp_intern_name(mut c, k)
+                let _ = comp_emit(mut c, .Dup)
+                if comp_peek_kind(c) is .Colon {
+                    let _ = comp_advance(mut c)
+                    comp_parse_assignment(mut c)
+                    let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                    let _ = comp_emit(mut c, .Pop)
+                } else if comp_peek_kind(c) is .LParen {
+                    let fn_id = comp_compile_function_body(mut c, FnCompileSpec {
+                        name: k
+                        is_arrow: false
+                        is_named_expr: false
+                        is_async: is_async_m
+                        is_generator: is_gen_m
+                        is_static: false
+                        single_param: .None
+                    })
+                    let _ = comp_emit(mut c, .MakeClosure { fn_id })
+                    let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                    let _ = comp_emit(mut c, .Pop)
+                } else {
+                    let _ = comp_emit(mut c, .LoadVar { name_id: pid })
+                    let _ = comp_emit(mut c, .SetProp { name_id: pid })
+                    let _ = comp_emit(mut c, .Pop)
+                }
+                if comp_peek_kind(c) is .Comma { let _ = comp_advance(mut c) }
+            }
+            if comp_peek_kind(c) is .RBrace { let _ = comp_advance(mut c) }
+        }
+        _ => {
+            let _ = comp_emit(mut c, .PushUndef)
+        }
+    }
+}

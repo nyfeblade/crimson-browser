@@ -1,0 +1,1242 @@
+/// VM callable invocation, constructor dispatch, built-in method routing, GC rooting,
+/// Promise/microtask queue drainage, and exception/return unwinding (zero unsafe).
+namespace crimson.js
+
+priv fn vm_truncate_temp_roots(mut vm: Vm, len: u64) {
+    while vm.temp_roots.len() > len {
+        let _ = vm.temp_roots.pop() ?? .Undefined
+    }
+}
+
+priv fn vm_truncate_active_envs(mut vm: Vm, len: u64) {
+    while vm.active_envs.len() > len {
+        let _ = vm.active_envs.pop() ?? 0u32
+    }
+}
+
+priv fn vm_truncate_try_frames(mut vm: Vm, len: u64) {
+    while vm.try_frames.len() > len {
+        let _ = vm.try_frames.pop() ?? TryFrame {
+            catch_target: NO_TARGET
+            finally_target: NO_TARGET
+            stack_len: 0u64
+            env_id: 0u32
+            in_finally: false
+            pending_throw: false
+            pending_throw_val: .Undefined
+            pending_return: false
+            pending_return_val: .Undefined
+        }
+    }
+}
+
+priv fn vm_throw_error(mut vm: Vm, name: str, msg: str) {
+    let proto = error_proto_for_name(vm, name)
+    let oid = vm.heap.alloc_object_with_proto(false, proto)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_ERROR
+    let nv = vm.heap.intern_str(name)
+    let mv = vm.heap.intern_str(msg)
+    vm.heap.set_prop_non_enum(oid, "name", nv)
+    vm.heap.set_prop_non_enum(oid, "message", mv)
+    vm.has_exception = true
+    vm.exception_val = .Obj { id: oid }
+}
+
+priv fn vm_format_exception(vm: Vm, val: JsVal) -> str {
+    if val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let n = vm.heap.get_prop(id, "name")
+        let m = vm.heap.get_prop(id, "message")
+        if !(n is .Undefined) && !(m is .Undefined) {
+            let ns = vm.heap.val_to_string(n)
+            let ms = vm.heap.val_to_string(m)
+            if ms.is_empty() { return ns }
+            return "$ns: $ms"
+        }
+    }
+    vm.heap.val_to_string(val)
+}
+
+/// Ensure a callable function object has its own `.prototype` object (lazily created for non-arrows).
+priv fn vm_ensure_fn_prototype(mut vm: Vm, fn_oid: crimson.core.ObjId) -> crimson.core.ObjId {
+    if fn_oid.is_none() || fn_oid.index() >= vm.heap.objects.len() {
+        return vm.object_proto_oid
+    }
+    if vm.heap.get_own_prop(fn_oid, "prototype") is .Some(pv) {
+        if pv is .Obj { id: poid } { return poid }
+    }
+    let proto = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop_non_enum(proto, "constructor", .Obj { id: fn_oid })
+    vm.heap.set_prop_non_enum(fn_oid, "prototype", .Obj { id: proto })
+    proto
+}
+
+/// Collect elements of any ES2025 iterable (`Array`, `Str`, `Set`, `Map`, `TypedArray`,
+/// `Generator`, or custom `[Symbol.iterator]` object) into a `Vec<JsVal>`.
+priv fn vm_collect_iterable(mut vm: Vm, val: JsVal) -> Vec<JsVal> {
+    vm_collect_iterable_full(mut vm, val, 0u64)
+}
+
+/// Automatic memory-bounded GC trigger tracing VM stack, active call frames, open closures,
+/// global env, try frames, suspended async frames, microtask queue, temp roots, and singletons.
+priv fn vm_maybe_gc(mut vm: Vm) {
+    if vm.heap.allocs_since_gc < vm.heap.gc_threshold { return }
+    let roots: Vec<JsVal> = []
+    for v in vm.stack { roots.push(v) }
+    for v in vm.temp_roots { roots.push(v) }
+    if vm.has_exception { roots.push(vm.exception_val) }
+    roots.push(.Obj { id: vm.doc_oid })
+    roots.push(.Obj { id: vm.console_oid })
+    roots.push(.Obj { id: vm.math_oid })
+    roots.push(.Obj { id: vm.object_oid })
+    roots.push(.Obj { id: vm.array_oid })
+    roots.push(.Obj { id: vm.json_oid })
+    roots.push(.Obj { id: vm.perf_oid })
+    roots.push(.Obj { id: vm.reflect_oid })
+    roots.push(.Obj { id: vm.symbol_oid })
+    roots.push(.Obj { id: vm.bigint_oid })
+    roots.push(.Obj { id: vm.proxy_oid })
+    roots.push(.Obj { id: vm.object_proto_oid })
+    roots.push(.Obj { id: vm.func_proto_oid })
+    roots.push(.Obj { id: vm.array_proto_oid })
+    roots.push(.Obj { id: vm.error_proto_oid })
+    roots.push(.Obj { id: vm.type_error_proto_oid })
+    roots.push(.Obj { id: vm.ref_error_proto_oid })
+    roots.push(.Obj { id: vm.range_error_proto_oid })
+    roots.push(.Obj { id: vm.syntax_error_proto_oid })
+    roots.push(.Obj { id: vm.map_proto_oid })
+    roots.push(.Obj { id: vm.set_proto_oid })
+    roots.push(.Obj { id: vm.weakmap_proto_oid })
+    roots.push(.Obj { id: vm.weakset_proto_oid })
+    roots.push(.Obj { id: vm.regexp_proto_oid })
+    roots.push(.Obj { id: vm.promise_proto_oid })
+    roots.push(.Obj { id: vm.iterator_proto_oid })
+    roots.push(.Obj { id: vm.generator_proto_oid })
+    roots.push(.Obj { id: vm.array_buffer_proto_oid })
+    roots.push(.Obj { id: vm.data_view_proto_oid })
+    roots.push(.Obj { id: vm.int8_proto_oid })
+    roots.push(.Obj { id: vm.uint8_proto_oid })
+    roots.push(.Obj { id: vm.uint8_clamped_proto_oid })
+    roots.push(.Obj { id: vm.int16_proto_oid })
+    roots.push(.Obj { id: vm.uint16_proto_oid })
+    roots.push(.Obj { id: vm.int32_proto_oid })
+    roots.push(.Obj { id: vm.uint32_proto_oid })
+    roots.push(.Obj { id: vm.float32_proto_oid })
+    roots.push(.Obj { id: vm.float64_proto_oid })
+    roots.push(.Obj { id: vm.url_proto_oid })
+    roots.push(.Obj { id: vm.url_search_params_proto_oid })
+    roots.push(.Obj { id: vm.local_storage_oid })
+    roots.push(.Obj { id: vm.date_proto_oid })
+    roots.push(.Obj { id: vm.intl_oid })
+    roots.push(.Obj { id: vm.intl_numfmt_proto_oid })
+    roots.push(.Obj { id: vm.canvas_ctx_proto_oid })
+    roots.push(.Obj { id: vm.event_proto_oid })
+    roots.push(.Obj { id: vm.custom_event_proto_oid })
+    roots.push(.Obj { id: vm.event_target_proto_oid })
+    roots.push(.Obj { id: vm.abort_controller_proto_oid })
+    roots.push(.Obj { id: vm.abort_signal_proto_oid })
+    roots.push(.Obj { id: vm.text_encoder_proto_oid })
+    roots.push(.Obj { id: vm.text_decoder_proto_oid })
+    roots.push(.Obj { id: vm.headers_proto_oid })
+    roots.push(.Obj { id: vm.form_data_proto_oid })
+    roots.push(.Obj { id: vm.request_proto_oid })
+    roots.push(.Obj { id: vm.response_proto_oid })
+    roots.push(.Obj { id: vm.mutation_observer_proto_oid })
+    roots.push(.Obj { id: vm.crypto_oid })
+    roots.push(.Obj { id: vm.location_oid })
+    roots.push(.Obj { id: vm.history_oid })
+    for he in vm.history_entries {
+        roots.push(he.state)
+    }
+    for mo in vm.mutation_observers {
+        roots.push(.Obj { id: mo.observer_oid })
+        roots.push(mo.callback)
+        for rec in mo.records { roots.push(rec) }
+        for obs in mo.observations { roots.push(.Obj { id: obs.target_oid }) }
+    }
+    for ff in vm.in_flight_fetches {
+        roots.push(.Obj { id: ff.promise_oid })
+    }
+    for el in vm.event_listeners {
+        roots.push(el.callback)
+    }
+    for tm in vm.timers {
+        if !tm.cancelled {
+            roots.push(tm.callback)
+            for ta in tm.args { roots.push(ta) }
+        }
+    }
+
+    let root_envs: Vec<u32> = []
+    root_envs.push(vm.global_env_id)
+    for eid in vm.active_envs { root_envs.push(eid) }
+    for tf in vm.try_frames {
+        root_envs.push(tf.env_id)
+        if tf.pending_throw { roots.push(tf.pending_throw_val) }
+        if tf.pending_return { roots.push(tf.pending_return_val) }
+    }
+    for af in vm.async_frames {
+        if af.alive {
+            root_envs.push(af.fn_env)
+            root_envs.push(af.cur_env)
+            roots.push(.Obj { id: af.result_promise })
+            for sv in af.saved_stack { roots.push(sv) }
+            for tf in af.saved_tries {
+                root_envs.push(tf.env_id)
+                if tf.pending_throw { roots.push(tf.pending_throw_val) }
+                if tf.pending_return { roots.push(tf.pending_return_val) }
+            }
+        }
+    }
+    for mi in vm.microtask_head..vm.microtasks.len() {
+        match vm.microtasks[mi] {
+            .Callback { fn_val } => roots.push(fn_val)
+            .PromiseReactionTask { reaction, is_reject: _, value } => {
+                roots.push(value)
+                roots.push(reaction.on_fulfilled)
+                roots.push(reaction.on_rejected)
+                roots.push(.Obj { id: reaction.child_promise })
+                roots.push(reaction.finally_fn)
+                roots.push(.Obj { id: reaction.all_state_obj })
+            }
+            .MutationDelivery { observer_id: _ } => ()
+        }
+    }
+    let _ = vm.heap.gc_collect_with_envs(roots, root_envs)
+}
+
+priv fn vm_promise_coerce(mut vm: Vm, val: JsVal) -> crimson.core.ObjId {
+    if val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len()
+        && vm.heap.objects[id.index()].obj_kind == OBJ_PROMISE {
+        return id
+    }
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    vm_resolve_promise(mut vm, p_oid, val)
+    p_oid
+}
+
+priv fn vm_attach_promise_reaction(mut vm: Vm, p_oid: crimson.core.ObjId, reaction: PromiseReaction) {
+    if p_oid.is_none() || p_oid.index() >= vm.heap.objects.len() { return }
+    let pi = p_oid.index()
+    let st = vm.heap.objects[pi].promise_state
+    if st == PROMISE_PENDING {
+        vm.heap.objects[pi].promise_reactions.push(reaction)
+    } else if st == PROMISE_FULFILLED {
+        let v = vm.heap.objects[pi].promise_val
+        vm.microtasks.push(.PromiseReactionTask { reaction, is_reject: false, value: v })
+    } else {
+        let v = vm.heap.objects[pi].promise_val
+        vm.microtasks.push(.PromiseReactionTask { reaction, is_reject: true, value: v })
+    }
+}
+
+priv fn vm_resolve_promise(mut vm: Vm, p_oid: crimson.core.ObjId, val: JsVal) {
+    if p_oid.is_none() || p_oid.index() >= vm.heap.objects.len() { return }
+    let pi = p_oid.index()
+    if vm.heap.objects[pi].promise_state != PROMISE_PENDING { return }
+    if val is .Obj { id: vid } && vid.is_some() && vid.index() < vm.heap.objects.len() {
+        if vid == p_oid {
+            let err = make_error_obj(mut vm, "TypeError", [vm.heap.intern_str("Chaining cycle detected for promise")])
+            vm_reject_promise(mut vm, p_oid, err)
+            return
+        }
+        if vm.heap.objects[vid.index()].obj_kind == OBJ_PROMISE {
+            vm_attach_promise_reaction(mut vm, vid, PromiseReaction {
+                on_fulfilled: .Undefined
+                on_rejected: .Undefined
+                child_promise: p_oid
+            })
+            return
+        }
+    }
+    vm.heap.objects[pi].promise_state = PROMISE_FULFILLED
+    vm.heap.objects[pi].promise_val = val
+    let reactions = vm.heap.objects[pi].promise_reactions.clone()
+    vm.heap.objects[pi].promise_reactions.clear()
+    for r in reactions {
+        vm.microtasks.push(.PromiseReactionTask { reaction: r, is_reject: false, value: val })
+    }
+}
+
+priv fn vm_reject_promise(mut vm: Vm, p_oid: crimson.core.ObjId, reason: JsVal) {
+    if p_oid.is_none() || p_oid.index() >= vm.heap.objects.len() { return }
+    let pi = p_oid.index()
+    if vm.heap.objects[pi].promise_state != PROMISE_PENDING { return }
+    vm.heap.objects[pi].promise_state = PROMISE_REJECTED
+    vm.heap.objects[pi].promise_val = reason
+    let reactions = vm.heap.objects[pi].promise_reactions.clone()
+    vm.heap.objects[pi].promise_reactions.clear()
+    for r in reactions {
+        vm.microtasks.push(.PromiseReactionTask { reaction: r, is_reject: true, value: reason })
+    }
+}
+
+priv fn vm_drain_microtasks(mut vm: Vm) {
+    let executed: u64 = 0u64
+    while vm.microtask_head < vm.microtasks.len() && vm.steps < 2000000u64 && executed < 50000u64 {
+        let idx = vm.microtask_head
+        vm.microtask_head += 1u64
+        executed += 1u64
+        vm.steps += 1u64
+        let task = vm.microtasks[idx]
+        match task {
+            .Callback { fn_val } => {
+                let _ = vm_invoke_val(mut vm, fn_val, .Undefined, [], 0u64)
+                if vm.has_exception { return }
+            }
+            .MutationDelivery { observer_id } => {
+                mo_deliver_observer(mut vm, observer_id)
+                if vm.has_exception { return }
+            }
+            .PromiseReactionTask { reaction, is_reject, value } => {
+                if reaction.async_frame_id > 0u32 {
+                    let fidx = (reaction.async_frame_id - 1u32).to_u64()
+                    if fidx < vm.async_frames.len() && vm.async_frames[fidx].alive {
+                        vm_resume_async_frame(mut vm, fidx, is_reject, value)
+                    }
+                } else if reaction.all_state_obj.is_some() {
+                    let st = reaction.all_state_obj
+                    let settled = vm.heap.is_truthy(vm.heap.get_prop(st, "settled"))
+                    if !settled {
+                        let out_p_v = vm.heap.get_prop(st, "out")
+                        let mode_v = vm.heap.val_to_num(vm.heap.get_prop(st, "mode"))
+                        let mode_i = if std.f64.is_nan(mode_v) { 0 } else { std.f64.trunc(mode_v).to_i64() }
+                        if out_p_v is .Obj { id: out_p } {
+                            if mode_i == 1 {
+                                // Promise.allSettled
+                                let entry = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+                                if is_reject {
+                                    let st_s = vm.heap.intern_str("rejected")
+                                    vm.heap.set_prop(entry, "status", st_s)
+                                    vm.heap.set_prop(entry, "reason", value)
+                                } else {
+                                    let st_s = vm.heap.intern_str("fulfilled")
+                                    vm.heap.set_prop(entry, "status", st_s)
+                                    vm.heap.set_prop(entry, "value", value)
+                                }
+                                let res_v = vm.heap.get_prop(st, "results")
+                                if res_v is .Obj { id: res_oid } && res_oid.is_some() && res_oid.index() < vm.heap.objects.len() {
+                                    let ri = reaction.all_index.to_u64()
+                                    if ri < vm.heap.objects[res_oid.index()].elements.len() {
+                                        vm.heap.objects[res_oid.index()].elements[ri] = .Obj { id: entry }
+                                    }
+                                }
+                                let rem = vm.heap.val_to_num(vm.heap.get_prop(st, "remaining")) - 1.0
+                                vm.heap.set_prop(st, "remaining", .Num { v: rem })
+                                if rem <= 0.0 {
+                                    vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                    vm_resolve_promise(mut vm, out_p, res_v)
+                                }
+                            } else if mode_i == 2 {
+                                // Promise.any
+                                if !is_reject {
+                                    vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                    vm_resolve_promise(mut vm, out_p, value)
+                                } else {
+                                    let errs_v = vm.heap.get_prop(st, "results")
+                                    if errs_v is .Obj { id: errs_oid } && errs_oid.is_some() && errs_oid.index() < vm.heap.objects.len() {
+                                        let ri = reaction.all_index.to_u64()
+                                        if ri < vm.heap.objects[errs_oid.index()].elements.len() {
+                                            vm.heap.objects[errs_oid.index()].elements[ri] = value
+                                        }
+                                    }
+                                    let rem = vm.heap.val_to_num(vm.heap.get_prop(st, "remaining")) - 1.0
+                                    vm.heap.set_prop(st, "remaining", .Num { v: rem })
+                                    if rem <= 0.0 {
+                                        vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                        let agg = vm.heap.alloc_object_with_proto(false, vm.error_proto_oid)
+                                        vm.heap.objects[agg.index()].obj_kind = OBJ_ERROR
+                                        let nm = vm.heap.intern_str("AggregateError")
+                                        let msg = vm.heap.intern_str("All promises were rejected")
+                                        vm.heap.set_prop_non_enum(agg, "name", nm)
+                                        vm.heap.set_prop_non_enum(agg, "message", msg)
+                                        vm.heap.set_prop_non_enum(agg, "errors", errs_v)
+                                        vm_reject_promise(mut vm, out_p, .Obj { id: agg })
+                                    }
+                                }
+                            } else {
+                                // Promise.all (mode 0)
+                                if is_reject {
+                                    vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                    vm_reject_promise(mut vm, out_p, value)
+                                } else {
+                                    let res_v = vm.heap.get_prop(st, "results")
+                                    if res_v is .Obj { id: res_oid } && res_oid.is_some() && res_oid.index() < vm.heap.objects.len() {
+                                        let ri = reaction.all_index.to_u64()
+                                        if ri < vm.heap.objects[res_oid.index()].elements.len() {
+                                            vm.heap.objects[res_oid.index()].elements[ri] = value
+                                        }
+                                    }
+                                    let rem = vm.heap.val_to_num(vm.heap.get_prop(st, "remaining")) - 1.0
+                                    vm.heap.set_prop(st, "remaining", .Num { v: rem })
+                                    if rem <= 0.0 {
+                                        vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                        vm_resolve_promise(mut vm, out_p, res_v)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if reaction.is_finally {
+                    let child = reaction.child_promise
+                    if vm.heap.is_callable(reaction.finally_fn) {
+                        let saved = vm.temp_roots.len()
+                        vm.temp_roots.push(value)
+                        vm.temp_roots.push(.Obj { id: child })
+                        let fr = vm_invoke_val(mut vm, reaction.finally_fn, .Undefined, [], 0u64)
+                        vm_truncate_temp_roots(mut vm, saved)
+                        if vm.has_exception {
+                            let err = vm.exception_val
+                            vm.has_exception = false
+                            vm_reject_promise(mut vm, child, err)
+                        } else if fr is .Obj { id: fpid } && fpid.is_some() && fpid.index() < vm.heap.objects.len()
+                            && vm.heap.objects[fpid.index()].obj_kind == OBJ_PROMISE {
+                            let settle_nat = if is_reject { NAT_PROMISE_REJECT_BOUND } else { NAT_PROMISE_RESOLVE_BOUND }
+                            let on_f = vm.heap.alloc_bound_fn_object(.NativeFn { id: settle_nat }, .Obj { id: child }, [value], vm.func_proto_oid)
+                            vm_attach_promise_reaction(mut vm, fpid, PromiseReaction {
+                                on_fulfilled: .Obj { id: on_f }
+                                on_rejected: .Undefined
+                                child_promise: child
+                            })
+                        } else {
+                            if is_reject { vm_reject_promise(mut vm, child, value) } else { vm_resolve_promise(mut vm, child, value) }
+                        }
+                    } else {
+                        if is_reject { vm_reject_promise(mut vm, child, value) } else { vm_resolve_promise(mut vm, child, value) }
+                    }
+                } else {
+                    let child = reaction.child_promise
+                    let handler = if is_reject { reaction.on_rejected } else { reaction.on_fulfilled }
+                    if vm.heap.is_callable(handler) {
+                        let saved = vm.temp_roots.len()
+                        vm.temp_roots.push(value)
+                        vm.temp_roots.push(.Obj { id: child })
+                        let res = vm_invoke_val(mut vm, handler, .Undefined, [value], 0u64)
+                        vm_truncate_temp_roots(mut vm, saved)
+                        if vm.has_exception {
+                            let err = vm.exception_val
+                            vm.has_exception = false
+                            vm_reject_promise(mut vm, child, err)
+                        } else {
+                            vm_resolve_promise(mut vm, child, res)
+                        }
+                    } else {
+                        if is_reject { vm_reject_promise(mut vm, child, value) } else { vm_resolve_promise(mut vm, child, value) }
+                    }
+                }
+            }
+        }
+        vm_maybe_gc(mut vm)
+    }
+    if vm.microtask_head >= vm.microtasks.len() {
+        vm.microtasks.clear()
+        vm.microtask_head = 0u64
+    }
+}
+
+priv fn vm_invoke_val(mut vm: Vm, callee: JsVal, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if depth > 64u64 { return .Undefined }
+    match callee {
+        .Closure { fn_id, env_id } => {
+            vm_exec_chunk_entry(mut vm, fn_id.to_u64(), env_id, this_val, args, depth)
+        }
+        .Func { id } => {
+            vm_exec_chunk_entry(mut vm, id.to_u64(), vm.global_env_id, this_val, args, depth)
+        }
+        .NativeFn { id } => {
+            call_native_fn(mut vm, id, this_val, args, depth)
+        }
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len() {
+                let oi = id.index()
+                let kind = vm.heap.objects[oi].obj_kind
+                if kind == OBJ_FN {
+                    let fid = vm.heap.objects[oi].fn_id.to_u64()
+                    let eid = vm.heap.objects[oi].env_id
+                    return vm_exec_chunk_entry(mut vm, fid, eid, this_val, args, depth)
+                }
+                if kind == OBJ_NATIVE_FN {
+                    let nid = vm.heap.objects[oi].fn_id
+                    if nid == NAT_PROXY {
+                        vm_throw_error(mut vm, "TypeError", "Constructor Proxy requires 'new'")
+                        return .Undefined
+                    }
+                    return call_native_fn(mut vm, nid, this_val, args, depth)
+                }
+                if kind == OBJ_BOUND_FN {
+                    let target = vm.heap.objects[oi].bound_target
+                    let b_this = vm.heap.objects[oi].bound_this
+                    let merged: Vec<JsVal> = []
+                    let bn = vm.heap.objects[oi].bound_args.len()
+                    for bi in 0..bn { merged.push(vm.heap.objects[oi].bound_args[bi]) }
+                    for a in args { merged.push(a) }
+                    return vm_invoke_val(mut vm, target, b_this, merged, depth + 1u64)
+                }
+                if kind == OBJ_PROXY {
+                    return proxy_apply(mut vm, id, this_val, args, depth + 1u64)
+                }
+            }
+            vm_throw_error(mut vm, "TypeError", "Value is not a function")
+            .Undefined
+        }
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "Value is not a function")
+            .Undefined
+        }
+    }
+}
+
+priv fn vm_construct_val(mut vm: Vm, callee: JsVal, call_args: Vec<JsVal>, depth: u64) -> JsVal {
+    match callee {
+        .NativeFn { id } => call_native_fn(mut vm, id, .Undefined, call_args, depth)
+        .Closure { .. } | .Func { .. } => {
+            let inst = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+            let saved = vm.temp_roots.len()
+            vm.temp_roots.push(.Obj { id: inst })
+            let r = vm_invoke_val(mut vm, callee, .Obj { id: inst }, call_args, depth + 1u64)
+            vm_truncate_temp_roots(mut vm, saved)
+            if r is .Obj { .. } { r } else { .Obj { id: inst } }
+        }
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len() {
+                let kind = vm.heap.objects[id.index()].obj_kind
+                if kind == OBJ_NATIVE_FN {
+                    let nid = vm.heap.objects[id.index()].fn_id
+                    if nid == NAT_SYMBOL {
+                        vm_throw_error(mut vm, "TypeError", "Symbol is not a constructor")
+                        return .Undefined
+                    }
+                    if nid == NAT_BIGINT {
+                        vm_throw_error(mut vm, "TypeError", "BigInt is not a constructor")
+                        return .Undefined
+                    }
+                    if nid == NAT_DATE {
+                        return construct_date(mut vm, call_args, depth)
+                    }
+                    if nid == NAT_INTL_NUMFMT {
+                        return construct_intl_numfmt(mut vm, call_args, depth)
+                    }
+                    return call_native_fn(mut vm, nid, .Undefined, call_args, depth)
+                }
+                if kind == OBJ_FN {
+                    let fid = vm.heap.objects[id.index()].fn_id.to_u64()
+                    if fid < vm.chunks.len() && (vm.chunks[fid].is_generator || vm.chunks[fid].is_arrow) {
+                        vm_throw_error(mut vm, "TypeError", "Value is not a constructor")
+                        return .Undefined
+                    }
+                    let proto = vm_ensure_fn_prototype(mut vm, id)
+                    let inst = vm.heap.alloc_object_with_proto(false, proto)
+                    let saved = vm.temp_roots.len()
+                    vm.temp_roots.push(.Obj { id: inst })
+                    vm.temp_roots.push(.Obj { id: id })
+                    let r = vm_invoke_val(mut vm, callee, .Obj { id: inst }, call_args, depth + 1u64)
+                    vm_truncate_temp_roots(mut vm, saved)
+                    if r is .Obj { .. } { return r }
+                    return .Obj { id: inst }
+                }
+                if kind == OBJ_BOUND_FN {
+                    let target = vm.heap.objects[id.index()].bound_target
+                    let merged: Vec<JsVal> = []
+                    let bn = vm.heap.objects[id.index()].bound_args.len()
+                    for bi in 0..bn { merged.push(vm.heap.objects[id.index()].bound_args[bi]) }
+                    for a in call_args { merged.push(a) }
+                    return vm_construct_val(mut vm, target, merged, depth + 1u64)
+                }
+                if kind == OBJ_PROXY {
+                    return proxy_construct(mut vm, id, call_args, callee, depth + 1u64)
+                }
+            }
+            vm_throw_error(mut vm, "TypeError", "Value is not a constructor")
+            .Undefined
+        }
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "Value is not a constructor")
+            .Undefined
+        }
+    }
+}
+
+priv fn vm_call_method_on(
+    mut vm: Vm
+    recv: JsVal
+    method: str
+    call_args: Vec<JsVal>
+    depth: u64
+) -> JsVal {
+    match recv {
+        .Str { id } => {
+            return call_string_method(mut vm, vm.heap.get_str(id), method, call_args, depth)
+        }
+        .Num { v } => {
+            if method == "toString" {
+                if !call_args.is_empty() && !(call_args[0u64] is .Undefined) {
+                    let rf = vm.heap.val_to_num(call_args[0u64])
+                    if std.f64.is_nan(rf) || rf < 2.0 || rf > 36.0 {
+                        vm_throw_error(mut vm, "RangeError", "toString() radix argument must be between 2 and 36")
+                        return .Undefined
+                    }
+                    let rad = std.f64.trunc(rf).to_u32()
+                    if rad != 10u32 {
+                        return vm.heap.intern_str(js_num_to_radix_str(v, rad))
+                    }
+                }
+                return vm.heap.intern_str(vm.heap.val_to_string(.Num { v }))
+            }
+            if method == "toFixed" {
+                let d_f = if call_args.is_empty() || (call_args[0u64] is .Undefined) { 0.0 } else { vm.heap.val_to_num(call_args[0u64]) }
+                let d_i: i64 = if std.f64.is_nan(d_f) { 0 } else if std.f64.is_infinite(d_f) { -1 } else { std.f64.trunc(d_f).to_i64() }
+                if d_i < 0 || d_i > 100 {
+                    vm_throw_error(mut vm, "RangeError", "toFixed() digits argument must be between 0 and 100")
+                    return .Undefined
+                }
+                return vm.heap.intern_str(js_f64_to_fixed(v, d_i.to_u64()))
+            }
+            return .Undefined
+        }
+        .Bool { v } => {
+            if method == "toString" {
+                return vm.heap.intern_str(if v { "true" } else { "false" })
+            }
+            return .Undefined
+        }
+        .Symbol { id } => {
+            if method == "toString" {
+                return vm.heap.intern_str(vm.heap.val_to_string(.Symbol { id }))
+            }
+            if method == "valueOf" { return .Symbol { id } }
+            return .Undefined
+        }
+        .BigInt { id } => {
+            if method == "toString" {
+                let radix: u32 = if call_args.is_empty() || (call_args[0u64] is .Undefined) {
+                    10u32
+                } else {
+                    let rf = vm.heap.val_to_num(call_args[0u64])
+                    if std.f64.is_nan(rf) || rf < 2.0 || rf > 36.0 {
+                        vm_throw_error(mut vm, "RangeError", "toString() radix argument must be between 2 and 36")
+                        return .Undefined
+                    }
+                    std.f64.trunc(rf).to_u32()
+                }
+                return vm.heap.intern_str(bigint_to_string(vm.heap.get_bigint(id), radix))
+            }
+            if method == "valueOf" { return .BigInt { id } }
+            return .Undefined
+        }
+        .NativeFn { .. } | .Closure { .. } | .Func { .. } => {
+            if method == "call" {
+                let this_arg: JsVal = if call_args.is_empty() { .Undefined } else { call_args[0u64] }
+                let rest: Vec<JsVal> = []
+                for ai in 1..call_args.len() { rest.push(call_args[ai]) }
+                return vm_invoke_val(mut vm, recv, this_arg, rest, depth + 1u64)
+            }
+            if method == "apply" {
+                let this_arg: JsVal = if call_args.is_empty() { .Undefined } else { call_args[0u64] }
+                let rest: Vec<JsVal> = if call_args.len() >= 2u64 { vm_collect_iterable(mut vm, call_args[1u64]) } else { [] }
+                return vm_invoke_val(mut vm, recv, this_arg, rest, depth + 1u64)
+            }
+            if method == "bind" {
+                let this_arg: JsVal = if call_args.is_empty() { .Undefined } else { call_args[0u64] }
+                let bargs: Vec<JsVal> = []
+                for ai in 1..call_args.len() { bargs.push(call_args[ai]) }
+                return .Obj { id: vm.heap.alloc_bound_fn_object(recv, this_arg, bargs, vm.func_proto_oid) }
+            }
+            return .Undefined
+        }
+        .Obj { id } => {
+            if id == vm.console_oid && (method == "log" || method == "info" || method == "warn" || method == "error") {
+                let line = ""
+                for ai in 0..call_args.len() {
+                    if ai > 0u64 { line.push(" ") }
+                    line.push(vm.heap.val_to_string(call_args[ai]))
+                }
+                vm.logs.push(line)
+                return .Undefined
+            }
+            if id == vm.local_storage_oid {
+                return call_local_storage_method(mut vm, method, call_args)
+            }
+            if id == vm.doc_oid {
+                if method == "getElementById" && !call_args.is_empty() {
+                    let elem_id_str = vm.heap.val_to_string(call_args[0u64])
+                    if dom_is_removed_id(vm, elem_id_str) {
+                        return .Null
+                    }
+                    if dom_find_node_idx(vm, elem_id_str) is .Some(_) {
+                        return .Obj { id: dom_make_element_handle(mut vm, elem_id_str) }
+                    }
+                    if vm.has_seeded_tree {
+                        return .Null
+                    }
+                    let _ = dom_ensure_node(mut vm, elem_id_str, elem_id_str, "", .AttachedExisting)
+                    return .Obj { id: dom_make_element_handle(mut vm, elem_id_str) }
+                }
+                if method == "querySelector" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_one(mut vm, .None, sel)
+                }
+                if method == "querySelectorAll" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_all(mut vm, .None, sel)
+                }
+                if method == "createElement" && !call_args.is_empty() {
+                    let tag = vm.heap.val_to_string(call_args[0u64])
+                    return .Obj { id: dom_create_element_handle(mut vm, tag) }
+                }
+                if method == "addEventListener" {
+                    vm_add_event_listener(mut vm, "document", call_args)
+                    return .Undefined
+                }
+                if method == "removeEventListener" {
+                    vm_remove_event_listener(mut vm, "document", call_args)
+                    return .Undefined
+                }
+                if method == "dispatchEvent" {
+                    return dom_dispatch_event_obj(mut vm, vm.doc_oid, "document", call_args, depth)
+                }
+                return .Undefined
+            }
+            if id == vm.math_oid {
+                return call_math_method(mut vm, method, call_args)
+            }
+            if id == vm.json_oid {
+                if method == "stringify" { return call_native_fn(mut vm, NAT_JSON_STRINGIFY, recv, call_args, depth) }
+                if method == "parse" { return call_native_fn(mut vm, NAT_JSON_PARSE, recv, call_args, depth) }
+                return .Undefined
+            }
+            if id == vm.reflect_oid {
+                return call_reflect_method(mut vm, method, call_args, depth)
+            }
+            if id.is_some() && id.index() < vm.heap.objects.len() {
+                let oi = id.index()
+                let dkind = vm.heap.objects[oi].dom_kind
+                let dom_id = dom_effective_id(vm, id)
+                let dom_attached = dom_effective_attached(vm, id)
+                if dkind == 2u8 {
+                    if method == "add" && !dom_id.is_empty() {
+                        let old_cls = join_class_tokens(vm_dom_get_classes(vm, dom_id))
+                        let changed = false
+                        for av in call_args {
+                            let cname = vm.heap.val_to_string(av)
+                            if !cname.is_empty() {
+                                if vm_dom_add_class(mut vm, dom_id, cname) { changed = true }
+                                if dom_attached {
+                                    vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: cname })
+                                }
+                            }
+                        }
+                        if changed {
+                            vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                kind: .Attributes
+                                target_id: dom_id
+                                attr_name: .Some("class")
+                                old_value: .Some(old_cls)
+                                added_ids: []
+                                removed_ids: []
+                            })
+                        }
+                        return .Undefined
+                    }
+                    if method == "remove" && !dom_id.is_empty() {
+                        let old_cls = join_class_tokens(vm_dom_get_classes(vm, dom_id))
+                        let changed = false
+                        for av in call_args {
+                            let cname = vm.heap.val_to_string(av)
+                            if !cname.is_empty() {
+                                if vm_dom_remove_class(mut vm, dom_id, cname) { changed = true }
+                                if dom_attached {
+                                    vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: cname })
+                                }
+                            }
+                        }
+                        if changed {
+                            vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                kind: .Attributes
+                                target_id: dom_id
+                                attr_name: .Some("class")
+                                old_value: .Some(old_cls)
+                                added_ids: []
+                                removed_ids: []
+                            })
+                        }
+                        return .Undefined
+                    }
+                    if method == "contains" {
+                        if call_args.is_empty() || dom_id.is_empty() { return .Bool { v: false } }
+                        let cname = vm.heap.val_to_string(call_args[0u64])
+                        return .Bool { v: vm_dom_has_class(vm, dom_id, cname) }
+                    }
+                    if method == "toggle" {
+                        if call_args.is_empty() || dom_id.is_empty() { return .Bool { v: false } }
+                        let cname = vm.heap.val_to_string(call_args[0u64])
+                        if cname.is_empty() { return .Bool { v: false } }
+                        let old_cls = join_class_tokens(vm_dom_get_classes(vm, dom_id))
+                        let has_cls = vm_dom_has_class(vm, dom_id, cname)
+                        if call_args.len() >= 2u64 && !(call_args[1u64] is .Undefined) {
+                            let force = vm.heap.is_truthy(call_args[1u64])
+                            if force {
+                                if !has_cls {
+                                    let _ = vm_dom_add_class(mut vm, dom_id, cname)
+                                    if dom_attached {
+                                        vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: cname })
+                                    }
+                                    vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                        kind: .Attributes
+                                        target_id: dom_id
+                                        attr_name: .Some("class")
+                                        old_value: .Some(old_cls)
+                                        added_ids: []
+                                        removed_ids: []
+                                    })
+                                }
+                                return .Bool { v: true }
+                            } else {
+                                if has_cls {
+                                    let _ = vm_dom_remove_class(mut vm, dom_id, cname)
+                                    if dom_attached {
+                                        vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: cname })
+                                    }
+                                    vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                        kind: .Attributes
+                                        target_id: dom_id
+                                        attr_name: .Some("class")
+                                        old_value: .Some(old_cls)
+                                        added_ids: []
+                                        removed_ids: []
+                                    })
+                                }
+                                return .Bool { v: false }
+                            }
+                        }
+                        if has_cls {
+                            let _ = vm_dom_remove_class(mut vm, dom_id, cname)
+                            if dom_attached {
+                                vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: cname })
+                            }
+                            vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                kind: .Attributes
+                                target_id: dom_id
+                                attr_name: .Some("class")
+                                old_value: .Some(old_cls)
+                                added_ids: []
+                                removed_ids: []
+                            })
+                            return .Bool { v: false }
+                        } else {
+                            let _ = vm_dom_add_class(mut vm, dom_id, cname)
+                            if dom_attached {
+                                vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: cname })
+                            }
+                            vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                kind: .Attributes
+                                target_id: dom_id
+                                attr_name: .Some("class")
+                                old_value: .Some(old_cls)
+                                added_ids: []
+                                removed_ids: []
+                            })
+                            return .Bool { v: true }
+                        }
+                    }
+                    if method == "replace" && call_args.len() >= 2u64 && !dom_id.is_empty() {
+                        let old_c = vm.heap.val_to_string(call_args[0u64])
+                        let new_c = vm.heap.val_to_string(call_args[1u64])
+                        if vm_dom_has_class(vm, dom_id, old_c) {
+                            let old_cls = join_class_tokens(vm_dom_get_classes(vm, dom_id))
+                            let _ = vm_dom_remove_class(mut vm, dom_id, old_c)
+                            let _ = vm_dom_add_class(mut vm, dom_id, new_c)
+                            if dom_attached {
+                                vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: old_c })
+                                vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: new_c })
+                            }
+                            vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                                kind: .Attributes
+                                target_id: dom_id
+                                attr_name: .Some("class")
+                                old_value: .Some(old_cls)
+                                added_ids: []
+                                removed_ids: []
+                            })
+                            return .Bool { v: true }
+                        }
+                        return .Bool { v: false }
+                    }
+                    if method == "toString" {
+                        return vm.heap.intern_str(join_class_tokens(vm_dom_get_classes(vm, dom_id)))
+                    }
+                    return .Undefined
+                }
+                if dkind == 3u8 {
+                    let is_temp = dom_effective_is_temp(vm, id)
+                    if method == "setProperty" && call_args.len() >= 2u64 && !dom_id.is_empty() {
+                        let prop = vm.heap.val_to_string(call_args[0u64])
+                        let val_s = vm.heap.val_to_string(call_args[1u64])
+                        vm_dom_set_style(mut vm, dom_id, prop, val_s)
+                        if dom_attached {
+                            if is_temp || prop.starts_with("--") {
+                                vm.mutations.push(.SetStyleProp { target_id: dom_id.clone(), prop, value: val_s })
+                            } else {
+                                vm.mutations.push(.SetStyleById { element_id: dom_id.clone(), property: prop, value: val_s })
+                            }
+                        }
+                        vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                            kind: .Attributes
+                            target_id: dom_id
+                            attr_name: .Some("style")
+                            old_value: .None
+                            added_ids: []
+                            removed_ids: []
+                        })
+                    } else if method == "getPropertyValue" && !call_args.is_empty() && !dom_id.is_empty() {
+                        let prop = vm.heap.val_to_string(call_args[0u64])
+                        if vm_dom_get_style(vm, dom_id, prop) is .Some(sv) {
+                            return vm.heap.intern_str(sv)
+                        }
+                        return vm.heap.intern_str("")
+                    } else if method == "removeProperty" && !call_args.is_empty() && !dom_id.is_empty() {
+                        let prop = vm.heap.val_to_string(call_args[0u64])
+                        let prev = vm_dom_remove_style(mut vm, dom_id, prop)
+                        if dom_attached {
+                            vm.mutations.push(.SetStyleProp { target_id: dom_id.clone(), prop, value: "" })
+                        }
+                        vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                            kind: .Attributes
+                            target_id: dom_id
+                            attr_name: .Some("style")
+                            old_value: .None
+                            added_ids: []
+                            removed_ids: []
+                        })
+                        return vm.heap.intern_str(prev)
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "getContext" && !call_args.is_empty() {
+                    let kind_s = crimson.core.ascii_lower(vm.heap.val_to_string(call_args[0u64]))
+                    if kind_s == "2d" {
+                        return canvas_create_or_get_context_2d(mut vm, id)
+                    }
+                    return .Null
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "setAttribute" && call_args.len() >= 2u64 {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    let aval = vm.heap.val_to_string(call_args[1u64])
+                    let prev_attr = vm_dom_get_attr(vm, dom_id, aname)
+                    if aname == "id" {
+                        dom_rename_element_id(mut vm, id, aval)
+                    }
+                    let cur_dom_id = vm.heap.objects[oi].dom_id.clone()
+                    if !cur_dom_id.is_empty() {
+                        vm_dom_set_attr(mut vm, cur_dom_id, aname, aval)
+                        if aname == "class" {
+                            let tokens = parse_class_tokens(aval)
+                            vm.dom_classes.insert(cur_dom_id.clone(), move tokens)
+                        } else if aname == "value" {
+                            vm.dom_values.insert(cur_dom_id.clone(), aval.clone())
+                        }
+                    }
+                    if !cur_dom_id.is_empty() && (vm.heap.objects[oi].dom_attached || dkind == 0u8) {
+                        vm.mutations.push(.SetAttrById { element_id: cur_dom_id.clone(), name: aname.clone(), value: aval })
+                    }
+                    if !cur_dom_id.is_empty() {
+                        vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                            kind: .Attributes
+                            target_id: cur_dom_id
+                            attr_name: .Some(aname)
+                            old_value: move prev_attr
+                            added_ids: []
+                            removed_ids: []
+                        })
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "getAttribute" && !call_args.is_empty() {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    if aname == "id" && vm.heap.objects[oi].dom_is_temp {
+                        return .Null
+                    }
+                    if vm_dom_get_attr(vm, dom_id, aname) is .Some(av) {
+                        return vm.heap.intern_str(av)
+                    }
+                    return .Null
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "hasAttribute" && !call_args.is_empty() {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    if aname == "id" && vm.heap.objects[oi].dom_is_temp {
+                        return .Bool { v: false }
+                    }
+                    return .Bool { v: vm_dom_get_attr(vm, dom_id, aname).is_some() }
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeAttribute" && !call_args.is_empty() {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    let prev_attr = vm_dom_get_attr(vm, dom_id, aname)
+                    vm_dom_remove_attr(mut vm, dom_id, aname)
+                    if !dom_id.is_empty() && prev_attr.is_some() {
+                        vm_notify_mutation_observers(mut vm, DomMutationNotice {
+                            kind: .Attributes
+                            target_id: dom_id
+                            attr_name: .Some(aname)
+                            old_value: move prev_attr
+                            added_ids: []
+                            removed_ids: []
+                        })
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "addEventListener" {
+                    if !dom_id.is_empty() {
+                        vm_add_event_listener(mut vm, dom_id, call_args)
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeEventListener" {
+                    if !dom_id.is_empty() {
+                        vm_remove_event_listener(mut vm, dom_id, call_args)
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "dispatchEvent" {
+                    return dom_dispatch_event_obj(mut vm, id, dom_id, call_args, depth)
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && (method == "appendChild" || method == "append") && !call_args.is_empty() {
+                    if call_args[0u64] is .Obj { id: cid } {
+                        return dom_append_child_op(mut vm, id, cid)
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "remove" {
+                    dom_remove_element_op(mut vm, id)
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeChild" && !call_args.is_empty() {
+                    if call_args[0u64] is .Obj { id: cid } {
+                        dom_remove_element_op(mut vm, cid)
+                        return .Obj { id: cid }
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "querySelector" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_one(mut vm, .Some(dom_id), sel)
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "querySelectorAll" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_all(mut vm, .Some(dom_id), sel)
+                }
+
+                let okind = vm.heap.objects[oi].obj_kind
+                if okind == OBJ_PROXY {
+                    let fval = proxy_get(mut vm, id, PropKey.from_str(method), recv, depth + 1u64)
+                    if vm.has_exception { return .Undefined }
+                    if vm.heap.is_callable(fval) {
+                        return vm_invoke_val(mut vm, fval, recv, call_args, depth + 1u64)
+                    }
+                    vm_throw_error(mut vm, "TypeError", "$method is not a function")
+                    return .Undefined
+                }
+                if okind == OBJ_WEAKMAP {
+                    if method == "get" || method == "set" || method == "has" || method == "delete" {
+                        return call_weakmap_method(mut vm, id, method, call_args)
+                    }
+                }
+                if okind == OBJ_WEAKSET {
+                    if method == "add" || method == "has" || method == "delete" {
+                        return call_weakset_method(mut vm, id, method, call_args)
+                    }
+                }
+                if okind == OBJ_ARRAY_BUFFER {
+                    if method == "slice" {
+                        return call_array_buffer_method(mut vm, id, method, call_args)
+                    }
+                }
+                if okind == OBJ_DATA_VIEW {
+                    if method.starts_with("get") || method.starts_with("set") {
+                        return call_data_view_method(mut vm, id, method, call_args)
+                    }
+                }
+                if okind == OBJ_TYPED_ARRAY {
+                    let own_m = vm.heap.get_own_prop(id, method)
+                    if own_m is .Some(fn_v) && vm.heap.is_callable(fn_v) {
+                        return vm_invoke_val(mut vm, fn_v, recv, call_args, depth + 1u64)
+                    }
+                    if method == "subarray" || method == "slice" || method == "set" || method == "fill"
+                        || method == "at" || method == "join" || method == "toString" || method == "indexOf"
+                        || method == "includes" || method == "reverse" || method == "forEach" || method == "map"
+                        || method == "filter" || method == "reduce" || method == "sort" || method == "every"
+                        || method == "some" || method == "find" || method == "findIndex" {
+                        return call_typed_array_method(mut vm, id, method, call_args, depth)
+                    }
+                }
+                // Function.prototype.{call, apply, bind} on callable objects (unless shadowed by own prop)
+                if okind == OBJ_FN || okind == OBJ_NATIVE_FN || okind == OBJ_BOUND_FN {
+                    let own_m = vm.heap.get_prop(id, method)
+                    if vm.heap.is_callable(own_m) {
+                        return vm_invoke_val(mut vm, own_m, recv, call_args, depth + 1u64)
+                    }
+                    if method == "call" {
+                        let this_arg: JsVal = if call_args.is_empty() { .Undefined } else { call_args[0u64] }
+                        let rest: Vec<JsVal> = []
+                        for ai in 1..call_args.len() { rest.push(call_args[ai]) }
+                        return vm_invoke_val(mut vm, recv, this_arg, rest, depth + 1u64)
+                    }
+                    if method == "apply" {
+                        let this_arg: JsVal = if call_args.is_empty() { .Undefined } else { call_args[0u64] }
+                        let rest: Vec<JsVal> = if call_args.len() >= 2u64 { vm_collect_iterable(mut vm, call_args[1u64]) } else { [] }
+                        return vm_invoke_val(mut vm, recv, this_arg, rest, depth + 1u64)
+                    }
+                    if method == "bind" {
+                        let this_arg: JsVal = if call_args.is_empty() { .Undefined } else { call_args[0u64] }
+                        let bargs: Vec<JsVal> = []
+                        for ai in 1..call_args.len() { bargs.push(call_args[ai]) }
+                        return .Obj { id: vm.heap.alloc_bound_fn_object(recv, this_arg, bargs, vm.func_proto_oid) }
+                    }
+                }
+                if okind == OBJ_MAP {
+                    let own_m = vm.heap.get_own_prop(id, method)
+                    if own_m is .Some(fn_v) && vm.heap.is_callable(fn_v) {
+                        return vm_invoke_val(mut vm, fn_v, recv, call_args, depth + 1u64)
+                    }
+                    let mr = call_map_method(mut vm, id, method, call_args, depth)
+                    if !(mr is .Undefined) || method == "clear" || method == "forEach" || method == "get" {
+                        return mr
+                    }
+                }
+                if okind == OBJ_SET {
+                    let own_m = vm.heap.get_own_prop(id, method)
+                    if own_m is .Some(fn_v) && vm.heap.is_callable(fn_v) {
+                        return vm_invoke_val(mut vm, fn_v, recv, call_args, depth + 1u64)
+                    }
+                    let sr = call_set_method(mut vm, id, method, call_args, depth)
+                    if vm.has_exception || !(sr is .Undefined) || method == "clear" || method == "forEach" {
+                        return sr
+                    }
+                }
+                if okind == OBJ_CANVAS_CTX2D {
+                    return call_canvas_ctx_method(mut vm, id, method, call_args)
+                }
+                if okind == OBJ_DATE {
+                    let dr = call_date_method(mut vm, id, method)
+                    if vm.has_exception || !(dr is .Undefined) {
+                        return dr
+                    }
+                }
+                if okind == OBJ_INTL_NUMFMT {
+                    if method == "format" {
+                        return call_intl_numfmt_format(mut vm, recv, call_args, depth)
+                    }
+                    if method == "resolvedOptions" {
+                        return call_intl_numfmt_resolved_options(mut vm, id)
+                    }
+                }
+                if okind == OBJ_REGEXP {
+                    if method == "test" || method == "exec" || method == "toString" {
+                        return call_regexp_method(mut vm, id, method, call_args)
+                    }
+                }
+                if okind == OBJ_PROMISE {
+                    if method == "then" || method == "catch" || method == "finally" {
+                        return call_promise_method(mut vm, id, method, call_args)
+                    }
+                }
+                if okind == OBJ_URL {
+                    if method == "toString" || method == "toJSON" {
+                        return call_url_method(mut vm, id, method)
+                    }
+                }
+                if okind == OBJ_URL_SEARCH_PARAMS {
+                    if method == "get" || method == "getAll" || method == "has" || method == "append"
+                        || method == "set" || method == "delete" || method == "sort" || method == "toString"
+                        || method == "entries" || method == "keys" || method == "values" || method == "forEach" {
+                        return call_url_search_params_method(mut vm, id, method, call_args, depth)
+                    }
+                }
+                if vm.heap.objects[oi].is_array {
+                    // Check own override first, then built-in array method, then prototype chain
+                    let own_m = vm.heap.get_own_prop(id, method)
+                    if own_m is .Some(fn_v) && vm.heap.is_callable(fn_v) {
+                        return vm_invoke_val(mut vm, fn_v, recv, call_args, depth + 1u64)
+                    }
+                    if method == "hasOwnProperty" {
+                        return call_native_fn(mut vm, NAT_OBJ_HAS_OWN, recv, call_args, depth)
+                    }
+                    let ar = call_array_method(mut vm, id, method, call_args, depth)
+                    if !(ar is .Undefined) || method == "pop" || method == "shift" || method == "forEach"
+                        || method == "find" || method == "findLast" || method == "at" || method == "reduce" {
+                        return ar
+                    }
+                    let proto_m = vm.heap.get_prop(id, method)
+                    if vm.heap.is_callable(proto_m) {
+                        return vm_invoke_val(mut vm, proto_m, recv, call_args, depth + 1u64)
+                    }
+                    return .Undefined
+                }
+
+                // Walk full prototype chain (invoking getters if accessor!) for method lookup!
+                let fval = vm_get_property(mut vm, recv, PropKey.from_str(method), recv, depth + 1u64)
+                if vm.has_exception { return .Undefined }
+                if vm.heap.is_callable(fval) {
+                    return vm_invoke_val(mut vm, fval, recv, call_args, depth + 1u64)
+                }
+                vm_throw_error(mut vm, "TypeError", "$method is not a function")
+                return .Undefined
+            }
+            return .Undefined
+        }
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "Cannot call method '$method' on null or undefined")
+            return .Undefined
+        }
+    }
+}
+
+priv fn vm_unwind_exception(mut vm: Vm, base_try: u64, cur_env_slot: u64, err: JsVal) -> Option<u64> {
+    while vm.try_frames.len() > base_try {
+        let top = vm.try_frames.len() - 1u64
+        if vm.try_frames[top].catch_target != NO_TARGET {
+            let target = vm.try_frames[top].catch_target.to_u64()
+            let saved_sp = vm.try_frames[top].stack_len
+            let saved_env = vm.try_frames[top].env_id
+            vm_truncate_stack(mut vm, saved_sp)
+            vm.active_envs[cur_env_slot] = saved_env
+            vm.stack.push(err)
+            vm.try_frames[top].catch_target = NO_TARGET
+            return .Some(target)
+        }
+        if vm.try_frames[top].finally_target != NO_TARGET && !vm.try_frames[top].in_finally {
+            let target = vm.try_frames[top].finally_target.to_u64()
+            let saved_sp = vm.try_frames[top].stack_len
+            let saved_env = vm.try_frames[top].env_id
+            vm_truncate_stack(mut vm, saved_sp)
+            vm.active_envs[cur_env_slot] = saved_env
+            vm.try_frames[top].in_finally = true
+            vm.try_frames[top].pending_throw = true
+            vm.try_frames[top].pending_throw_val = err
+            vm.try_frames[top].pending_return = false
+            return .Some(target)
+        }
+        vm_truncate_try_frames(mut vm, top)
+    }
+    vm.has_exception = true
+    vm.exception_val = err
+    .None
+}
+
+priv fn vm_handle_return(mut vm: Vm, base_try: u64, cur_env_slot: u64, ret_val: JsVal) -> Option<u64> {
+    while vm.try_frames.len() > base_try {
+        let top = vm.try_frames.len() - 1u64
+        if vm.try_frames[top].finally_target != NO_TARGET && !vm.try_frames[top].in_finally {
+            let target = vm.try_frames[top].finally_target.to_u64()
+            let saved_sp = vm.try_frames[top].stack_len
+            let saved_env = vm.try_frames[top].env_id
+            vm_truncate_stack(mut vm, saved_sp)
+            vm.active_envs[cur_env_slot] = saved_env
+            vm.try_frames[top].catch_target = NO_TARGET
+            vm.try_frames[top].in_finally = true
+            vm.try_frames[top].pending_throw = false
+            vm.try_frames[top].pending_return = true
+            vm.try_frames[top].pending_return_val = ret_val
+            return .Some(target)
+        }
+        vm_truncate_try_frames(mut vm, top)
+    }
+    .None
+}

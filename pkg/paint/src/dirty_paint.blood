@@ -1,0 +1,590 @@
+/// Dirty-Rect Incremental Repaint, DisplayList Structural Diffing, and Command Visual Bounds (`crimson.paint`).
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`, 100% pixel-exact parity with full repaint.
+namespace crimson.paint
+
+@inline
+priv fn rect_union_paint(a: crimson.core.Rect, b: crimson.core.Rect) -> crimson.core.Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = crimson.core.min_f32(a.x, b.x)
+    let y0 = crimson.core.min_f32(a.y, b.y)
+    let x1 = crimson.core.max_f32(a.right(), b.right())
+    let y1 = crimson.core.max_f32(a.bottom(), b.bottom())
+    crimson.core.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Convert `crimson.css.MixBlendMode` into a compact `u8` discriminant for downstream crates (`crimson.gpu`).
+/// Mapping: 0=Normal, 1=Multiply, 2=Screen, 3=Overlay, 4=Darken, 5=Lighten.
+pub fn mix_blend_mode_tag(mode: crimson.css.MixBlendMode) -> u8 {
+    match mode {
+        .Normal => 0u8
+        .Multiply => 1u8
+        .Screen => 2u8
+        .Overlay => 3u8
+        .Darken => 4u8
+        .Lighten => 5u8
+    }
+}
+
+/// Find the index of the matching `PopTransform2D` for `PushTransform2D` at `start_ci` within `[start_ci..limit)`.
+priv fn find_matching_transform_pop(dl: DisplayList, start_ci: u64, limit: u64) -> u64 {
+    let depth: u64 = 1u64
+    let i = start_ci + 1u64
+    while i < limit {
+        match dl.commands[i] {
+            .PushTransform2D { .. } => { depth += 1u64 }
+            .PopTransform2D => {
+                depth -= 1u64
+                if depth == 0u64 { return i }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Find the index of the matching `PopOpacity` for `PushOpacity` at `start_ci` within `[start_ci..limit)`.
+priv fn find_matching_opacity_pop(dl: DisplayList, start_ci: u64, limit: u64) -> u64 {
+    let depth: u64 = 1u64
+    let i = start_ci + 1u64
+    while i < limit {
+        match dl.commands[i] {
+            .PushOpacity { .. } => { depth += 1u64 }
+            .PopOpacity => {
+                depth -= 1u64
+                if depth == 0u64 { return i }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Find the index of the matching `PopBlendGroup` for `PushBlendGroup` at `start_ci` within `[start_ci..limit)`.
+priv fn find_matching_blend_pop(dl: DisplayList, start_ci: u64, limit: u64) -> u64 {
+    let depth: u64 = 1u64
+    let i = start_ci + 1u64
+    while i < limit {
+        match dl.commands[i] {
+            .PushBlendGroup { .. } => { depth += 1u64 }
+            .PopBlendGroup => {
+                depth -= 1u64
+                if depth == 0u64 { return i }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Find the index of the matching `PopClip` for `PushClip`/`PushRoundedClip` at `start_ci` within `[start_ci..limit)`.
+priv fn find_matching_clip_pop(dl: DisplayList, start_ci: u64, limit: u64) -> u64 {
+    let depth: u64 = 1u64
+    let i = start_ci + 1u64
+    while i < limit {
+        match dl.commands[i] {
+            .PushClip { .. } | .PushRoundedClip { .. } => { depth += 1u64 }
+            .PopClip => {
+                depth -= 1u64
+                if depth == 0u64 { return i }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+    limit
+}
+
+/// Return the conservative logical visual bounding rectangle of a single `DisplayCommand` (excluding stateful Pop* markers).
+pub fn display_command_bounds(cmd: DisplayCommand) -> Option<crimson.core.Rect> {
+    match cmd {
+        .FillRect { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .BorderRect { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .RoundedBorderRect { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .DrawText { text, x, y, w, h, font, .. } => {
+            let sz = if font.size_px < 4.0 { 4.0 } else { font.size_px }
+            let pad = sz * 0.5
+            let est_w = if w > 0.0 { w } else { crimson.core.max_f32(sz, text.len().to_f32() * sz * 0.65) }
+            let eff_h = if h > 0.0 { h + sz * 1.1 } else { sz * 2.5 }
+            .Some(crimson.core.Rect.new(x - pad, y - pad, est_w + pad * 2.0, eff_h + pad))
+        }
+        .FillGradient { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .DrawShadow { rect, dx, dy, blur, .. } => {
+            if rect.is_empty() { return .None }
+            let expand = crimson.core.max_f32(0.0, blur) + 1.0
+            .Some(crimson.core.Rect.new(
+                rect.x + dx - expand
+                rect.y + dy - expand
+                rect.w + expand * 2.0
+                rect.h + expand * 2.0
+            ))
+        }
+        .DrawImage { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .PushClip { rect } => if rect.is_empty() { .None } else { .Some(rect) }
+        .PushRoundedClip { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .FillMultiGradient { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .DrawDashedBorder { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .DrawInsetShadow { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .ApplyFilterRect { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .ApplyBackdropBlur { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .DrawFormControl { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .PushBlendGroup { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .PushOpacity { rect, .. } => if rect.is_empty() { .None } else { .Some(rect) }
+        .PushTransform2D { .. } | .PopTransform2D | .PopClip | .PopBlendGroup | .PopOpacity => .None
+    }
+}
+
+/// Compute the tight logical bounding box of all commands in `dl.commands[start_ci..end_ci)`,
+/// accurately transforming any nested `PushTransform2D` subtrees into the enclosing local coordinate space.
+priv fn subtree_logical_bounds(dl: DisplayList, start_ci: u64, end_ci: u64) -> crimson.core.Rect {
+    let acc = crimson.core.Rect.zero()
+    let i = start_ci
+    while i < end_ci {
+        match dl.commands[i] {
+            .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
+                let pop_i = find_matching_transform_pop(dl, i, end_ci)
+                let inner = subtree_logical_bounds(dl, i + 1u64, pop_i)
+                if !inner.is_empty() && abs_f32(scale_x) >= 0.0001 && abs_f32(scale_y) >= 0.0001 {
+                    let proj = transform_2d_rect_aabb(inner, cx, cy, scale_x, scale_y, rotate_deg)
+                    acc = rect_union_paint(acc, crimson.core.Rect.new(proj.x - 1.5, proj.y - 1.5, proj.w + 3.0, proj.h + 3.0))
+                }
+                i = pop_i
+            }
+            .PushClip { .. } | .PushRoundedClip { .. } | .PopClip | .PopTransform2D | .PopBlendGroup | .PopOpacity => {}
+            other => {
+                if display_command_bounds(other) is .Some(r) {
+                    acc = rect_union_paint(acc, r)
+                }
+            }
+        }
+        i += 1u64
+    }
+    acc
+}
+
+@derive(Copy)
+priv struct DiffTransform {
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+    scale_x: f32 = 1.0
+    scale_y: f32 = 1.0
+    rotate_deg: f32 = 0.0
+}
+
+priv fn apply_diff_transforms(r: crimson.core.Rect, stack: [DiffTransform; 16], depth: u64) -> crimson.core.Rect {
+    if r.is_empty() || depth == 0u64 { return r }
+    let cur = r
+    let idx = depth
+    while idx > 0u64 {
+        idx -= 1u64
+        let t = stack[idx]
+        cur = transform_2d_rect_aabb(cur, t.cx, t.cy, t.scale_x, t.scale_y, t.rotate_deg)
+        cur = crimson.core.Rect.new(cur.x - 1.5, cur.y - 1.5, cur.w + 3.0, cur.h + 3.0)
+    }
+    cur
+}
+
+/// Compute the effective screen-space visual bounds of command `idx` inside `dl`,
+/// taking enclosing `PushTransform2D` / `PushClip` state and wrapper subtrees into account.
+priv fn effective_command_bounds_at(dl: DisplayList, target_idx: u64) -> Option<crimson.core.Rect> {
+    let n = dl.commands.len()
+    if target_idx >= n { return .None }
+
+    let t_stack: [DiffTransform; 16] = [DiffTransform {}; 16]
+    let t_depth: u64 = 0u64
+    let t_overflow: u64 = 0u64
+    let c_stack: [crimson.core.Rect; 32] = [crimson.core.Rect.zero(); 32]
+    let c_depth: u64 = 0u64
+    let c_overflow: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < target_idx {
+        match dl.commands[i] {
+            .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
+                if t_depth < 16u64 {
+                    t_stack[t_depth] = DiffTransform { cx, cy, scale_x, scale_y, rotate_deg }
+                    t_depth += 1u64
+                } else {
+                    t_overflow += 1u64
+                }
+            }
+            .PopTransform2D => {
+                if t_overflow > 0u64 {
+                    t_overflow -= 1u64
+                } else if t_depth > 0u64 {
+                    t_depth -= 1u64
+                }
+            }
+            .PushClip { rect } | .PushRoundedClip { rect, .. } => {
+                let eff_r = apply_diff_transforms(rect, t_stack, t_depth)
+                if c_depth < 32u64 {
+                    c_stack[c_depth] = if c_depth == 0u64 { eff_r } else { crimson.core.Rect.intersect(c_stack[c_depth - 1u64], eff_r) }
+                    c_depth += 1u64
+                } else {
+                    c_overflow += 1u64
+                }
+            }
+            .PopClip => {
+                if c_overflow > 0u64 {
+                    c_overflow -= 1u64
+                } else if c_depth > 0u64 {
+                    c_depth -= 1u64
+                }
+            }
+            _ => {}
+        }
+        i += 1u64
+    }
+
+    let raw = match dl.commands[target_idx] {
+        .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
+            let pop_i = find_matching_transform_pop(dl, target_idx, n)
+            let inner = subtree_logical_bounds(dl, target_idx + 1u64, pop_i)
+            if inner.is_empty() {
+                crimson.core.Rect.zero()
+            } else {
+                let proj = transform_2d_rect_aabb(inner, cx, cy, scale_x, scale_y, rotate_deg)
+                crimson.core.Rect.new(proj.x - 1.5, proj.y - 1.5, proj.w + 3.0, proj.h + 3.0)
+            }
+        }
+        .PushOpacity { rect, .. } => {
+            let pop_i = find_matching_opacity_pop(dl, target_idx, n)
+            rect_union_paint(rect, subtree_logical_bounds(dl, target_idx + 1u64, pop_i))
+        }
+        .PushBlendGroup { rect, .. } => {
+            let pop_i = find_matching_blend_pop(dl, target_idx, n)
+            rect_union_paint(rect, subtree_logical_bounds(dl, target_idx + 1u64, pop_i))
+        }
+        .PushClip { rect } | .PushRoundedClip { rect, .. } => {
+            let pop_i = find_matching_clip_pop(dl, target_idx, n)
+            rect_union_paint(rect, subtree_logical_bounds(dl, target_idx + 1u64, pop_i))
+        }
+        .PopTransform2D => {
+            // Find matching PushTransform2D scanning backward
+            let d: u64 = 1u64
+            let b = target_idx
+            let found = false
+            while b > 0u64 {
+                b -= 1u64
+                match dl.commands[b] {
+                    .PopTransform2D => { d += 1u64 }
+                    .PushTransform2D { .. } => {
+                        d -= 1u64
+                        if d == 0u64 {
+                            found = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return effective_command_bounds_at(dl, b)
+            }
+            crimson.core.Rect.zero()
+        }
+        .PopOpacity => {
+            let d: u64 = 1u64
+            let b = target_idx
+            let found = false
+            while b > 0u64 {
+                b -= 1u64
+                match dl.commands[b] {
+                    .PopOpacity => { d += 1u64 }
+                    .PushOpacity { .. } => {
+                        d -= 1u64
+                        if d == 0u64 {
+                            found = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return effective_command_bounds_at(dl, b)
+            }
+            crimson.core.Rect.zero()
+        }
+        .PopBlendGroup => {
+            let d: u64 = 1u64
+            let b = target_idx
+            let found = false
+            while b > 0u64 {
+                b -= 1u64
+                match dl.commands[b] {
+                    .PopBlendGroup => { d += 1u64 }
+                    .PushBlendGroup { .. } => {
+                        d -= 1u64
+                        if d == 0u64 {
+                            found = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return effective_command_bounds_at(dl, b)
+            }
+            crimson.core.Rect.zero()
+        }
+        .PopClip => {
+            let d: u64 = 1u64
+            let b = target_idx
+            let found = false
+            while b > 0u64 {
+                b -= 1u64
+                match dl.commands[b] {
+                    .PopClip => { d += 1u64 }
+                    .PushClip { .. } | .PushRoundedClip { .. } => {
+                        d -= 1u64
+                        if d == 0u64 {
+                            found = true
+                            break
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return effective_command_bounds_at(dl, b)
+            }
+            crimson.core.Rect.zero()
+        }
+        other => display_command_bounds(other) ?? crimson.core.Rect.zero()
+    }
+
+    if raw.is_empty() { return .None }
+    let world = apply_diff_transforms(raw, t_stack, t_depth)
+    let clipped = if c_depth > 0u64 {
+        crimson.core.Rect.intersect(world, c_stack[c_depth - 1u64])
+    } else {
+        world
+    }
+    if clipped.is_empty() { .None } else { .Some(clipped) }
+}
+
+priv fn gradient_stops_eq(a: Vec<crimson.css.GradientStop>, b: Vec<crimson.css.GradientStop>) -> bool {
+    if a.len() != b.len() { return false }
+    let n = a.len()
+    for i in 0..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Exact structural equality between two `DisplayCommand` values.
+priv fn display_command_eq(a: DisplayCommand, b: DisplayCommand) -> bool {
+    match a {
+        .FillRect { rect, color, radius, r_tl, r_tr, r_br, r_bl } => {
+            if b is .FillRect { rect: br, color: bc, radius: brad, r_tl: btl, r_tr: btr, r_br: bbr, r_bl: bbl } {
+                rect == br && color == bc && radius == brad && r_tl == btl && r_tr == btr && r_br == bbr && r_bl == bbl
+            } else { false }
+        }
+        .BorderRect { rect, top, right, bottom, left, color } => {
+            if b is .BorderRect { rect: br, top: bt, right: bri, bottom: bb, left: bl, color: bc } {
+                rect == br && top == bt && right == bri && bottom == bb && left == bl && color == bc
+            } else { false }
+        }
+        .RoundedBorderRect { rect, top, right, bottom, left, color, radius, r_tl, r_tr, r_br, r_bl } => {
+            if b is .RoundedBorderRect { rect: br, top: bt, right: bri, bottom: bb, left: bl, color: bc, radius: brad, r_tl: btl, r_tr: btr, r_br: bbr, r_bl: bbl } {
+                rect == br && top == bt && right == bri && bottom == bb && left == bl && color == bc
+                    && radius == brad && r_tl == btl && r_tr == btr && r_br == bbr && r_bl == bbl
+            } else { false }
+        }
+        .DrawText { text, x, y, w, h, color, font, underline, strike } => {
+            if b is .DrawText { text: bt, x: bx, y: by, w: bw, h: bh, color: bc, font: bf, underline: bu, strike: bs } {
+                text == bt && x == bx && y == by && w == bw && h == bh && color == bc && font == bf && underline == bu && strike == bs
+            } else { false }
+        }
+        .FillGradient { rect, start, end, horiz, radius } => {
+            if b is .FillGradient { rect: br, start: bs, end: be, horiz: bh, radius: brad } {
+                rect == br && start == bs && end == be && horiz == bh && radius == brad
+            } else { false }
+        }
+        .DrawShadow { rect, dx, dy, blur, color, radius } => {
+            if b is .DrawShadow { rect: br, dx: bdx, dy: bdy, blur: bbl, color: bc, radius: brad } {
+                rect == br && dx == bdx && dy == bdy && blur == bbl && color == bc && radius == brad
+            } else { false }
+        }
+        .DrawImage { rect, key, opacity, object_fit, is_background, bg_size, bg_repeat, bg_pos_x, bg_pos_y } => {
+            if b is .DrawImage { rect: br, key: bk, opacity: bo, object_fit: bof, is_background: bib, bg_size: bgs, bg_repeat: bgr, bg_pos_x: bpx, bg_pos_y: bpy } {
+                rect == br && key == bk && opacity == bo && object_fit == bof && is_background == bib
+                    && bg_size == bgs && bg_repeat == bgr && bg_pos_x == bpx && bg_pos_y == bpy
+            } else { false }
+        }
+        .PushClip { rect } => {
+            if b is .PushClip { rect: br } { rect == br } else { false }
+        }
+        .PopClip => b is .PopClip
+        .FillMultiGradient { rect, kind, angle_deg, cx_frac, cy_frac, rx_px, ry_px, stops, radius } => {
+            if b is .FillMultiGradient { rect: br, kind: bk, angle_deg: ba, cx_frac: bcx, cy_frac: bcy, rx_px: brx, ry_px: bry, stops: bs, radius: brad } {
+                rect == br && kind == bk && angle_deg == ba && cx_frac == bcx && cy_frac == bcy
+                    && rx_px == brx && ry_px == bry && radius == brad && gradient_stops_eq(stops, bs)
+            } else { false }
+        }
+        .DrawDashedBorder { rect, top, right, bottom, left, color, style, radius } => {
+            if b is .DrawDashedBorder { rect: br, top: bt, right: bri, bottom: bb, left: bl, color: bc, style: bs, radius: brad } {
+                rect == br && top == bt && right == bri && bottom == bb && left == bl && color == bc && style == bs && radius == brad
+            } else { false }
+        }
+        .DrawInsetShadow { rect, dx, dy, blur, color, radius } => {
+            if b is .DrawInsetShadow { rect: br, dx: bdx, dy: bdy, blur: bbl, color: bc, radius: brad } {
+                rect == br && dx == bdx && dy == bdy && blur == bbl && color == bc && radius == brad
+            } else { false }
+        }
+        .ApplyFilterRect { rect, blur_px, grayscale, brightness, opacity, radius, contrast, invert, saturate, is_backdrop } => {
+            if b is .ApplyFilterRect { rect: br, blur_px: bbl, grayscale: bgs, brightness: bbr, opacity: bo, radius: brad, contrast: bct, invert: binv, saturate: bsat, is_backdrop: bbd } {
+                rect == br && blur_px == bbl && grayscale == bgs && brightness == bbr && opacity == bo
+                    && radius == brad && contrast == bct && invert == binv && saturate == bsat && is_backdrop == bbd
+            } else { false }
+        }
+        .ApplyBackdropBlur { rect, blur_px, radius } => {
+            if b is .ApplyBackdropBlur { rect: br, blur_px: bbl, radius: brad } {
+                rect == br && blur_px == bbl && radius == brad
+            } else { false }
+        }
+        .DrawFormControl { rect, kind, accent, border_color, bg_color } => {
+            if b is .DrawFormControl { rect: br, kind: bk, accent: ba, border_color: bbc, bg_color: bbg } {
+                rect == br && kind == bk && accent == ba && border_color == bbc && bg_color == bbg
+            } else { false }
+        }
+        .PushRoundedClip { rect, radius } => {
+            if b is .PushRoundedClip { rect: br, radius: brad } { rect == br && radius == brad } else { false }
+        }
+        .PushBlendGroup { rect, mode } => {
+            if b is .PushBlendGroup { rect: br, mode: bm } { rect == br && mode == bm } else { false }
+        }
+        .PopBlendGroup => b is .PopBlendGroup
+        .PushOpacity { rect, opacity } => {
+            if b is .PushOpacity { rect: br, opacity: bo } { rect == br && opacity == bo } else { false }
+        }
+        .PopOpacity => b is .PopOpacity
+        .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
+            if b is .PushTransform2D { cx: bcx, cy: bcy, scale_x: bsx, scale_y: bsy, rotate_deg: brd } {
+                cx == bcx && cy == bcy && scale_x == bsx && scale_y == bsy && rotate_deg == brd
+            } else { false }
+        }
+        .PopTransform2D => b is .PopTransform2D
+    }
+}
+
+/// Compute the tight union bounding box of all commands that changed, appeared, or disappeared
+/// between `prev` and `next`. Returns `.None` when the two display lists are identical (0 ms frame!).
+pub fn diff_display_lists_dirty_rect(prev: DisplayList, next: DisplayList) -> Option<crimson.core.Rect> {
+    let n1 = prev.commands.len()
+    let n2 = next.commands.len()
+    let min_n = if n1 < n2 { n1 } else { n2 }
+
+    // 1. Strip identical prefix
+    let prefix: u64 = 0u64
+    while prefix < min_n && display_command_eq(prev.commands[prefix], next.commands[prefix]) {
+        prefix += 1u64
+    }
+    if prefix == n1 && prefix == n2 {
+        return .None
+    }
+
+    // 2. Strip identical suffix
+    let suffix: u64 = 0u64
+    let max_suffix = min_n - prefix
+    while suffix < max_suffix && display_command_eq(prev.commands[n1 - 1u64 - suffix], next.commands[n2 - 1u64 - suffix]) {
+        suffix += 1u64
+    }
+
+    let dirty = crimson.core.Rect.zero()
+    let end1 = n1 - suffix
+    let end2 = n2 - suffix
+
+    if n1 == n2 {
+        // Same-length frame diff: only union commands that actually differ within [prefix..end1)
+        let i = prefix
+        while i < end1 {
+            if !display_command_eq(prev.commands[i], next.commands[i]) {
+                if effective_command_bounds_at(prev, i) is .Some(r1) {
+                    dirty = rect_union_paint(dirty, r1)
+                }
+                if effective_command_bounds_at(next, i) is .Some(r2) {
+                    dirty = rect_union_paint(dirty, r2)
+                }
+            }
+            i += 1u64
+        }
+    } else {
+        // Insertion/removal diff: union removed slice from prev and added slice from next
+        let i = prefix
+        while i < end1 {
+            if effective_command_bounds_at(prev, i) is .Some(r1) {
+                dirty = rect_union_paint(dirty, r1)
+            }
+            i += 1u64
+        }
+        let j = prefix
+        while j < end2 {
+            if effective_command_bounds_at(next, j) is .Some(r2) {
+                dirty = rect_union_paint(dirty, r2)
+            }
+            j += 1u64
+        }
+    }
+
+    if dirty.is_empty() { .None } else { .Some(dirty) }
+}
+
+/// Incrementally repaint ONLY the integer-aligned `dirty` logical sub-rectangle of `dl` into `fb`
+/// (preserving every pixel outside `dirty` completely untouched!), fast-skipping commands outside `dirty`,
+/// and guaranteeing 100% pixel-exact parity with `rasterize_into_with_images` inside `dirty`.
+/// If `fb` does not yet match `(width, height, scale, bgra)`, falls back safely to a full repaint.
+pub fn rasterize_dirty_rect_with_images(
+    dl: DisplayList
+    width: u32
+    height: u32
+    scale: f32
+    bg: crimson.core.Color
+    bgra: bool
+    dirty: crimson.core.Rect
+    mut fonts: crimson.font.FontSet
+    images: ImageBank
+    mut fb: Framebuffer
+) {
+    let s = if scale < 1.0 { 1.0 } else { scale }
+    let pw = (width.to_f32() * s + 0.5).to_u32()
+    let ph = (height.to_f32() * s + 0.5).to_u32()
+    if pw == 0u32 || ph == 0u32 { return }
+
+    let needed = pw.to_u64() * ph.to_u64() * 4u64
+    if fb.width != pw || fb.height != ph || fb.bgra_order != bgra || fb.rgba.len() < needed {
+        rasterize_into_with_images(dl, width, height, s, bg, bgra, mut fonts, images, mut fb)
+        return
+    }
+    if dirty.is_empty() { return }
+
+    let full = crimson.core.Rect.new(0.0, 0.0, pw.to_f32(), ph.to_f32())
+    let phys_dirty = crimson.core.Rect.intersect(scale_rect(dirty, s), full)
+    if phys_dirty.is_empty() { return }
+
+    let dx0 = std.f64.floor(phys_dirty.x.to_f64()).to_i64()
+    let dy0 = std.f64.floor(phys_dirty.y.to_f64()).to_i64()
+    let dx1 = std.f64.ceil(phys_dirty.right().to_f64()).to_i64()
+    let dy1 = std.f64.ceil(phys_dirty.bottom().to_f64()).to_i64()
+    let fw = pw.to_i64()
+    let fh = ph.to_i64()
+    let cx0 = if dx0 < 0 { 0 } else if dx0 > fw { fw } else { dx0 }
+    let cy0 = if dy0 < 0 { 0 } else if dy0 > fh { fh } else { dy0 }
+    let cx1 = if dx1 < cx0 { cx0 } else if dx1 > fw { fw } else { dx1 }
+    let cy1 = if dy1 < cy0 { cy0 } else if dy1 > fh { fh } else { dy1 }
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+
+    clear_subrect(mut fb, cx0, cy0, cx1, cy1, bg)
+    let dirty_clip = crimson.core.Rect.new(
+        cx0.to_f32()
+        cy0.to_f32()
+        (cx1 - cx0).to_f32()
+        (cy1 - cy0).to_f32()
+    )
+    rasterize_commands_clipped(dl, s, dirty_clip, mut fonts, images, mut fb)
+}

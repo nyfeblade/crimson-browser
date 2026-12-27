@@ -1,0 +1,924 @@
+/// ECMAScript `Object.*` static methods and RFC 8259 `JSON.stringify` / `JSON.parse` (zero unsafe).
+namespace crimson.js
+
+priv fn json_escape_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    buf.push_byte(34u8)
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 34u8 { buf.push_str("\\\"") }
+        else if b == 92u8 { buf.push_str("\\\\") }
+        else if b == 10u8 { buf.push_str("\\n") }
+        else if b == 13u8 { buf.push_str("\\r") }
+        else if b == 9u8 { buf.push_str("\\t") }
+        else if b == 8u8 { buf.push_str("\\b") }
+        else if b == 12u8 { buf.push_str("\\f") }
+        else if b < 32u8 {
+            let hex = "0123456789abcdef"
+            buf.push_str("\\u00")
+            buf.push_byte(hex.byte((b >> 4u8).to_u64()))
+            buf.push_byte(hex.byte((b & 15u8).to_u64()))
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte(34u8)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn is_json_omitted(heap: JsHeap, v: JsVal) -> bool {
+    v is .Undefined || v is .Symbol { .. } || heap.is_callable(v)
+}
+
+priv struct JsonStringifyOpts {
+    gap: str
+    replacer_fn: Option<JsVal>
+    has_prop_list: bool
+    prop_list: Vec<str>
+}
+
+priv fn repeat_indent(gap: str, level: u64) -> str {
+    let out = ""
+    for _ in 0..level { out.push(gap) }
+    out
+}
+
+priv fn json_apply_to_json_and_replacer(
+    mut vm: Vm
+    holder: JsVal
+    key: str
+    raw_val: JsVal
+    opts: JsonStringifyOpts
+    depth: u64
+) -> JsVal {
+    let val = raw_val
+    if val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let to_json_fn = vm_get_property(mut vm, val, PropKey.from_str("toJSON"), val, depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        if vm.heap.is_callable(to_json_fn) {
+            let kv = vm.heap.intern_str(key)
+            let saved = vm.temp_roots.len()
+            vm.temp_roots.push(val)
+            vm.temp_roots.push(to_json_fn)
+            val = vm_invoke_val(mut vm, to_json_fn, val, [kv], depth + 1u64)
+            vm_truncate_temp_roots(mut vm, saved)
+            if vm.has_exception { return .Undefined }
+        }
+    }
+    if opts.replacer_fn is .Some(rfn) {
+        let kv = vm.heap.intern_str(key)
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(holder)
+        vm.temp_roots.push(rfn)
+        vm.temp_roots.push(val)
+        val = vm_invoke_val(mut vm, rfn, holder, [kv, val], depth + 1u64)
+        vm_truncate_temp_roots(mut vm, saved)
+        if vm.has_exception { return .Undefined }
+    }
+    val
+}
+
+priv fn json_stringify_vm_opts(
+    mut vm: Vm
+    val: JsVal
+    opts: JsonStringifyOpts
+    mut ancestors: Vec<crimson.core.ObjId>
+    level: u64
+    depth: u64
+) -> str {
+    if depth > 64u64 { return "null" }
+    match val {
+        .Null => "null"
+        .Bool { v } => if v { "true" } else { "false" }
+        .BigInt { .. } => {
+            vm_throw_error(mut vm, "TypeError", "Do not know how to serialize a BigInt")
+            ""
+        }
+        .Num { v } => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) {
+                "null"
+            } else {
+                vm.heap.val_to_string(val)
+            }
+        }
+        .Str { id } => json_escape_str(vm.heap.get_str(id))
+        .Obj { id } => {
+            if id.is_none() || id.index() >= vm.heap.objects.len() { return "null" }
+            let is_cycle = for anc in ancestors {
+                if anc == id { break true }
+            } else {
+                false
+            }
+            if is_cycle {
+                vm_throw_error(mut vm, "TypeError", "Converting circular structure to JSON")
+                return ""
+            }
+            ancestors.push(id)
+            let idx = id.index()
+            let pretty = !opts.gap.is_empty()
+            let res_str = if vm.heap.objects[idx].is_array {
+                let en = vm.heap.objects[idx].elements.len()
+                if en == 0u64 {
+                    "[]"
+                } else {
+                    let step_back = repeat_indent(opts.gap, level)
+                    let indent = repeat_indent(opts.gap, level + 1u64)
+                    let out = if pretty { "[\n$indent" } else { "[" }
+                    let sep = if pretty { ",\n$indent" } else { "," }
+                    for i in 0..en {
+                        if i > 0u64 { out.push(sep) }
+                        let raw_el = vm.heap.objects[idx].elements[i]
+                        let el = json_apply_to_json_and_replacer(mut vm, .Obj { id }, "$i", raw_el, opts, depth + 1u64)
+                        if vm.has_exception {
+                            let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+                            return ""
+                        }
+                        if is_json_omitted(vm.heap, el) {
+                            out.push("null")
+                        } else {
+                            let s = json_stringify_vm_opts(mut vm, el, opts, mut ancestors, level + 1u64, depth + 1u64)
+                            if vm.has_exception {
+                                let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+                                return ""
+                            }
+                            out.push(s)
+                        }
+                    }
+                    if pretty {
+                        out.push("\n$step_back]")
+                    } else {
+                        out.push("]")
+                    }
+                    out
+                }
+            } else {
+                let prop_names: Vec<str> = []
+                if opts.has_prop_list {
+                    for pn in opts.prop_list { prop_names.push(pn.clone()) }
+                } else {
+                    let keys = vm_own_keys(mut vm, id, depth + 1u64)
+                    if vm.has_exception {
+                        let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+                        return ""
+                    }
+                    for k in keys {
+                        if k.is_sym { continue }
+                        if vm.heap.objects[idx].obj_kind != OBJ_PROXY {
+                            if vm.heap.find_own_prop_idx(id, k) is .Some(pi) {
+                                if !vm.heap.objects[idx].props[pi].enumerable { continue }
+                            }
+                        }
+                        prop_names.push(k.name.clone())
+                    }
+                }
+                let step_back = repeat_indent(opts.gap, level)
+                let indent = repeat_indent(opts.gap, level + 1u64)
+                let parts: Vec<str> = []
+                for pname in prop_names {
+                    let raw_pv = vm_get_property(mut vm, .Obj { id }, PropKey.from_str(pname), .Obj { id }, depth + 1u64)
+                    if vm.has_exception {
+                        let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+                        return ""
+                    }
+                    let pv = json_apply_to_json_and_replacer(mut vm, .Obj { id }, pname, raw_pv, opts, depth + 1u64)
+                    if vm.has_exception {
+                        let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+                        return ""
+                    }
+                    if is_json_omitted(vm.heap, pv) { continue }
+                    let vs = json_stringify_vm_opts(mut vm, pv, opts, mut ancestors, level + 1u64, depth + 1u64)
+                    if vm.has_exception {
+                        let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+                        return ""
+                    }
+                    let ks = json_escape_str(pname)
+                    if pretty {
+                        parts.push("$ks: $vs")
+                    } else {
+                        parts.push("$ks:$vs")
+                    }
+                }
+                if parts.is_empty() {
+                    "{}"
+                } else {
+                    let out = if pretty { "{\n$indent" } else { "{" }
+                    let sep = if pretty { ",\n$indent" } else { "," }
+                    for pi in 0..parts.len() {
+                        if pi > 0u64 { out.push(sep) }
+                        out.push(parts[pi])
+                    }
+                    if pretty {
+                        out.push("\n$step_back}")
+                    } else {
+                        out.push("}")
+                    }
+                    out
+                }
+            }
+            let _ = ancestors.pop() ?? crimson.core.ObjId.none()
+            res_str
+        }
+        _ => "null"
+    }
+}
+
+priv struct JsonParser {
+    src: str
+    pos: u64
+    err: Option<str>
+    obj_proto: crimson.core.ObjId
+    arr_proto: crimson.core.ObjId
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn JsonParser.parse_string_raw(mut p: JsonParser) -> str {
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != 34u8 {
+        p.err = .Some("Expected '\"' in JSON string")
+        return ""
+    }
+    p.pos += 1u64
+    let buf = std.bytes.Bytes.new()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 34u8 {
+            p.pos += 1u64
+            return buf.to_str() ?? ""
+        }
+        if b == 92u8 {
+            p.pos += 1u64
+            if p.pos >= n {
+                p.err = .Some("Unterminated escape in JSON string")
+                return ""
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 34u8 { buf.push_byte(34u8) }
+            else if esc == 92u8 { buf.push_byte(92u8) }
+            else if esc == 47u8 { buf.push_byte(47u8) }
+            else if esc == 98u8 { buf.push_byte(8u8) }
+            else if esc == 102u8 { buf.push_byte(12u8) }
+            else if esc == 110u8 { buf.push_byte(10u8) }
+            else if esc == 114u8 { buf.push_byte(13u8) }
+            else if esc == 116u8 { buf.push_byte(9u8) }
+            else if esc == 117u8 && p.pos + 4u64 <= n {
+                let h1 = p.src.byte(p.pos)
+                let h2 = p.src.byte(p.pos + 1u64)
+                let h3 = p.src.byte(p.pos + 2u64)
+                let h4 = p.src.byte(p.pos + 3u64)
+                if crimson.core.is_ascii_hex(h1) && crimson.core.is_ascii_hex(h2)
+                    && crimson.core.is_ascii_hex(h3) && crimson.core.is_ascii_hex(h4) {
+                    let cp = (crimson.core.hex_val(h1).to_u32() << 12u32)
+                        | (crimson.core.hex_val(h2).to_u32() << 8u32)
+                        | (crimson.core.hex_val(h3).to_u32() << 4u32)
+                        | crimson.core.hex_val(h4).to_u32()
+                    push_utf8_cp(mut buf, cp)
+                    p.pos += 4u64
+                } else {
+                    p.err = .Some("Invalid \\u escape in JSON string")
+                    return ""
+                }
+            } else {
+                p.err = .Some("Invalid escape in JSON string")
+                return ""
+            }
+        } else {
+            buf.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    p.err = .Some("Unterminated JSON string")
+    ""
+}
+
+priv fn JsonParser.parse_value(mut p: JsonParser, mut heap: JsHeap, depth: u64) -> JsVal {
+    if depth > 64u64 {
+        p.err = .Some("JSON nesting too deep")
+        return .Undefined
+    }
+    p.skip_ws()
+    let n = p.src.len()
+    if p.pos >= n {
+        p.err = .Some("Unexpected end of JSON input")
+        return .Undefined
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34u8 {
+        let s = p.parse_string_raw()
+        return heap.intern_str(s)
+    }
+    if b == 123u8 {
+        p.pos += 1u64
+        let oid = heap.alloc_object_with_proto(false, p.obj_proto)
+        p.skip_ws()
+        if p.pos < n && p.src.byte(p.pos) == 125u8 {
+            p.pos += 1u64
+            return .Obj { id: oid }
+        }
+        while p.pos < n && p.err.is_none() {
+            p.skip_ws()
+            let key = p.parse_string_raw()
+            if p.err.is_some() { return .Undefined }
+            p.skip_ws()
+            if p.pos >= n || p.src.byte(p.pos) != 58u8 {
+                p.err = .Some("Expected ':' in JSON object")
+                return .Undefined
+            }
+            p.pos += 1u64
+            let val = p.parse_value(mut heap, depth + 1u64)
+            if p.err.is_some() { return .Undefined }
+            heap.set_prop(oid, key, val)
+            p.skip_ws()
+            if p.pos < n && p.src.byte(p.pos) == 44u8 {
+                p.pos += 1u64
+            } else if p.pos < n && p.src.byte(p.pos) == 125u8 {
+                p.pos += 1u64
+                return .Obj { id: oid }
+            } else {
+                p.err = .Some("Expected ',' or '}' in JSON object")
+                return .Undefined
+            }
+        }
+        p.err = .Some("Unterminated JSON object")
+        return .Undefined
+    }
+    if b == 91u8 {
+        p.pos += 1u64
+        let oid = heap.alloc_object_with_proto(true, p.arr_proto)
+        p.skip_ws()
+        if p.pos < n && p.src.byte(p.pos) == 93u8 {
+            p.pos += 1u64
+            return .Obj { id: oid }
+        }
+        while p.pos < n && p.err.is_none() {
+            let val = p.parse_value(mut heap, depth + 1u64)
+            if p.err.is_some() { return .Undefined }
+            heap.objects[oid.index()].elements.push(val)
+            p.skip_ws()
+            if p.pos < n && p.src.byte(p.pos) == 44u8 {
+                p.pos += 1u64
+            } else if p.pos < n && p.src.byte(p.pos) == 93u8 {
+                p.pos += 1u64
+                return .Obj { id: oid }
+            } else {
+                p.err = .Some("Expected ',' or ']' in JSON array")
+                return .Undefined
+            }
+        }
+        p.err = .Some("Unterminated JSON array")
+        return .Undefined
+    }
+    if b == 116u8 && p.pos + 4u64 <= n && p.src[p.pos..(p.pos + 4u64)] == "true" {
+        p.pos += 4u64
+        return .Bool { v: true }
+    }
+    if b == 102u8 && p.pos + 5u64 <= n && p.src[p.pos..(p.pos + 5u64)] == "false" {
+        p.pos += 5u64
+        return .Bool { v: false }
+    }
+    if b == 110u8 && p.pos + 4u64 <= n && p.src[p.pos..(p.pos + 4u64)] == "null" {
+        p.pos += 4u64
+        return .Null
+    }
+    if b == 45u8 || crimson.core.is_ascii_digit(b) {
+        let start = p.pos
+        if b == 45u8 { p.pos += 1u64 }
+        while p.pos < n && crimson.core.is_ascii_digit(p.src.byte(p.pos)) { p.pos += 1u64 }
+        if p.pos < n && p.src.byte(p.pos) == 46u8 {
+            p.pos += 1u64
+            while p.pos < n && crimson.core.is_ascii_digit(p.src.byte(p.pos)) { p.pos += 1u64 }
+        }
+        if p.pos < n && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+            p.pos += 1u64
+            if p.pos < n && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) { p.pos += 1u64 }
+            while p.pos < n && crimson.core.is_ascii_digit(p.src.byte(p.pos)) { p.pos += 1u64 }
+        }
+        let num_s = p.src[start..p.pos].clone()
+        let parsed = try { std.num.parse_f64(num_s)? } catch { std.Malformed { .. } => {
+            p.err = .Some("Invalid number in JSON")
+            return .Undefined
+        } }
+        return .Num { v: parsed }
+    }
+    p.err = .Some("Unexpected token in JSON")
+    .Undefined
+}
+
+priv fn parse_json_str_val(mut vm: Vm, s: str) -> Result<JsVal, str> {
+    let p = JsonParser {
+        src: s.clone()
+        pos: 0u64
+        err: .None
+        obj_proto: vm.object_proto_oid
+        arr_proto: vm.array_proto_oid
+    }
+    let val = p.parse_value(mut vm.heap, 0u64)
+    if p.err.is_none() {
+        p.skip_ws()
+        if p.pos < p.src.len() {
+            p.err = .Some("Unexpected trailing characters in JSON")
+        }
+    }
+    if p.err is .Some(msg) {
+        return .Err(msg)
+    }
+    .Ok(val)
+}
+
+priv fn call_object_keys(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    if args.is_empty() { return .Obj { id: out } }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let oi = id.index()
+        if vm.heap.objects[oi].obj_kind == OBJ_PROXY {
+            let keys = proxy_own_keys(mut vm, id, depth + 1u64)
+            if vm.has_exception { return .Obj { id: out } }
+            for k in keys {
+                if !k.is_sym {
+                    let sv = vm.heap.intern_str(k.name)
+                    vm.heap.objects[out.index()].elements.push(sv)
+                }
+            }
+            return .Obj { id: out }
+        }
+        if vm.heap.objects[oi].dom_kind == 4u8 {
+            let dom_id = dom_effective_id(vm, id)
+            for dk in dom_dataset_keys(vm, dom_id) {
+                let sv = vm.heap.intern_str(dk)
+                vm.heap.objects[out.index()].elements.push(sv)
+            }
+            return .Obj { id: out }
+        }
+        if vm.heap.objects[oi].is_array {
+            let en = vm.heap.objects[oi].elements.len()
+            for i in 0..en {
+                let sv = vm.heap.intern_str("$i")
+                vm.heap.objects[out.index()].elements.push(sv)
+            }
+        } else if vm.heap.objects[oi].obj_kind == OBJ_TYPED_ARRAY {
+            let en = ta_length(vm.heap, id)
+            for i in 0..en {
+                let sv = vm.heap.intern_str("$i")
+                vm.heap.objects[out.index()].elements.push(sv)
+            }
+        }
+        let pn = vm.heap.objects[oi].props.len()
+        for i in 0..pn {
+            if vm.heap.objects[oi].props[i].is_symbol || !vm.heap.objects[oi].props[i].enumerable { continue }
+            let k = vm.heap.objects[oi].props[i].key.clone()
+            let sv = vm.heap.intern_str(k)
+            vm.heap.objects[out.index()].elements.push(sv)
+        }
+    }
+    .Obj { id: out }
+}
+
+priv fn call_object_values(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    if args.is_empty() { return .Obj { id: out } }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let keys_v = call_object_keys(mut vm, args, depth)
+        if vm.has_exception { return .Obj { id: out } }
+        if keys_v is .Obj { id: koid } {
+            let kn = vm.heap.objects[koid.index()].elements.len()
+            for i in 0..kn {
+                let kv = vm.heap.objects[koid.index()].elements[i]
+                let k = PropKey.from_val(vm.heap, kv)
+                let val = vm_get_property(mut vm, .Obj { id }, k, .Obj { id }, depth + 1u64)
+                if vm.has_exception { return .Obj { id: out } }
+                vm.heap.objects[out.index()].elements.push(val)
+            }
+        }
+    }
+    .Obj { id: out }
+}
+
+priv fn call_object_entries(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    if args.is_empty() { return .Obj { id: out } }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let keys_v = call_object_keys(mut vm, args, depth)
+        if vm.has_exception { return .Obj { id: out } }
+        if keys_v is .Obj { id: koid } {
+            let kn = vm.heap.objects[koid.index()].elements.len()
+            for i in 0..kn {
+                let kv = vm.heap.objects[koid.index()].elements[i]
+                let k = PropKey.from_val(vm.heap, kv)
+                let val = vm_get_property(mut vm, .Obj { id }, k, .Obj { id }, depth + 1u64)
+                if vm.has_exception { return .Obj { id: out } }
+                let pair = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+                vm.heap.objects[pair.index()].elements.push(kv)
+                vm.heap.objects[pair.index()].elements.push(val)
+                vm.heap.objects[out.index()].elements.push(.Obj { id: pair })
+            }
+        }
+    }
+    .Obj { id: out }
+}
+
+priv fn call_object_from_entries(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let out = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    if args.is_empty() { return .Obj { id: out } }
+    let items = vm_collect_iterable_full(mut vm, args[0u64], depth + 1u64)
+    if vm.has_exception { return .Obj { id: out } }
+    for item in items {
+        if item is .Obj { id: poid } && poid.is_some() && poid.index() < vm.heap.objects.len() {
+            let pi = poid.index()
+            let k_val: JsVal = if vm.heap.objects[pi].is_array {
+                if !vm.heap.objects[pi].elements.is_empty() { vm.heap.objects[pi].elements[0u64] } else { .Undefined }
+            } else {
+                vm_get_property(mut vm, item, PropKey.from_str("0"), item, depth + 1u64)
+            }
+            let v_val: JsVal = if vm.heap.objects[pi].is_array {
+                if vm.heap.objects[pi].elements.len() >= 2u64 { vm.heap.objects[pi].elements[1u64] } else { .Undefined }
+            } else {
+                vm_get_property(mut vm, item, PropKey.from_str("1"), item, depth + 1u64)
+            }
+            let k = PropKey.from_val(vm.heap, k_val)
+            let _ = vm.heap.set_prop_key(out, k, v_val)
+        }
+    }
+    .Obj { id: out }
+}
+
+priv fn call_object_assign(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() { return .Undefined }
+    let dst = args[0u64]
+    if dst is .Obj { id: doid } && doid.is_some() && doid.index() < vm.heap.objects.len() {
+        for si in 1..args.len() {
+            if args[si] is .Obj { id: soid } && soid.is_some() && soid.index() < vm.heap.objects.len() {
+                let keys = vm_own_keys(mut vm, soid, depth + 1u64)
+                if vm.has_exception { return dst }
+                for k in keys {
+                    if vm.heap.objects[soid.index()].obj_kind != OBJ_PROXY {
+                        if vm.heap.find_own_prop_idx(soid, k) is .Some(pi) {
+                            if !vm.heap.objects[soid.index()].props[pi].enumerable { continue }
+                        }
+                    }
+                    let v = vm_get_property(mut vm, .Obj { id: soid }, k, .Obj { id: soid }, depth + 1u64)
+                    if vm.has_exception { return dst }
+                    let _ = vm_set_property(mut vm, doid, k, v, .Obj { id: doid }, depth + 1u64)
+                    if vm.has_exception { return dst }
+                }
+            }
+        }
+    }
+    dst
+}
+
+priv fn call_object_define_property(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.len() < 3u64 {
+        vm_throw_error(mut vm, "TypeError", "Object.defineProperty requires target, key, and descriptor")
+        return .Undefined
+    }
+    let target_oid = match args[0u64] {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len() { id }
+            else {
+                vm_throw_error(mut vm, "TypeError", "Object.defineProperty called on non-object")
+                return .Undefined
+            }
+        }
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "Object.defineProperty called on non-object")
+            return .Undefined
+        }
+    }
+    let desc_val = args[2u64]
+    let desc_oid = match desc_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len() { id }
+            else {
+                vm_throw_error(mut vm, "TypeError", "Property description must be an object")
+                return .Undefined
+            }
+        }
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "Property description must be an object")
+            return .Undefined
+        }
+    }
+
+    let k = PropKey.from_val(vm.heap, args[1u64])
+    let has_enum = vm_has_property(mut vm, desc_oid, PropKey.from_str("enumerable"), depth + 1u64)
+    let enum_v = if has_enum { vm.heap.is_truthy(vm_get_property(mut vm, desc_val, PropKey.from_str("enumerable"), desc_val, depth + 1u64)) } else { false }
+    let has_conf = vm_has_property(mut vm, desc_oid, PropKey.from_str("configurable"), depth + 1u64)
+    let conf_v = if has_conf { vm.heap.is_truthy(vm_get_property(mut vm, desc_val, PropKey.from_str("configurable"), desc_val, depth + 1u64)) } else { false }
+    let has_val = vm_has_property(mut vm, desc_oid, PropKey.from_str("value"), depth + 1u64)
+    let val_v: JsVal = if has_val { vm_get_property(mut vm, desc_val, PropKey.from_str("value"), desc_val, depth + 1u64) } else { .Undefined }
+    let has_writ = vm_has_property(mut vm, desc_oid, PropKey.from_str("writable"), depth + 1u64)
+    let writ_v = if has_writ { vm.heap.is_truthy(vm_get_property(mut vm, desc_val, PropKey.from_str("writable"), desc_val, depth + 1u64)) } else { false }
+    let has_get = vm_has_property(mut vm, desc_oid, PropKey.from_str("get"), depth + 1u64)
+    let get_v: JsVal = if has_get { vm_get_property(mut vm, desc_val, PropKey.from_str("get"), desc_val, depth + 1u64) } else { .Undefined }
+    let has_set = vm_has_property(mut vm, desc_oid, PropKey.from_str("set"), depth + 1u64)
+    let set_v: JsVal = if has_set { vm_get_property(mut vm, desc_val, PropKey.from_str("set"), desc_val, depth + 1u64) } else { .Undefined }
+    if vm.has_exception { return .Undefined }
+
+    if has_get && !(get_v is .Undefined) && !vm.heap.is_callable(get_v) {
+        vm_throw_error(mut vm, "TypeError", "Getter must be a function")
+        return .Undefined
+    }
+    if has_set && !(set_v is .Undefined) && !vm.heap.is_callable(set_v) {
+        vm_throw_error(mut vm, "TypeError", "Setter must be a function")
+        return .Undefined
+    }
+    let is_acc_desc = has_get || has_set
+    let is_data_desc = has_val || has_writ
+    if is_acc_desc && is_data_desc {
+        vm_throw_error(mut vm, "TypeError", "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")
+        return .Undefined
+    }
+
+    let ti = target_oid.index()
+    if vm.heap.find_own_prop_idx(target_oid, k) is .Some(pi) {
+        let cur_conf = vm.heap.objects[ti].props[pi].configurable
+        let cur_enum = vm.heap.objects[ti].props[pi].enumerable
+        let cur_acc = vm.heap.objects[ti].props[pi].is_accessor
+        let cur_writ = vm.heap.objects[ti].props[pi].writable
+        let cur_val = vm.heap.objects[ti].props[pi].val
+        let cur_get = vm.heap.objects[ti].props[pi].getter
+        let cur_set = vm.heap.objects[ti].props[pi].setter
+
+        if !cur_conf {
+            if has_conf && conf_v {
+                vm_throw_error(mut vm, "TypeError", "Cannot redefine non-configurable property")
+                return .Undefined
+            }
+            if has_enum && enum_v != cur_enum {
+                vm_throw_error(mut vm, "TypeError", "Cannot redefine non-configurable property")
+                return .Undefined
+            }
+            if (is_acc_desc && !cur_acc) || (is_data_desc && cur_acc) {
+                vm_throw_error(mut vm, "TypeError", "Cannot redefine non-configurable property")
+                return .Undefined
+            }
+            if cur_acc {
+                if has_get && !JsHeap.same_value(get_v, cur_get) {
+                    vm_throw_error(mut vm, "TypeError", "Cannot redefine non-configurable property")
+                    return .Undefined
+                }
+                if has_set && !JsHeap.same_value(set_v, cur_set) {
+                    vm_throw_error(mut vm, "TypeError", "Cannot redefine non-configurable property")
+                    return .Undefined
+                }
+            } else if !cur_writ {
+                if has_writ && writ_v {
+                    vm_throw_error(mut vm, "TypeError", "Cannot redefine non-writable property")
+                    return .Undefined
+                }
+                if has_val && !JsHeap.same_value(val_v, cur_val) {
+                    vm_throw_error(mut vm, "TypeError", "Cannot redefine non-writable property")
+                    return .Undefined
+                }
+            }
+        }
+
+        if has_enum { vm.heap.objects[ti].props[pi].enumerable = enum_v }
+        if has_conf { vm.heap.objects[ti].props[pi].configurable = conf_v }
+        if is_acc_desc {
+            heap_record_prop_dictionary(mut vm.heap, ti)
+            if !cur_acc {
+                vm.heap.objects[ti].props[pi].is_accessor = true
+                vm.heap.objects[ti].props[pi].val = .Undefined
+                vm.heap.objects[ti].props[pi].writable = false
+                vm.heap.objects[ti].props[pi].getter = .Undefined
+                vm.heap.objects[ti].props[pi].setter = .Undefined
+            }
+            if has_get { vm.heap.objects[ti].props[pi].getter = get_v }
+            if has_set { vm.heap.objects[ti].props[pi].setter = set_v }
+        } else if is_data_desc {
+            if cur_acc {
+                vm.heap.objects[ti].props[pi].is_accessor = false
+                vm.heap.objects[ti].props[pi].getter = .Undefined
+                vm.heap.objects[ti].props[pi].setter = .Undefined
+                vm.heap.objects[ti].props[pi].val = .Undefined
+                vm.heap.objects[ti].props[pi].writable = false
+            }
+            if has_val { vm.heap.objects[ti].props[pi].val = val_v }
+            if has_writ { vm.heap.objects[ti].props[pi].writable = writ_v }
+        }
+        return args[0u64]
+    }
+
+    if !vm.heap.objects[ti].extensible || vm.heap.objects[ti].sealed || vm.heap.objects[ti].frozen {
+        vm_throw_error(mut vm, "TypeError", "Cannot define property, object is not extensible")
+        return .Undefined
+    }
+
+    if k.is_sym || is_acc_desc {
+        heap_record_prop_dictionary(mut vm.heap, ti)
+    } else {
+        heap_record_prop_add(mut vm.heap, ti, k.name)
+    }
+    vm.heap.objects[ti].props.push(PropEntry {
+        key: if k.is_sym { "" } else { k.name.clone() }
+        val: if is_acc_desc { .Undefined } else { val_v }
+        enumerable: enum_v
+        writable: if is_acc_desc { false } else { writ_v }
+        configurable: conf_v
+        is_accessor: is_acc_desc
+        getter: if is_acc_desc { get_v } else { .Undefined }
+        setter: if is_acc_desc { set_v } else { .Undefined }
+        is_symbol: k.is_sym
+        sym_id: k.sym_id
+    })
+    args[0u64]
+}
+
+priv fn call_object_define_properties(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.len() < 2u64 { return if args.is_empty() { .Undefined } else { args[0u64] } }
+    if args[1u64] is .Obj { id: poid } && poid.is_some() && poid.index() < vm.heap.objects.len() {
+        let keys = vm_own_keys(mut vm, poid, depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        for k in keys {
+            if vm.heap.objects[poid.index()].obj_kind != OBJ_PROXY {
+                if vm.heap.find_own_prop_idx(poid, k) is .Some(pi) {
+                    if !vm.heap.objects[poid.index()].props[pi].enumerable { continue }
+                }
+            }
+            let dv = vm_get_property(mut vm, args[1u64], k, args[1u64], depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            let kv = k.to_js_val(mut vm.heap)
+            let _ = call_object_define_property(mut vm, [args[0u64], kv, dv], depth + 1u64)
+            if vm.has_exception { return .Undefined }
+        }
+    }
+    args[0u64]
+}
+
+priv fn call_object_get_own_prop_desc(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.len() < 2u64 { return .Undefined }
+    let id = match args[0u64] {
+        .Obj { id } => {
+            if id.is_none() || id.index() >= vm.heap.objects.len() { return .Undefined }
+            id
+        }
+        _ => return .Undefined
+    }
+    let k = PropKey.from_val(vm.heap, args[1u64])
+    let oi = id.index()
+    if !k.is_sym && vm.heap.objects[oi].is_array {
+        if k.name == "length" {
+            let d = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+            vm.heap.set_prop(d, "value", .Num { v: vm.heap.objects[oi].elements.len().to_f64() })
+            vm.heap.set_prop(d, "writable", .Bool { v: !vm.heap.objects[oi].frozen })
+            vm.heap.set_prop(d, "enumerable", .Bool { v: false })
+            vm.heap.set_prop(d, "configurable", .Bool { v: false })
+            return .Obj { id: d }
+        }
+        let kf = parse_js_num_str(k.name)
+        if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf {
+            let idx = kf.to_u64()
+            if "$idx" == k.name && idx < vm.heap.objects[oi].elements.len() {
+                let d = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+                let el = vm.heap.objects[oi].elements[idx]
+                vm.heap.set_prop(d, "value", el)
+                vm.heap.set_prop(d, "writable", .Bool { v: !vm.heap.objects[oi].frozen })
+                vm.heap.set_prop(d, "enumerable", .Bool { v: true })
+                vm.heap.set_prop(d, "configurable", .Bool { v: !vm.heap.objects[oi].sealed && !vm.heap.objects[oi].frozen })
+                return .Obj { id: d }
+            }
+        }
+    }
+    if vm.heap.find_own_prop_idx(id, k) is .Some(pi) {
+        let is_acc = vm.heap.objects[oi].props[pi].is_accessor
+        let en = vm.heap.objects[oi].props[pi].enumerable
+        let cf = vm.heap.objects[oi].props[pi].configurable
+        let d = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        if is_acc {
+            let g = vm.heap.objects[oi].props[pi].getter
+            let s = vm.heap.objects[oi].props[pi].setter
+            vm.heap.set_prop(d, "get", g)
+            vm.heap.set_prop(d, "set", s)
+        } else {
+            let v = vm.heap.objects[oi].props[pi].val
+            let w = vm.heap.objects[oi].props[pi].writable
+            vm.heap.set_prop(d, "value", v)
+            vm.heap.set_prop(d, "writable", .Bool { v: w })
+        }
+        vm.heap.set_prop(d, "enumerable", .Bool { v: en })
+        vm.heap.set_prop(d, "configurable", .Bool { v: cf })
+        return .Obj { id: d }
+    }
+    .Undefined
+}
+
+priv fn call_object_get_own_prop_names(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    if args.is_empty() { return .Obj { id: out } }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let keys = vm_own_keys(mut vm, id, depth + 1u64)
+        if vm.has_exception { return .Obj { id: out } }
+        let seen_len = false
+        for k in keys {
+            if !k.is_sym {
+                if k.name == "length" { seen_len = true }
+                let sv = vm.heap.intern_str(k.name)
+                vm.heap.objects[out.index()].elements.push(sv)
+            }
+        }
+        if vm.heap.objects[id.index()].is_array && !seen_len {
+            let sv = vm.heap.intern_str("length")
+            vm.heap.objects[out.index()].elements.push(sv)
+        }
+    }
+    .Obj { id: out }
+}
+
+priv fn call_object_get_own_prop_symbols(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    if args.is_empty() { return .Obj { id: out } }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let keys = vm_own_keys(mut vm, id, depth + 1u64)
+        if vm.has_exception { return .Obj { id: out } }
+        for k in keys {
+            if k.is_sym {
+                vm.heap.objects[out.index()].elements.push(.Symbol { id: k.sym_id })
+            }
+        }
+    }
+    .Obj { id: out }
+}
+
+priv fn call_object_freeze(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() { return .Undefined }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let oi = id.index()
+        vm.heap.objects[oi].extensible = false
+        vm.heap.objects[oi].sealed = true
+        vm.heap.objects[oi].frozen = true
+        let pn = vm.heap.objects[oi].props.len()
+        for i in 0..pn {
+            vm.heap.objects[oi].props[i].configurable = false
+            if !vm.heap.objects[oi].props[i].is_accessor {
+                vm.heap.objects[oi].props[i].writable = false
+            }
+        }
+    }
+    args[0u64]
+}
+
+priv fn call_object_seal(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() { return .Undefined }
+    if args[0u64] is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let oi = id.index()
+        vm.heap.objects[oi].extensible = false
+        vm.heap.objects[oi].sealed = true
+        let pn = vm.heap.objects[oi].props.len()
+        for i in 0..pn {
+            vm.heap.objects[oi].props[i].configurable = false
+        }
+    }
+    args[0u64]
+}
+
+priv fn call_object_is_frozen(vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() { return .Bool { v: true } }
+    match args[0u64] {
+        .Obj { id } => {
+            if id.is_none() || id.index() >= vm.heap.objects.len() { return .Bool { v: true } }
+            let oi = id.index()
+            if vm.heap.objects[oi].frozen { return .Bool { v: true } }
+            if vm.heap.objects[oi].extensible { return .Bool { v: false } }
+            let pn = vm.heap.objects[oi].props.len()
+            for i in 0..pn {
+                if vm.heap.objects[oi].props[i].configurable { return .Bool { v: false } }
+                if !vm.heap.objects[oi].props[i].is_accessor && vm.heap.objects[oi].props[i].writable {
+                    return .Bool { v: false }
+                }
+            }
+            .Bool { v: true }
+        }
+        _ => .Bool { v: true }
+    }
+}
+
+priv fn call_object_is_sealed(vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() { return .Bool { v: true } }
+    match args[0u64] {
+        .Obj { id } => {
+            if id.is_none() || id.index() >= vm.heap.objects.len() { return .Bool { v: true } }
+            let oi = id.index()
+            if vm.heap.objects[oi].sealed || vm.heap.objects[oi].frozen { return .Bool { v: true } }
+            if vm.heap.objects[oi].extensible { return .Bool { v: false } }
+            let pn = vm.heap.objects[oi].props.len()
+            for i in 0..pn {
+                if vm.heap.objects[oi].props[i].configurable { return .Bool { v: false } }
+            }
+            .Bool { v: true }
+        }
+        _ => .Bool { v: true }
+    }
+}

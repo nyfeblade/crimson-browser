@@ -156,6 +156,121 @@ SELF_CHECK_CASES = [
     ("custom_iterator_for_of", "const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 4 ? {value: i++, done: false} : {done: true}; } }; } }; let s = 0; for (const v of range) s += v; s", "10"),
     ("array_some_every_includes", "const a = [2, 4, 6]; a.every(x => x % 2 === 0) && a.some(x => x > 5) && a.includes(4) && !a.includes(5)", "true"),
     ("object_is_and_math_spread", "Object.is(NaN, NaN) && !Object.is(+0, -0) && Math.max(...[3, 9, 2]) + Math.min(...[7, 4, 8]) === 13", "true"),
+
+    # --- ES2025 Set Methods ---
+    ("set_es2025_union", "[...new Set([1, 2, 3]).union(new Set([3, 4, 5]))].join(',')", "1,2,3,4,5"),
+    ("set_es2025_intersection", "[...new Set([1, 2, 3, 4]).intersection(new Set([2, 4, 6]))].join(',')", "2,4"),
+    ("set_es2025_difference", "[...new Set([1, 2, 3, 4]).difference(new Set([2, 4]))].join(',')", "1,3"),
+    ("set_es2025_symmetric_difference", "[...new Set([1, 2, 3]).symmetricDifference(new Set([2, 3, 4]))].join(',')", "1,4"),
+    ("set_es2025_is_subset_of", "new Set([1, 2]).isSubsetOf(new Set([1, 2, 3])) + ':' + new Set([1, 4]).isSubsetOf(new Set([1, 2, 3]))", "true:false"),
+    ("set_es2025_is_superset_of", "new Set([1, 2, 3]).isSupersetOf(new Set([2, 3])) + ':' + new Set([1, 2]).isSupersetOf(new Set([1, 2, 3]))", "true:false"),
+    ("set_es2025_is_disjoint_from", "new Set([1, 2]).isDisjointFrom(new Set([3, 4])) + ':' + new Set([1, 2]).isDisjointFrom(new Set([2, 3]))", "true:false"),
+    ("set_es2025_empty_edge_cases", "new Set().isSubsetOf(new Set([1])) && new Set().isDisjointFrom(new Set([1])) && new Set([1, 2]).difference(new Set([1, 2])).size === 0", "true"),
+
+    # --- Date API ---
+    ("date_utc_epoch_ms", "Date.UTC(2026, 0, 15, 12, 30, 0)", "1768480200000"),
+    ("date_parse_iso_z", "Date.parse('2026-01-15T12:30:00.000Z') === Date.UTC(2026, 0, 15, 12, 30, 0)", "true"),
+    ("date_to_iso_string", "new Date(Date.UTC(2026, 0, 15, 12, 30, 0)).toISOString()", "2026-01-15T12:30:00.000Z"),
+    ("date_utc_getters", "const d = new Date(Date.UTC(2026, 5, 15, 8, 9, 10)); `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}-${d.getUTCHours()}-${d.getUTCMinutes()}-${d.getUTCSeconds()}`", "2026-5-15-8-9-10"),
+    ("date_get_time_and_valueof", "const d = new Date(1700000000000); d.getTime() === 1700000000000 && d.valueOf() === 1700000000000", "true"),
+    ("date_leap_year_utc", "new Date(Date.UTC(2024, 1, 29, 0, 0, 0)).toISOString()", "2024-02-29T00:00:00.000Z"),
+
+    # --- Intl.NumberFormat ---
+    ("intl_number_format_decimal", "new Intl.NumberFormat('en-US').format(1234567.89)", "1,234,567.89"),
+    ("intl_number_format_currency_usd", "new Intl.NumberFormat('en-US', {style: 'currency', currency: 'USD'}).format(1234.5)", "$1,234.50"),
+    ("intl_number_format_percent", "new Intl.NumberFormat('en-US', {style: 'percent'}).format(0.42)", "42%"),
+    ("intl_number_format_no_grouping", "new Intl.NumberFormat('en-US', {useGrouping: false}).format(123456)", "123456"),
+    ("intl_number_format_negative", "new Intl.NumberFormat('en-US').format(-9876.5)", "-9,876.5"),
+
+    # --- Base64 (atob / btoa) & performance.now ---
+    ("btoa_atob_roundtrip", "btoa('Crimson!') + ':' + atob(btoa('Crimson!'))", "Q3JpbXNvbiE=:Crimson!"),
+    ("btoa_padding_variants", "btoa('a') + '|' + btoa('ab') + '|' + btoa('abc')", "YQ==|YWI=|YWJj"),
+    ("atob_decode_padded", "atob('SGVsbG8gV29ybGQh')", "Hello World!"),
+    ("performance_now_monotonic", "const t0 = performance.now(); const t1 = performance.now(); (typeof t0 === 'number') && t0 >= 0 && t1 >= t0", "true"),
+
+    # --- TypedArrays, ArrayBuffer & DataView ---
+    ("typed_array_uint8_wrap", "const a = new Uint8Array([0, 127, 255, 256, -1]); `${a[0]},${a[1]},${a[2]},${a[3]},${a[4]}:${a.byteLength}`", "0,127,255,0,255:5"),
+    ("typed_array_int32_signed", "const a = new Int32Array([-5, 0, 42, 2147483647]); `${a[0]},${a[2]},${a[3]}:${a.BYTES_PER_ELEMENT}:${a.byteLength}`", "-5,42,2147483647:4:16"),
+    ("typed_array_float64_math", "const a = new Float64Array([1.5, 2.25, -0.75]); (a[0] + a[1] + a[2]) + ':' + a.BYTES_PER_ELEMENT", "3:8"),
+    ("typed_array_uint16_buffer", "const ab = new ArrayBuffer(8); const u16 = new Uint16Array(ab); u16[0] = 0x1234; u16[3] = 0xABCD; `${u16.length}:${u16[0]}:${u16[3]}`", "4:4660:43981"),
+    ("typed_array_subarray_shares_mem", "const a = new Uint8Array([10, 20, 30, 40, 50]); const s = a.subarray(1, 4); s[0] = 99; `${a[1]}:${s.length}:${s[2]}`", "99:3:40"),
+    ("dataview_big_endian_int32", "const ab = new ArrayBuffer(8); const dv = new DataView(ab); dv.setInt32(0, 0x12345678, false); `${dv.getUint8(0).toString(16)}:${dv.getUint8(3).toString(16)}:${dv.getInt32(0, false)}`", "12:78:305419896"),
+    ("dataview_little_endian_int32", "const ab = new ArrayBuffer(8); const dv = new DataView(ab); dv.setInt32(0, 0x12345678, true); `${dv.getUint8(0).toString(16)}:${dv.getUint8(3).toString(16)}:${dv.getInt32(0, true)}`", "78:12:305419896"),
+    ("dataview_float64_roundtrip", "const ab = new ArrayBuffer(16); const dv = new DataView(ab); dv.setFloat64(8, 3.25, true); dv.getFloat64(8, true)", "3.25"),
+    ("arraybuffer_byte_length", "const ab = new ArrayBuffer(32); ab.byteLength + ':' + (new Uint8Array(ab).length)", "32:32"),
+
+    # --- BigInt Bitwise, Shifts, Comparisons & Powers ---
+    ("bigint_bitwise_and_or_xor", "((0xFFn & 0x0Fn) | (0xF0n ^ 0xA0n)).toString(16)", "5f"),
+    ("bigint_shifts_left_right", "((1n << 40n) >> 30n).toString()", "1024"),
+    ("bigint_power_large", "(2n ** 64n).toString()", "18446744073709551616"),
+    ("bigint_negative_div_mod_not", "`${(-17n) / 5n}:${(-17n) % 5n}:${~5n}`", "-3:-2:-6"),
+    ("bigint_comparisons_mixed", "(10n > 2n) && (10n >= 10n) && (-5n < 0n) && (0n === -0n) && (10n !== 11n)", "true"),
+    ("bigint_constructor_typeof", "typeof 42n + ':' + (BigInt(123) + BigInt('877')).toString()", "bigint:1000"),
+
+    # --- WeakMap & WeakSet ---
+    ("weakmap_set_get_has_delete", "const wm = new WeakMap(); const k1 = {id:1}, k2 = {id:2}; wm.set(k1, 'a'); wm.set(k2, 'b'); const r = `${wm.has(k1)}:${wm.get(k1)}:${wm.get(k2)}`; wm.delete(k1); `${r}:${wm.has(k1)}:${wm.get(k1)}`", "true:a:b:false:undefined"),
+    ("weakmap_overwrite_value", "const wm = new WeakMap(); const k = {}; wm.set(k, 10); wm.set(k, 42); wm.get(k)", "42"),
+    ("weakset_add_has_delete", "const ws = new WeakSet(); const a = {}, b = {}; ws.add(a); const r1 = `${ws.has(a)}:${ws.has(b)}`; ws.delete(a); `${r1}:${ws.has(a)}`", "true:false:false"),
+
+    # --- Promise Combinators Edge Cases ---
+    ("promise_all_settled_values_reasons", "Promise.allSettled([Promise.resolve(10), Promise.reject('err')]).then(r => console.log(r[0].value + ':' + r[1].reason));", "10:err"),
+    ("promise_any_all_rejected_aggregate", "Promise.any([Promise.reject('e1'), Promise.reject('e2')]).catch(e => console.log(e.name + ':' + e.errors.length));", "AggregateError:2"),
+    ("promise_race_reject_wins", "Promise.race([Promise.reject('fast-err'), Promise.resolve('ok')]).catch(e => console.log('caught:' + e));", "caught:fast-err"),
+    ("promise_with_resolvers_reject", "const {promise, reject} = Promise.withResolvers(); reject('fail'); promise.catch(e => console.log('rej:' + e));", "rej:fail"),
+    ("promise_chaining_transform", "Promise.resolve(3).then(x => x * 4).then(x => x + 30).then(v => console.log(v));", "42"),
+    ("async_try_catch_rejected_await", "(async () => { try { await Promise.reject('oops'); } catch (e) { console.log('async:' + e); } })();", "async:oops"),
+
+    # --- Object Property Descriptors, Freeze & Seal ---
+    ("object_define_property_descriptor", "const o = {}; Object.defineProperty(o, 'x', {value: 42, writable: false, enumerable: true, configurable: true}); const d = Object.getOwnPropertyDescriptor(o, 'x'); `${o.x}:${d.writable}:${d.enumerable}:${d.configurable}`", "42:false:true:true"),
+    ("object_define_property_getter_setter", "const o = { _n: 5 }; Object.defineProperty(o, 'n', { get() { return this._n * 2; }, set(v) { this._n = v + 1; } }); o.n = 20; o.n", "42"),
+    ("object_freeze_is_frozen", "const o = Object.freeze({a: 1, b: 2}); Object.isFrozen(o) && o.a === 1 && o.b === 2", "true"),
+    ("object_seal_is_sealed", "const o = Object.seal({a: 1, b: 2}); o.a = 9; Object.isSealed(o) + ':' + o.a", "true:9"),
+    ("object_get_own_property_names", "Object.getOwnPropertyNames({z: 1, a: 2, m: 3}).sort().join(',')", "a,m,z"),
+    ("object_prototype_chain_lookup", "const gp = {a: 10}; const p = Object.create(gp); p.b = 20; const c = Object.create(p); c.c = 12; c.a + c.b + c.c", "42"),
+
+    # --- Array Edge Cases ---
+    ("array_find_index_hit_and_miss", "const a = [10, 20, 30, 40]; a.findIndex(x => x > 25) + ':' + a.findIndex(x => x > 99)", "2:-1"),
+    ("array_fill_range_and_negative", "[1, 2, 3, 4, 5].fill(9, 1, 4).join(',') + '|' + [1, 2, 3, 4].fill(0, -2).join(',')", "1,9,9,9,5|1,2,0,0"),
+    ("array_copy_within_basic", "[1, 2, 3, 4, 5].copyWithin(0, 3).join(',')", "4,5,3,4,5"),
+    ("array_copy_within_overlapping", "[1, 2, 3, 4, 5].copyWithin(1, 0, 3).join(',')", "1,1,2,3,5"),
+    ("array_splice_insert_remove", "const a = [1, 2, 3, 4, 5]; const rm = a.splice(1, 2, 8, 9, 10); a.join(',') + '|' + rm.join(',')", "1,8,9,10,4,5|2,3"),
+    ("array_splice_negative_start", "const a = ['a', 'b', 'c', 'd']; const rm = a.splice(-2, 1, 'X'); a.join('') + ':' + rm.join('')", "abXd:c"),
+    ("array_slice_negative_indices", "[10, 20, 30, 40, 50].slice(1, -1).join(',') + '|' + [10, 20, 30].slice(-2).join(',')", "20,30,40|20,30"),
+    ("array_index_of_last_index_of", "const a = [1, 2, 3, 2, 1]; `${a.indexOf(2)}:${a.lastIndexOf(2)}:${a.indexOf(9)}`", "1:3:-1"),
+    ("array_sort_numeric_comparator", "[10, 2, 30, 1, 5].sort((a, b) => a - b).join(',')", "1,2,5,10,30"),
+    ("array_is_array_checks", "Array.isArray([]) && Array.isArray([1, 2]) && !Array.isArray({}) && !Array.isArray('abc')", "true"),
+    ("array_reduce_initial_and_empty", "[10, 20, 12].reduce((a, b) => a + b, 0) + ':' + [].reduce((a, b) => a + b, 7)", "42:7"),
+    ("array_concat_and_join", "[1, 2].concat([3, 4], 5).join('-')", "1-2-3-4-5"),
+
+    # --- Number & Math Builtins ---
+    ("number_is_finite_is_nan", "`${Number.isFinite(42)}:${Number.isFinite(Infinity)}:${Number.isFinite('42')}:${Number.isNaN(NaN)}:${Number.isNaN('NaN')}`", "true:false:false:true:false"),
+    ("number_is_integer_safe", "`${Number.isInteger(4.0)}:${Number.isInteger(4.5)}:${Number.isSafeInteger(9007199254740991)}:${Number.isSafeInteger(9007199254740992)}`", "true:false:true:false"),
+    ("number_parse_int_float", "`${Number.parseInt('0xff', 16)}:${Number.parseInt('1010', 2)}:${Number.parseFloat('3.14px')}`", "255:10:3.14"),
+    ("number_to_fixed_and_radix", "(3.14159).toFixed(2) + ':' + (255).toString(16) + ':' + (10).toString(2)", "3.14:ff:1010"),
+    ("math_trunc_sign_cbrt", "`${Math.trunc(-3.9)}:${Math.trunc(4.8)}:${Math.sign(-42)}:${Math.sign(0)}:${Math.cbrt(27)}`", "-3:4:-1:0:3"),
+    ("math_hypot_clz32_imul", "`${Math.hypot(3, 4)}:${Math.clz32(1)}:${Math.clz32(0)}:${Math.imul(0xffffffff, 5)}`", "5:31:32:-5"),
+    ("math_log2_log10_pow_sqrt", "`${Math.log2(1024)}:${Math.log10(1000)}:${Math.pow(2, 8)}:${Math.sqrt(81)}`", "10:3:256:9"),
+    ("math_floor_ceil_round_abs", "`${Math.floor(-1.2)}:${Math.ceil(-1.2)}:${Math.round(2.5)}:${Math.abs(-19)}`", "-2:-1:3:19"),
+
+    # --- Error Types & Exception Propagation ---
+    ("error_builtin_types", "[new Error('e').name, new TypeError('t').name, new RangeError('r').name, new SyntaxError('s').name, new ReferenceError('ref').name].join(',')", "Error,TypeError,RangeError,SyntaxError,ReferenceError"),
+    ("error_instanceof_hierarchy", "const te = new TypeError('bad'); const re = new RangeError('oob'); (te instanceof TypeError) && (te instanceof Error) && (re instanceof RangeError) && !(te instanceof RangeError)", "true"),
+    ("error_nested_rethrow_finally", "const log = []; try { try { throw new RangeError('deep'); } catch (e) { log.push(e.name); throw new TypeError(e.message); } finally { log.push('f1'); } } catch (e2) { log.push(e2.name + ':' + e2.message); } finally { log.push('f2'); } log.join('|')", "RangeError|f1|TypeError:deep|f2"),
+
+    # --- Closures, Control Flow, Break/Continue & Bitwise ---
+    ("closure_mutual_state_encapsulation", "function bank(init){ let b = init; return { dep(x){ b += x; }, wd(x){ b -= x; }, bal(){ return b; } }; } const a = bank(100); a.dep(50); a.wd(30); a.bal()", "120"),
+    ("closure_recursive_memoize", "const memo = new Map(); function fib(n){ if (n < 2) return n; if (memo.has(n)) return memo.get(n); const v = fib(n-1) + fib(n-2); memo.set(n, v); return v; } fib(25)", "75025"),
+    ("loop_break_continue_filtering", "let s = 0; for (let i = 0; i < 20; i++) { if (i % 2 === 0) continue; if (i > 11) break; s += i; } s", "36"),
+    ("while_do_while_nested_break", "let n = 0, total = 0; do { n++; let k = 0; while (k < 10) { k++; if (k === n) break; total += k; } } while (n < 5); total", "20"),
+    ("bitwise_all_operators", "`${0b1100 & 0b1010}:${0b1100 | 0b1010}:${0b1100 ^ 0b1010}:${~0}:${-8 >> 1}:${-8 >>> 1}:${1 << 5}`", "8:14:6:-1:-4:2147483644:32"),
+    ("bitwise_compound_assignment", "let x = 0x0F; x <<= 4; x |= 0x05; x ^= 0xFF; x &= 0xFF; x", "10"),
+    ("ternary_nested_right_assoc", "const f = n => n > 0 ? 'pos' : n < 0 ? 'neg' : 'zero'; `${f(7)}:${f(-5)}:${f(0)}`", "pos:neg:zero"),
+    ("for_loop_multi_init_update", "let s = 0; for (let i = 0, j = 10; i < 4; i++, j -= 2) s += i + j; s", "34"),
+
+    # --- Inline-Cache (IC) & Shape Monomorphic/Polymorphic Loop Stress ---
+    ("ic_monomorphic_shape_loop_stress", "const pts = []; for (let i = 0; i < 200; i++) pts.push({x: i, y: i * 2}); let s = 0; for (let k = 0; k < 50; k++) { for (let i = 0; i < pts.length; i++) s += pts[i].x + pts[i].y; } s", "2985000"),
+    ("ic_polymorphic_shape_loop_stress", "const items = []; for (let i = 0; i < 120; i++) items.push(i % 2 === 0 ? {a: i, b: 1} : {b: 2, a: i, c: 3}); let sum = 0; for (let r = 0; r < 20; r++) { for (let i = 0; i < items.length; i++) sum += items[i].a + items[i].b; } sum", "146400"),
+    ("ic_method_dispatch_loop_stress", "class Acc { constructor(v){ this.v = v; } add(x){ this.v += x; return this.v; } } const acc = new Acc(0); for (let i = 1; i <= 500; i++) acc.add(i); acc.v", "125250"),
 ]
 
 

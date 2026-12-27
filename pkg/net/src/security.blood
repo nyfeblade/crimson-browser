@@ -1,0 +1,241 @@
+/// Live Transport Security integration (`crimson.net`): wires RFC 6797 HSTS upgrades,
+/// W3C Mixed Content Level 2 active-block / passive-upgrade enforcement, CSP Level 3 directive
+/// evaluation, and COOP/COEP cross-origin isolation helpers directly into the network loader.
+namespace crimson.net
+
+/// Per-document / per-browsing-context transport security state combining HSTS cache,
+/// current document URL, and optional active Content Security Policy (CSP Level 3).
+pub struct SecurityContext {
+    pub hsts: crimson.sandbox.HstsStore
+    pub page_url: str
+    pub csp: Option<crimson.sandbox.CspPolicy>
+}
+
+/// Construct a `SecurityContext` seeded with built-in HSTS preloads and no active CSP.
+pub fn SecurityContext.new(page_url: str) -> SecurityContext {
+    SecurityContext {
+        hsts: crimson.sandbox.HstsStore.with_preloads()
+        page_url: page_url.clone()
+        csp: .None
+    }
+}
+
+/// Construct a `SecurityContext` with an empty HSTS store (no preloads) and no active CSP.
+pub fn SecurityContext.empty(page_url: str) -> SecurityContext {
+    SecurityContext {
+        hsts: crimson.sandbox.HstsStore.empty()
+        page_url: page_url.clone()
+        csp: .None
+    }
+}
+
+/// Map a W3C Mixed Content `ResourceContext` to its corresponding CSP Level 3 fetch directive.
+pub fn resource_context_to_csp_directive(
+    res_ctx: crimson.sandbox.ResourceContext
+) -> crimson.sandbox.CspDirective {
+    match res_ctx {
+        .Script => .ScriptSrc
+        .Worker => .ScriptSrc
+        .Stylesheet => .StyleSrc
+        .Image => .ImgSrc
+        .Audio => .MediaSrc
+        .Video => .MediaSrc
+        .Xhr => .ConnectSrc
+        .Fetch => .ConnectSrc
+        .WebSocket => .ConnectSrc
+        .Iframe => .FrameSrc
+        .Object => .ObjectSrc
+        .Font => .FontSrc
+        .FormAction => .DefaultSrc
+    }
+}
+
+priv fn has_explicit_url_scheme(s: str) -> bool {
+    if (try { s.find("://")? }).is_ok() {
+        return true
+    }
+    let low = crimson.core.ascii_lower(s)
+    low.starts_with("data:")
+        || low.starts_with("blob:")
+        || low.starts_with("about:")
+        || low.starts_with("javascript:")
+        || low.starts_with("mailto:")
+        || low.starts_with("file:")
+}
+
+priv fn resolve_security_target_url(page_url: str, raw_url: str) -> str {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() || has_explicit_url_scheme(trimmed) {
+        return trimmed
+    }
+    let p_trimmed = page_url.trim()
+    if p_trimmed.is_empty() {
+        return trimmed
+    }
+    if trimmed.starts_with("//") {
+        let sc = url_scheme_lower(p_trimmed)
+        let eff_sc = if sc == "http" || sc == "https" || sc == "ws" || sc == "wss" { sc } else { "https" }
+        return "$eff_sc:$trimmed"
+    }
+    if crimson.core.Url.parse(p_trimmed) is .Some(base) {
+        if crimson.core.Url.resolve(base, trimmed) is .Some(resolved) {
+            return crimson.core.Url.to_string(resolved)
+        }
+    }
+    trimmed
+}
+
+priv fn upgrade_insecure_scheme_url(raw_url: str) -> str {
+    let .Some(u) = crimson.core.Url.parse(raw_url) else {
+        return raw_url.clone()
+    }
+    if u.scheme != "http" && u.scheme != "ws" {
+        return raw_url.clone()
+    }
+    let next_scheme = if u.scheme == "ws" { "wss" } else { "https" }
+    let next_port = if u.port == 80u16 { 0u16 } else { u.port }
+    let upgraded = crimson.core.Url {
+        scheme: next_scheme
+        host: u.host.clone()
+        port: next_port
+        path: u.path.clone()
+        query: u.query.clone()
+        fragment: u.fragment.clone()
+    }
+    upgraded.to_string()
+}
+
+/// Prepare and validate an outgoing subresource or navigation URL at `now_sec`:
+/// 1. Resolves relative URLs against `ctx.page_url`.
+/// 2. Applies RFC 6797 HSTS HTTP->HTTPS / WS->WSS upgrades (and CSP `upgrade-insecure-requests`).
+/// 3. Enforces W3C Mixed Content Level 2 (blocks active insecure subresources on HTTPS pages;
+///    auto-upgrades passive media/images unless CSP `block-all-mixed-content` is active).
+/// 4. Evaluates CSP Level 3 directive matching if `ctx.csp` is present.
+pub fn SecurityContext.prepare_request_url_at(
+    ctx: SecurityContext
+    raw_url: str
+    res_ctx: crimson.sandbox.ResourceContext
+    now_sec: u64
+) -> Result<str, str> {
+    let resolved = resolve_security_target_url(ctx.page_url, raw_url)
+    if resolved.is_empty() {
+        return .Err("security: empty request URL")
+    }
+
+    // 1. HSTS HTTP -> HTTPS / WS -> WSS upgrade
+    let cur = match ctx.hsts.upgrade_url(resolved, now_sec) {
+        .Upgraded(u) => u
+        .Unchanged(u) => u
+    }
+
+    // Optional CSP `upgrade-insecure-requests` directive upgrades before mixed-content/CSP checks
+    let block_all_mixed = false
+    if ctx.csp is .Some(policy) {
+        if policy.upgrade_insecure_requests {
+            cur = upgrade_insecure_scheme_url(cur)
+        }
+        if policy.block_all_mixed_content {
+            block_all_mixed = true
+        }
+    }
+
+    // 2. W3C Mixed Content Level 2 check
+    let passive_policy = if block_all_mixed {
+        crimson.sandbox.PassiveMixedPolicy.BlockAll
+    } else {
+        crimson.sandbox.PassiveMixedPolicy.AutoUpgradeToHttps
+    }
+    let mc_req = crimson.sandbox.MixedContentRequest {
+        page_url: ctx.page_url.clone()
+        resource_url: cur.clone()
+        context: res_ctx
+        passive_policy
+    }
+    match crimson.sandbox.evaluate_mixed_content(mc_req) {
+        .Allow => ()
+        .UpgradeToHttps(upgraded) => { cur = upgraded }
+        .Block(reason) => return .Err(reason)
+    }
+
+    // 3. CSP Level 3 directive evaluation
+    if ctx.csp is .Some(policy) {
+        let directive = resource_context_to_csp_directive(res_ctx)
+        let csp_req = crimson.sandbox.CspCheckRequest {
+            document_url: ctx.page_url.clone()
+            directive
+            target_url: cur.clone()
+        }
+        if policy.evaluate(csp_req) is .Block { directive: _, reason } {
+            return .Err(reason)
+        }
+    }
+
+    .Ok(cur)
+}
+
+/// Prepare and validate an outgoing request URL through HSTS upgrade, W3C Mixed Content Level 2,
+/// and CSP Level 3 enforcement.
+pub fn SecurityContext.prepare_request_url(
+    ctx: SecurityContext
+    raw_url: str
+    res_ctx: crimson.sandbox.ResourceContext
+) -> Result<str, str> {
+    ctx.prepare_request_url_at(raw_url, res_ctx, 0u64)
+}
+
+/// Ingest transport security response headers (`Strict-Transport-Security` and
+/// `Content-Security-Policy`) from `resp` delivered at `final_url` at wall time `now_ms`.
+pub fn SecurityContext.ingest_response_headers(
+    mut ctx: SecurityContext
+    final_url: str
+    resp: FetchResponse
+    now_ms: u64
+) {
+    let eff_url = if !final_url.trim().is_empty() {
+        final_url.trim()
+    } else {
+        resp.url.trim()
+    }
+    if ctx.page_url.trim().is_empty() && !eff_url.is_empty() {
+        ctx.page_url = eff_url.clone()
+    }
+
+    let now_sec = now_ms / 1000u64
+
+    // Ingest RFC 6797 Strict-Transport-Security header (only honored over HTTPS for non-IP hosts)
+    let hsts_raw = resp.hsts_header.trim()
+    if !hsts_raw.is_empty() && !eff_url.is_empty() {
+        if crimson.core.Url.parse(eff_url) is .Some(u) {
+            let _ = ctx.hsts.process_header(crimson.sandbox.HstsHeaderUpdate {
+                host: u.host.clone()
+                header_value: hsts_raw
+                now_sec
+                via_https: u.scheme == "https"
+            })
+        }
+    }
+    let _ = ctx.hsts.prune_expired(now_sec)
+
+    // Ingest CSP Level 3 Content-Security-Policy header
+    let csp_raw = resp.csp_header.trim()
+    if !csp_raw.is_empty() {
+        ctx.csp = .Some(crimson.sandbox.CspPolicy.parse(csp_raw))
+    }
+}
+
+priv fn header_primary_token(raw: str) -> str {
+    let low = crimson.core.ascii_lower(raw.trim())
+    if find_byte_in(low, 59u8) is .Some(semi) {
+        low[0..semi].trim()
+    } else {
+        low
+    }
+}
+
+/// Returns `true` when `resp` carries COOP `same-origin` and COEP `require-corp` or `credentialless`,
+/// enabling cross-origin isolation (required for `SharedArrayBuffer` and high-res timers).
+pub fn is_cross_origin_isolated(resp: FetchResponse) -> bool {
+    let coop = header_primary_token(resp.coop_header)
+    let coep = header_primary_token(resp.coep_header)
+    coop == "same-origin" && (coep == "require-corp" || coep == "credentialless")
+}

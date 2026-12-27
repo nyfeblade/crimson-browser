@@ -864,3 +864,364 @@ test "GpuBufferUsage bitmask operations and GpuTextureDesc/GpuBindGroupEntry con
     let bg = GpuBindGroupEntry.Buffer { binding: 0u32, buffer_id: 1u32, offset: 0u64, size: 64u64 }
     assert bg is .Buffer { binding: 0u32, .. }
 }
+
+// =========================================================================
+// Phase 8: DisplayList -> CompositorScene Bridge & Damage-Tile Scheduler (18 tests)
+// =========================================================================
+
+test "Phase 8: build_compositor_scene_from_display_list returns empty scene for empty DisplayList" {
+    let dl = crimson.paint.DisplayList { commands: [] }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.is_empty()
+}
+
+test "Phase 8: build_compositor_scene_from_display_list coalesces consecutive root commands into one root layer" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(10.0, 20.0, 100.0, 50.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(80.0, 40.0, 120.0, 60.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .BorderRect { rect: crimson.core.Rect.new(10.0, 20.0, 190.0, 80.0), top: 1.0, right: 1.0, bottom: 1.0, left: 1.0, color: crimson.core.Color.black() }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 1u64
+    let root = sc.layers[0u64]
+    assert root.parent_id == 0u32 && root.z_index == 0
+    assert approx_eq(root.bounds.x, 10.0, 0.01) && approx_eq(root.bounds.y, 20.0, 0.01)
+    assert approx_eq(root.bounds.right(), 200.0, 0.01) && approx_eq(root.bounds.bottom(), 100.0, 0.01)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list promotes PushOpacity with exact clamped opacity and bounds" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushOpacity { rect: crimson.core.Rect.new(20.0, 30.0, 100.0, 60.0), opacity: 0.45 }
+            .FillRect { rect: crimson.core.Rect.new(20.0, 30.0, 100.0, 60.0), color: crimson.core.Color.rgb(220u8, 38u8, 38u8), radius: 0.0 }
+            .PopOpacity
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 400.0, 300.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 1u64
+    let l = sc.layers[0u64]
+    assert approx_eq(l.opacity, 0.45, 0.001)
+    assert l.will_change_promote
+    assert approx_eq(l.bounds.w, 100.0, 0.01) && approx_eq(l.bounds.h, 60.0, 0.01)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list promotes PushBlendGroup with exact BlendMode mapping" {
+    let r = crimson.core.Rect.new(10.0, 10.0, 50.0, 50.0)
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushBlendGroup { rect: r, mode: .Multiply }
+            .FillRect { rect: r, color: crimson.core.Color.black(), radius: 0.0 }
+            .PopBlendGroup
+            .PushBlendGroup { rect: r, mode: .Screen }
+            .FillRect { rect: r, color: crimson.core.Color.white(), radius: 0.0 }
+            .PopBlendGroup
+            .PushBlendGroup { rect: r, mode: .Overlay }
+            .FillRect { rect: r, color: crimson.core.Color.black(), radius: 0.0 }
+            .PopBlendGroup
+            .PushBlendGroup { rect: r, mode: .Darken }
+            .FillRect { rect: r, color: crimson.core.Color.black(), radius: 0.0 }
+            .PopBlendGroup
+            .PushBlendGroup { rect: r, mode: .Lighten }
+            .FillRect { rect: r, color: crimson.core.Color.white(), radius: 0.0 }
+            .PopBlendGroup
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 200.0, 200.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 5u64
+    assert sc.layers[0u64].blend_mode is .Multiply
+    assert sc.layers[1u64].blend_mode is .Screen
+    assert sc.layers[2u64].blend_mode is .Overlay
+    assert sc.layers[3u64].blend_mode is .Darken
+    assert sc.layers[4u64].blend_mode is .Lighten
+}
+
+test "Phase 8: build_compositor_scene_from_display_list promotes PushTransform2D with exact Mat4 pivot rotation and scale" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushTransform2D { cx: 100.0, cy: 100.0, scale_x: 2.0, scale_y: 2.0, rotate_deg: 90.0 }
+            .FillRect { rect: crimson.core.Rect.new(80.0, 90.0, 40.0, 20.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopTransform2D
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 400.0, 400.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 1u64
+    let l = sc.layers[0u64]
+    assert !l.transform.is_2d_identity()
+    assert l.will_change_promote
+    // Local rect [80..120, 90..110] scaled 2x -> [60..140, 80..120], rotated 90deg -> [80..120, 60..140]!
+    let proj = l.transform.project_bounds(l.bounds)
+    assert approx_eq(proj.x, 80.0, 0.05) && approx_eq(proj.y, 60.0, 0.05)
+    assert approx_eq(proj.w, 40.0, 0.05) && approx_eq(proj.h, 80.0, 0.05)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list promotes ApplyFilterRect blur and ApplyBackdropBlur layers" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .ApplyBackdropBlur { rect: crimson.core.Rect.new(10.0, 10.0, 80.0, 40.0), blur_px: 12.0, radius: 8.0 }
+            .ApplyFilterRect { rect: crimson.core.Rect.new(100.0, 10.0, 60.0, 40.0), blur_px: 6.0, grayscale: 0.0, brightness: 1.0, opacity: 0.8, radius: 0.0, is_backdrop: false }
+            .ApplyFilterRect { rect: crimson.core.Rect.new(180.0, 10.0, 60.0, 40.0), blur_px: 9.0, grayscale: 0.0, brightness: 1.0, opacity: 1.0, radius: 0.0, is_backdrop: true }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 400.0, 200.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 3u64
+    assert approx_eq(sc.layers[0u64].backdrop_blur_radius, 12.0, 0.01) && approx_eq(sc.layers[0u64].blur_radius, 0.0, 0.01)
+    assert approx_eq(sc.layers[1u64].blur_radius, 6.0, 0.01) && approx_eq(sc.layers[1u64].opacity, 0.8, 0.01)
+    assert approx_eq(sc.layers[2u64].backdrop_blur_radius, 9.0, 0.01)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list promotes PushClip and PushRoundedClip layers with has_clip" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushClip { rect: crimson.core.Rect.new(10.0, 10.0, 100.0, 80.0) }
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 200.0, 200.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopClip
+            .PushRoundedClip { rect: crimson.core.Rect.new(120.0, 20.0, 60.0, 60.0), radius: 12.0 }
+            .FillRect { rect: crimson.core.Rect.new(120.0, 20.0, 60.0, 60.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .PopClip
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 400.0, 300.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 2u64
+    assert sc.layers[0u64].has_clip && approx_eq(sc.layers[0u64].clip_rect.w, 100.0, 0.01)
+    assert sc.layers[1u64].has_clip && approx_eq(sc.layers[1u64].clip_rect.x, 120.0, 0.01)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list preserves painter z-order across interleaved root and promoted layers" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 100.0, 100.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .PushOpacity { rect: crimson.core.Rect.new(10.0, 10.0, 80.0, 80.0), opacity: 0.5 }
+            .FillRect { rect: crimson.core.Rect.new(10.0, 10.0, 80.0, 80.0), color: crimson.core.Color.rgb(255u8, 0u8, 0u8), radius: 0.0 }
+            .PopOpacity
+            .FillRect { rect: crimson.core.Rect.new(20.0, 20.0, 40.0, 40.0), color: crimson.core.Color.black(), radius: 0.0 }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 200.0, 200.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 3u64
+    assert sc.layers[0u64].z_index < sc.layers[1u64].z_index
+    assert sc.layers[1u64].z_index < sc.layers[2u64].z_index
+    assert approx_eq(sc.layers[1u64].opacity, 0.5, 0.001)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list builds nested parent-child hierarchy with inherited world transform and opacity" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushTransform2D { cx: 100.0, cy: 100.0, scale_x: 2.0, scale_y: 2.0, rotate_deg: 0.0 }
+            .PushOpacity { rect: crimson.core.Rect.new(90.0, 90.0, 20.0, 20.0), opacity: 0.6 }
+            .FillRect { rect: crimson.core.Rect.new(90.0, 90.0, 20.0, 20.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopOpacity
+            .PopTransform2D
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 300.0, 300.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 2u64
+    let parent = sc.layers[0u64]
+    let child = sc.layers[1u64]
+    assert parent.parent_id == 0u32 && child.parent_id == parent.id
+
+    let frame = sc.build_frame(vp, DamageTracker.new())
+    assert frame.draw_calls.len() == 2u64
+    // Child inherits 2x scale around (100,100): [90..110] -> [80..120] (w=40, h=40) and opacity 0.6!
+    let child_call = frame.draw_calls[1u64]
+    assert approx_eq(child_call.opacity, 0.6, 0.001)
+    assert approx_eq(child_call.screen_bounds.x, 80.0, 0.05)
+    assert approx_eq(child_call.screen_bounds.w, 40.0, 0.05)
+}
+
+test "Phase 8: build_compositor_scene_from_display_list produces Mat4.identity for identity PushTransform2D and propagates subtree bounds" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushTransform2D { cx: 50.0, cy: 50.0, scale_x: 1.0, scale_y: 1.0, rotate_deg: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(10.0, 15.0, 30.0, 25.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopTransform2D
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 200.0, 200.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    assert sc.layers.len() == 1u64
+    assert sc.layers[0u64].transform.is_identity()
+    assert approx_eq(sc.layers[0u64].bounds.x, 10.0, 0.01)
+    assert approx_eq(sc.layers[0u64].bounds.w, 30.0, 0.01)
+}
+
+test "Phase 8: compute_frame_damage_tiles cold frame marks all visible 256x256 tiles dirty and warms TileCache" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0), color: crimson.core.Color.white(), radius: 0.0 }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let frame = compute_frame_damage_tiles(mut sc, vp, [])
+    // 512x512 = 2x2 = 4 tiles of 256x256
+    assert frame.draw_calls.len() == 1u64
+    assert frame.dirty_tiles == 4u64
+    assert sc.tile_cache.len() == 4u64
+}
+
+test "Phase 8: compute_frame_damage_tiles second clean frame with empty dirty_rects reports zero dirty tiles" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 256.0), color: crimson.core.Color.white(), radius: 0.0 }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 512.0, 256.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let f1 = compute_frame_damage_tiles(mut sc, vp, [])
+    assert f1.dirty_tiles == 2u64
+
+    let f2 = compute_frame_damage_tiles(mut sc, vp, [])
+    assert f2.dirty_tiles == 0u64
+}
+
+test "Phase 8: compute_frame_damage_tiles invalidates ONLY the single 256x256 tile intersected by a small dirty rect" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0), color: crimson.core.Color.white(), radius: 0.0 }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let _ = compute_frame_damage_tiles(mut sc, vp, [])
+
+    // Damage inside bottom-right tile (tx=1, ty=1) only!
+    let f2 = compute_frame_damage_tiles(mut sc, vp, [crimson.core.Rect.new(300.0, 300.0, 40.0, 40.0)])
+    assert f2.dirty_tiles == 1u64
+    assert f2.draw_calls.len() == 1u64
+    assert f2.draw_calls[0u64].tile_coords.len() == 1u64
+    let tk = f2.draw_calls[0u64].tile_coords[0u64]
+    assert tk.tx == 1u32 && tk.ty == 1u32
+}
+
+test "Phase 8: compute_frame_damage_tiles culls undamaged layers accurately" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushOpacity { rect: crimson.core.Rect.new(0.0, 0.0, 100.0, 100.0), opacity: 0.8 }
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 100.0, 100.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopOpacity
+            .PushOpacity { rect: crimson.core.Rect.new(400.0, 400.0, 100.0, 100.0), opacity: 0.8 }
+            .FillRect { rect: crimson.core.Rect.new(400.0, 400.0, 100.0, 100.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .PopOpacity
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 600.0, 600.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let _ = compute_frame_damage_tiles(mut sc, vp, [])
+
+    let f2 = compute_frame_damage_tiles(mut sc, vp, [crimson.core.Rect.new(10.0, 10.0, 20.0, 20.0)])
+    assert f2.draw_calls.len() == 1u64
+    assert f2.culled_layers == 1u64
+    assert f2.draw_calls[0u64].layer_id == sc.layers[0u64].id
+    assert f2.dirty_tiles == 1u64
+}
+
+test "Phase 8: compute_frame_damage_tiles coalesces overlapping dirty rects spanning a 256px tile seam" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0), color: crimson.core.Color.white(), radius: 0.0 }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let _ = compute_frame_damage_tiles(mut sc, vp, [])
+
+    // Two overlapping rects crossing x=256 in top row (ty=0) -> invalidates exactly 2 tiles: (0,0) and (1,0)!
+    let f2 = compute_frame_damage_tiles(
+        mut sc
+        vp
+        [
+            crimson.core.Rect.new(230.0, 20.0, 40.0, 30.0)
+            crimson.core.Rect.new(250.0, 25.0, 40.0, 30.0)
+        ]
+    )
+    assert f2.dirty_tiles == 2u64
+}
+
+test "Phase 8: compute_frame_damage_tiles tracks transformed PushTransform2D screen bounds for damage hits" {
+    // Local rect [80..120, 90..110] rotated 90deg around (100,100) -> screen bounds [90..110, 80..120]
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushTransform2D { cx: 100.0, cy: 100.0, scale_x: 1.0, scale_y: 1.0, rotate_deg: 90.0 }
+            .FillRect { rect: crimson.core.Rect.new(80.0, 90.0, 40.0, 20.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopTransform2D
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 300.0, 300.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let _ = compute_frame_damage_tiles(mut sc, vp, [])
+
+    // Damage at rotated top tip (95, 82, 10, 5) hits!
+    let f_hit = compute_frame_damage_tiles(mut sc, vp, [crimson.core.Rect.new(95.0, 82.0, 10.0, 5.0)])
+    assert f_hit.draw_calls.len() == 1u64 && f_hit.dirty_tiles == 1u64
+
+    // Damage at vacated old left wing (82, 95, 5, 10) misses -> culled!
+    let f_miss = compute_frame_damage_tiles(mut sc, vp, [crimson.core.Rect.new(82.0, 95.0, 5.0, 10.0)])
+    assert f_miss.draw_calls.is_empty() && f_miss.culled_layers == 1u64
+}
+
+test "Phase 8: compute_frame_damage_tiles culls opacity=0 and off-viewport layers" {
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .PushOpacity { rect: crimson.core.Rect.new(10.0, 10.0, 50.0, 50.0), opacity: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(10.0, 10.0, 50.0, 50.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .PopOpacity
+            .FillRect { rect: crimson.core.Rect.new(1000.0, 1000.0, 80.0, 80.0), color: crimson.core.Color.black(), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(20.0, 20.0, 60.0, 60.0), color: crimson.core.Color.white(), radius: 0.0 }
+        ]
+    }
+    let vp = crimson.core.Rect.new(0.0, 0.0, 400.0, 400.0)
+    let sc = build_compositor_scene_from_display_list(dl, vp)
+    let frame = compute_frame_damage_tiles(mut sc, vp, [])
+    // Layer 0 (opacity 0) culled; root layer covers [20..1080] clipped to viewport [0..400] -> 1 surviving draw call!
+    assert frame.culled_layers >= 1u64
+    assert frame.draw_calls.len() == 1u64
+}
+
+test "Phase 8: end-to-end diff_display_lists_dirty_rect drives build_compositor_scene_from_display_list and compute_frame_damage_tiles" {
+    let vp = crimson.core.Rect.new(0.0, 0.0, 600.0, 600.0)
+    let dl1 = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 600.0, 600.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .PushOpacity { rect: crimson.core.Rect.new(20.0, 20.0, 80.0, 40.0), opacity: 0.9 }
+            .FillRect { rect: crimson.core.Rect.new(20.0, 20.0, 80.0, 40.0), color: crimson.core.Color.rgb(37u8, 99u8, 235u8), radius: 4.0 }
+            .PopOpacity
+            .PushOpacity { rect: crimson.core.Rect.new(400.0, 400.0, 100.0, 60.0), opacity: 0.9 }
+            .FillRect { rect: crimson.core.Rect.new(400.0, 400.0, 100.0, 60.0), color: crimson.core.Color.rgb(22u8, 163u8, 74u8), radius: 4.0 }
+            .PopOpacity
+        ]
+    }
+    let dl2 = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 600.0, 600.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .PushOpacity { rect: crimson.core.Rect.new(20.0, 20.0, 80.0, 40.0), opacity: 0.9 }
+            .FillRect { rect: crimson.core.Rect.new(20.0, 20.0, 80.0, 40.0), color: crimson.core.Color.rgb(220u8, 38u8, 38u8), radius: 4.0 }
+            .PopOpacity
+            .PushOpacity { rect: crimson.core.Rect.new(400.0, 400.0, 100.0, 60.0), opacity: 0.9 }
+            .FillRect { rect: crimson.core.Rect.new(400.0, 400.0, 100.0, 60.0), color: crimson.core.Color.rgb(22u8, 163u8, 74u8), radius: 4.0 }
+            .PopOpacity
+        ]
+    }
+
+    let sc = build_compositor_scene_from_display_list(dl1, vp)
+    let f1 = compute_frame_damage_tiles(mut sc, vp, [])
+    assert f1.draw_calls.len() == 3u64
+    assert f1.dirty_tiles > 0u64
+
+    let .Some(dirty) = crimson.paint.diff_display_lists_dirty_rect(dl1, dl2) else { assert false; return }
+    let f2 = compute_frame_damage_tiles(mut sc, vp, [dirty])
+    // Third layer at (400,400) is culled; only root tile (0,0) + hovered button layer tile (0,0) are dirty = 2 tiles!
+    assert f2.culled_layers == 1u64
+    assert f2.draw_calls.len() == 2u64
+    assert f2.dirty_tiles == 2u64
+}
