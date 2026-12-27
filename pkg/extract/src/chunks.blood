@@ -1,0 +1,650 @@
+/// Semantic Chunking (`extract_chunks`) & Compact DOM Snapshot Diffing (`diff_snapshots`)
+/// for AI-agent RAG and automation loops (`crimson.extract`). Zero capabilities (`caps: []`).
+namespace crimson.extract
+
+@derive(Eq, Show)
+pub struct ContentChunk {
+    pub index: u64
+    pub headings: Vec<str>
+    pub markdown: str
+    pub char_count: u64
+    pub token_est: u64
+}
+
+@derive(Eq, Show)
+pub struct SnapshotDiff {
+    pub added_lines: Vec<str>
+    pub removed_lines: Vec<str>
+    pub changed: bool
+    pub unified_diff: str
+}
+
+priv enum SemanticUnit {
+    Heading { level: u64, title: str, md: str }
+    Paragraph { md: str }
+    ListItem { md: str }
+}
+
+priv fn utf8_char_count(s: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in src {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn heading_tag_level(tag: str) -> u64 {
+    if tag == "h1" { 1u64 }
+    else if tag == "h2" { 2u64 }
+    else if tag == "h3" { 3u64 }
+    else if tag == "h4" { 4u64 }
+    else if tag == "h5" { 5u64 }
+    else if tag == "h6" { 6u64 }
+    else { 0u64 }
+}
+
+priv fn format_heading_md(level: u64, title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(title.len() + 8u64)
+    let hashes = if level == 0u64 { 1u64 } else if level > 6u64 { 6u64 } else { level }
+    for _ in 0..hashes {
+        out.push_byte(35u8)
+    }
+    out.push_byte(32u8)
+    out.push_str(title)
+    out.to_str() ?? title.clone()
+}
+
+/// Extract optional code fence language hint (e.g. `language-js`, `lang-rust`) from `<pre>` or its `<code>` child.
+priv fn extract_code_lang(doc: crimson.dom.Document, pre_id: crimson.core.NodeId) -> str {
+    let candidates: Vec<crimson.core.NodeId> = [pre_id]
+    for k in doc.children(pre_id) {
+        if doc.is_valid(k) && doc.nodes[k.index()].kind is .Element && doc.nodes[k.index()].tag == "code" {
+            candidates.push(k)
+        }
+    }
+    for cid in candidates {
+        if doc.get_attr(cid, "class") is .Some(cls) {
+            for raw_tok in cls.split(" ") {
+                let tok = crimson.core.ascii_lower(raw_tok.trim())
+                if tok.starts_with("language-") && tok.len() > 9u64 {
+                    return tok[9..tok.len()].clone()
+                }
+                if tok.starts_with("lang-") && tok.len() > 5u64 {
+                    return tok[5..tok.len()].clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Format a single `<table>` element as an atomic GFM Markdown table.
+priv fn format_table_node_md(doc: crimson.dom.Document, table_id: crimson.core.NodeId) -> str {
+    let rows: Vec<Vec<str>> = []
+    collect_table_rows(doc, table_id, mut rows, 0u64)
+    if rows.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for ri in 0..rows.len() {
+        out.push_str("| ")
+        for ci in 0..rows[ri].len() {
+            if ci > 0u64 { out.push_str(" | ") }
+            out.push_str(rows[ri][ci].replace("|", "\\|"))
+        }
+        out.push_str(" |\n")
+        if ri == 0u64 {
+            out.push_str("| ")
+            for ci in 0..rows[ri].len() {
+                if ci > 0u64 { out.push_str(" | ") }
+                out.push_str("---")
+            }
+            out.push_str(" |\n")
+        }
+    }
+    (out.to_str() ?? "").trim()
+}
+
+priv fn write_inline_md(doc: crimson.dom.Document, id: crimson.core.NodeId, base_url: str, mut out: std.bytes.Bytes, depth: u64) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Text => {
+            let collapsed = crimson.core.collapse_whitespace(doc.nodes[idx].text)
+            if !collapsed.is_empty() {
+                out.push_str(collapsed)
+            }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+            if tag == "br" {
+                out.push_str("\n")
+                return
+            }
+            if tag == "code" {
+                let txt = doc.text_content(id)
+                if !txt.is_empty() { out.push_str("`$txt`") }
+                return
+            }
+            if tag == "a" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if doc.get_attr(id, "href") is .Some(raw_href) {
+                    let href = resolve_url_against(base_url, raw_href)
+                    if !txt.is_empty() && !href.is_empty() {
+                        out.push_str("[$txt]($href)")
+                    } else if !href.is_empty() {
+                        out.push_str("<$href>")
+                    } else if !txt.is_empty() {
+                        out.push_str(txt)
+                    }
+                    return
+                }
+            }
+            if tag == "img" {
+                let alt = crimson.core.collapse_whitespace(doc.get_attr(id, "alt") ?? "").trim()
+                if !alt.is_empty() {
+                    if doc.get_attr(id, "src") is .Some(raw_src) {
+                        let src = resolve_url_against(base_url, raw_src)
+                        if !src.is_empty() {
+                            out.push_str("![$alt]($src)")
+                            return
+                        }
+                    }
+                    out.push_str("[$alt]")
+                }
+                return
+            }
+            if tag == "strong" || tag == "b" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("**$txt**") }
+                return
+            }
+            if tag == "em" || tag == "i" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("*$txt*") }
+                return
+            }
+            for k in doc.children(id) {
+                write_inline_md(doc, k, base_url, mut out, depth + 1u64)
+            }
+        }
+        .Document => {
+            for k in doc.children(id) {
+                write_inline_md(doc, k, base_url, mut out, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn render_children_inline(doc: crimson.dom.Document, id: crimson.core.NodeId, base_url: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    for k in doc.children(id) {
+        write_inline_md(doc, k, base_url, mut buf, 0u64)
+    }
+    (buf.to_str() ?? "").trim()
+}
+
+priv fn is_block_container_tag(tag: str) -> bool {
+    tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+        || tag == "p" || tag == "div" || tag == "section" || tag == "article" || tag == "main"
+        || tag == "header" || tag == "footer" || tag == "nav" || tag == "aside"
+        || tag == "ul" || tag == "ol" || tag == "li" || tag == "table" || tag == "pre"
+        || tag == "blockquote" || tag == "hr" || tag == "figure" || tag == "figcaption"
+        || tag == "dl" || tag == "dt" || tag == "dd" || tag == "form"
+}
+
+priv fn has_block_child(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    for k in doc.children(id) {
+        if doc.is_valid(k) && doc.nodes[k.index()].kind is .Element {
+            if is_block_container_tag(doc.nodes[k.index()].tag) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn collect_semantic_units(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    base_url: str
+    mut units: Vec<SemanticUnit>
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Document => {
+            for k in doc.children(id) {
+                collect_semantic_units(doc, k, base_url, mut units, depth + 1u64)
+            }
+        }
+        .Text => {
+            let txt = crimson.core.collapse_whitespace(doc.nodes[idx].text).trim()
+            if !txt.is_empty() {
+                units.push(.Paragraph { md: txt })
+            }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+
+            let h_lvl = heading_tag_level(tag)
+            if h_lvl > 0u64 {
+                let title = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !title.is_empty() {
+                    units.push(.Heading { level: h_lvl, title: title.clone(), md: format_heading_md(h_lvl, title) })
+                }
+                return
+            }
+            if tag == "table" {
+                let tmd = format_table_node_md(doc, id)
+                if !tmd.is_empty() {
+                    units.push(.Paragraph { md: tmd })
+                }
+                return
+            }
+            if tag == "pre" {
+                let lang = extract_code_lang(doc, id)
+                let body = doc.text_content(id)
+                let trimmed_body = body.trim()
+                if !trimmed_body.is_empty() {
+                    units.push(.Paragraph { md: "```$lang\n$trimmed_body\n```" })
+                }
+                return
+            }
+            if tag == "blockquote" {
+                let txt = render_children_inline(doc, id, base_url)
+                if !txt.is_empty() {
+                    units.push(.Paragraph { md: "> $txt" })
+                }
+                return
+            }
+            if tag == "hr" {
+                units.push(.Paragraph { md: "---" })
+                return
+            }
+            if tag == "p" {
+                let md = render_children_inline(doc, id, base_url)
+                if !md.is_empty() {
+                    units.push(.Paragraph { md })
+                }
+                return
+            }
+            if tag == "ol" {
+                let item_num: u64 = 1u64
+                for k in doc.children(id) {
+                    if doc.is_valid(k) && doc.nodes[k.index()].kind is .Element && doc.nodes[k.index()].tag == "li" {
+                        let md = render_children_inline(doc, k, base_url)
+                        if !md.is_empty() {
+                            units.push(.ListItem { md: "$item_num. $md" })
+                            item_num += 1u64
+                        }
+                    }
+                }
+                return
+            }
+            if tag == "ul" {
+                for k in doc.children(id) {
+                    if doc.is_valid(k) && doc.nodes[k.index()].kind is .Element && doc.nodes[k.index()].tag == "li" {
+                        let md = render_children_inline(doc, k, base_url)
+                        if !md.is_empty() {
+                            units.push(.ListItem { md: "- $md" })
+                        }
+                    }
+                }
+                return
+            }
+            if tag == "li" {
+                let md = render_children_inline(doc, id, base_url)
+                if !md.is_empty() {
+                    units.push(.ListItem { md: "- $md" })
+                }
+                return
+            }
+            if is_block_container_tag(tag) && !has_block_child(doc, id) {
+                let md = render_children_inline(doc, id, base_url)
+                if !md.is_empty() {
+                    units.push(.Paragraph { md })
+                }
+                return
+            }
+            for k in doc.children(id) {
+                collect_semantic_units(doc, k, base_url, mut units, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv struct ChunkBuilder {
+    parts: Vec<str>
+    part_is_list: Vec<bool>
+    has_body: bool
+    headings: Vec<str>
+    char_len: u64
+}
+
+priv fn flush_chunk_builder(mut b: ChunkBuilder, mut out: Vec<ContentChunk>) {
+    if b.parts.is_empty() { return }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..b.parts.len() {
+        if i > 0u64 {
+            if b.part_is_list[i - 1u64] && b.part_is_list[i] {
+                buf.push_str("\n")
+            } else {
+                buf.push_str("\n\n")
+            }
+        }
+        buf.push_str(b.parts[i])
+    }
+    let md = (buf.to_str() ?? "").trim()
+    if !md.is_empty() {
+        let cc = utf8_char_count(md)
+        let tok = if cc == 0u64 { 0u64 } else { (cc + 3u64) / 4u64 }
+        out.push(ContentChunk {
+            index: out.len()
+            headings: clone_str_vec(b.headings)
+            markdown: md
+            char_count: cc
+            token_est: tok
+        })
+    }
+    b.parts.clear()
+    b.part_is_list.clear()
+    b.has_body = false
+    b.char_len = 0u64
+}
+
+/// Split `doc` into semantic Markdown chunks bounded by `max_chars` (default 1000 when 0),
+/// preserving active heading hierarchy breadcrumbs (`headings`) and never splitting mid-paragraph,
+/// mid-table, or mid-code-block.
+pub fn extract_chunks(doc: crimson.dom.Document, max_chars: u64) -> Vec<ContentChunk> {
+    let limit = if max_chars == 0u64 { 1000u64 } else { max_chars }
+    let units: Vec<SemanticUnit> = []
+    let start = doc.find_first_tag("body") ?? doc.root
+    collect_semantic_units(doc, start, doc.base_url, mut units, 0u64)
+
+    let out: Vec<ContentChunk> = []
+    let heading_levels: Vec<u64> = []
+    let heading_titles: Vec<str> = []
+    let builder = ChunkBuilder {
+        parts: []
+        part_is_list: []
+        has_body: false
+        headings: []
+        char_len: 0u64
+    }
+
+    for unit in units {
+        match unit {
+            .Heading { level, title, md } => {
+                let md_chars = utf8_char_count(md)
+                if builder.has_body {
+                    flush_chunk_builder(mut builder, mut out)
+                } else if !builder.parts.is_empty() && builder.char_len + 2u64 + md_chars > limit {
+                    flush_chunk_builder(mut builder, mut out)
+                }
+                while !heading_levels.is_empty() && heading_levels[heading_levels.len() - 1u64] >= level {
+                    let next_len = heading_levels.len() - 1u64
+                    heading_levels.truncate(next_len)
+                    heading_titles.truncate(next_len)
+                }
+                heading_levels.push(level)
+                heading_titles.push(title.clone())
+                builder.headings = clone_str_vec(heading_titles)
+
+                let sep = if builder.parts.is_empty() { 0u64 } else { 2u64 }
+                builder.parts.push(md.clone())
+                builder.part_is_list.push(false)
+                builder.char_len += sep + md_chars
+            }
+            .Paragraph { md } => {
+                let md_chars = utf8_char_count(md)
+                let sep = if builder.parts.is_empty() { 0u64 } else { 2u64 }
+                if !builder.parts.is_empty() && builder.has_body && builder.char_len + sep + md_chars > limit {
+                    flush_chunk_builder(mut builder, mut out)
+                    builder.headings = clone_str_vec(heading_titles)
+                } else if !builder.parts.is_empty() && !builder.has_body && builder.char_len + sep + md_chars > limit && md_chars <= limit && builder.char_len >= limit / 2u64 {
+                    flush_chunk_builder(mut builder, mut out)
+                    builder.headings = clone_str_vec(heading_titles)
+                }
+                if builder.parts.is_empty() {
+                    builder.headings = clone_str_vec(heading_titles)
+                }
+                let eff_sep = if builder.parts.is_empty() { 0u64 } else { 2u64 }
+                builder.parts.push(md.clone())
+                builder.part_is_list.push(false)
+                builder.has_body = true
+                builder.char_len += eff_sep + md_chars
+            }
+            .ListItem { md } => {
+                let md_chars = utf8_char_count(md)
+                let prev_list = !builder.part_is_list.is_empty() && builder.part_is_list[builder.part_is_list.len() - 1u64]
+                let sep = if builder.parts.is_empty() { 0u64 } else if prev_list { 1u64 } else { 2u64 }
+                if !builder.parts.is_empty() && builder.has_body && builder.char_len + sep + md_chars > limit {
+                    flush_chunk_builder(mut builder, mut out)
+                    builder.headings = clone_str_vec(heading_titles)
+                }
+                if builder.parts.is_empty() {
+                    builder.headings = clone_str_vec(heading_titles)
+                }
+                let eff_prev_list = !builder.part_is_list.is_empty() && builder.part_is_list[builder.part_is_list.len() - 1u64]
+                let eff_sep = if builder.parts.is_empty() { 0u64 } else if eff_prev_list { 1u64 } else { 2u64 }
+                builder.parts.push(md.clone())
+                builder.part_is_list.push(true)
+                builder.has_body = true
+                builder.char_len += eff_sep + md_chars
+            }
+        }
+    }
+    flush_chunk_builder(mut builder, mut out)
+    out
+}
+
+/// Serialize a `Vec<ContentChunk>` into a valid RFC 8259 JSON array.
+pub fn format_chunks_json(chunks: Vec<ContentChunk>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0..chunks.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"index\":")
+        out.push_u64(chunks[i].index)
+        out.push_str(",\"headings\":[")
+        for hi in 0..chunks[i].headings.len() {
+            if hi > 0u64 { out.push_byte(44u8) }
+            std.json.push_str(mut out, chunks[i].headings[hi])
+        }
+        out.push_str("],\"markdown\":")
+        std.json.push_str(mut out, chunks[i].markdown)
+        out.push_str(",\"char_count\":")
+        out.push_u64(chunks[i].char_count)
+        out.push_str(",\"token_est\":")
+        out.push_u64(chunks[i].token_est)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    out.to_str() ?? "[]"
+}
+
+// ============================================================================
+// DOM Snapshot Diffing (`diff_snapshots`)
+// ============================================================================
+
+priv enum DiffOp {
+    Equal { line: str }
+    Remove { line: str }
+    Add { line: str }
+}
+
+priv fn split_snapshot_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() { return out }
+    for line in s.lines() {
+        out.push(line.clone())
+    }
+    out
+}
+
+priv fn compute_middle_ops(old_lines: Vec<str>, new_lines: Vec<str>, start: u64, old_end: u64, new_end: u64) -> Vec<DiffOp> {
+    let m = old_end - start
+    let n = new_end - start
+    let ops: Vec<DiffOp> = []
+    if m == 0u64 && n == 0u64 { return ops }
+    if m == 0u64 {
+        for j in 0..n { ops.push(.Add { line: new_lines[start + j].clone() }) }
+        return ops
+    }
+    if n == 0u64 {
+        for i in 0..m { ops.push(.Remove { line: old_lines[start + i].clone() }) }
+        return ops
+    }
+
+    // Bounded exact LCS DP when middle slice is <= 256 x 256; fallback for huge snapshots
+    if m * n > 65536u64 {
+        for i in 0..m { ops.push(.Remove { line: old_lines[start + i].clone() }) }
+        for j in 0..n { ops.push(.Add { line: new_lines[start + j].clone() }) }
+        return ops
+    }
+
+    let cols = n + 1u64
+    let dp: Vec<u32> = Vec.with_capacity<u32>((m + 1u64) * cols)
+    for _ in 0..((m + 1u64) * cols) {
+        dp.push(0u32)
+    }
+
+    let ii = m
+    while ii > 0u64 {
+        ii -= 1u64
+        let jj = n
+        while jj > 0u64 {
+            jj -= 1u64
+            let cell = ii * cols + jj
+            if old_lines[start + ii] == new_lines[start + jj] {
+                dp[cell] = dp[(ii + 1u64) * cols + (jj + 1u64)] + 1u32
+            } else {
+                let down = dp[(ii + 1u64) * cols + jj]
+                let right = dp[ii * cols + (jj + 1u64)]
+                dp[cell] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    let oi: u64 = 0u64
+    let nj: u64 = 0u64
+    while oi < m && nj < n {
+        if old_lines[start + oi] == new_lines[start + nj] {
+            ops.push(.Equal { line: old_lines[start + oi].clone() })
+            oi += 1u64
+            nj += 1u64
+        } else if dp[(oi + 1u64) * cols + nj] >= dp[oi * cols + (nj + 1u64)] {
+            ops.push(.Remove { line: old_lines[start + oi].clone() })
+            oi += 1u64
+        } else {
+            ops.push(.Add { line: new_lines[start + nj].clone() })
+            nj += 1u64
+        }
+    }
+    while oi < m {
+        ops.push(.Remove { line: old_lines[start + oi].clone() })
+        oi += 1u64
+    }
+    while nj < n {
+        ops.push(.Add { line: new_lines[start + nj].clone() })
+        nj += 1u64
+    }
+    ops
+}
+
+/// Diff two DOM/agent snapshot strings and return minimal added/removed lines plus a compact
+/// unified diff string so automation loops only observe what changed after an action.
+pub fn diff_snapshots(prev_snapshot: str, cur_snapshot: str) -> SnapshotDiff {
+    if prev_snapshot == cur_snapshot {
+        return SnapshotDiff {
+            added_lines: []
+            removed_lines: []
+            changed: false
+            unified_diff: ""
+        }
+    }
+    let old_lines = split_snapshot_lines(prev_snapshot)
+    let new_lines = split_snapshot_lines(cur_snapshot)
+    let old_len = old_lines.len()
+    let new_len = new_lines.len()
+
+    let prefix: u64 = 0u64
+    while prefix < old_len && prefix < new_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1u64
+    }
+
+    let suffix: u64 = 0u64
+    while suffix < (old_len - prefix) && suffix < (new_len - prefix)
+        && old_lines[old_len - 1u64 - suffix] == new_lines[new_len - 1u64 - suffix]
+    {
+        suffix += 1u64
+    }
+
+    let old_end = old_len - suffix
+    let new_end = new_len - suffix
+    let mid_ops = compute_middle_ops(old_lines, new_lines, prefix, old_end, new_end)
+
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for op in mid_ops {
+        match op {
+            .Add { line } => added.push(line.clone())
+            .Remove { line } => removed.push(line.clone())
+            .Equal { .. } => ()
+        }
+    }
+
+    if added.is_empty() && removed.is_empty() {
+        return SnapshotDiff {
+            added_lines: []
+            removed_lines: []
+            changed: false
+            unified_diff: ""
+        }
+    }
+
+    // Build compact unified diff hunk with 1 context line before/after when present
+    let ctx_before: u64 = if prefix > 0u64 { 1u64 } else { 0u64 }
+    let ctx_after: u64 = if suffix > 0u64 { 1u64 } else { 0u64 }
+    let old_start = prefix - ctx_before + 1u64
+    let new_start = prefix - ctx_before + 1u64
+    let old_count = (old_end - prefix) + ctx_before + ctx_after
+    let new_count = (new_end - prefix) + ctx_before + ctx_after
+
+    let ubuf = std.bytes.Bytes.new()
+    ubuf.push_str("@@ -${old_start},${old_count} +${new_start},${new_count} @@\n")
+    if ctx_before == 1u64 {
+        ubuf.push_str(" ${old_lines[prefix - 1u64]}\n")
+    }
+    for op in mid_ops {
+        match op {
+            .Equal { line } => ubuf.push_str(" $line\n")
+            .Remove { line } => ubuf.push_str("-$line\n")
+            .Add { line } => ubuf.push_str("+$line\n")
+        }
+    }
+    if ctx_after == 1u64 {
+        ubuf.push_str(" ${old_lines[old_end]}\n")
+    }
+
+    SnapshotDiff {
+        added_lines: move added
+        removed_lines: move removed
+        changed: true
+        unified_diff: (ubuf.to_str() ?? "").trim()
+    }
+}

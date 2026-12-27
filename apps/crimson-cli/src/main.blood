@@ -317,53 +317,168 @@ priv fn fetch_agent_safe_html(url: str) -> (str, str) needs { http.Client } {
     (resp.url, resp.body_text())
 }
 
+priv fn fetch_cdp_remote_html(
+    url: str
+    sess: crimson.cdp.CdpSession
+    mut jar: crimson.net.CookieJar
+) -> (str, str) needs { http.Client } {
+    let hdrs: Vec<crimson.net.HeaderPair> = []
+    let has_ua = for h in sess.extra_headers {
+        if crimson.core.ascii_lower(h.name.trim()) == "user-agent" {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_ua && !sess.user_agent.is_empty() {
+        hdrs.push(crimson.net.HeaderPair { name: "User-Agent", value: sess.user_agent.clone() })
+    }
+    for h in sess.extra_headers {
+        hdrs.push(crimson.net.HeaderPair { name: h.name.clone(), value: h.value.clone() })
+    }
+    let opts = crimson.net.RequestOptions {
+        headers: move hdrs
+        max_redirects: 5u32
+        block_private: true
+    }
+    let resp = crimson.net.fetch_with_options(url, opts, mut jar)
+    if resp.error is .Some(err) {
+        return (url.clone(), "<!DOCTYPE html><html><head><title>Blocked</title></head><body><p>$err</p></body></html>")
+    }
+    (resp.url, resp.body_text())
+}
+
+priv fn write_cdp_events(events: Vec<crimson.cdp.CdpEvent>) needs { std.sys.Stdio } {
+    for ev in events {
+        let _ = std.sys.Stdio.write_out("${ev.to_json()}\n") ?? ()
+    }
+}
+
 priv fn run_cdp_stdio() needs { std.sys.Fs, http.Client, std.sys.Stdio } {
     let fonts = load_system_fonts()
-    let cur_w: f32 = 1024.0
-    let cur_h: f32 = 680.0
-    let page = crimson.engine.Page.load_about_with_fonts("about:blank", fonts, cur_w, cur_h)
+    let sess = crimson.cdp.CdpSession.new(1024.0, 680.0)
+    let jar = crimson.net.CookieJar.new()
     let raw_bytes = try { std.sys.Stdio.read_all_bytes(16u64 * 1024u64 * 1024u64)? } catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
     let text = raw_bytes.to_str() ?? ""
     for line in text.lines() {
         let .Some(req) = crimson.net.parse_cdp_request(line) else { continue }
-        let reply = if req.method == "Page.navigate" {
+        if req.method == "Page.navigate" || req.method == "browsingContext.navigate" {
             let url = crimson.net.cdp_get_url(req.params_json) ?? "about:blank"
-            if !url.starts_with("about:") && crimson.net.is_private_target(url) {
-                crimson.net.encode_cdp_error(req.id, -32001, "Blocked by Crimson SSRF policy: $url")
+            if url.starts_with("about:") || url.starts_with("data:") {
+                let resp = sess.dispatch_id(req.id, req.method, req.params_json, mut fonts)
+                let _ = std.sys.Stdio.write_out("${resp.to_json()}\n") ?? ()
+                write_cdp_events(resp.events)
+            } else if crimson.net.is_private_target(url) {
+                let err_reply = crimson.net.encode_cdp_error(req.id, -32001, "Blocked by Crimson SSRF policy: $url")
+                let _ = std.sys.Stdio.write_out("$err_reply\n") ?? ()
             } else {
-                let (u, h) = fetch_agent_safe_html(url)
-                page = crimson.engine.Page.load_full(u, h, [], [], fonts, cur_w, cur_h)
-                let title_j = crimson.net.cdp_json_escape(page.title)
-                crimson.net.encode_cdp_result(req.id, "{\"frameId\":\"main\",\"title\":$title_j}")
+                let (final_url, html_src) = fetch_cdp_remote_html(url, sess, mut jar)
+                let events = sess.load_html_with_fonts(final_url, html_src, fonts)
+                if req.method == "browsingContext.navigate" {
+                    let nav_id = "nav-${sess.nav_counter}"
+                    let nav_j = crimson.net.cdp_json_escape(nav_id)
+                    let url_j = crimson.net.cdp_json_escape(sess.page.url)
+                    let reply = crimson.net.encode_cdp_result(req.id, "{\"navigation\":$nav_j,\"url\":$url_j}")
+                    let _ = std.sys.Stdio.write_out("$reply\n") ?? ()
+                    write_cdp_events(events)
+                    let ctx_j = crimson.net.cdp_json_escape(sess.frame_id)
+                    let load_ev = crimson.net.encode_cdp_event("browsingContext.load", "{\"context\":$ctx_j,\"navigation\":$nav_j,\"url\":$url_j}")
+                    let _ = std.sys.Stdio.write_out("$load_ev\n") ?? ()
+                } else {
+                    let title_j = crimson.net.cdp_json_escape(sess.page.title)
+                    let frame_j = crimson.net.cdp_json_escape(sess.frame_id)
+                    let loader_j = crimson.net.cdp_json_escape("loader-${sess.nav_counter}")
+                    let reply = crimson.net.encode_cdp_result(req.id, "{\"frameId\":$frame_j,\"loaderId\":$loader_j,\"title\":$title_j}")
+                    let _ = std.sys.Stdio.write_out("$reply\n") ?? ()
+                    write_cdp_events(events)
+                }
             }
-        } else if req.method == "Emulation.setDeviceMetricsOverride" {
-            let nw = (crimson.net.cdp_get_width(req.params_json) ?? 1024).to_f32()
-            let nh = (crimson.net.cdp_get_height(req.params_json) ?? 680).to_f32()
-            cur_w = crimson.core.max_f32(320.0, nw)
-            cur_h = crimson.core.max_f32(200.0, nh)
-            page.resize_with_fonts(cur_w, cur_h, fonts)
-            crimson.net.encode_cdp_result(req.id, "{}")
-        } else if req.method == "Runtime.evaluate" {
-            let expr = crimson.net.cdp_get_expression(req.params_json) ?? "undefined"
-            let res = crimson.js.eval(expr)
-            if res.error is .Some(err) {
-                crimson.net.encode_cdp_error(req.id, -32000, err)
-            } else {
-                let val_j = crimson.net.cdp_json_escape(res.value)
-                crimson.net.encode_cdp_result(req.id, "{\"result\":{\"type\":\"string\",\"value\":$val_j}}")
-            }
-        } else if req.method == "DOM.getDocument" {
-            let title_j = crimson.net.cdp_json_escape(page.title)
-            let url_j = crimson.net.cdp_json_escape(page.url)
-            crimson.net.encode_cdp_result(req.id, "{\"root\":{\"nodeId\":1,\"nodeCount\":${page.doc.node_count()},\"title\":$title_j,\"documentURL\":$url_j}}")
-        } else if req.method == "Accessibility.getFullAXTree" {
-            let ax = crimson.extract.extract_ax_json(page.doc, page.url)
-            crimson.net.encode_cdp_result(req.id, ax)
-        } else {
-            crimson.net.encode_cdp_error(req.id, -32601, "Method not supported: ${req.method}")
+            continue
         }
-        let _ = std.sys.Stdio.write_out("$reply\n") ?? ()
+        let resp = sess.dispatch_id(req.id, req.method, req.params_json, mut fonts)
+        let _ = std.sys.Stdio.write_out("${resp.to_json()}\n") ?? ()
+        write_cdp_events(resp.events)
     }
+}
+
+priv fn load_batch_html(
+    raw_url: str
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+) -> (str, str, str) needs { std.sys.Fs, http.Client } {
+    let trimmed = raw_url.trim()
+    if trimmed.starts_with("about:") {
+        let (u, h) = load_html_only(trimmed, mut cache)
+        return (u, h, "")
+    }
+    if trimmed.starts_with("data:") || trimmed.starts_with("file://") || trimmed.starts_with("/") {
+        let resp = crimson.net.fetch_cached(trimmed, mut cache)
+        if resp.error is .Some(err) {
+            return (trimmed, "", err.clone())
+        }
+        return (resp.url, resp.body_text(), "")
+    }
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") && (std.sys.Fs.exists(trimmed) ?? false) {
+        let read_opt: Option<str> = try { std.sys.Fs.read_text(trimmed)? }
+        if read_opt is .Some(txt) {
+            return ("file://$trimmed", txt, "")
+        }
+        return (trimmed, "", "Failed to read local file '$trimmed'")
+    }
+    if !cache.get_cache_control(trimmed).requires_revalidation() {
+        if cache.get(trimmed) is .Some(hit) {
+            return (hit.url, hit.body_text(), "")
+        }
+    }
+    let resp = crimson.net.fetch_cached_conditional(trimmed, mut cache, mut jar)
+    if resp.error is .Some(err) {
+        return (trimmed, "", err.clone())
+    }
+    (resp.url, resp.body_text(), "")
+}
+
+priv fn run_batch(urls_file: str, mode: str) -> u8 needs { std.sys.Fs, http.Client, std.sys.Stdio } {
+    if mode != "md" && mode != "article" && mode != "meta" && mode != "ax" && mode != "chunks" {
+        std.sys.Stdio.eprintln("crimson-cli batch: unsupported mode '$mode' (expected md|article|meta|ax|chunks)")
+        return 2u8
+    }
+    let file_opt: Option<str> = try { std.sys.Fs.read_text(urls_file)? }
+    let .Some(contents) = move file_opt else {
+        std.sys.Stdio.eprintln("crimson-cli batch: cannot read urls file '$urls_file'")
+        return 1u8
+    }
+    let cache = crimson.net.ResourceCache.default()
+    let jar = crimson.net.CookieJar.new()
+    for raw_line in contents.lines() {
+        let target = raw_line.trim()
+        if target.is_empty() || target.starts_with("#") { continue }
+        let (final_url, html_src, err_msg) = load_batch_html(target, mut cache, mut jar)
+        let url_j = crimson.net.cdp_json_escape(final_url)
+        let mode_j = crimson.net.cdp_json_escape(mode)
+        if !err_msg.is_empty() {
+            let err_j = crimson.net.cdp_json_escape(err_msg)
+            let _ = std.sys.Stdio.write_out("{\"url\":$url_j,\"mode\":$mode_j,\"ok\":false,\"error\":$err_j}\n") ?? ()
+            continue
+        }
+        let doc = crimson.html.parse(html_src)
+        doc.base_url = final_url.clone()
+        let title_j = crimson.net.cdp_json_escape(doc.title())
+        let out_json = if mode == "meta" {
+            crimson.extract.extract_metadata_json(doc, doc.base_url)
+        } else if mode == "ax" {
+            crimson.extract.extract_ax_json(doc, doc.base_url)
+        } else if mode == "chunks" {
+            let ch = crimson.extract.extract_chunks(doc, 1000u64)
+            crimson.extract.format_chunks_json(ch)
+        } else if mode == "article" {
+            let art = crimson.extract.extract_article(doc, doc.base_url)
+            crimson.net.cdp_json_escape("# ${art.title}\n\n${art.markdown}")
+        } else {
+            crimson.net.cdp_json_escape(crimson.extract.to_markdown(doc))
+        }
+        let _ = std.sys.Stdio.write_out("{\"url\":$url_j,\"mode\":$mode_j,\"ok\":true,\"title\":$title_j,\"output\":$out_json}\n") ?? ()
+    }
+    0u8
 }
 
 priv fn run_mcp_stdio() needs { http.Client, std.sys.Stdio } {
@@ -377,7 +492,7 @@ priv fn run_mcp_stdio() needs { http.Client, std.sys.Stdio } {
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_str,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"crimson\",\"version\":\"0.3.0\"}}}\n"
             let _ = std.sys.Stdio.write_out(reply) ?? ()
         } else if trimmed.contains("\"tools/list\"") {
-            let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_str,\"result\":{\"tools\":[{\"name\":\"crimson_markdown\",\"description\":\"Fetch a public URL and return clean zero-paint Markdown\"},{\"name\":\"crimson_article\",\"description\":\"Extract main readable article content with Readability scoring\"},{\"name\":\"crimson_metadata\",\"description\":\"Extract JSON-LD, OpenGraph, links, and form schemas as JSON\"},{\"name\":\"crimson_ax\",\"description\":\"Extract Playwright-style Accessibility Tree JSON with @eN refs\"},{\"name\":\"crimson_snapshot\",\"description\":\"Fetch a public URL and return compact @e1/@e2 interactive refs\"},{\"name\":\"crimson_tables\",\"description\":\"Extract all HTML tables as Markdown\"},{\"name\":\"crimson_eval_js\",\"description\":\"Evaluate ES2023 JavaScript in Crimson pure-Blood bytecode VM\"}]}}\n"
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_str,\"result\":{\"tools\":[{\"name\":\"crimson_markdown\",\"description\":\"Fetch a public URL and return clean zero-paint Markdown\"},{\"name\":\"crimson_article\",\"description\":\"Extract main readable article content with Readability scoring\"},{\"name\":\"crimson_chunks\",\"description\":\"Extract semantic Markdown chunks preserving heading breadcrumbs\"},{\"name\":\"crimson_metadata\",\"description\":\"Extract JSON-LD, OpenGraph, links, and form schemas as JSON\"},{\"name\":\"crimson_ax\",\"description\":\"Extract Playwright-style Accessibility Tree JSON with @eN refs\"},{\"name\":\"crimson_snapshot\",\"description\":\"Fetch a public URL and return compact @e1/@e2 interactive refs\"},{\"name\":\"crimson_tables\",\"description\":\"Extract all HTML tables as Markdown\"},{\"name\":\"crimson_eval_js\",\"description\":\"Evaluate ES2025 JavaScript in Crimson pure-Blood bytecode VM\"}]}}\n"
             let _ = std.sys.Stdio.write_out(reply) ?? ()
         } else if trimmed.contains("crimson_eval_js") {
             let code = extract_json_str(trimmed, "code") ?? "undefined"
@@ -385,7 +500,7 @@ priv fn run_mcp_stdio() needs { http.Client, std.sys.Stdio } {
             let out = escape_json(res.value)
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_str,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$out\"}]}}\n"
             let _ = std.sys.Stdio.write_out(reply) ?? ()
-        } else if trimmed.contains("crimson_markdown") || trimmed.contains("crimson_article") || trimmed.contains("crimson_metadata") || trimmed.contains("crimson_ax") || trimmed.contains("crimson_snapshot") || trimmed.contains("crimson_tables") {
+        } else if trimmed.contains("crimson_markdown") || trimmed.contains("crimson_article") || trimmed.contains("crimson_chunks") || trimmed.contains("crimson_metadata") || trimmed.contains("crimson_ax") || trimmed.contains("crimson_snapshot") || trimmed.contains("crimson_tables") {
             let url = extract_json_str(trimmed, "url") ?? "about:crimson"
             let body_out = if !url.starts_with("about:") && crimson.net.is_private_target(url) {
                 "Blocked by Crimson SSRF policy: private/local target '$url'"
@@ -397,6 +512,9 @@ priv fn run_mcp_stdio() needs { http.Client, std.sys.Stdio } {
                     crimson.extract.format_snapshot(d)
                 } else if trimmed.contains("crimson_tables") {
                     crimson.extract.format_tables_markdown(d)
+                } else if trimmed.contains("crimson_chunks") {
+                    let ch = crimson.extract.extract_chunks(d, 1000u64)
+                    crimson.extract.format_chunks_json(ch)
                 } else if trimmed.contains("crimson_article") {
                     let art = crimson.extract.extract_article(d, d.base_url)
                     "# ${art.title}\n\n${art.markdown}"
@@ -425,6 +543,8 @@ Usage:
   crimson-cli dom      <url|file|about:crimson>
   crimson-cli md       <url|file|about:crimson>     (zero-paint Markdown)
   crimson-cli article  <url|file|about:crimson>     (Readability main-content Markdown)
+  crimson-cli chunks   <url|file|about:crimson> [max_chars] (semantic Markdown chunks JSON)
+  crimson-cli batch    <urls-file> <md|article|meta|ax>     (multi-URL cached NDJSON extractor)
   crimson-cli meta     <url|file|about:crimson>     (JSON-LD, OpenGraph, links & forms JSON)
   crimson-cli ax       <url|file|about:crimson>     (Accessibility Tree JSON with @eN refs)
   crimson-cli tables   <url|file|about:crimson>     (extract HTML tables to Markdown)
@@ -434,7 +554,7 @@ Usage:
   crimson-cli bench    <url|file|about:crimson> [iters]
   crimson-cli diff     <expected.png> <actual.png> [tolerance]
   crimson-cli mcp                                   (JSON-RPC 2.0 MCP server over stdio)
-  crimson-cli cdp                                   (Chrome DevTools Protocol JSON-RPC over stdio)
+  crimson-cli cdp                                   (Chrome DevTools Protocol / BiDi over stdio)
 """
 }
 
@@ -476,6 +596,21 @@ pub fn main() -> u8 {
             let art = crimson.extract.extract_article(doc, doc.base_url)
             let _ = std.sys.Stdio.write_out("# ${art.title}\n(${art.word_count} words, ~${art.reading_time_min} min read)\n\n${art.markdown}\n") ?? ()
             return 0u8
+        }
+
+        if cmd == "chunks" {
+            let max_chars = if args.len() >= 3u64 { std.num.parse_u64(args[2u64]) ?? 1000u64 } else { 1000u64 }
+            let (url, html_src) = load_html_only(target, mut cache)
+            let doc = crimson.html.parse(html_src)
+            doc.base_url = url
+            let chunks = crimson.extract.extract_chunks(doc, max_chars)
+            let _ = std.sys.Stdio.write_out("${crimson.extract.format_chunks_json(chunks)}\n") ?? ()
+            return 0u8
+        }
+
+        if cmd == "batch" {
+            let mode = if args.len() >= 3u64 { args[2u64] } else { "md" }
+            return run_batch(target, mode)
         }
 
         if cmd == "meta" {

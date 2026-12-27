@@ -1,0 +1,463 @@
+/// Comprehensive unit test suite for `crimson.cdp`: CDP domains (Page, DOM, Runtime,
+/// Input, Emulation, Accessibility, CSS, Network), WebDriver BiDi (`browsingContext`,
+/// `script.evaluate`), pure-Blood base64 PNG screenshots, and JSON-RPC encoding.
+namespace crimson.cdp
+
+priv fn is_valid_json(s: str) -> bool {
+    let cur = std.json.Cursor.new(s)
+    let res = try { cur.raw()? }
+    res.is_ok()
+}
+
+test "CdpSession loads HTML, evaluates ES2023 JS, and produces AX tree JSON" {
+    let sess = CdpSession.new(800.0, 600.0)
+    sess.load_html("https://example.com/", "<!DOCTYPE html><html><head><title>Hi</title></head><body><a href='/go'>Go</a></body></html>")
+    assert sess.page.title == "Hi"
+    let r = sess.eval_js("[1,2,3].reduce((a,b) => a + b, 0)")
+    assert r.value == "6"
+    assert sess.ax_tree_json().contains("Go")
+}
+
+test "pure-Blood base64_encode matches RFC 4648 test vectors and PNG magic prefix" {
+    assert base64_encode(std.bytes.of_str("").view_of()) == ""
+    assert base64_encode(std.bytes.of_str("f").view_of()) == "Zg=="
+    assert base64_encode(std.bytes.of_str("fo").view_of()) == "Zm8="
+    assert base64_encode(std.bytes.of_str("foo").view_of()) == "Zm9v"
+    assert base64_encode(std.bytes.of_str("foob").view_of()) == "Zm9vYg=="
+    assert base64_encode(std.bytes.of_str("fooba").view_of()) == "Zm9vYmE="
+    assert base64_encode(std.bytes.of_str("foobar").view_of()) == "Zm9vYmFy"
+
+    let png_hdr: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    assert base64_encode(png_hdr.view_of()) == "iVBORw0KGgo="
+}
+
+test "Page.enable, setDocumentContent, getFrameTree, and reload emit lifecycle events" {
+    let sess = CdpSession.new(960.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+
+    let r_en = sess.dispatch("Page.enable", "{}", mut fonts)
+    assert r_en.is_ok()
+    assert sess.page_enabled
+
+    let r_set = sess.dispatch(
+        "Page.setDocumentContent"
+        "{\"url\":\"https://crimson.dev/app\",\"html\":\"<!DOCTYPE html><html><head><title>App</title></head><body><h1 id='h'>Hello</h1></body></html>\"}"
+        mut fonts
+    )
+    assert r_set.is_ok()
+    assert sess.page.title == "App"
+    assert r_set.events.len() == 2u64
+    assert r_set.events[0u64].method == "Page.frameNavigated"
+    assert r_set.events[1u64].method == "Page.loadEventFired"
+    assert is_valid_json(r_set.events[0u64].to_json())
+
+    let r_ft = sess.dispatch("Page.getFrameTree", "{}", mut fonts)
+    assert r_ft.is_ok()
+    assert is_valid_json(r_ft.result_json)
+    assert r_ft.result_json.contains("\"url\":\"https://crimson.dev/app\"")
+    assert r_ft.result_json.contains("\"securityOrigin\":\"https://crimson.dev\"")
+
+    // Mutate DOM then verify Page.reload restores original document content
+    let r_eval = sess.dispatch("Runtime.evaluate", "{\"expression\":\"document.getElementById('h').textContent = 'Mutated'\"}", mut fonts)
+    assert r_eval.is_ok()
+    assert sess.page.doc.text_content(sess.page.doc.find_by_id("h") ?? crimson.core.NodeId.none()) == "Mutated"
+
+    let r_rel = sess.dispatch("Page.reload", "{}", mut fonts)
+    assert r_rel.is_ok()
+    assert r_rel.events.len() == 2u64
+    assert sess.page.doc.text_content(sess.page.doc.find_by_id("h") ?? crimson.core.NodeId.none()) == "Hello"
+}
+
+test "Page.getLayoutMetrics and Page.captureScreenshot return valid metrics and base64 PNG" {
+    let sess = CdpSession.new(320.0, 200.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/shot"
+        "<!DOCTYPE html><html><body style='margin:0;background:#1e293b;color:#fff'><div style='height:420px;padding:16px'>Crimson</div></body></html>"
+    )
+
+    let r_metrics = sess.dispatch("Page.getLayoutMetrics", "{}", mut fonts)
+    assert r_metrics.is_ok()
+    assert is_valid_json(r_metrics.result_json)
+    let cur = std.json.Cursor.new(r_metrics.result_json)
+    assert ((try { cur.field("layoutViewport")?.field("clientWidth")?.as_i64()? }).ok() ?? 0) == 320
+    assert ((try { cur.field("layoutViewport")?.field("clientHeight")?.as_i64()? }).ok() ?? 0) == 200
+    assert ((try { cur.field("contentSize")?.field("height")?.as_i64()? }).ok() ?? 0) >= 420
+
+    let r_shot = sess.dispatch("Page.captureScreenshot", "{\"format\":\"png\"}", mut fonts)
+    assert r_shot.is_ok()
+    assert is_valid_json(r_shot.result_json)
+    let scur = std.json.Cursor.new(r_shot.result_json)
+    let b64 = (try { scur.field("data")?.as_str()? }).ok() ?? ""
+    // Base64 PNG files always begin with `iVBORw0KGgo` (`\x89PNG\r\n\x1a\n`)
+    assert b64.starts_with("iVBORw0KGgo")
+    assert b64.len() > 100u64
+}
+
+test "Page.navigate supports about: and data: URLs and rejects remote URLs in caps: []" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+
+    let r_about = sess.dispatch("Page.navigate", "{\"url\":\"about:crimson\"}", mut fonts)
+    assert r_about.is_ok()
+    assert is_valid_json(r_about.result_json)
+    assert sess.page.url == "about:crimson"
+
+    let r_data = sess.dispatch("Page.navigate", "{\"url\":\"data:text/html,<title>DataDoc</title><p>Hello%20World</p>\"}", mut fonts)
+    assert r_data.is_ok()
+    assert sess.page.title == "DataDoc"
+    assert sess.page.doc.text_content(sess.page.doc.root).contains("Hello World")
+
+    let r_remote = sess.dispatch("Page.navigate", "{\"url\":\"https://example.com/\"}", mut fonts)
+    assert !r_remote.is_ok()
+    assert r_remote.error_code == -32002
+}
+
+test "DOM.getDocument, querySelector, querySelectorAll, getOuterHTML, and getAttributes" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/dom"
+        "<!DOCTYPE html><html><head><title>DOM Test</title></head><body><section id='box'><p class='item' data-k='1'>One</p><p class='item' data-k='2'>Two</p></section></body></html>"
+    )
+
+    let r_doc = sess.dispatch("DOM.getDocument", "{\"depth\":3}", mut fonts)
+    assert r_doc.is_ok()
+    assert is_valid_json(r_doc.result_json)
+    let dcur = std.json.Cursor.new(r_doc.result_json)
+    assert ((try { dcur.field("root")?.field("nodeId")?.as_u64()? }).ok() ?? 0u64) == 1u64
+    assert ((try { dcur.field("root")?.field("title")?.as_str()? }).ok() ?? "") == "DOM Test"
+
+    let r_qs = sess.dispatch("DOM.querySelector", "{\"nodeId\":1,\"selector\":\"#box\"}", mut fonts)
+    assert r_qs.is_ok()
+    let qcur = std.json.Cursor.new(r_qs.result_json)
+    let box_nid = (try { qcur.field("nodeId")?.as_u64()? }).ok() ?? 0u64
+    assert box_nid > 1u64
+
+    let r_qsa = sess.dispatch("DOM.querySelectorAll", "{\"nodeId\":$box_nid,\"selector\":\"p.item\"}", mut fonts)
+    assert r_qsa.is_ok()
+    assert is_valid_json(r_qsa.result_json)
+    let first_item = sess.dispatch("DOM.querySelector", "{\"nodeId\":$box_nid,\"selector\":\"p.item\"}", mut fonts)
+    let item_nid = (try { std.json.Cursor.new(first_item.result_json).field("nodeId")?.as_u64()? }).ok() ?? 0u64
+    assert item_nid > 0u64
+    assert r_qsa.result_json.contains("$item_nid")
+
+    let r_html = sess.dispatch("DOM.getOuterHTML", "{\"nodeId\":$item_nid}", mut fonts)
+    assert r_html.is_ok()
+    let outer = (try { std.json.Cursor.new(r_html.result_json).field("outerHTML")?.as_str()? }).ok() ?? ""
+    assert outer == "<p class=\"item\" data-k=\"1\">One</p>"
+
+    let r_attrs = sess.dispatch("DOM.getAttributes", "{\"nodeId\":$item_nid}", mut fonts)
+    assert r_attrs.is_ok()
+    assert is_valid_json(r_attrs.result_json)
+    assert r_attrs.result_json.contains("\"class\",\"item\"")
+    assert r_attrs.result_json.contains("\"data-k\",\"1\"")
+}
+
+test "DOM.getBoxModel returns content, padding, border, and margin quads" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/box"
+        "<!DOCTYPE html><html><body style='margin:0'><div id='card' style='width:200px;height:100px;padding:10px;border:2px solid #000;margin:8px'>Box</div></body></html>"
+    )
+
+    let r_qs = sess.dispatch("DOM.querySelector", "{\"selector\":\"#card\"}", mut fonts)
+    let card_nid = (try { std.json.Cursor.new(r_qs.result_json).field("nodeId")?.as_u64()? }).ok() ?? 0u64
+    assert card_nid > 0u64
+
+    let r_bm = sess.dispatch("DOM.getBoxModel", "{\"nodeId\":$card_nid}", mut fonts)
+    assert r_bm.is_ok()
+    assert is_valid_json(r_bm.result_json)
+    let bcur = std.json.Cursor.new(r_bm.result_json)
+    let w = (try { bcur.field("model")?.field("width")?.as_i64()? }).ok() ?? 0
+    let h = (try { bcur.field("model")?.field("height")?.as_i64()? }).ok() ?? 0
+    // Content 200x100 + padding 20 + border 4 = 224x124
+    assert w == 224
+    assert h == 124
+    assert r_bm.result_json.contains("\"content\":[")
+    assert r_bm.result_json.contains("\"margin\":[")
+
+    let r_missing = sess.dispatch("DOM.getBoxModel", "{\"nodeId\":9999}", mut fonts)
+    assert !r_missing.is_ok()
+}
+
+test "Runtime.enable and Runtime.evaluate run ES2025 JS, emit consoleAPICalled, and mutate DOM" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/rt"
+        "<!DOCTYPE html><html><body><div id='status'>init</div></body></html>"
+    )
+
+    let r_en = sess.dispatch("Runtime.enable", "{}", mut fonts)
+    assert r_en.is_ok()
+    assert r_en.events.len() == 1u64
+    assert r_en.events[0u64].method == "Runtime.executionContextCreated"
+
+    let r_eval = sess.dispatch(
+        "Runtime.evaluate"
+        "{\"expression\":\"const m = new Map([['a', 15], ['b', 27]]); const sum = m.get('a') + m.get('b'); console.log('sum=' + sum); document.getElementById('status').textContent = 'total:' + sum; sum\"}"
+        mut fonts
+    )
+    assert r_eval.is_ok()
+    let val = (try { std.json.Cursor.new(r_eval.result_json).field("result")?.field("value")?.as_str()? }).ok() ?? ""
+    assert val == "42"
+    assert r_eval.events.len() == 1u64
+    assert r_eval.events[0u64].method == "Runtime.consoleAPICalled"
+    assert r_eval.events[0u64].params_json.contains("sum=42")
+
+    let r_qs = sess.dispatch("DOM.querySelector", "{\"selector\":\"#status\"}", mut fonts)
+    let status_nid = (try { std.json.Cursor.new(r_qs.result_json).field("nodeId")?.as_u64()? }).ok() ?? 0u64
+    let r_html = sess.dispatch("DOM.getOuterHTML", "{\"nodeId\":$status_nid}", mut fonts)
+    assert r_html.result_json.contains("total:42")
+}
+
+test "Runtime.evaluate returns error on JS exception and Runtime.callFunctionOn evaluates closures" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+
+    let r_err = sess.dispatch("Runtime.evaluate", "{\"expression\":\"throw new Error('boom')\"}", mut fonts)
+    assert !r_err.is_ok()
+    assert r_err.error_code == -32000
+    assert r_err.error_msg.contains("boom")
+    assert is_valid_json(r_err.to_json())
+
+    let r_fn = sess.dispatch("Runtime.callFunctionOn", "{\"functionDeclaration\":\"function() { return 7 * 9; }\"}", mut fonts)
+    assert r_fn.is_ok()
+    let val = (try { std.json.Cursor.new(r_fn.result_json).field("result")?.field("value")?.as_str()? }).ok() ?? ""
+    assert val == "63"
+}
+
+test "Input.dispatchMouseEvent updates hover, focus, checkbox state, and hit-tests links" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/ui"
+        "<!DOCTYPE html><html><body style='margin:0'><a id='lnk' href='/next' style='display:block;width:200px;height:40px'>Next Page</a><input id='chk' type='checkbox' style='display:block;width:40px;height:40px'></body></html>"
+    )
+
+    // Hover over link at (20, 15)
+    let r_mv = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":20,\"y\":15}", mut fonts)
+    assert r_mv.is_ok()
+    let lnk_id = sess.page.doc.find_by_id("lnk") ?? crimson.core.NodeId.none()
+    assert sess.page.doc.is_hovered(lnk_id)
+
+    // Click link -> focuses link and captures resolved href
+    let r_click = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":20,\"y\":15,\"button\":\"left\"}", mut fonts)
+    assert r_click.is_ok()
+    assert sess.page.doc.is_focused(lnk_id)
+    assert sess.last_hit_href == .Some("https://example.com/next")
+    assert r_click.result_json.contains("https://example.com/next")
+
+    // Click checkbox at (20, 55) -> focuses and checks it
+    let chk_id = sess.page.doc.find_by_id("chk") ?? crimson.core.NodeId.none()
+    assert !sess.page.doc.is_checked(chk_id)
+    let r_chk = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":20,\"y\":55,\"button\":\"left\"}", mut fonts)
+    assert r_chk.is_ok()
+    assert sess.page.doc.is_focused(chk_id)
+    assert sess.page.doc.is_checked(chk_id)
+}
+
+test "Input.dispatchKeyEvent and Input.insertText edit focused input value and support Tab & Backspace" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/form"
+        "<!DOCTYPE html><html><body style='margin:0'><input id='user' type='text' style='display:block;width:240px;height:36px'><input id='email' type='email' style='display:block;width:240px;height:36px'></body></html>"
+    )
+
+    // Click first input
+    let _ = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":20,\"y\":16}", mut fonts)
+    let user_id = sess.page.doc.find_by_id("user") ?? crimson.core.NodeId.none()
+    assert sess.page.doc.is_focused(user_id)
+
+    let r_ins = sess.dispatch("Input.insertText", "{\"text\":\"crimsn\"}", mut fonts)
+    assert r_ins.is_ok()
+    assert sess.page.doc.input_value(user_id) == "crimsn"
+
+    let _ = sess.dispatch("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"Backspace\"}", mut fonts)
+    let _ = sess.dispatch("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"o\",\"text\":\"o\"}", mut fonts)
+    let _ = sess.dispatch("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"n\",\"text\":\"n\"}", mut fonts)
+    assert sess.page.doc.input_value(user_id) == "crimson"
+
+    // Tab moves focus to second input
+    let _ = sess.dispatch("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"Tab\"}", mut fonts)
+    let email_id = sess.page.doc.find_by_id("email") ?? crimson.core.NodeId.none()
+    assert sess.page.doc.is_focused(email_id)
+    let _ = sess.dispatch("Input.insertText", "{\"text\":\"hi@crimson.dev\"}", mut fonts)
+    assert sess.page.doc.input_value(email_id) == "hi@crimson.dev"
+}
+
+test "Emulation.setDeviceMetricsOverride and setUserAgentOverride update viewport, layout, and UA" {
+    let sess = CdpSession.new(1024.0, 680.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/resp"
+        "<!DOCTYPE html><html><head><style>.p{width:900px}@media (max-width:500px){.p{width:300px}}</style></head><body style='margin:0'><div id='p' class='p'>Responsive</div></body></html>"
+    )
+
+    let r_dm = sess.dispatch("Emulation.setDeviceMetricsOverride", "{\"width\":375,\"height\":812,\"deviceScaleFactor\":2}", mut fonts)
+    assert r_dm.is_ok()
+    assert sess.viewport_w == 375.0
+    assert sess.viewport_h == 812.0
+    assert sess.device_scale == 2.0
+
+    let p_nid = (sess.page.doc.find_by_id("p") ?? crimson.core.NodeId.none()).raw.to_u64()
+    let r_css = sess.dispatch("CSS.getComputedStyleForNode", "{\"nodeId\":$p_nid}", mut fonts)
+    assert r_css.is_ok()
+    assert r_css.result_json.contains("{\"name\":\"width\",\"value\":\"300px\"}")
+
+    let r_ua = sess.dispatch("Emulation.setUserAgentOverride", "{\"userAgent\":\"CrimsonBot/2.0\"}", mut fonts)
+    assert r_ua.is_ok()
+    assert sess.user_agent == "CrimsonBot/2.0"
+}
+
+test "Accessibility.getFullAXTree and CSS.getComputedStyleForNode return structured spec JSON" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/a11y"
+        "<!DOCTYPE html><html><head><title>A11y</title><style>#cta{display:flex;color:#dc143c;padding-top:12px}</style></head><body><button id='cta'>Launch</button></body></html>"
+    )
+
+    let r_ax = sess.dispatch("Accessibility.getFullAXTree", "{}", mut fonts)
+    assert r_ax.is_ok()
+    assert is_valid_json(r_ax.result_json)
+    assert r_ax.result_json.contains("\"role\":\"button\",\"name\":\"Launch\"")
+
+    let cta_nid = (sess.page.doc.find_by_id("cta") ?? crimson.core.NodeId.none()).raw.to_u64()
+    let r_css = sess.dispatch("CSS.getComputedStyleForNode", "{\"nodeId\":$cta_nid}", mut fonts)
+    assert r_css.is_ok()
+    assert is_valid_json(r_css.result_json)
+    assert r_css.result_json.contains("{\"name\":\"display\",\"value\":\"flex\"}")
+    assert r_css.result_json.contains("{\"name\":\"color\",\"value\":\"rgb(220, 20, 60)\"}")
+    assert r_css.result_json.contains("{\"name\":\"padding-top\",\"value\":\"12px\"}")
+}
+
+test "Network.enable and Network.setExtraHTTPHeaders persist custom request headers" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+
+    let r_en = sess.dispatch("Network.enable", "{}", mut fonts)
+    assert r_en.is_ok()
+    assert sess.network_enabled
+
+    let r_hdr = sess.dispatch(
+        "Network.setExtraHTTPHeaders"
+        "{\"headers\":{\"X-Crimson-Trace\":\"abc-123\",\"Accept-Language\":\"en-US\"}}"
+        mut fonts
+    )
+    assert r_hdr.is_ok()
+    assert sess.extra_headers.len() == 2u64
+    assert sess.extra_headers[0u64].name == "X-Crimson-Trace"
+    assert sess.extra_headers[0u64].value == "abc-123"
+    assert sess.extra_headers[1u64].name == "Accept-Language"
+    assert sess.extra_headers[1u64].value == "en-US"
+}
+
+test "WebDriver BiDi browsingContext.navigate, browsingContext.getTree, and script.evaluate" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+
+    let r_nav = sess.dispatch_id(
+        7u64
+        "browsingContext.navigate"
+        "{\"context\":\"main\",\"url\":\"data:text/html,<title>BiDi</title><div id='out'>start</div>\"}"
+        mut fonts
+    )
+    assert r_nav.is_ok()
+    assert r_nav.id == 7u64
+    assert is_valid_json(r_nav.to_json())
+    assert r_nav.result_json.contains("\"navigation\":\"nav-")
+    assert r_nav.events.len() >= 1u64
+    assert r_nav.events[r_nav.events.len() - 1u64].method == "browsingContext.load"
+
+    let r_tree = sess.dispatch("browsingContext.getTree", "{}", mut fonts)
+    assert r_tree.is_ok()
+    assert is_valid_json(r_tree.result_json)
+    assert r_tree.result_json.contains("\"context\":\"main\"")
+    assert r_tree.result_json.contains("data:text/html")
+
+    let r_sc = sess.dispatch(
+        "script.evaluate"
+        "{\"expression\":\"console.log('bidi-log'); document.getElementById('out').textContent = 'updated'; 6 * 7\"}"
+        mut fonts
+    )
+    assert r_sc.is_ok()
+    assert is_valid_json(r_sc.result_json)
+    assert r_sc.result_json.contains("\"type\":\"success\"")
+    assert r_sc.result_json.contains("\"value\":\"42\"")
+    assert r_sc.events.len() == 1u64
+    assert r_sc.events[0u64].method == "log.entryAdded"
+    assert sess.page.doc.text_content(sess.page.doc.find_by_id("out") ?? crimson.core.NodeId.none()) == "updated"
+
+    let r_ex = sess.dispatch("script.evaluate", "{\"expression\":\"throw new TypeError('bad')\"}", mut fonts)
+    assert r_ex.is_ok()
+    assert r_ex.result_json.contains("\"type\":\"exception\"")
+    assert r_ex.result_json.contains("bad")
+}
+
+test "Unsupported methods and missing required params return standard JSON-RPC errors" {
+    let sess = CdpSession.new(800.0, 600.0)
+    let fonts = crimson.font.FontSet.empty()
+
+    let r_unk = sess.dispatch_id(99u64, "Foo.bar", "{}", mut fonts)
+    assert !r_unk.is_ok()
+    assert r_unk.error_code == -32601
+    let wire = r_unk.to_json()
+    assert is_valid_json(wire)
+    assert wire.contains("\"id\":99")
+    assert wire.contains("-32601")
+
+    let r_bad = sess.dispatch("DOM.querySelector", "{}", mut fonts)
+    assert !r_bad.is_ok()
+    assert r_bad.error_code == -32602
+}
+
+test "Input.dispatchMouseEvent mouseWheel scrolls viewport and Page.getLayoutMetrics reflects scroll_y" {
+    let sess = CdpSession.new(600.0, 200.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/scroll"
+        "<!DOCTYPE html><html><body style='margin:0'><div style='height:900px'>Tall Content</div></body></html>"
+    )
+    let r_w = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":100,\"y\":100,\"deltaY\":150}", mut fonts)
+    assert r_w.is_ok()
+    assert sess.page.scroll_y == 150.0
+    let r_m = sess.dispatch("Page.getLayoutMetrics", "{}", mut fonts)
+    assert r_m.is_ok()
+    let cur = std.json.Cursor.new(r_m.result_json)
+    assert ((try { cur.field("layoutViewport")?.field("pageY")?.as_i64()? }).ok() ?? 0) == 150
+}
+
+test "Input.dispatchKeyEvent Enter inserts newline inside focused textarea" {
+    let sess = CdpSession.new(600.0, 300.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/ta"
+        "<!DOCTYPE html><html><body style='margin:0'><textarea id='bio' style='display:block;width:300px;height:100px'></textarea></body></html>"
+    )
+    let _ = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":30,\"y\":30}", mut fonts)
+    let _ = sess.dispatch("Input.insertText", "{\"text\":\"Line 1\"}", mut fonts)
+    let _ = sess.dispatch("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"Enter\"}", mut fonts)
+    let _ = sess.dispatch("Input.insertText", "{\"text\":\"Line 2\"}", mut fonts)
+    let bio_id = sess.page.doc.find_by_id("bio") ?? crimson.core.NodeId.none()
+    assert sess.page.doc.input_value(bio_id) == "Line 1\nLine 2"
+}
+
+test "CSS.getComputedStyleForNode reflects live :hover pseudo-class style after mouseMoved" {
+    let sess = CdpSession.new(600.0, 300.0)
+    let fonts = crimson.font.FontSet.empty()
+    sess.load_html(
+        "https://example.com/hover"
+        "<!DOCTYPE html><html><head><style>#btn{display:block;width:180px;height:40px;background-color:#2563eb}#btn:hover{background-color:#dc143c}</style></head><body style='margin:0'><button id='btn'>Hover Me</button></body></html>"
+    )
+    let btn_nid = (sess.page.doc.find_by_id("btn") ?? crimson.core.NodeId.none()).raw.to_u64()
+    let before = sess.dispatch("CSS.getComputedStyleForNode", "{\"nodeId\":$btn_nid}", mut fonts)
+    assert before.result_json.contains("{\"name\":\"background-color\",\"value\":\"rgb(37, 99, 235)\"}")
+
+    let _ = sess.dispatch("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":40,\"y\":20}", mut fonts)
+    let after = sess.dispatch("CSS.getComputedStyleForNode", "{\"nodeId\":$btn_nid}", mut fonts)
+    assert after.result_json.contains("{\"name\":\"background-color\",\"value\":\"rgb(220, 20, 60)\"}")
+}
