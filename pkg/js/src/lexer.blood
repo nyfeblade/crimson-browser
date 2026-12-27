@@ -1,0 +1,390 @@
+/// ECMAScript lexer supporting template literal `${...}` interpolation,
+/// bitwise & compound-assignment operators, arrows, increment/decrement, and ASI newlines.
+namespace crimson.js
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Eof
+    Num
+    Str
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    Ident
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Dot
+    Colon
+    Question
+    QuestionQuestion
+    Arrow
+    Plus
+    Minus
+    Star
+    StarStar
+    Slash
+    Percent
+    PlusPlus
+    MinusMinus
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    PipeEq
+    CaretEq
+    ShlEq
+    ShrEq
+    UShrEq
+    EqEq
+    EqEqEq
+    NotEq
+    NotEqEq
+    Lt
+    Lte
+    Gt
+    Gte
+    Bang
+    AndAnd
+    OrOr
+    Amp
+    Pipe
+    Caret
+    Tilde
+    Shl
+    Shr
+    UShr
+}
+
+priv struct Token {
+    kind: TokKind
+    text: str
+    has_newline_before: bool
+}
+
+priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn lex_escape(src: str, pos: u64, mut buf: std.bytes.Bytes) -> u64 {
+    let n = src.len()
+    if pos >= n { return pos }
+    let esc = src.byte(pos)
+    let next = pos + 1u64
+    if esc == 110u8 { buf.push_byte(10u8) }
+    else if esc == 116u8 { buf.push_byte(9u8) }
+    else if esc == 114u8 { buf.push_byte(13u8) }
+    else if esc == 98u8 { buf.push_byte(8u8) }
+    else if esc == 102u8 { buf.push_byte(12u8) }
+    else if esc == 48u8 { buf.push_byte(0u8) }
+    else if esc == 120u8 && next + 2u64 <= n {
+        let h1 = src.byte(next)
+        let h2 = src.byte(next + 1u64)
+        if crimson.core.is_ascii_hex(h1) && crimson.core.is_ascii_hex(h2) {
+            let cp = (crimson.core.hex_val(h1).to_u32() << 4u32) | crimson.core.hex_val(h2).to_u32()
+            push_utf8_cp(mut buf, cp)
+            return next + 2u64
+        }
+        buf.push_byte(esc)
+    } else if esc == 117u8 && next + 4u64 <= n {
+        let h1 = src.byte(next)
+        let h2 = src.byte(next + 1u64)
+        let h3 = src.byte(next + 2u64)
+        let h4 = src.byte(next + 3u64)
+        if crimson.core.is_ascii_hex(h1) && crimson.core.is_ascii_hex(h2)
+            && crimson.core.is_ascii_hex(h3) && crimson.core.is_ascii_hex(h4) {
+            let cp = (crimson.core.hex_val(h1).to_u32() << 12u32)
+                | (crimson.core.hex_val(h2).to_u32() << 8u32)
+                | (crimson.core.hex_val(h3).to_u32() << 4u32)
+                | crimson.core.hex_val(h4).to_u32()
+            push_utf8_cp(mut buf, cp)
+            return next + 4u64
+        }
+        buf.push_byte(esc)
+    } else {
+        buf.push_byte(esc)
+    }
+    next
+}
+
+/// Scan a template literal segment starting right after opening `` ` `` (when `is_head`)
+/// or right after closing `}` of `${...}` (when `!is_head`).
+/// Returns the new byte offset in `src`.
+priv fn lex_template_segment(
+    src: str
+    start_pos: u64
+    is_head: bool
+    had_nl: bool
+    mut out: Vec<Token>
+    mut tmpl_braces: Vec<u64>
+) -> u64 {
+    let n = src.len()
+    let i = start_pos
+    let buf = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 96u8 {
+            // Closing backtick
+            i += 1u64
+            let kind: TokKind = if is_head { .Str } else { .TemplateTail }
+            out.push(Token { kind, text: buf.to_str() ?? "", has_newline_before: had_nl })
+            return i
+        }
+        if b == 36u8 && i + 1u64 < n && src.byte(i + 1u64) == 123u8 {
+            // Interpolation `${`
+            i += 2u64
+            tmpl_braces.push(0u64)
+            let kind: TokKind = if is_head { .TemplateHead } else { .TemplateMiddle }
+            out.push(Token { kind, text: buf.to_str() ?? "", has_newline_before: had_nl })
+            return i
+        }
+        if b == 92u8 && i + 1u64 < n {
+            i = lex_escape(src, i + 1u64, mut buf)
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let kind: TokKind = if is_head { .Str } else { .TemplateTail }
+    out.push(Token { kind, text: buf.to_str() ?? "", has_newline_before: had_nl })
+    i
+}
+
+priv fn tokenize(src: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let tmpl_braces: Vec<u64> = []
+    let n = src.len()
+    let i: u64 = 0u64
+    let seen_nl = false
+
+    while i < n {
+        let b = src.byte(i)
+        if crimson.core.is_ascii_whitespace(b) {
+            if b == 10u8 || b == 13u8 { seen_nl = true }
+            i += 1u64
+            continue
+        }
+        // Line comment //
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            while i < n && src.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        // Block comment /* ... */
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                if src.byte(i) == 10u8 || src.byte(i) == 13u8 { seen_nl = true }
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 }
+            continue
+        }
+
+        let nl = seen_nl
+        seen_nl = false
+
+        // Template literal `...`
+        if b == 96u8 {
+            i = lex_template_segment(src, i + 1u64, true, nl, mut out, mut tmpl_braces)
+            continue
+        }
+        // Brace tracking for template literal `${ ... }`
+        if b == 123u8 {
+            if !tmpl_braces.is_empty() {
+                let top = tmpl_braces.len() - 1u64
+                tmpl_braces[top] += 1u64
+            }
+            out.push(Token { kind: .LBrace, text: "{", has_newline_before: nl })
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            if !tmpl_braces.is_empty() {
+                let top = tmpl_braces.len() - 1u64
+                if tmpl_braces[top] == 0u64 {
+                    let _ = tmpl_braces.pop() ?? 0u64
+                    i = lex_template_segment(src, i + 1u64, false, false, mut out, mut tmpl_braces)
+                    continue
+                } else {
+                    tmpl_braces[top] -= 1u64
+                }
+            }
+            out.push(Token { kind: .RBrace, text: "}", has_newline_before: nl })
+            i += 1u64
+            continue
+        }
+        // Single or double quoted string literal
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            while i < n && src.byte(i) != quote {
+                if src.byte(i) == 92u8 && i + 1u64 < n {
+                    i = lex_escape(src, i + 1u64, mut buf)
+                } else {
+                    buf.push_byte(src.byte(i))
+                    i += 1u64
+                }
+            }
+            if i < n { i += 1u64 }
+            out.push(Token { kind: .Str, text: buf.to_str() ?? "", has_newline_before: nl })
+            continue
+        }
+        // Number literal (decimal, float, scientific, 0x hex, 0b bin, 0o oct, .5 leading dot)
+        let is_leading_dot_num = b == 46u8 && i + 1u64 < n && crimson.core.is_ascii_digit(src.byte(i + 1u64))
+        if crimson.core.is_ascii_digit(b) || is_leading_dot_num {
+            let start = i
+            if b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 120u8 || src.byte(i + 1u64) == 88u8) {
+                i += 2u64
+                while i < n && (crimson.core.is_ascii_hex(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+            } else if b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 98u8 || src.byte(i + 1u64) == 66u8) {
+                i += 2u64
+                while i < n && (src.byte(i) == 48u8 || src.byte(i) == 49u8 || src.byte(i) == 95u8) { i += 1u64 }
+            } else if b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 111u8 || src.byte(i + 1u64) == 79u8) {
+                i += 2u64
+                while i < n && ((src.byte(i) >= 48u8 && src.byte(i) <= 55u8) || src.byte(i) == 95u8) { i += 1u64 }
+            } else {
+                while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+                if i < n && src.byte(i) == 46u8 {
+                    i += 1u64
+                    while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+                }
+                if i < n && (src.byte(i) == 101u8 || src.byte(i) == 69u8) {
+                    let epos = i
+                    i += 1u64
+                    if i < n && (src.byte(i) == 43u8 || src.byte(i) == 45u8) { i += 1u64 }
+                    if i < n && crimson.core.is_ascii_digit(src.byte(i)) {
+                        while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+                    } else {
+                        i = epos
+                    }
+                }
+            }
+            out.push(Token { kind: .Num, text: src[start..i].clone(), has_newline_before: nl })
+            continue
+        }
+        // Identifier / keyword
+        if crimson.core.is_ascii_alpha(b) || b == 95u8 || b == 36u8 {
+            let start = i
+            while i < n && (crimson.core.is_ascii_alnum(src.byte(i)) || src.byte(i) == 95u8 || src.byte(i) == 36u8) {
+                i += 1u64
+            }
+            out.push(Token { kind: .Ident, text: src[start..i].clone(), has_newline_before: nl })
+            continue
+        }
+
+        // Operators & punctuation (longest match first)
+        let b2 = if i + 1u64 < n { src.byte(i + 1u64) } else { 0u8 }
+        let b3 = if i + 2u64 < n { src.byte(i + 2u64) } else { 0u8 }
+        let b4 = if i + 3u64 < n { src.byte(i + 3u64) } else { 0u8 }
+
+        // 4-char
+        if b == 62u8 && b2 == 62u8 && b3 == 62u8 && b4 == 61u8 {
+            out.push(Token { kind: .UShrEq, text: ">>>=", has_newline_before: nl }); i += 4u64
+        }
+        // 3-char
+        else if b == 61u8 && b2 == 61u8 && b3 == 61u8 {
+            out.push(Token { kind: .EqEqEq, text: "===", has_newline_before: nl }); i += 3u64
+        } else if b == 33u8 && b2 == 61u8 && b3 == 61u8 {
+            out.push(Token { kind: .NotEqEq, text: "!==", has_newline_before: nl }); i += 3u64
+        } else if b == 62u8 && b2 == 62u8 && b3 == 62u8 {
+            out.push(Token { kind: .UShr, text: ">>>", has_newline_before: nl }); i += 3u64
+        } else if b == 60u8 && b2 == 60u8 && b3 == 61u8 {
+            out.push(Token { kind: .ShlEq, text: "<<=", has_newline_before: nl }); i += 3u64
+        } else if b == 62u8 && b2 == 62u8 && b3 == 61u8 {
+            out.push(Token { kind: .ShrEq, text: ">>=", has_newline_before: nl }); i += 3u64
+        }
+        // 2-char
+        else if b == 61u8 && b2 == 62u8 {
+            out.push(Token { kind: .Arrow, text: "=>", has_newline_before: nl }); i += 2u64
+        } else if b == 61u8 && b2 == 61u8 {
+            out.push(Token { kind: .EqEq, text: "==", has_newline_before: nl }); i += 2u64
+        } else if b == 33u8 && b2 == 61u8 {
+            out.push(Token { kind: .NotEq, text: "!=", has_newline_before: nl }); i += 2u64
+        } else if b == 60u8 && b2 == 61u8 {
+            out.push(Token { kind: .Lte, text: "<=", has_newline_before: nl }); i += 2u64
+        } else if b == 62u8 && b2 == 61u8 {
+            out.push(Token { kind: .Gte, text: ">=", has_newline_before: nl }); i += 2u64
+        } else if b == 60u8 && b2 == 60u8 {
+            out.push(Token { kind: .Shl, text: "<<", has_newline_before: nl }); i += 2u64
+        } else if b == 62u8 && b2 == 62u8 {
+            out.push(Token { kind: .Shr, text: ">>", has_newline_before: nl }); i += 2u64
+        } else if b == 38u8 && b2 == 38u8 {
+            out.push(Token { kind: .AndAnd, text: "&&", has_newline_before: nl }); i += 2u64
+        } else if b == 124u8 && b2 == 124u8 {
+            out.push(Token { kind: .OrOr, text: "||", has_newline_before: nl }); i += 2u64
+        } else if b == 63u8 && b2 == 63u8 {
+            out.push(Token { kind: .QuestionQuestion, text: "??", has_newline_before: nl }); i += 2u64
+        } else if b == 43u8 && b2 == 43u8 {
+            out.push(Token { kind: .PlusPlus, text: "++", has_newline_before: nl }); i += 2u64
+        } else if b == 45u8 && b2 == 45u8 {
+            out.push(Token { kind: .MinusMinus, text: "--", has_newline_before: nl }); i += 2u64
+        } else if b == 43u8 && b2 == 61u8 {
+            out.push(Token { kind: .PlusEq, text: "+=", has_newline_before: nl }); i += 2u64
+        } else if b == 45u8 && b2 == 61u8 {
+            out.push(Token { kind: .MinusEq, text: "-=", has_newline_before: nl }); i += 2u64
+        } else if b == 42u8 && b2 == 42u8 {
+            out.push(Token { kind: .StarStar, text: "**", has_newline_before: nl }); i += 2u64
+        } else if b == 42u8 && b2 == 61u8 {
+            out.push(Token { kind: .StarEq, text: "*=", has_newline_before: nl }); i += 2u64
+        } else if b == 47u8 && b2 == 61u8 {
+            out.push(Token { kind: .SlashEq, text: "/=", has_newline_before: nl }); i += 2u64
+        } else if b == 37u8 && b2 == 61u8 {
+            out.push(Token { kind: .PercentEq, text: "%=", has_newline_before: nl }); i += 2u64
+        } else if b == 38u8 && b2 == 61u8 {
+            out.push(Token { kind: .AmpEq, text: "&=", has_newline_before: nl }); i += 2u64
+        } else if b == 124u8 && b2 == 61u8 {
+            out.push(Token { kind: .PipeEq, text: "|=", has_newline_before: nl }); i += 2u64
+        } else if b == 94u8 && b2 == 61u8 {
+            out.push(Token { kind: .CaretEq, text: "^=", has_newline_before: nl }); i += 2u64
+        }
+        // 1-char
+        else if b == 40u8 { out.push(Token { kind: .LParen, text: "(", has_newline_before: nl }); i += 1u64 }
+        else if b == 41u8 { out.push(Token { kind: .RParen, text: ")", has_newline_before: nl }); i += 1u64 }
+        else if b == 91u8 { out.push(Token { kind: .LBracket, text: "[", has_newline_before: nl }); i += 1u64 }
+        else if b == 93u8 { out.push(Token { kind: .RBracket, text: "]", has_newline_before: nl }); i += 1u64 }
+        else if b == 59u8 { out.push(Token { kind: .Semi, text: ";", has_newline_before: nl }); i += 1u64 }
+        else if b == 44u8 { out.push(Token { kind: .Comma, text: ",", has_newline_before: nl }); i += 1u64 }
+        else if b == 46u8 { out.push(Token { kind: .Dot, text: ".", has_newline_before: nl }); i += 1u64 }
+        else if b == 58u8 { out.push(Token { kind: .Colon, text: ":", has_newline_before: nl }); i += 1u64 }
+        else if b == 63u8 { out.push(Token { kind: .Question, text: "?", has_newline_before: nl }); i += 1u64 }
+        else if b == 43u8 { out.push(Token { kind: .Plus, text: "+", has_newline_before: nl }); i += 1u64 }
+        else if b == 45u8 { out.push(Token { kind: .Minus, text: "-", has_newline_before: nl }); i += 1u64 }
+        else if b == 42u8 { out.push(Token { kind: .Star, text: "*", has_newline_before: nl }); i += 1u64 }
+        else if b == 47u8 { out.push(Token { kind: .Slash, text: "/", has_newline_before: nl }); i += 1u64 }
+        else if b == 37u8 { out.push(Token { kind: .Percent, text: "%", has_newline_before: nl }); i += 1u64 }
+        else if b == 61u8 { out.push(Token { kind: .Eq, text: "=", has_newline_before: nl }); i += 1u64 }
+        else if b == 60u8 { out.push(Token { kind: .Lt, text: "<", has_newline_before: nl }); i += 1u64 }
+        else if b == 62u8 { out.push(Token { kind: .Gt, text: ">", has_newline_before: nl }); i += 1u64 }
+        else if b == 33u8 { out.push(Token { kind: .Bang, text: "!", has_newline_before: nl }); i += 1u64 }
+        else if b == 38u8 { out.push(Token { kind: .Amp, text: "&", has_newline_before: nl }); i += 1u64 }
+        else if b == 124u8 { out.push(Token { kind: .Pipe, text: "|", has_newline_before: nl }); i += 1u64 }
+        else if b == 94u8 { out.push(Token { kind: .Caret, text: "^", has_newline_before: nl }); i += 1u64 }
+        else if b == 126u8 { out.push(Token { kind: .Tilde, text: "~", has_newline_before: nl }); i += 1u64 }
+        else { i += 1u64 }
+    }
+    out.push(Token { kind: .Eof, text: "", has_newline_before: seen_nl })
+    out
+}

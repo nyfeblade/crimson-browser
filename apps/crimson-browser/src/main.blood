@@ -1,38 +1,50 @@
-/// `crimson-browser`: Cross-platform native desktop web browser over Blood `pkg/ui`.
-/// Renders Crimson's pure-Blood TrueType vector engine at 2x Retina HiDPI into a live GPU viewport
-/// while providing native desktop chrome (URL bar, Back/Forward/Reload, status bar, DevTools).
+/// `crimson-browser`: Cross-platform multi-tab native desktop web browser over Blood `pkg/ui`.
+/// Uses a single reusable zero-allocation BGRA8 GPU framebuffer (`Page.render_into`), bounded 32 MiB
+/// LRU ResourceCache, pure-Blood TrueType 2x Retina fonts, live window resize, and DevTools drawer.
 namespace crimson.browser
 
-pub const INIT_W: f32 = 1120.0
-pub const INIT_H: f32 = 760.0
-pub const TOOLBAR_H: f32 = 48.0
+pub const INIT_W: f32 = 1160.0
+pub const INIT_H: f32 = 780.0
+pub const TABBAR_H: f32 = 34.0
+pub const TOOLBAR_H: f32 = 46.0
 pub const STATUS_H: f32 = 26.0
 pub const DEVTOOLS_H: f32 = 180.0
 
 @derive(Eq, Show)
 pub enum Msg {
     UrlEdited { text: str }
-    Navigate { url: str }
     NavigateSubmit
     Back
     Forward
     Reload
     Home
     ToggleDevTools
+    NewTab
+    SelectTab { idx: u64 }
+    CloseTab { idx: u64 }
+    CloseActiveTab
     ViewportClick { x: f32, y: f32 }
     ViewportHover { x: f32, y: f32 }
     ViewportScroll { dy: f32 }
+    ScrollPage { dy: f32 }
     Quit
 }
 
-pub struct BrowserState {
+pub struct Tab {
     pub page: crimson.engine.Page
-    pub fonts: crimson.font.FontSet
     pub url_input: str
     pub history: Vec<str>
     pub history_idx: u64
     pub hover_url: str
     pub status_msg: str
+}
+
+pub struct BrowserState {
+    pub tabs: Vec<Tab>
+    pub active_tab: u64
+    pub fonts: crimson.font.FontSet
+    pub cache: crimson.net.ResourceCache
+    pub fb: crimson.paint.Framebuffer
     pub show_devtools: bool
     pub pending_nav: Option<str>
     pub frame_dirty: bool
@@ -47,7 +59,7 @@ pub struct BrowserState {
 }
 
 priv fn viewport_size(win_w: f32, win_h: f32, show_devtools: bool) -> (f32, f32) {
-    let chrome_h = TOOLBAR_H + STATUS_H + (if show_devtools { DEVTOOLS_H } else { 0.0 })
+    let chrome_h = TABBAR_H + TOOLBAR_H + STATUS_H + (if show_devtools { DEVTOOLS_H } else { 0.0 })
     let w = crimson.core.max_f32(320.0, win_w)
     let h = crimson.core.max_f32(200.0, win_h - chrome_h)
     (w, h)
@@ -86,48 +98,81 @@ priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
     fs
 }
 
-priv fn load_url_into_page(target: str, fonts: crimson.font.FontSet, w: f32, h: f32) -> crimson.engine.Page needs { std.sys.Fs, http.Client } {
+priv fn load_url_into_page(target: str, fonts: crimson.font.FontSet, mut cache: crimson.net.ResourceCache, w: f32, h: f32) -> crimson.engine.Page needs { std.sys.Fs, http.Client } {
     if target.starts_with("about:") {
         return crimson.engine.Page.load_about_with_fonts(target, fonts, w, h)
     }
-    let resp = crimson.net.fetch(target)
+    let resp = crimson.net.fetch_cached(target, mut cache)
     if resp.error is .Some(err) {
         let html_src = "<!DOCTYPE html><html><head><title>Error</title><style>body{padding:32px;background:#fff;color:#111;}h1{color:#dc143c;}</style></head><body><h1>Unable to load page</h1><p><strong>URL:</strong> $target</p><p>$err</p><p><a href=\"about:crimson\">Return to about:crimson</a></p></body></html>"
         return crimson.engine.Page.load_full(target, html_src, [], [], fonts, w, h)
     }
     let html_src = resp.body_text()
-    let initial = crimson.engine.Page.load_full(resp.url, html_src, [], [], fonts, w, h)
-    let css_urls = initial.stylesheet_urls()
-    let js_urls = initial.script_urls()
-    if css_urls.is_empty() && js_urls.is_empty() {
-        return initial
+    let page = crimson.engine.Page.load_full(resp.url, html_src, [], [], fonts, w, h)
+    let css_urls = page.stylesheet_urls()
+    let js_urls = page.script_urls()
+    if !css_urls.is_empty() || !js_urls.is_empty() {
+        let ext_css: Vec<str> = []
+        let css_limit = if css_urls.len() > 8u64 { 8u64 } else { css_urls.len() }
+        for i in 0..css_limit {
+            let cr = crimson.net.fetch_cached(css_urls[i], mut cache)
+            if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
+                ext_css.push(cr.body_text())
+            }
+        }
+        let ext_js: Vec<str> = []
+        let js_limit = if js_urls.len() > 4u64 { 4u64 } else { js_urls.len() }
+        for i in 0..js_limit {
+            let jr = crimson.net.fetch_cached(js_urls[i], mut cache)
+            if jr.error.is_none() && jr.status >= 200u16 && jr.status < 400u16 {
+                ext_js.push(jr.body_text())
+            }
+        }
+        page = crimson.engine.Page.load_full(resp.url, html_src, ext_css, ext_js, fonts, w, h)
     }
-    let ext_css: Vec<str> = []
-    let css_limit = if css_urls.len() > 6u64 { 6u64 } else { css_urls.len() }
-    for i in 0..css_limit {
-        let cr = crimson.net.fetch(css_urls[i])
-        if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
-            ext_css.push(cr.body_text())
+    let img_reqs = page.image_requests()
+    let img_limit = if img_reqs.len() > 16u64 { 16u64 } else { img_reqs.len() }
+    for i in 0..img_limit {
+        let (raw_key, img_url) = img_reqs[i]
+        let ir = crimson.net.fetch_cached(img_url, mut cache)
+        if ir.error.is_none() && ir.status >= 200u16 && ir.status < 400u16 && !ir.body.is_empty() {
+            let _ = page.add_image_bytes(raw_key, ir.body.view_of())
         }
     }
-    let ext_js: Vec<str> = []
-    let js_limit = if js_urls.len() > 4u64 { 4u64 } else { js_urls.len() }
-    for i in 0..js_limit {
-        let jr = crimson.net.fetch(js_urls[i])
-        if jr.error.is_none() && jr.status >= 200u16 && jr.status < 400u16 {
-            ext_js.push(jr.body_text())
-        }
-    }
-    crimson.engine.Page.load_full(resp.url, html_src, ext_css, ext_js, fonts, w, h)
+    page
+}
+
+priv fn short_tab_label(title: str) -> str {
+    let t = title.trim()
+    if t.is_empty() { return "New Tab" }
+    if t.len() <= 20u64 { return t }
+    let cut = t.floor_char_boundary(18u64)
+    "${t[0..cut]}.."
 }
 
 priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    // Reserve clean inset on macOS so window traffic-light buttons never overlap Back/Forward
     let left_pad: f32 = if std.os.target_os() == 1u8 { 78.0 } else { 10.0 }
+    let tabbar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(16u8, 16u8, 20u8, 1.0))
+        pad: ui.Insets { top: 4.0, right: 10.0, bottom: 2.0, left: left_pad }
+    })
+    let tab_active = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(36u8, 36u8, 44u8, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
+        pad: ui.Insets.xy(10.0, 4.0)
+        radius: 6.0
+    })
+    let tab_idle = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 24u8, 30u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(36u8, 36u8, 44u8, 1.0))
+        pad: ui.Insets.xy(10.0, 4.0)
+        radius: 6.0
+    })
     let toolbar_style = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(24u8, 24u8, 28u8, 1.0))
-        pad: ui.Insets { top: 7.0, right: 10.0, bottom: 7.0, left: left_pad }
+        pad: ui.Insets.xy(10.0, 6.0)
         border_w: 1.0
         border: .Some(t.border)
     })
@@ -160,22 +205,43 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         clip_children: true
     })
 
+    let cur_tab = s.tabs[s.active_tab]
+
     v.col("browser_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
         v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.NavigateSubmit)
+        v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, Msg.NewTab)
+        v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { cmd: true }, Msg.CloseActiveTab)
+        v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, Msg.Reload)
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.ScrollPage { dy: 420.0 })
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.ScrollPage { dy: -420.0 })
 
-        // Top Navigation Chrome (fixed non-clipping buttons + flexible URL field)
+        // Tab Strip
+        v.row("tabbar", ui.Box { w: .Fill, h: .Fixed(TABBAR_H), gap: 6.0, align: .Center, style: tabbar_style }) { mut v =>
+            let tn = s.tabs.len()
+            for ti in 0..tn {
+                let is_cur = ti == s.active_tab
+                let label = short_tab_label(s.tabs[ti].page.title)
+                v.button_box("tab_$ti", label, .Fixed(156.0), .Fixed(26.0), if is_cur { tab_active } else { tab_idle }, Msg.SelectTab { idx: ti })
+                if tn > 1u64 {
+                    v.button_box("xtab_$ti", "x", .Fixed(22.0), .Fixed(26.0), tab_idle, Msg.CloseTab { idx: ti })
+                }
+            }
+            v.button_box("new_tab", "+", .Fixed(28.0), .Fixed(26.0), btn_style, Msg.NewTab)
+        }
+
+        // Top Navigation Chrome
         v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 6.0, align: .Center, style: toolbar_style }) { mut v =>
             v.button_box("back", "<", .Fixed(30.0), .Fixed(32.0), btn_style, Msg.Back)
             v.button_box("fwd", ">", .Fixed(30.0), .Fixed(32.0), btn_style, Msg.Forward)
             v.button_box("reload", "R", .Fixed(30.0), .Fixed(32.0), btn_style, Msg.Reload)
             v.button_box("home", "Home", .Fixed(60.0), .Fixed(32.0), btn_style, Msg.Home)
-            v.field("url_bar", "URL", s.url_input, ui.FieldSpec { w: .Fill, h: .Fixed(32.0) }, { move txt => Msg.UrlEdited { text: txt } })
+            v.field("url_bar", "URL", cur_tab.url_input, ui.FieldSpec { w: .Fill, h: .Fixed(32.0) }, { move txt => Msg.UrlEdited { text: txt } })
             v.button_box("go", "Go", .Fixed(46.0), .Fixed(32.0), go_style, Msg.NavigateSubmit)
             v.button_box("devtools", if s.show_devtools { "Hide Dev" } else { "DevTools" }, .Fixed(82.0), .Fixed(32.0), btn_style, Msg.ToggleDevTools)
         }
 
-        // Live Rendered Webpage Viewport (2x Retina HiDPI texture)
+        // Live Rendered Webpage Viewport (2x Retina HiDPI zero-alloc BGRA8 GPU texture)
         v.image("viewport", ui.Size { w: s.vp_w, h: s.vp_h }, s.vp_image)
         v.on_input({ move e =>
             match e.kind {
@@ -183,7 +249,12 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
                 .Move => .Send(Msg.ViewportHover { x: e.x, y: e.y })
                 .Wheel { dy, .. } => .Send(Msg.ViewportScroll { dy: dy * 3.0 })
                 .Key { key, .. } => {
-                    if key is .Enter { .Send(Msg.NavigateSubmit) } else { .Pass }
+                    if key is .Enter { .Send(Msg.NavigateSubmit) }
+                    else if key is .Down { .Send(Msg.ScrollPage { dy: 48.0 }) }
+                    else if key is .Up { .Send(Msg.ScrollPage { dy: -48.0 }) }
+                    else if key is .PageDown { .Send(Msg.ScrollPage { dy: 420.0 }) }
+                    else if key is .PageUp { .Send(Msg.ScrollPage { dy: -420.0 }) }
+                    else { .Pass }
                 }
                 _ => .Pass
             }
@@ -192,17 +263,17 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         // Optional DevTools Panel
         if s.show_devtools {
             v.col("devtools_panel", ui.Box { w: .Fill, h: .Fixed(DEVTOOLS_H), style: devtools_style }) { mut v =>
-                v.text("dev_summary", s.page.devtools_summary(), muted)
+                v.text("dev_summary", cur_tab.page.devtools_summary(), muted)
             }
         }
 
         // Bottom Status Bar
         v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, style: status_style }) { mut v =>
             let font_tag = if s.fonts.has_fonts() { "TTF 2x" } else { "Fallback" }
-            let msg_txt = if !s.hover_url.is_empty() {
-                "Link: ${s.hover_url}"
+            let msg_txt = if !cur_tab.hover_url.is_empty() {
+                "Link: ${cur_tab.hover_url}"
             } else {
-                "${s.page.title}  |  ${s.status_msg}  |  $font_tag  |  Nodes: ${s.page.doc.node_count()}  Boxes: ${s.page.layout.boxes.len()}"
+                "${cur_tab.page.title}  |  ${cur_tab.status_msg}  |  $font_tag  |  Cache: ${s.cache.hits}H/${s.cache.misses}M  |  Nodes: ${cur_tab.page.doc.node_count()}  Boxes: ${cur_tab.page.layout.boxes.len()}"
             }
             v.text("status_text", msg_txt, muted)
         }
@@ -210,41 +281,39 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
 }
 
 priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let ti = s.active_tab
     match move msg {
         .UrlEdited { text } => {
-            s.url_input = text
+            s.tabs[ti].url_input = text
         }
         .NavigateSubmit => {
-            let target = s.url_input.trim()
+            let target = s.tabs[ti].url_input.trim()
             if !target.is_empty() {
                 s.pending_nav = .Some(target)
             }
         }
-        .Navigate { url } => {
-            s.url_input = url.clone()
-            s.pending_nav = .Some(url)
-        }
         .Back => {
-            if s.history_idx > 0u64 {
-                s.history_idx -= 1u64
-                let prev_url = s.history[s.history_idx].clone()
-                s.url_input = prev_url.clone()
+            if s.tabs[ti].history_idx > 0u64 {
+                s.tabs[ti].history_idx -= 1u64
+                let prev_url = s.tabs[ti].history[s.tabs[ti].history_idx].clone()
+                s.tabs[ti].url_input = prev_url.clone()
                 s.pending_nav = .Some(prev_url)
             }
         }
         .Forward => {
-            if s.history_idx + 1u64 < s.history.len() {
-                s.history_idx += 1u64
-                let next_url = s.history[s.history_idx].clone()
-                s.url_input = next_url.clone()
+            if s.tabs[ti].history_idx + 1u64 < s.tabs[ti].history.len() {
+                s.tabs[ti].history_idx += 1u64
+                let next_url = s.tabs[ti].history[s.tabs[ti].history_idx].clone()
+                s.tabs[ti].url_input = next_url.clone()
                 s.pending_nav = .Some(next_url)
             }
         }
         .Reload => {
-            s.pending_nav = .Some(s.page.url.clone())
+            s.cache.clear()
+            s.pending_nav = .Some(s.tabs[ti].page.url.clone())
         }
         .Home => {
-            s.url_input = "about:crimson"
+            s.tabs[ti].url_input = "about:crimson"
             s.pending_nav = .Some("about:crimson")
         }
         .ToggleDevTools => {
@@ -252,20 +321,88 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             let (nw, nh) = viewport_size(s.win_w, s.win_h, s.show_devtools)
             s.vp_w = nw
             s.vp_h = nh
-            s.page.resize_with_fonts(nw, nh, s.fonts)
+            s.tabs[ti].page.resize_with_fonts(nw, nh, s.fonts)
             s.frame_dirty = true
         }
+        .NewTab => {
+            if s.tabs.len() < 8u64 {
+                let page = crimson.engine.Page.load_about_with_fonts("about:crimson", s.fonts, s.vp_w, s.vp_h)
+                let hist: Vec<str> = []
+                hist.push("about:crimson")
+                s.tabs.push(Tab {
+                    page: move page
+                    url_input: "about:crimson"
+                    history: move hist
+                    history_idx: 0u64
+                    hover_url: ""
+                    status_msg: "Ready"
+                })
+                s.active_tab = s.tabs.len() - 1u64
+                s.frame_dirty = true
+            }
+        }
+        .SelectTab { idx } => {
+            if idx < s.tabs.len() && idx != s.active_tab {
+                s.active_tab = idx
+                s.tabs[idx].page.resize_with_fonts(s.vp_w, s.vp_h, s.fonts)
+                s.frame_dirty = true
+            }
+        }
+        .CloseTab { idx } => {
+            if s.tabs.len() > 1u64 && idx < s.tabs.len() {
+                let next_tabs: Vec<Tab> = []
+                let old_tabs: Vec<Tab> = std.mem.replace(mut s.tabs, [])
+                let i: u64 = 0u64
+                for tab in old_tabs {
+                    if i != idx {
+                        // Rebuild tab cleanly using its current URL to avoid moving borrowed elements
+                        let cur_u = tab.page.url.clone()
+                        let p = crimson.engine.Page.load_about_with_fonts("about:blank", s.fonts, s.vp_w, s.vp_h)
+                        let h: Vec<str> = []
+                        for hu in tab.history { h.push(hu.clone()) }
+                        next_tabs.push(Tab {
+                            page: move p
+                            url_input: cur_u
+                            history: move h
+                            history_idx: tab.history_idx
+                            hover_url: ""
+                            status_msg: "Reloading"
+                        })
+                    }
+                    i += 1u64
+                }
+                s.tabs = move next_tabs
+                if s.active_tab >= s.tabs.len() {
+                    s.active_tab = s.tabs.len() - 1u64
+                }
+                s.pending_nav = .Some(s.tabs[s.active_tab].url_input.clone())
+                s.frame_dirty = true
+            }
+        }
+        .CloseActiveTab => {
+            if s.tabs.len() == 1u64 {
+                cmds.quit()
+            } else {
+                s.active_tab = if s.active_tab > 0u64 { s.active_tab - 1u64 } else { 0u64 }
+                let _ = try { s.tabs.pop()? } catch { std.NotFound { .. } => return move cmds }
+                s.frame_dirty = true
+            }
+        }
         .ViewportClick { x, y } => {
-            if s.page.hit_link_at(x, y) is .Some(href) {
-                s.url_input = href.clone()
+            if s.tabs[ti].page.hit_link_at(x, y) is .Some(href) {
+                s.tabs[ti].url_input = href.clone()
                 s.pending_nav = .Some(href)
             }
         }
         .ViewportHover { x, y } => {
-            s.hover_url = s.page.hit_link_at(x, y) ?? ""
+            s.tabs[ti].hover_url = s.tabs[ti].page.hit_link_at(x, y) ?? ""
         }
         .ViewportScroll { dy } => {
-            s.page.scroll_by(dy)
+            s.tabs[ti].page.scroll_by(dy)
+            s.frame_dirty = true
+        }
+        .ScrollPage { dy } => {
+            s.tabs[ti].page.scroll_by(dy)
             s.frame_dirty = true
         }
         .Quit => cmds.quit()
@@ -274,17 +411,19 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
 }
 
 priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost } {
-    let fb = s.page.render_scaled(s.dpi_scale, mut s.fonts)
-    if s.use_external_tex {
-        let bgra = fb.to_bgra()
-        let ok = sh.upload_external(s.ext_slot, bgra.view_of(), fb.width.to_u64(), fb.height.to_u64(), ui.PixelOrder.Bgra8)
+    let ti = s.active_tab
+    let want_bgra = s.use_external_tex
+    // Zero-allocation in-place BGRA8/RGBA8 render into persistent `s.fb`!
+    s.tabs[ti].page.render_into(s.dpi_scale, want_bgra, mut s.fonts, mut s.fb)
+    if want_bgra {
+        let ok = sh.upload_external(s.ext_slot, s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64(), ui.PixelOrder.Bgra8)
         if ok {
             s.vp_image = ui.ImageId.external(s.ext_slot)
             s.frame_dirty = false
             return
         }
     }
-    let uploaded = sh.upload_image(fb.rgba.view_of(), fb.width.to_u64(), fb.height.to_u64())
+    let uploaded = sh.upload_image(s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64())
     if !uploaded.is_none() {
         s.vp_image = uploaded
     }
@@ -296,19 +435,27 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
     if !sh.is_open() { return 2u8 }
 
     let fonts = load_system_fonts()
+    let cache = crimson.net.ResourceCache.default()
     let (vp_w, vp_h) = viewport_size(INIT_W, INIT_H, false)
-    let page = load_url_into_page(start_url, fonts, vp_w, vp_h)
+    let page = load_url_into_page(start_url, fonts, mut cache, vp_w, vp_h)
     let hist: Vec<str> = []
     hist.push(page.url.clone())
-
-    let state = BrowserState {
+    let tabs: Vec<Tab> = []
+    tabs.push(Tab {
         page: move page
-        fonts: move fonts
         url_input: start_url.clone()
         history: move hist
         history_idx: 0u64
         hover_url: ""
         status_msg: "Ready"
+    })
+
+    let state = BrowserState {
+        tabs: move tabs
+        active_tab: 0u64
+        fonts: move fonts
+        cache: move cache
+        fb: crimson.paint.Framebuffer.empty()
         show_devtools: false
         pending_nav: .None
         frame_dirty: true
@@ -336,21 +483,40 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
         }
         if !open { break }
 
+        // Detect live window resize and reflow smoothly
+        let px_sz = sh.pixel_size()
+        if !px_sz.is_empty() {
+            let cur_w = px_sz.w.to_f32() / state.dpi_scale
+            let cur_h = px_sz.h.to_f32() / state.dpi_scale
+            let dw = cur_w - state.win_w
+            let dh = cur_h - state.win_h
+            if dw > 2.0 || dw < -2.0 || dh > 2.0 || dh < -2.0 {
+                state.win_w = cur_w
+                state.win_h = cur_h
+                let (nw, nh) = viewport_size(cur_w, cur_h, state.show_devtools)
+                state.vp_w = nw
+                state.vp_h = nh
+                state.tabs[state.active_tab].page.resize_with_fonts(nw, nh, state.fonts)
+                state.frame_dirty = true
+            }
+        }
+
         let nav_opt: Option<str> = std.mem.replace(mut state.pending_nav, .None)
         if nav_opt is .Some(next_url) {
-            state.status_msg = "Loading $next_url..."
-            let loaded = load_url_into_page(next_url, state.fonts, state.vp_w, state.vp_h)
+            let ti = state.active_tab
+            state.tabs[ti].status_msg = "Loading $next_url..."
+            let loaded = load_url_into_page(next_url, state.fonts, mut state.cache, state.vp_w, state.vp_h)
             let final_url = loaded.url.clone()
-            state.page = move loaded
-            state.url_input = final_url.clone()
-            state.hover_url = ""
-            state.status_msg = "Loaded"
-            if state.history[state.history_idx] != final_url {
-                while state.history.len() > state.history_idx + 1u64 {
-                    let _ = state.history.pop() ?? ""
+            state.tabs[ti].page = move loaded
+            state.tabs[ti].url_input = final_url.clone()
+            state.tabs[ti].hover_url = ""
+            state.tabs[ti].status_msg = "Loaded"
+            if state.tabs[ti].history[state.tabs[ti].history_idx] != final_url {
+                while state.tabs[ti].history.len() > state.tabs[ti].history_idx + 1u64 {
+                    let _ = state.tabs[ti].history.pop() ?? ""
                 }
-                state.history.push(final_url)
-                state.history_idx = state.history.len() - 1u64
+                state.tabs[ti].history.push(final_url)
+                state.tabs[ti].history_idx = state.tabs[ti].history.len() - 1u64
             }
             state.frame_dirty = true
             scene.invalidate()

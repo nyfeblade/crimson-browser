@@ -14,8 +14,8 @@ pub struct GlyphBitmap {
 priv struct Edge {
     x0: f32
     y0: f32
-    x1: f32
     y1: f32
+    dx_dy: f32
     dir: i32
 }
 
@@ -23,9 +23,9 @@ priv fn push_edge(mut edges: Vec<Edge>, ax: f32, ay: f32, bx: f32, by: f32) {
     let dy = by - ay
     if dy > -0.0001 && dy < 0.0001 { return }
     if ay < by {
-        edges.push(Edge { x0: ax, y0: ay, x1: bx, y1: by, dir: 1 })
+        edges.push(Edge { x0: ax, y0: ay, y1: by, dx_dy: (bx - ax) / dy, dir: 1 })
     } else {
-        edges.push(Edge { x0: bx, y0: by, x1: ax, y1: ay, dir: -1 })
+        edges.push(Edge { x0: bx, y0: by, y1: ay, dx_dy: (ax - bx) / (ay - by), dir: -1 })
     }
 }
 
@@ -142,7 +142,7 @@ pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: Ra
     let fake_bold = style.fake_bold
     let fake_italic = style.fake_italic
     let gid = face.glyph_id(cp)
-    let adv = face.advance_px_for_gid(gid, size_px)
+    let adv = face.advance_px(cp, size_px)
     let .Some(outline) = face.glyph_outline(gid) else {
         return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
     }
@@ -170,14 +170,14 @@ pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: Ra
     let shift_x = ix0.to_f32()
     let shift_y = -iy0.to_f32()
 
-    let edges: Vec<Edge> = []
+    let edges: Vec<Edge> = Vec.with_capacity<Edge>(64u64)
     for c in outline.contours {
         contour_to_edges(c, scale, shift_x, shift_y, shear, mut edges)
     }
 
     let alpha: Vec<u8> = Vec.filled<u8>(w * h, 0u8)
     let cov: Vec<f32> = Vec.filled<f32>(w, 0.0)
-    let crossings: Vec<Cross> = []
+    let crossings: Vec<Cross> = Vec.with_capacity<Cross>(16u64)
 
     for py in 0..h {
         for x in 0..w { cov[x] = 0.0 }
@@ -187,8 +187,7 @@ pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: Ra
             crossings.clear()
             for e in edges {
                 if sy >= e.y0 && sy < e.y1 {
-                    let t = (sy - e.y0) / (e.y1 - e.y0)
-                    let cx = e.x0 + t * (e.x1 - e.x0)
+                    let cx = e.x0 + (sy - e.y0) * e.dx_dy
                     crossings.push(Cross { x: cx, dir: e.dir })
                 }
             }
@@ -252,7 +251,7 @@ pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: Ra
     }
 }
 
-/// Collection of parsed TrueType faces (Regular, Bold, Italic, Monospace) plus a fast glyph bitmap cache.
+/// Collection of parsed TrueType faces (Regular, Bold, Italic, Monospace) plus an O(1) glyph bitmap cache.
 pub struct FontSet {
     pub regular: Option<FontFace>
     pub bold: Option<FontFace>
@@ -260,6 +259,7 @@ pub struct FontSet {
     pub mono: Option<FontFace>
     pub cache_keys: Vec<u64>
     pub cache_vals: Vec<GlyphBitmap>
+    pub cache_index: Map<u64, u64>
 }
 
 pub fn FontSet.empty() -> FontSet {
@@ -270,16 +270,28 @@ pub fn FontSet.empty() -> FontSet {
         mono: .None
         cache_keys: []
         cache_vals: []
+        cache_index: Map.new<u64, u64>()
     }
+}
+
+priv fn clear_glyph_cache(mut fs: FontSet) {
+    fs.cache_keys.clear()
+    fs.cache_vals.clear()
+    fs.cache_index.clear()
 }
 
 pub fn FontSet.has_fonts(fs: FontSet) -> bool {
     fs.regular.is_some()
 }
 
+pub fn FontSet.cache_len(fs: FontSet) -> u64 {
+    fs.cache_vals.len()
+}
+
 pub fn FontSet.load_regular(mut fs: FontSet, bytes: [u8]) -> bool {
     if FontFace.parse(bytes) is .Some(face) {
         fs.regular = .Some(move face)
+        clear_glyph_cache(mut fs)
         true
     } else {
         false
@@ -289,6 +301,7 @@ pub fn FontSet.load_regular(mut fs: FontSet, bytes: [u8]) -> bool {
 pub fn FontSet.load_bold(mut fs: FontSet, bytes: [u8]) -> bool {
     if FontFace.parse(bytes) is .Some(face) {
         fs.bold = .Some(move face)
+        clear_glyph_cache(mut fs)
         true
     } else {
         false
@@ -298,6 +311,7 @@ pub fn FontSet.load_bold(mut fs: FontSet, bytes: [u8]) -> bool {
 pub fn FontSet.load_italic(mut fs: FontSet, bytes: [u8]) -> bool {
     if FontFace.parse(bytes) is .Some(face) {
         fs.italic = .Some(move face)
+        clear_glyph_cache(mut fs)
         true
     } else {
         false
@@ -307,6 +321,7 @@ pub fn FontSet.load_italic(mut fs: FontSet, bytes: [u8]) -> bool {
 pub fn FontSet.load_mono(mut fs: FontSet, bytes: [u8]) -> bool {
     if FontFace.parse(bytes) is .Some(face) {
         fs.mono = .Some(move face)
+        clear_glyph_cache(mut fs)
         true
     } else {
         false
@@ -354,9 +369,18 @@ pub fn FontSet.measure_text(fs: FontSet, text: str, spec: crimson.core.FontSpec)
     if !fs.has_fonts() {
         return crimson.core.measure_text(text, spec)
     }
-    let w: f32 = 0.0
-    for cp in text.chars() {
-        w += fs.glyph_advance_px(cp, spec)
+    let w: f32 = if spec.monospace && fs.mono is .Some(f) {
+        f.measure_width_px(text, spec.size_px, 0.0)
+    } else if spec.bold && fs.bold is .Some(f) {
+        f.measure_width_px(text, spec.size_px, 0.0)
+    } else if spec.bold && fs.regular is .Some(f) {
+        f.measure_width_px(text, spec.size_px, 0.5)
+    } else if spec.italic && fs.italic is .Some(f) {
+        f.measure_width_px(text, spec.size_px, 0.0)
+    } else if fs.regular is .Some(f) {
+        f.measure_width_px(text, spec.size_px, 0.0)
+    } else {
+        return crimson.core.measure_text(text, spec)
     }
     let lh = fs.line_height_px(spec)
     let asc = fs.ascent_px(spec)
@@ -369,7 +393,7 @@ pub fn FontSet.measure_text(fs: FontSet, text: str, spec: crimson.core.FontSpec)
 }
 
 /// Look up or rasterize a cached anti-aliased glyph bitmap at `phys_size_px` (CSS size * dpi_scale).
-/// Returns the cache slot index inside `fs.cache_vals`.
+/// Returns the cache slot index inside `fs.cache_vals` in O(1) time via `fs.cache_index`.
 pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32) -> Option<u64> {
     if !fs.has_fonts() { return .None }
     let style_bits: u64 = (if spec.monospace { 4u64 } else { 0u64 })
@@ -378,11 +402,8 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
     let sz_q = (phys_size_px * 2.0 + 0.5).to_u64()
     let key = (style_bits << 56u64) | ((sz_q & 0xFFFFu64) << 32u64) | cp.to_u64()
 
-    let cn = fs.cache_keys.len()
-    for i in 0..cn {
-        if fs.cache_keys[i] == key {
-            return .Some(i)
-        }
+    if fs.cache_index.lookup(key) is .Some(slot) {
+        return .Some(slot)
     }
 
     let bmp = if spec.monospace && fs.mono is .Some(f) {
@@ -398,12 +419,12 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
     }
 
     // Cap cache size to 4096 glyphs to bound memory
-    if fs.cache_keys.len() >= 4096u64 {
-        fs.cache_keys.clear()
-        fs.cache_vals.clear()
+    if fs.cache_vals.len() >= 4096u64 {
+        clear_glyph_cache(mut fs)
     }
     let idx = fs.cache_vals.len()
     fs.cache_keys.push(key)
     fs.cache_vals.push(move bmp)
+    fs.cache_index.insert(key, idx)
     .Some(idx)
 }

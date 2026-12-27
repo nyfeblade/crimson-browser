@@ -1,4 +1,5 @@
-/// Pure-Blood ECMAScript lexer, recursive-descent parser, bytecode compiler, and stack VM (`crimson.js`).
+/// Pure-Blood ECMAScript bytecode stack VM (`crimson.js`) with lexical closure chains,
+/// `try`/`catch`/`finally`/`throw` unwinding, DOM bridge mutations, and automatic mark-and-sweep GC.
 namespace crimson.js
 
 @derive(Eq, Show)
@@ -6,6 +7,11 @@ pub enum DomMutation {
     SetTitle { title: str }
     SetTextById { element_id: str, text: str }
     SetAttrById { element_id: str, name: str, value: str }
+    SetHtmlById { element_id: str, html: str }
+    AddClassById { element_id: str, class_name: str }
+    RemoveClassById { element_id: str, class_name: str }
+    SetStyleById { element_id: str, property: str, value: str }
+    AppendTextElement { parent_id: str, tag: str, id: str, text: str }
 }
 
 pub struct EvalResult {
@@ -13,778 +19,616 @@ pub struct EvalResult {
     pub logs: Vec<str>
     pub mutations: Vec<DomMutation>
     pub error: Option<str>
+    pub gc_runs: u64 = 0u64
+    pub gc_reclaimed: u64 = 0u64
+    pub live_objects: u64 = 0u64
 }
 
-@derive(Copy, Eq, Show)
-priv enum TokKind {
-    Eof
-    Num
-    Str
-    Ident
-    LParen
-    RParen
-    LBrace
-    RBrace
-    LBracket
-    RBracket
-    Semi
-    Comma
-    Dot
-    Colon
-    Plus
-    Minus
-    Star
-    Slash
-    Percent
-    Eq
-    EqEq
-    EqEqEq
-    NotEq
-    NotEqEq
-    Lt
-    Lte
-    Gt
-    Gte
-    Bang
-    AndAnd
-    OrOr
-}
-
-priv struct Token {
-    kind: TokKind
-    text: str
-}
-
-priv fn tokenize(src: str) -> Vec<Token> {
-    let out: Vec<Token> = []
-    let n = src.len()
-    let i: u64 = 0
-    while i < n {
-        let b = src.byte(i)
-        if crimson.core.is_ascii_whitespace(b) {
-            i += 1u64
-            continue
-        }
-        // Line comment //
-        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
-            while i < n && src.byte(i) != 10u8 { i += 1u64 }
-            continue
-        }
-        // Block comment /* ... */
-        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
-            i += 2u64
-            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) { i += 1u64 }
-            if i + 1u64 < n { i += 2u64 }
-            continue
-        }
-        // String literal
-        if b == 34u8 || b == 39u8 || b == 96u8 {
-            let quote = b
-            i += 1u64
-            let buf = std.bytes.Bytes.new()
-            while i < n && src.byte(i) != quote {
-                if src.byte(i) == 92u8 && i + 1u64 < n {
-                    i += 1u64
-                    let esc = src.byte(i)
-                    if esc == 110u8 { buf.push_byte(10u8) }
-                    else if esc == 116u8 { buf.push_byte(9u8) }
-                    else if esc == 114u8 { buf.push_byte(13u8) }
-                    else { buf.push_byte(esc) }
-                } else {
-                    buf.push_byte(src.byte(i))
-                }
-                i += 1u64
-            }
-            if i < n { i += 1u64 }
-            out.push(Token { kind: .Str, text: buf.to_str() ?? "" })
-            continue
-        }
-        // Number
-        if crimson.core.is_ascii_digit(b) {
-            let start = i
-            while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 46u8) {
-                i += 1u64
-            }
-            out.push(Token { kind: .Num, text: src[start..i].clone() })
-            continue
-        }
-        // Identifier / keyword
-        if crimson.core.is_ascii_alpha(b) || b == 95u8 || b == 36u8 {
-            let start = i
-            while i < n && (crimson.core.is_ascii_alnum(src.byte(i)) || src.byte(i) == 95u8 || src.byte(i) == 36u8) {
-                i += 1u64
-            }
-            out.push(Token { kind: .Ident, text: src[start..i].clone() })
-            continue
-        }
-        // Operators & punctuation
-        let b2 = if i + 1u64 < n { src.byte(i + 1u64) } else { 0u8 }
-        let b3 = if i + 2u64 < n { src.byte(i + 2u64) } else { 0u8 }
-        if b == 61u8 && b2 == 61u8 && b3 == 61u8 { out.push(Token { kind: .EqEqEq, text: "===" }); i += 3u64 }
-        else if b == 33u8 && b2 == 61u8 && b3 == 61u8 { out.push(Token { kind: .NotEqEq, text: "!==" }); i += 3u64 }
-        else if b == 61u8 && b2 == 61u8 { out.push(Token { kind: .EqEq, text: "==" }); i += 2u64 }
-        else if b == 33u8 && b2 == 61u8 { out.push(Token { kind: .NotEq, text: "!=" }); i += 2u64 }
-        else if b == 60u8 && b2 == 61u8 { out.push(Token { kind: .Lte, text: "<=" }); i += 2u64 }
-        else if b == 62u8 && b2 == 61u8 { out.push(Token { kind: .Gte, text: ">=" }); i += 2u64 }
-        else if b == 38u8 && b2 == 38u8 { out.push(Token { kind: .AndAnd, text: "&&" }); i += 2u64 }
-        else if b == 124u8 && b2 == 124u8 { out.push(Token { kind: .OrOr, text: "||" }); i += 2u64 }
-        else if b == 40u8 { out.push(Token { kind: .LParen, text: "(" }); i += 1u64 }
-        else if b == 41u8 { out.push(Token { kind: .RParen, text: ")" }); i += 1u64 }
-        else if b == 123u8 { out.push(Token { kind: .LBrace, text: "{" }); i += 1u64 }
-        else if b == 125u8 { out.push(Token { kind: .RBrace, text: "}" }); i += 1u64 }
-        else if b == 91u8 { out.push(Token { kind: .LBracket, text: "[" }); i += 1u64 }
-        else if b == 93u8 { out.push(Token { kind: .RBracket, text: "]" }); i += 1u64 }
-        else if b == 59u8 { out.push(Token { kind: .Semi, text: ";" }); i += 1u64 }
-        else if b == 44u8 { out.push(Token { kind: .Comma, text: "," }); i += 1u64 }
-        else if b == 46u8 { out.push(Token { kind: .Dot, text: "." }); i += 1u64 }
-        else if b == 58u8 { out.push(Token { kind: .Colon, text: ":" }); i += 1u64 }
-        else if b == 43u8 { out.push(Token { kind: .Plus, text: "+" }); i += 1u64 }
-        else if b == 45u8 { out.push(Token { kind: .Minus, text: "-" }); i += 1u64 }
-        else if b == 42u8 { out.push(Token { kind: .Star, text: "*" }); i += 1u64 }
-        else if b == 47u8 { out.push(Token { kind: .Slash, text: "/" }); i += 1u64 }
-        else if b == 37u8 { out.push(Token { kind: .Percent, text: "%" }); i += 1u64 }
-        else if b == 61u8 { out.push(Token { kind: .Eq, text: "=" }); i += 1u64 }
-        else if b == 60u8 { out.push(Token { kind: .Lt, text: "<" }); i += 1u64 }
-        else if b == 62u8 { out.push(Token { kind: .Gt, text: ">" }); i += 1u64 }
-        else if b == 33u8 { out.push(Token { kind: .Bang, text: "!" }); i += 1u64 }
-        else { i += 1u64 }
-    }
-    out.push(Token { kind: .Eof, text: "" })
-    out
-}
-
-/// Bytecode instruction set for Crimson's stack VM.
-@derive(Copy, Eq, Show)
-pub enum Op {
-    PushConst { idx: u32 }
-    PushUndef
-    PushNull
-    PushBool { v: bool }
-    Pop
-    Dup
-    LoadVar { name_id: u32 }
-    StoreVar { name_id: u32 }
-    DefineVar { name_id: u32 }
-    Add
-    Sub
-    Mul
-    Div
-    Mod
-    Neg
-    Not
-    Eq
-    Neq
-    Lt
-    Lte
-    Gt
-    Gte
-    Jump { target: u32 }
-    JumpIfFalse { target: u32 }
-    NewObject
-    NewArray { count: u32 }
-    GetProp { name_id: u32 }
-    SetProp { name_id: u32 }
-    GetIndex
-    Call { argc: u32 }
-    CallMethod { name_id: u32, argc: u32 }
-    Return
-}
-
-pub struct FnChunk {
-    pub name: str
-    pub params: Vec<str>
-    pub code: Vec<Op>
-    pub consts: Vec<JsVal>
-}
-
-priv struct Compiler {
-    tokens: Vec<Token>
-    pos: u64
-    heap: JsHeap
-    chunks: Vec<FnChunk>
-    cur_chunk: u64
-    error: Option<str>
-}
-
-priv fn Compiler.peek(c: Compiler) -> Token {
-    if c.pos < c.tokens.len() {
-        Token { kind: c.tokens[c.pos].kind, text: c.tokens[c.pos].text.clone() }
-    } else {
-        Token { kind: .Eof, text: "" }
-    }
-}
-
-priv fn Compiler.peek_kind(c: Compiler) -> TokKind {
-    if c.pos < c.tokens.len() { c.tokens[c.pos].kind } else { .Eof }
-}
-
-priv fn Compiler.peek_text(c: Compiler) -> str {
-    if c.pos < c.tokens.len() { c.tokens[c.pos].text.clone() } else { "" }
-}
-
-priv fn Compiler.advance(mut c: Compiler) -> Token {
-    let t = c.peek()
-    if c.pos < c.tokens.len() { c.pos += 1u64 }
-    t
-}
-
-priv fn Compiler.emit(mut c: Compiler, op: Op) -> u32 {
-    let idx = c.chunks[c.cur_chunk].code.len().to_u32()
-    c.chunks[c.cur_chunk].code.push(op)
-    idx
-}
-
-priv fn Compiler.add_const(mut c: Compiler, v: JsVal) -> u32 {
-    let idx = c.chunks[c.cur_chunk].consts.len().to_u32()
-    c.chunks[c.cur_chunk].consts.push(v)
-    idx
-}
-
-priv fn Compiler.intern_name(mut c: Compiler, name: str) -> u32 {
-    match c.heap.intern_str(name) {
-        .Str { id } => id
-        _ => 0u32
-    }
-}
-
-priv fn Compiler.parse_program(mut c: Compiler) {
-    let emitted_value = false
-    while !(c.peek_kind() is .Eof) && c.error.is_none() {
-        emitted_value = c.parse_stmt()
-    }
-    if !emitted_value {
-        let _ = c.emit(.PushUndef)
-    }
-    let _ = c.emit(.Return)
-}
-
-priv fn Compiler.parse_block(mut c: Compiler) {
-    if c.peek_kind() is .LBrace { let _ = c.advance() }
-    while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
-        let pushed = c.parse_stmt()
-        if pushed { let _ = c.emit(.Pop) }
-    }
-    if c.peek_kind() is .RBrace { let _ = c.advance() }
-}
-
-/// Parse a statement. Returns `true` if the statement left an expression value on the stack.
-priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
-    let tk = c.peek_kind()
-    if tk is .Semi {
-        let _ = c.advance()
-        return false
-    }
-    if tk is .LBrace {
-        c.parse_block()
-        return false
-    }
-    if tk is .Ident {
-        let kw = c.peek_text()
-        if kw == "let" || kw == "const" || kw == "var" {
-            let _ = c.advance()
-            let vname = c.advance().text
-            let nid = c.intern_name(vname)
-            if c.peek_kind() is .Eq {
-                let _ = c.advance()
-                c.parse_expr()
-            } else {
-                let _ = c.emit(.PushUndef)
-            }
-            let _ = c.emit(.DefineVar { name_id: nid })
-            if c.peek_kind() is .Semi { let _ = c.advance() }
-            return false
-        }
-        if kw == "if" {
-            let _ = c.advance()
-            if c.peek_kind() is .LParen { let _ = c.advance() }
-            c.parse_expr()
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-            let jf = c.emit(.JumpIfFalse { target: 0u32 })
-            let p1 = c.parse_stmt()
-            if p1 { let _ = c.emit(.Pop) }
-            if c.peek_kind() is .Ident && c.peek_text() == "else" {
-                let _ = c.advance()
-                let jmp_end = c.emit(.Jump { target: 0u32 })
-                let else_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-                c.chunks[c.cur_chunk].code[jf.to_u64()] = .JumpIfFalse { target: else_pc }
-                let p2 = c.parse_stmt()
-                if p2 { let _ = c.emit(.Pop) }
-                let end_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-                c.chunks[c.cur_chunk].code[jmp_end.to_u64()] = .Jump { target: end_pc }
-            } else {
-                let end_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-                c.chunks[c.cur_chunk].code[jf.to_u64()] = .JumpIfFalse { target: end_pc }
-            }
-            return false
-        }
-        if kw == "while" {
-            let _ = c.advance()
-            let loop_start = c.chunks[c.cur_chunk].code.len().to_u32()
-            if c.peek_kind() is .LParen { let _ = c.advance() }
-            c.parse_expr()
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-            let jf = c.emit(.JumpIfFalse { target: 0u32 })
-            let pb = c.parse_stmt()
-            if pb { let _ = c.emit(.Pop) }
-            let _ = c.emit(.Jump { target: loop_start })
-            let end_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-            c.chunks[c.cur_chunk].code[jf.to_u64()] = .JumpIfFalse { target: end_pc }
-            return false
-        }
-        if kw == "return" {
-            let _ = c.advance()
-            if c.peek_kind() is .Semi || c.peek_kind() is .RBrace || c.peek_kind() is .Eof {
-                let _ = c.emit(.PushUndef)
-            } else {
-                c.parse_expr()
-            }
-            let _ = c.emit(.Return)
-            if c.peek_kind() is .Semi { let _ = c.advance() }
-            return false
-        }
-        if kw == "function" {
-            let _ = c.advance()
-            let fname = c.advance().text
-            let params: Vec<str> = []
-            if c.peek_kind() is .LParen { let _ = c.advance() }
-            while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                let pn = c.advance().text
-                params.push(pn)
-                if c.peek_kind() is .Comma { let _ = c.advance() }
-            }
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-            let fn_id = c.chunks.len().to_u32()
-            let parent_chunk = c.cur_chunk
-            c.chunks.push(FnChunk { name: fname.clone(), params: move params, code: [], consts: [] })
-            c.cur_chunk = fn_id.to_u64()
-            c.parse_block()
-            let _ = c.emit(.PushUndef)
-            let _ = c.emit(.Return)
-            c.cur_chunk = parent_chunk
-            let cidx = c.add_const(.Func { id: fn_id })
-            let _ = c.emit(.PushConst { idx: cidx })
-            let nid = c.intern_name(fname)
-            let _ = c.emit(.DefineVar { name_id: nid })
-            return false
-        }
-    }
-
-    c.parse_expr()
-    if c.peek_kind() is .Semi { let _ = c.advance() }
-    // Keep last expression value only if next token is Eof
-    if !(c.peek_kind() is .Eof) {
-        let _ = c.emit(.Pop)
-        return false
-    }
-    true
-}
-
-priv fn Compiler.parse_expr(mut c: Compiler) {
-    c.parse_assignment()
-}
-
-priv fn Compiler.parse_assignment(mut c: Compiler) {
-    // Simple ident = expr OR obj.prop = expr
-    if c.peek_kind() is .Ident && c.pos + 1u64 < c.tokens.len() && c.tokens[c.pos + 1u64].kind is .Eq {
-        let name = c.advance().text
-        let _ = c.advance()
-        c.parse_assignment()
-        let nid = c.intern_name(name)
-        let _ = c.emit(.StoreVar { name_id: nid })
-        return
-    }
-    c.parse_or()
-}
-
-priv fn Compiler.parse_or(mut c: Compiler) {
-    c.parse_and()
-    while c.peek_kind() is .OrOr {
-        let _ = c.advance()
-        let _ = c.emit(.Dup)
-        let jf = c.emit(.JumpIfFalse { target: 0u32 })
-        let jend = c.emit(.Jump { target: 0u32 })
-        let rhs_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-        c.chunks[c.cur_chunk].code[jf.to_u64()] = .JumpIfFalse { target: rhs_pc }
-        let _ = c.emit(.Pop)
-        c.parse_and()
-        let end_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-        c.chunks[c.cur_chunk].code[jend.to_u64()] = .Jump { target: end_pc }
-    }
-}
-
-priv fn Compiler.parse_and(mut c: Compiler) {
-    c.parse_equality()
-    while c.peek_kind() is .AndAnd {
-        let _ = c.advance()
-        let _ = c.emit(.Dup)
-        let jf = c.emit(.JumpIfFalse { target: 0u32 })
-        let _ = c.emit(.Pop)
-        c.parse_equality()
-        let end_pc = c.chunks[c.cur_chunk].code.len().to_u32()
-        c.chunks[c.cur_chunk].code[jf.to_u64()] = .JumpIfFalse { target: end_pc }
-    }
-}
-
-priv fn Compiler.parse_equality(mut c: Compiler) {
-    c.parse_comparison()
-    while c.peek_kind() is .EqEq || c.peek_kind() is .EqEqEq || c.peek_kind() is .NotEq || c.peek_kind() is .NotEqEq {
-        let k = c.advance().kind
-        c.parse_comparison()
-        if k is .EqEq || k is .EqEqEq { let _ = c.emit(.Eq) } else { let _ = c.emit(.Neq) }
-    }
-}
-
-priv fn Compiler.parse_comparison(mut c: Compiler) {
-    c.parse_additive()
-    while c.peek_kind() is .Lt || c.peek_kind() is .Lte || c.peek_kind() is .Gt || c.peek_kind() is .Gte {
-        let k = c.advance().kind
-        c.parse_additive()
-        match k {
-            .Lt => { let _ = c.emit(.Lt) }
-            .Lte => { let _ = c.emit(.Lte) }
-            .Gt => { let _ = c.emit(.Gt) }
-            _ => { let _ = c.emit(.Gte) }
-        }
-    }
-}
-
-priv fn Compiler.parse_additive(mut c: Compiler) {
-    c.parse_multiplicative()
-    while c.peek_kind() is .Plus || c.peek_kind() is .Minus {
-        let k = c.advance().kind
-        c.parse_multiplicative()
-        if k is .Plus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
-    }
-}
-
-priv fn Compiler.parse_multiplicative(mut c: Compiler) {
-    c.parse_unary()
-    while c.peek_kind() is .Star || c.peek_kind() is .Slash || c.peek_kind() is .Percent {
-        let k = c.advance().kind
-        c.parse_unary()
-        if k is .Star { let _ = c.emit(.Mul) }
-        else if k is .Slash { let _ = c.emit(.Div) }
-        else { let _ = c.emit(.Mod) }
-    }
-}
-
-priv fn Compiler.parse_unary(mut c: Compiler) {
-    if c.peek_kind() is .Bang {
-        let _ = c.advance()
-        c.parse_unary()
-        let _ = c.emit(.Not)
-        return
-    }
-    if c.peek_kind() is .Minus {
-        let _ = c.advance()
-        c.parse_unary()
-        let _ = c.emit(.Neg)
-        return
-    }
-    c.parse_postfix()
-}
-
-priv fn Compiler.parse_postfix(mut c: Compiler) {
-    c.parse_primary()
-    while true {
-        if c.peek_kind() is .Dot {
-            let _ = c.advance()
-            let prop = c.advance().text
-            let pid = c.intern_name(prop)
-            if c.peek_kind() is .LParen {
-                // Method call: obj.method(args...)
-                let _ = c.advance()
-                let argc: u32 = 0u32
-                while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                    c.parse_expr()
-                    argc += 1u32
-                    if c.peek_kind() is .Comma { let _ = c.advance() }
-                }
-                if c.peek_kind() is .RParen { let _ = c.advance() }
-                let _ = c.emit(.CallMethod { name_id: pid, argc })
-            } else if c.peek_kind() is .Eq {
-                // Property assignment: obj.prop = rhs
-                let _ = c.advance()
-                c.parse_assignment()
-                let _ = c.emit(.SetProp { name_id: pid })
-            } else {
-                let _ = c.emit(.GetProp { name_id: pid })
-            }
-        } else if c.peek_kind() is .LParen {
-            let _ = c.advance()
-            let argc: u32 = 0u32
-            while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                c.parse_expr()
-                argc += 1u32
-                if c.peek_kind() is .Comma { let _ = c.advance() }
-            }
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-            let _ = c.emit(.Call { argc })
-        } else if c.peek_kind() is .LBracket {
-            let _ = c.advance()
-            c.parse_expr()
-            if c.peek_kind() is .RBracket { let _ = c.advance() }
-            let _ = c.emit(.GetIndex)
-        } else {
-            break
-        }
-    }
-}
-
-priv fn Compiler.parse_primary(mut c: Compiler) {
-    let tok = c.advance()
-    match tok.kind {
-        .Num => {
-            let v = std.num.parse_f64(tok.text) ?? 0.0
-            let idx = c.add_const(.Num { v })
-            let _ = c.emit(.PushConst { idx })
-        }
-        .Str => {
-            let sv = c.heap.intern_str(tok.text)
-            let idx = c.add_const(sv)
-            let _ = c.emit(.PushConst { idx })
-        }
-        .Ident => {
-            if tok.text == "true" { let _ = c.emit(.PushBool { v: true }) }
-            else if tok.text == "false" { let _ = c.emit(.PushBool { v: false }) }
-            else if tok.text == "null" { let _ = c.emit(.PushNull) }
-            else if tok.text == "undefined" { let _ = c.emit(.PushUndef) }
-            else {
-                let nid = c.intern_name(tok.text)
-                let _ = c.emit(.LoadVar { name_id: nid })
-            }
-        }
-        .LParen => {
-            c.parse_expr()
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-        }
-        .LBracket => {
-            let count: u32 = 0u32
-            while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) {
-                c.parse_expr()
-                count += 1u32
-                if c.peek_kind() is .Comma { let _ = c.advance() }
-            }
-            if c.peek_kind() is .RBracket { let _ = c.advance() }
-            let _ = c.emit(.NewArray { count })
-        }
-        .LBrace => {
-            let _ = c.emit(.NewObject)
-            while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) {
-                let k = c.advance().text
-                if c.peek_kind() is .Colon { let _ = c.advance() }
-                let _ = c.emit(.Dup)
-                c.parse_expr()
-                let pid = c.intern_name(k)
-                let _ = c.emit(.SetProp { name_id: pid })
-                let _ = c.emit(.Pop)
-                if c.peek_kind() is .Comma { let _ = c.advance() }
-            }
-            if c.peek_kind() is .RBrace { let _ = c.advance() }
-        }
-        _ => {
-            let _ = c.emit(.PushUndef)
-        }
-    }
-}
-
-priv struct EnvSlot {
-    name: str
-    val: JsVal
+@derive(Copy)
+priv struct TryFrame {
+    catch_target: u32
+    finally_target: u32
+    stack_len: u64
+    env_id: u32
+    in_finally: bool
+    pending_throw: bool
+    pending_throw_val: JsVal
+    pending_return: bool
+    pending_return_val: JsVal
 }
 
 priv struct Vm {
     heap: JsHeap
     chunks: Vec<FnChunk>
-    globals: Vec<EnvSlot>
+    global_env_id: u32
+    stack: Vec<JsVal>
+    active_envs: Vec<u32>
+    temp_roots: Vec<JsVal>
+    try_frames: Vec<TryFrame>
     logs: Vec<str>
     mutations: Vec<DomMutation>
     doc_oid: crimson.core.ObjId
     console_oid: crimson.core.ObjId
     math_oid: crimson.core.ObjId
+    object_oid: crimson.core.ObjId
+    array_oid: crimson.core.ObjId
+    json_oid: crimson.core.ObjId
+    has_exception: bool
+    exception_val: JsVal
     steps: u64
 }
 
-priv fn Vm.get_var(vm: Vm, locals: Vec<EnvSlot>, name: str) -> JsVal {
-    let i = locals.len()
-    while i > 0u64 {
-        i -= 1u64
-        if locals[i].name == name { return locals[i].val }
-    }
-    let gi = vm.globals.len()
-    while gi > 0u64 {
-        gi -= 1u64
-        if vm.globals[gi].name == name { return vm.globals[gi].val }
-    }
-    .Undefined
+priv fn f64_to_u32(x: f64) -> u32 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x == 0.0 { return 0u32 }
+    let t = std.f64.trunc(x)
+    let two32 = 4294967296.0
+    let m = t - std.f64.floor(t / two32) * two32
+    m.to_i64().to_u32()
 }
 
-priv fn Vm.set_var(mut vm: Vm, mut locals: Vec<EnvSlot>, name: str, val: JsVal) {
-    let i = locals.len()
-    while i > 0u64 {
-        i -= 1u64
-        if locals[i].name == name {
-            locals[i].val = val
-            return
-        }
-    }
-    let gi = vm.globals.len()
-    while gi > 0u64 {
-        gi -= 1u64
-        if vm.globals[gi].name == name {
-            vm.globals[gi].val = val
-            return
-        }
-    }
-    vm.globals.push(EnvSlot { name: name.clone(), val })
+priv fn f64_to_i32(x: f64) -> i32 {
+    f64_to_u32(x).to_i32()
 }
 
-priv fn Vm.exec_chunk(mut vm: Vm, chunk_id: u64, args: Vec<JsVal>, depth: u64) -> JsVal {
+priv fn Vm.truncate_stack(mut vm: Vm, len: u64) {
+    while vm.stack.len() > len {
+        let _ = vm.stack.pop() ?? .Undefined
+    }
+}
+
+priv fn vm_truncate_temp_roots(mut vm: Vm, len: u64) {
+    vm.truncate_temp_roots(len)
+}
+
+priv fn vm_throw_error(mut vm: Vm, name: str, msg: str) {
+    vm.throw_error(name, msg)
+}
+
+priv fn vm_invoke_val(mut vm: Vm, callee: JsVal, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    vm.invoke_val(callee, this_val, args, depth)
+}
+
+priv fn Vm.truncate_temp_roots(mut vm: Vm, len: u64) {
+    while vm.temp_roots.len() > len {
+        let _ = vm.temp_roots.pop() ?? .Undefined
+    }
+}
+
+priv fn Vm.truncate_active_envs(mut vm: Vm, len: u64) {
+    while vm.active_envs.len() > len {
+        let _ = vm.active_envs.pop() ?? 0u32
+    }
+}
+
+priv fn Vm.truncate_try_frames(mut vm: Vm, len: u64) {
+    while vm.try_frames.len() > len {
+        let _ = vm.try_frames.pop() ?? TryFrame {
+            catch_target: NO_TARGET
+            finally_target: NO_TARGET
+            stack_len: 0u64
+            env_id: 0u32
+            in_finally: false
+            pending_throw: false
+            pending_throw_val: .Undefined
+            pending_return: false
+            pending_return_val: .Undefined
+        }
+    }
+}
+
+priv fn Vm.throw_error(mut vm: Vm, name: str, msg: str) {
+    let oid = vm.heap.alloc_object(false)
+    let nv = vm.heap.intern_str(name)
+    let mv = vm.heap.intern_str(msg)
+    vm.heap.set_prop(oid, "name", nv)
+    vm.heap.set_prop(oid, "message", mv)
+    vm.has_exception = true
+    vm.exception_val = .Obj { id: oid }
+}
+
+priv fn Vm.format_exception(vm: Vm, val: JsVal) -> str {
+    if val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let n = vm.heap.get_prop(id, "name")
+        let m = vm.heap.get_prop(id, "message")
+        if !(n is .Undefined) && !(m is .Undefined) {
+            let ns = vm.heap.val_to_string(n)
+            let ms = vm.heap.val_to_string(m)
+            if ms.is_empty() { return ns }
+            return "$ns: $ms"
+        }
+    }
+    vm.heap.val_to_string(val)
+}
+
+/// Automatic memory-bounded GC trigger tracing VM stack, active call frames,
+/// open closures, global env, try frames, temp roots, and singleton built-ins.
+priv fn Vm.maybe_gc(mut vm: Vm) {
+    if vm.heap.allocs_since_gc < vm.heap.gc_threshold { return }
+    let roots: Vec<JsVal> = []
+    for v in vm.stack { roots.push(v) }
+    for v in vm.temp_roots { roots.push(v) }
+    if vm.has_exception { roots.push(vm.exception_val) }
+    roots.push(.Obj { id: vm.doc_oid })
+    roots.push(.Obj { id: vm.console_oid })
+    roots.push(.Obj { id: vm.math_oid })
+    roots.push(.Obj { id: vm.object_oid })
+    roots.push(.Obj { id: vm.array_oid })
+    roots.push(.Obj { id: vm.json_oid })
+
+    let root_envs: Vec<u32> = []
+    root_envs.push(vm.global_env_id)
+    for eid in vm.active_envs { root_envs.push(eid) }
+    for tf in vm.try_frames {
+        root_envs.push(tf.env_id)
+        if tf.pending_throw { roots.push(tf.pending_throw_val) }
+        if tf.pending_return { roots.push(tf.pending_return_val) }
+    }
+    let _ = vm.heap.gc_collect_with_envs(roots, root_envs)
+}
+
+priv fn Vm.get_dom_proxy(mut vm: Vm, elem_oid: crimson.core.ObjId, cache_key: str, proxy_kind: u8) -> JsVal {
+    let existing = vm.heap.get_prop(elem_oid, cache_key)
+    if existing is .Obj { .. } {
+        return existing
+    }
+    let dom_id = vm.heap.objects[elem_oid.index()].dom_id.clone()
+    let attached = vm.heap.objects[elem_oid.index()].dom_attached
+    let proxy = vm.heap.alloc_dom_object(dom_id, proxy_kind, "", attached)
+    vm.heap.set_prop(elem_oid, cache_key, .Obj { id: proxy })
+    .Obj { id: proxy }
+}
+
+priv fn Vm.set_obj_prop(mut vm: Vm, id: crimson.core.ObjId, key: str, val: JsVal) {
+    if id.is_none() || id.index() >= vm.heap.objects.len() { return }
+    let idx = id.index()
+    let dkind = vm.heap.objects[idx].dom_kind
+    if dkind == 3u8 {
+        // Style proxy: `el.style.color = "red"` / `el.style.backgroundColor = "blue"`
+        let css_prop = camel_to_kebab(key)
+        let val_s = vm.heap.val_to_string(val)
+        vm.heap.set_prop(id, key, val)
+        let dom_id = vm.heap.objects[idx].dom_id.clone()
+        if !dom_id.is_empty() {
+            vm.mutations.push(.SetStyleById {
+                element_id: dom_id
+                property: css_prop
+                value: val_s
+            })
+        }
+        return
+    }
+    vm.heap.set_prop(id, key, val)
+    if id == vm.doc_oid && key == "title" {
+        vm.mutations.push(.SetTitle { title: vm.heap.val_to_string(val) })
+        return
+    }
+    if dkind == 1u8 && key == "id" {
+        vm.heap.objects[idx].dom_id = vm.heap.val_to_string(val)
+    }
+    let dom_id = vm.heap.objects[idx].dom_id.clone()
+    let attached = vm.heap.objects[idx].dom_attached
+    if !dom_id.is_empty() && (attached || dkind == 0u8) {
+        if key == "textContent" || key == "innerText" {
+            vm.mutations.push(.SetTextById { element_id: dom_id, text: vm.heap.val_to_string(val) })
+        } else if key == "innerHTML" {
+            vm.mutations.push(.SetHtmlById { element_id: dom_id, html: vm.heap.val_to_string(val) })
+        }
+    }
+}
+
+priv fn parse_id_selector(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != 35u8 { return .None }
+    let n = s.len()
+    let i: u64 = 1u64
+    while i < n {
+        let b = s.byte(i)
+        if crimson.core.is_ascii_whitespace(b) || b == 46u8 || b == 91u8 || b == 58u8
+            || b == 44u8 || b == 62u8 || b == 43u8 || b == 126u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i <= 1u64 { return .None }
+    .Some(s[1..i].clone())
+}
+
+priv fn Vm.invoke_val(mut vm: Vm, callee: JsVal, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    match callee {
+        .Closure { fn_id, env_id } => {
+            vm.exec_chunk(fn_id.to_u64(), env_id, this_val, args, depth)
+        }
+        .Func { id } => {
+            vm.exec_chunk(id.to_u64(), vm.global_env_id, this_val, args, depth)
+        }
+        .NativeFn { id } => {
+            call_native_fn(mut vm, id, args)
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn Vm.unwind_exception(mut vm: Vm, base_try: u64, cur_env_slot: u64, err: JsVal) -> Option<u64> {
+    while vm.try_frames.len() > base_try {
+        let top = vm.try_frames.len() - 1u64
+        if vm.try_frames[top].catch_target != NO_TARGET {
+            let target = vm.try_frames[top].catch_target.to_u64()
+            let saved_sp = vm.try_frames[top].stack_len
+            let saved_env = vm.try_frames[top].env_id
+            vm.truncate_stack(saved_sp)
+            vm.active_envs[cur_env_slot] = saved_env
+            vm.stack.push(err)
+            vm.try_frames[top].catch_target = NO_TARGET
+            return .Some(target)
+        }
+        if vm.try_frames[top].finally_target != NO_TARGET && !vm.try_frames[top].in_finally {
+            let target = vm.try_frames[top].finally_target.to_u64()
+            let saved_sp = vm.try_frames[top].stack_len
+            let saved_env = vm.try_frames[top].env_id
+            vm.truncate_stack(saved_sp)
+            vm.active_envs[cur_env_slot] = saved_env
+            vm.try_frames[top].in_finally = true
+            vm.try_frames[top].pending_throw = true
+            vm.try_frames[top].pending_throw_val = err
+            vm.try_frames[top].pending_return = false
+            return .Some(target)
+        }
+        vm.truncate_try_frames(top)
+    }
+    vm.has_exception = true
+    vm.exception_val = err
+    .None
+}
+
+priv fn Vm.handle_return(mut vm: Vm, base_try: u64, cur_env_slot: u64, ret_val: JsVal) -> Option<u64> {
+    while vm.try_frames.len() > base_try {
+        let top = vm.try_frames.len() - 1u64
+        if vm.try_frames[top].finally_target != NO_TARGET && !vm.try_frames[top].in_finally {
+            let target = vm.try_frames[top].finally_target.to_u64()
+            let saved_sp = vm.try_frames[top].stack_len
+            let saved_env = vm.try_frames[top].env_id
+            vm.truncate_stack(saved_sp)
+            vm.active_envs[cur_env_slot] = saved_env
+            vm.try_frames[top].catch_target = NO_TARGET
+            vm.try_frames[top].in_finally = true
+            vm.try_frames[top].pending_throw = false
+            vm.try_frames[top].pending_return = true
+            vm.try_frames[top].pending_return_val = ret_val
+            return .Some(target)
+        }
+        vm.truncate_try_frames(top)
+    }
+    .None
+}
+
+priv fn Vm.exec_chunk(
+    mut vm: Vm
+    chunk_id: u64
+    parent_env: u32
+    this_val: JsVal
+    args: Vec<JsVal>
+    depth: u64
+) -> JsVal {
     if depth > 64u64 || chunk_id >= vm.chunks.len() { return .Undefined }
-    let locals: Vec<EnvSlot> = []
-    let pcount = vm.chunks[chunk_id].params.len()
-    for pi in 0..pcount {
-        let av: JsVal = if pi < args.len() { args[pi] } else { JsVal.Undefined }
-        locals.push(EnvSlot { name: vm.chunks[chunk_id].params[pi].clone(), val: av })
+    let bp = vm.stack.len()
+    let base_try = vm.try_frames.len()
+    let base_env_len = vm.active_envs.len()
+
+    let fn_env = if chunk_id == 0u64 {
+        vm.global_env_id
+    } else {
+        vm.heap.alloc_env(parent_env)
     }
-    let stack: Vec<JsVal> = []
-    let pc: u64 = 0
+    let cur_env = fn_env
+    vm.active_envs.push(fn_env)
+    let cur_env_slot = vm.active_envs.len()
+    vm.active_envs.push(cur_env)
+
+    if chunk_id > 0u64 {
+        if !vm.chunks[chunk_id].is_arrow {
+            vm.heap.env_define(fn_env, "this", this_val)
+        }
+        if vm.chunks[chunk_id].is_named_expr && !vm.chunks[chunk_id].name.is_empty() {
+            let self_name = vm.chunks[chunk_id].name.clone()
+            vm.heap.env_define(fn_env, self_name, .Closure { fn_id: chunk_id.to_u32(), env_id: parent_env })
+        }
+        let pcount = vm.chunks[chunk_id].params.len()
+        for pi in 0..pcount {
+            let av: JsVal = if pi < args.len() { args[pi] } else { JsVal.Undefined }
+            let pname = vm.chunks[chunk_id].params[pi].clone()
+            vm.heap.env_define(fn_env, pname, av)
+        }
+    }
+
+    let pc: u64 = 0u64
     let code_len = vm.chunks[chunk_id].code.len()
 
-    while pc < code_len && vm.steps < 500000u64 {
+    while pc < code_len && vm.steps < 2000000u64 {
         vm.steps += 1u64
         let op = vm.chunks[chunk_id].code[pc]
         pc += 1u64
         match op {
-            .PushConst { idx } => stack.push(vm.chunks[chunk_id].consts[idx.to_u64()])
-            .PushUndef => stack.push(.Undefined)
-            .PushNull => stack.push(.Null)
-            .PushBool { v } => stack.push(.Bool { v })
-            .Pop => { let _ = stack.pop() ?? .Undefined }
+            .PushConst { idx } => vm.stack.push(vm.chunks[chunk_id].consts[idx.to_u64()])
+            .PushUndef => vm.stack.push(.Undefined)
+            .PushNull => vm.stack.push(.Null)
+            .PushBool { v } => vm.stack.push(.Bool { v })
+            .Pop => { let _ = vm.stack.pop() ?? .Undefined }
             .Dup => {
-                let top: JsVal = if stack.is_empty() { JsVal.Undefined } else { stack[stack.len() - 1u64] }
-                stack.push(top)
+                let top: JsVal = if vm.stack.len() <= bp { JsVal.Undefined } else { vm.stack[vm.stack.len() - 1u64] }
+                vm.stack.push(top)
+            }
+            .Dup2 => {
+                let n = vm.stack.len()
+                let a: JsVal = if n >= bp + 2u64 { vm.stack[n - 2u64] } else { JsVal.Undefined }
+                let b: JsVal = if n >= bp + 1u64 { vm.stack[n - 1u64] } else { JsVal.Undefined }
+                vm.stack.push(a)
+                vm.stack.push(b)
+            }
+            .Swap => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(b)
+                vm.stack.push(a)
+            }
+            .Rot3 => {
+                // [a, b, c] -> [c, a, b]
+                let c = vm.stack.pop() ?? .Undefined
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(c)
+                vm.stack.push(a)
+                vm.stack.push(b)
+            }
+            .Rot4 => {
+                // [a, b, c, d] -> [d, a, b, c]
+                let d = vm.stack.pop() ?? .Undefined
+                let c = vm.stack.pop() ?? .Undefined
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(d)
+                vm.stack.push(a)
+                vm.stack.push(b)
+                vm.stack.push(c)
             }
             .LoadVar { name_id } => {
                 let name = vm.heap.get_str(name_id)
-                stack.push(vm.get_var(locals, name))
+                let v = vm.heap.env_get(cur_env, name) ?? .Undefined
+                vm.stack.push(v)
             }
             .DefineVar { name_id } => {
                 let name = vm.heap.get_str(name_id)
-                let val = stack.pop() ?? .Undefined
-                if chunk_id == 0u64 {
-                    vm.set_var(mut locals, name, val)
-                } else {
-                    locals.push(EnvSlot { name, val })
-                }
+                let val = vm.stack.pop() ?? .Undefined
+                vm.heap.env_define(cur_env, name, val)
+            }
+            .DefineVarHoist { name_id } => {
+                let name = vm.heap.get_str(name_id)
+                let val = vm.stack.pop() ?? .Undefined
+                vm.heap.env_define(fn_env, name, val)
             }
             .StoreVar { name_id } => {
                 let name = vm.heap.get_str(name_id)
-                let val = stack.pop() ?? .Undefined
-                vm.set_var(mut locals, name, val)
-                stack.push(val)
+                let val = vm.stack.pop() ?? .Undefined
+                if !vm.heap.env_set(cur_env, name, val) {
+                    vm.heap.env_define(vm.global_env_id, name, val)
+                }
+                vm.stack.push(val)
+            }
+            .PushScope => {
+                cur_env = vm.heap.alloc_env(cur_env)
+                vm.active_envs[cur_env_slot] = cur_env
+                vm.maybe_gc()
+            }
+            .PopScope => {
+                if cur_env > 0u32 {
+                    let ei = (cur_env - 1u32).to_u64()
+                    if ei < vm.heap.envs.len() && vm.heap.envs[ei].parent > 0u32 {
+                        cur_env = vm.heap.envs[ei].parent
+                        vm.active_envs[cur_env_slot] = cur_env
+                    }
+                }
             }
             .Add => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
                 if a is .Str { .. } || b is .Str { .. } {
                     let s = "${vm.heap.val_to_string(a)}${vm.heap.val_to_string(b)}"
-                    stack.push(vm.heap.intern_str(s))
+                    vm.stack.push(vm.heap.intern_str(s))
                 } else {
-                    let na = match a { .Num { v } => v, _ => 0.0 }
-                    let nb = match b { .Num { v } => v, _ => 0.0 }
-                    stack.push(.Num { v: na + nb })
+                    let na = vm.heap.val_to_num(a)
+                    let nb = vm.heap.val_to_num(b)
+                    vm.stack.push(.Num { v: na + nb })
                 }
             }
             .Sub => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 0.0 }
-                stack.push(.Num { v: na - nb })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Num { v: vm.heap.val_to_num(a) - vm.heap.val_to_num(b) })
             }
             .Mul => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 0.0 }
-                stack.push(.Num { v: na * nb })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Num { v: vm.heap.val_to_num(a) * vm.heap.val_to_num(b) })
             }
             .Div => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 1.0 }
-                stack.push(.Num { v: if nb == 0.0 { 0.0 } else { na / nb } })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let na = vm.heap.val_to_num(a)
+                let nb = vm.heap.val_to_num(b)
+                let res = if nb == 0.0 {
+                    if na == 0.0 || std.f64.is_nan(na) { std.f64.NAN }
+                    else if na > 0.0 { std.f64.INFINITY }
+                    else { std.f64.NEG_INFINITY }
+                } else {
+                    na / nb
+                }
+                vm.stack.push(.Num { v: res })
             }
             .Mod => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v.to_i64(), _ => 0 }
-                let nb = match b { .Num { v } => v.to_i64(), _ => 1 }
-                stack.push(.Num { v: if nb == 0 { 0.0 } else { (na % nb).to_f64() } })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let na = vm.heap.val_to_num(a)
+                let nb = vm.heap.val_to_num(b)
+                let res = if nb == 0.0 || std.f64.is_nan(na) || std.f64.is_nan(nb) || std.f64.is_infinite(na) {
+                    std.f64.NAN
+                } else if std.f64.is_infinite(nb) {
+                    na
+                } else {
+                    na - std.f64.trunc(na / nb) * nb
+                }
+                vm.stack.push(.Num { v: res })
+            }
+            .Pow => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Num { v: std.f64.pow(vm.heap.val_to_num(a), vm.heap.val_to_num(b)) })
             }
             .Neg => {
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => -v, _ => 0.0 }
-                stack.push(.Num { v: na })
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Num { v: -vm.heap.val_to_num(a) })
+            }
+            .Pos | .ToNum => {
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Num { v: vm.heap.val_to_num(a) })
             }
             .Not => {
-                let a = stack.pop() ?? .Undefined
-                stack.push(.Bool { v: !vm.heap.is_truthy(a) })
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Bool { v: !vm.heap.is_truthy(a) })
+            }
+            .TypeOf => {
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(vm.heap.intern_str(JsHeap.typeof_val(a)))
+            }
+            .TypeOfVar { name_id } => {
+                let name = vm.heap.get_str(name_id)
+                let v = vm.heap.env_get(cur_env, name) ?? .Undefined
+                vm.stack.push(vm.heap.intern_str(JsHeap.typeof_val(v)))
+            }
+            .BitAnd => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let r = f64_to_i32(vm.heap.val_to_num(a)) & f64_to_i32(vm.heap.val_to_num(b))
+                vm.stack.push(.Num { v: r.to_f64() })
+            }
+            .BitOr => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let r = f64_to_i32(vm.heap.val_to_num(a)) | f64_to_i32(vm.heap.val_to_num(b))
+                vm.stack.push(.Num { v: r.to_f64() })
+            }
+            .BitXor => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let r = f64_to_i32(vm.heap.val_to_num(a)) ^ f64_to_i32(vm.heap.val_to_num(b))
+                vm.stack.push(.Num { v: r.to_f64() })
+            }
+            .BitNot => {
+                let a = vm.stack.pop() ?? .Undefined
+                let r = (f64_to_u32(vm.heap.val_to_num(a)) ^ 0xFFFF_FFFFu32).to_i32()
+                vm.stack.push(.Num { v: r.to_f64() })
+            }
+            .Shl => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let lhs = f64_to_u32(vm.heap.val_to_num(a))
+                let sh = f64_to_u32(vm.heap.val_to_num(b)) & 31u32
+                let r = (lhs << sh).to_i32()
+                vm.stack.push(.Num { v: r.to_f64() })
+            }
+            .Shr => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let lhs = f64_to_i32(vm.heap.val_to_num(a))
+                let sh = (f64_to_u32(vm.heap.val_to_num(b)) & 31u32).to_i32()
+                let r = lhs >> sh
+                vm.stack.push(.Num { v: r.to_f64() })
+            }
+            .UShr => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let lhs = f64_to_u32(vm.heap.val_to_num(a))
+                let sh = f64_to_u32(vm.heap.val_to_num(b)) & 31u32
+                let r = lhs >> sh
+                vm.stack.push(.Num { v: r.to_f64() })
             }
             .Eq => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                stack.push(.Bool { v: a == b })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Bool { v: vm.heap.loose_eq(a, b) })
             }
             .Neq => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                stack.push(.Bool { v: a != b })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Bool { v: !vm.heap.loose_eq(a, b) })
+            }
+            .StrictEq => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Bool { v: JsHeap.strict_eq(a, b) })
+            }
+            .StrictNeq => {
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                vm.stack.push(.Bool { v: !JsHeap.strict_eq(a, b) })
             }
             .Lt => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 0.0 }
-                stack.push(.Bool { v: na < nb })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let res = match (a, b) {
+                    (.Str { id: sa }, .Str { id: sb }) => vm.heap.get_str(sa) < vm.heap.get_str(sb)
+                    _ => vm.heap.val_to_num(a) < vm.heap.val_to_num(b)
+                }
+                vm.stack.push(.Bool { v: res })
             }
             .Lte => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 0.0 }
-                stack.push(.Bool { v: na <= nb })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let res = match (a, b) {
+                    (.Str { id: sa }, .Str { id: sb }) => vm.heap.get_str(sa) <= vm.heap.get_str(sb)
+                    _ => vm.heap.val_to_num(a) <= vm.heap.val_to_num(b)
+                }
+                vm.stack.push(.Bool { v: res })
             }
             .Gt => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 0.0 }
-                stack.push(.Bool { v: na > nb })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let res = match (a, b) {
+                    (.Str { id: sa }, .Str { id: sb }) => vm.heap.get_str(sa) > vm.heap.get_str(sb)
+                    _ => vm.heap.val_to_num(a) > vm.heap.val_to_num(b)
+                }
+                vm.stack.push(.Bool { v: res })
             }
             .Gte => {
-                let b = stack.pop() ?? .Undefined
-                let a = stack.pop() ?? .Undefined
-                let na = match a { .Num { v } => v, _ => 0.0 }
-                let nb = match b { .Num { v } => v, _ => 0.0 }
-                stack.push(.Bool { v: na >= nb })
+                let b = vm.stack.pop() ?? .Undefined
+                let a = vm.stack.pop() ?? .Undefined
+                let res = match (a, b) {
+                    (.Str { id: sa }, .Str { id: sb }) => vm.heap.get_str(sa) >= vm.heap.get_str(sb)
+                    _ => vm.heap.val_to_num(a) >= vm.heap.val_to_num(b)
+                }
+                vm.stack.push(.Bool { v: res })
             }
             .Jump { target } => pc = target.to_u64()
             .JumpIfFalse { target } => {
-                let cond = stack.pop() ?? .Undefined
+                let cond = vm.stack.pop() ?? .Undefined
                 if !vm.heap.is_truthy(cond) { pc = target.to_u64() }
+            }
+            .JumpIfTrue { target } => {
+                let cond = vm.stack.pop() ?? .Undefined
+                if vm.heap.is_truthy(cond) { pc = target.to_u64() }
+            }
+            .JumpIfNotNullish { target } => {
+                let v = vm.stack.pop() ?? .Undefined
+                if !(v is .Null) && !(v is .Undefined) { pc = target.to_u64() }
             }
             .NewObject => {
                 let oid = vm.heap.alloc_object(false)
-                stack.push(.Obj { id: oid })
+                vm.stack.push(.Obj { id: oid })
+                vm.maybe_gc()
             }
             .NewArray { count } => {
                 let oid = vm.heap.alloc_object(true)
                 let rev: Vec<JsVal> = []
                 for _ in 0..count.to_u64() {
-                    rev.push(stack.pop() ?? .Undefined)
+                    rev.push(vm.stack.pop() ?? .Undefined)
                 }
                 let idx = oid.index()
                 let ri = rev.len()
@@ -792,140 +636,531 @@ priv fn Vm.exec_chunk(mut vm: Vm, chunk_id: u64, args: Vec<JsVal>, depth: u64) -
                     ri -= 1u64
                     vm.heap.objects[idx].elements.push(rev[ri])
                 }
-                stack.push(.Obj { id: oid })
+                vm.stack.push(.Obj { id: oid })
+                vm.maybe_gc()
+            }
+            .MakeClosure { fn_id } => {
+                vm.stack.push(.Closure { fn_id, env_id: cur_env })
             }
             .GetProp { name_id } => {
-                let obj = stack.pop() ?? .Undefined
+                let obj = vm.stack.pop() ?? .Undefined
                 let key = vm.heap.get_str(name_id)
                 match obj {
-                    .Obj { id } => stack.push(vm.heap.get_prop(id, key))
-                    .Str { id } => {
-                        if key == "length" {
-                            stack.push(.Num { v: vm.heap.get_str(id).len().to_f64() })
+                    .Obj { id } => {
+                        if id.is_some() && id.index() < vm.heap.objects.len() {
+                            let dkind = vm.heap.objects[id.index()].dom_kind
+                            let has_dom = dkind == 1u8 || !vm.heap.objects[id.index()].dom_id.is_empty()
+                            if has_dom && dkind != 2u8 && dkind != 3u8 && key == "classList" {
+                                let proxy = vm.get_dom_proxy(id, "__classList", 2u8)
+                                vm.stack.push(proxy)
+                            } else if has_dom && dkind != 2u8 && dkind != 3u8 && key == "style" {
+                                let proxy = vm.get_dom_proxy(id, "__style", 3u8)
+                                vm.stack.push(proxy)
+                            } else {
+                                vm.stack.push(vm.heap.get_prop(id, key))
+                            }
                         } else {
-                            stack.push(.Undefined)
+                            vm.stack.push(.Undefined)
                         }
                     }
-                    _ => stack.push(.Undefined)
+                    .Str { id } => {
+                        if key == "length" {
+                            let chars = str_to_chars(vm.heap.get_str(id))
+                            vm.stack.push(.Num { v: chars.len().to_f64() })
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    .NativeFn { id } => {
+                        if id == NAT_NUMBER {
+                            if key == "isNaN" { vm.stack.push(.NativeFn { id: NAT_NUMBER_IS_NAN }) }
+                            else if key == "isFinite" { vm.stack.push(.NativeFn { id: NAT_NUMBER_IS_FINITE }) }
+                            else if key == "isInteger" { vm.stack.push(.NativeFn { id: NAT_NUMBER_IS_INTEGER }) }
+                            else if key == "NaN" { vm.stack.push(.Num { v: std.f64.NAN }) }
+                            else { vm.stack.push(.Undefined) }
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    _ => vm.stack.push(.Undefined)
                 }
             }
             .SetProp { name_id } => {
-                let val = stack.pop() ?? .Undefined
-                let obj = stack.pop() ?? .Undefined
+                let val = vm.stack.pop() ?? .Undefined
+                let obj = vm.stack.pop() ?? .Undefined
                 let key = vm.heap.get_str(name_id)
                 if obj is .Obj { id } {
-                    vm.heap.set_prop(id, key, val)
-                    // Emit live DOM mutations when scripts write `document.title` or `el.textContent`
-                    if id == vm.doc_oid && key == "title" {
-                        vm.mutations.push(.SetTitle { title: vm.heap.val_to_string(val) })
-                    } else if id.is_some() && id.index() < vm.heap.objects.len() {
-                        let dom_id = vm.heap.objects[id.index()].dom_id.clone()
-                        if !dom_id.is_empty() && (key == "textContent" || key == "innerText") {
-                            vm.mutations.push(.SetTextById { element_id: dom_id, text: vm.heap.val_to_string(val) })
-                        }
-                    }
+                    vm.set_obj_prop(id, key, val)
                 }
-                stack.push(val)
+                vm.stack.push(val)
             }
             .GetIndex => {
-                let idx_v = stack.pop() ?? .Undefined
-                let obj = stack.pop() ?? .Undefined
-                if obj is .Obj { id } {
-                    let oi = id.index()
-                    if oi < vm.heap.objects.len() && vm.heap.objects[oi].is_array {
-                        let k = match idx_v { .Num { v } => v.to_u64(), _ => 0u64 }
-                        if k < vm.heap.objects[oi].elements.len() {
-                            stack.push(vm.heap.objects[oi].elements[k])
+                let idx_v = vm.stack.pop() ?? .Undefined
+                let obj = vm.stack.pop() ?? .Undefined
+                match obj {
+                    .Obj { id } => {
+                        let oi = id.index()
+                        if id.is_some() && oi < vm.heap.objects.len() {
+                            if vm.heap.objects[oi].is_array {
+                                let key_s = vm.heap.val_to_string(idx_v)
+                                if key_s == "length" {
+                                    vm.stack.push(.Num { v: vm.heap.objects[oi].elements.len().to_f64() })
+                                } else {
+                                    let kf = vm.heap.val_to_num(idx_v)
+                                    if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf {
+                                        let k = kf.to_u64()
+                                        if k < vm.heap.objects[oi].elements.len() {
+                                            vm.stack.push(vm.heap.objects[oi].elements[k])
+                                        } else {
+                                            vm.stack.push(.Undefined)
+                                        }
+                                    } else {
+                                        vm.stack.push(vm.heap.get_prop(id, key_s))
+                                    }
+                                }
+                            } else {
+                                let key = vm.heap.val_to_string(idx_v)
+                                vm.stack.push(vm.heap.get_prop(id, key))
+                            }
                         } else {
-                            stack.push(.Undefined)
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    .Str { id } => {
+                        let kf = vm.heap.val_to_num(idx_v)
+                        if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf {
+                            let chars = str_to_chars(vm.heap.get_str(id))
+                            let k = kf.to_u64()
+                            if k < chars.len() {
+                                let ch = chars_slice_to_str(chars.view_of(), k, k + 1u64)
+                                vm.stack.push(vm.heap.intern_str(ch))
+                            } else {
+                                vm.stack.push(.Undefined)
+                            }
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    _ => vm.stack.push(.Undefined)
+                }
+            }
+            .SetIndex => {
+                let val = vm.stack.pop() ?? .Undefined
+                let idx_v = vm.stack.pop() ?? .Undefined
+                let obj = vm.stack.pop() ?? .Undefined
+                if obj is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+                    let oi = id.index()
+                    if vm.heap.objects[oi].is_array {
+                        let kf = vm.heap.val_to_num(idx_v)
+                        if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf && kf < 1000000.0 {
+                            let k = kf.to_u64()
+                            while vm.heap.objects[oi].elements.len() <= k {
+                                vm.heap.objects[oi].elements.push(.Undefined)
+                            }
+                            vm.heap.objects[oi].elements[k] = val
+                        } else {
+                            vm.set_obj_prop(id, vm.heap.val_to_string(idx_v), val)
                         }
                     } else {
-                        let key = vm.heap.val_to_string(idx_v)
-                        stack.push(vm.heap.get_prop(id, key))
+                        vm.set_obj_prop(id, vm.heap.val_to_string(idx_v), val)
                     }
-                } else {
-                    stack.push(.Undefined)
+                }
+                vm.stack.push(val)
+            }
+            .GetIterLen => {
+                let iter_v = vm.stack.pop() ?? .Undefined
+                vm.stack.push(iter_v)
+                match iter_v {
+                    .Obj { id } => {
+                        if id.is_some() && id.index() < vm.heap.objects.len() && vm.heap.objects[id.index()].is_array {
+                            vm.stack.push(.Num { v: vm.heap.objects[id.index()].elements.len().to_f64() })
+                        } else {
+                            vm.stack.push(.Num { v: 0.0 })
+                        }
+                    }
+                    .Str { id } => {
+                        let chars = str_to_chars(vm.heap.get_str(id))
+                        vm.stack.push(.Num { v: chars.len().to_f64() })
+                    }
+                    _ => vm.stack.push(.Num { v: 0.0 })
+                }
+            }
+            .GetIterItem => {
+                let idx_v = vm.stack.pop() ?? .Undefined
+                let iter_v = vm.stack.pop() ?? .Undefined
+                let k = vm.heap.val_to_num(idx_v).to_u64()
+                match iter_v {
+                    .Obj { id } => {
+                        if id.is_some() && id.index() < vm.heap.objects.len() && k < vm.heap.objects[id.index()].elements.len() {
+                            vm.stack.push(vm.heap.objects[id.index()].elements[k])
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    .Str { id } => {
+                        let chars = str_to_chars(vm.heap.get_str(id))
+                        if k < chars.len() {
+                            let ch = chars_slice_to_str(chars.view_of(), k, k + 1u64)
+                            vm.stack.push(vm.heap.intern_str(ch))
+                        } else {
+                            vm.stack.push(.Undefined)
+                        }
+                    }
+                    _ => vm.stack.push(.Undefined)
                 }
             }
             .Call { argc } => {
                 let rev: Vec<JsVal> = []
-                for _ in 0..argc.to_u64() { rev.push(stack.pop() ?? .Undefined) }
-                let callee = stack.pop() ?? .Undefined
+                for _ in 0..argc.to_u64() { rev.push(vm.stack.pop() ?? .Undefined) }
+                let callee = vm.stack.pop() ?? .Undefined
                 let call_args: Vec<JsVal> = []
                 let ri = rev.len()
                 while ri > 0u64 { ri -= 1u64; call_args.push(rev[ri]) }
-                if callee is .Func { id } {
-                    let res = vm.exec_chunk(id.to_u64(), call_args, depth + 1u64)
-                    stack.push(res)
-                } else {
-                    stack.push(.Undefined)
+                let res = vm.invoke_val(callee, .Undefined, call_args, depth + 1u64)
+                if vm.has_exception {
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm.unwind_exception(base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    } else {
+                        vm.truncate_try_frames(base_try)
+                        vm.truncate_active_envs(base_env_len)
+                        vm.truncate_stack(bp)
+                        return .Undefined
+                    }
                 }
+                vm.stack.push(res)
+                vm.maybe_gc()
+            }
+            .NewCall { argc } => {
+                let rev: Vec<JsVal> = []
+                for _ in 0..argc.to_u64() { rev.push(vm.stack.pop() ?? .Undefined) }
+                let callee = vm.stack.pop() ?? .Undefined
+                let call_args: Vec<JsVal> = []
+                let ri = rev.len()
+                while ri > 0u64 { ri -= 1u64; call_args.push(rev[ri]) }
+                let res: JsVal = match callee {
+                    .NativeFn { id } => call_native_fn(mut vm, id, call_args)
+                    .Closure { .. } | .Func { .. } => {
+                        let inst = vm.heap.alloc_object(false)
+                        let saved = vm.temp_roots.len()
+                        vm.temp_roots.push(.Obj { id: inst })
+                        let r = vm.invoke_val(callee, .Obj { id: inst }, call_args, depth + 1u64)
+                        vm.truncate_temp_roots(saved)
+                        if r is .Obj { .. } { r } else { .Obj { id: inst } }
+                    }
+                    _ => .Undefined
+                }
+                if vm.has_exception {
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm.unwind_exception(base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    } else {
+                        vm.truncate_try_frames(base_try)
+                        vm.truncate_active_envs(base_env_len)
+                        vm.truncate_stack(bp)
+                        return .Undefined
+                    }
+                }
+                vm.stack.push(res)
+                vm.maybe_gc()
             }
             .CallMethod { name_id, argc } => {
                 let rev: Vec<JsVal> = []
-                for _ in 0..argc.to_u64() { rev.push(stack.pop() ?? .Undefined) }
-                let recv = stack.pop() ?? .Undefined
+                for _ in 0..argc.to_u64() { rev.push(vm.stack.pop() ?? .Undefined) }
+                let recv = vm.stack.pop() ?? .Undefined
                 let call_args: Vec<JsVal> = []
                 let ri = rev.len()
                 while ri > 0u64 { ri -= 1u64; call_args.push(rev[ri]) }
                 let method = vm.heap.get_str(name_id)
                 let ret: JsVal = .Undefined
 
-                if recv is .Obj { id } {
-                    if id == vm.console_oid && (method == "log" || method == "info" || method == "warn" || method == "error") {
-                        let line = ""
-                        for ai in 0..call_args.len() {
-                            if ai > 0u64 { line.push(" ") }
-                            line.push(vm.heap.val_to_string(call_args[ai]))
+                match recv {
+                    .Str { id } => {
+                        ret = call_string_method(mut vm, vm.heap.get_str(id), method, call_args)
+                    }
+                    .Num { v } => {
+                        if method == "toString" {
+                            ret = vm.heap.intern_str(vm.heap.val_to_string(.Num { v }))
                         }
-                        vm.logs.push(line)
-                    } else if id == vm.doc_oid && method == "getElementById" && !call_args.is_empty() {
-                        let elem_id_str = vm.heap.val_to_string(call_args[0u64])
-                        let handle = vm.heap.alloc_object(false)
-                        vm.heap.objects[handle.index()].dom_id = elem_id_str
-                        ret = .Obj { id: handle }
-                    } else if id == vm.math_oid {
-                        let x = if !call_args.is_empty() { match call_args[0u64] { .Num { v } => v, _ => 0.0 } } else { 0.0 }
-                        if method == "abs" { ret = .Num { v: if x < 0.0 { -x } else { x } } }
-                        else if method == "floor" { ret = .Num { v: x.to_i64().to_f64() } }
-                        else if method == "max" && call_args.len() >= 2u64 {
-                            let y = match call_args[1u64] { .Num { v } => v, _ => 0.0 }
-                            ret = .Num { v: if x > y { x } else { y } }
-                        } else if method == "min" && call_args.len() >= 2u64 {
-                            let y = match call_args[1u64] { .Num { v } => v, _ => 0.0 }
-                            ret = .Num { v: if x < y { x } else { y } }
+                    }
+                    .Bool { v } => {
+                        if method == "toString" {
+                            ret = vm.heap.intern_str(if v { "true" } else { "false" })
                         }
-                    } else if id.is_some() && id.index() < vm.heap.objects.len() {
-                        let dom_id = vm.heap.objects[id.index()].dom_id.clone()
-                        if !dom_id.is_empty() && method == "setAttribute" && call_args.len() >= 2u64 {
-                            vm.mutations.push(.SetAttrById {
-                                element_id: dom_id
-                                name: vm.heap.val_to_string(call_args[0u64])
-                                value: vm.heap.val_to_string(call_args[1u64])
-                            })
-                        } else if vm.heap.objects[id.index()].is_array && method == "push" && !call_args.is_empty() {
-                            for av in call_args { vm.heap.objects[id.index()].elements.push(av) }
-                            ret = .Num { v: vm.heap.objects[id.index()].elements.len().to_f64() }
-                        } else {
-                            let fval = vm.heap.get_prop(id, method)
-                            if fval is .Func { id: fid } {
-                                ret = vm.exec_chunk(fid.to_u64(), call_args, depth + 1u64)
+                    }
+                    .NativeFn { id } => {
+                        if id == NAT_NUMBER {
+                            if method == "isNaN" { ret = call_native_fn(mut vm, NAT_NUMBER_IS_NAN, call_args) }
+                            else if method == "isFinite" { ret = call_native_fn(mut vm, NAT_NUMBER_IS_FINITE, call_args) }
+                            else if method == "isInteger" { ret = call_native_fn(mut vm, NAT_NUMBER_IS_INTEGER, call_args) }
+                        }
+                    }
+                    .Obj { id } => {
+                        if id == vm.console_oid && (method == "log" || method == "info" || method == "warn" || method == "error") {
+                            let line = ""
+                            for ai in 0..call_args.len() {
+                                if ai > 0u64 { line.push(" ") }
+                                line.push(vm.heap.val_to_string(call_args[ai]))
+                            }
+                            vm.logs.push(line)
+                        } else if id == vm.doc_oid {
+                            if method == "getElementById" && !call_args.is_empty() {
+                                let elem_id_str = vm.heap.val_to_string(call_args[0u64])
+                                let handle = vm.heap.alloc_dom_object(elem_id_str, 1u8, "", true)
+                                ret = .Obj { id: handle }
+                            } else if method == "querySelector" && !call_args.is_empty() {
+                                let sel = vm.heap.val_to_string(call_args[0u64])
+                                if parse_id_selector(sel) is .Some(elem_id_str) {
+                                    let handle = vm.heap.alloc_dom_object(elem_id_str, 1u8, "", true)
+                                    ret = .Obj { id: handle }
+                                } else {
+                                    ret = .Null
+                                }
+                            } else if method == "createElement" && !call_args.is_empty() {
+                                let tag = vm.heap.val_to_string(call_args[0u64])
+                                let handle = vm.heap.alloc_dom_object("", 1u8, tag, false)
+                                ret = .Obj { id: handle }
+                            }
+                        } else if id == vm.math_oid {
+                            ret = call_math_method(mut vm, method, call_args)
+                        } else if id == vm.object_oid {
+                            if method == "keys" { ret = call_object_keys(mut vm, call_args) }
+                            else if method == "values" { ret = call_object_values(mut vm, call_args) }
+                            else if method == "entries" { ret = call_object_entries(mut vm, call_args) }
+                            else if method == "assign" { ret = call_object_assign(mut vm, call_args) }
+                        } else if id == vm.array_oid {
+                            if method == "isArray" {
+                                ret = call_native_fn(mut vm, NAT_ARRAY_IS_ARRAY, call_args)
+                            }
+                        } else if id == vm.json_oid {
+                            if method == "stringify" {
+                                ret = call_native_fn(mut vm, NAT_JSON_STRINGIFY, call_args)
+                            } else if method == "parse" {
+                                ret = call_native_fn(mut vm, NAT_JSON_PARSE, call_args)
+                            }
+                        } else if id.is_some() && id.index() < vm.heap.objects.len() {
+                            let oi = id.index()
+                            let dkind = vm.heap.objects[oi].dom_kind
+                            let dom_id = vm.heap.objects[oi].dom_id.clone()
+                            if dkind == 2u8 {
+                                // `el.classList.add(...)` / `el.classList.remove(...)`
+                                if method == "add" && !dom_id.is_empty() {
+                                    for av in call_args {
+                                        let cname = vm.heap.val_to_string(av)
+                                        if !cname.is_empty() {
+                                            vm.mutations.push(.AddClassById {
+                                                element_id: dom_id.clone()
+                                                class_name: cname
+                                            })
+                                        }
+                                    }
+                                } else if method == "remove" && !dom_id.is_empty() {
+                                    for av in call_args {
+                                        let cname = vm.heap.val_to_string(av)
+                                        if !cname.is_empty() {
+                                            vm.mutations.push(.RemoveClassById {
+                                                element_id: dom_id.clone()
+                                                class_name: cname
+                                            })
+                                        }
+                                    }
+                                }
+                            } else if dkind == 3u8 {
+                                // `el.style.setProperty(prop, val)`
+                                if method == "setProperty" && call_args.len() >= 2u64 && !dom_id.is_empty() {
+                                    let prop = vm.heap.val_to_string(call_args[0u64])
+                                    let val_s = vm.heap.val_to_string(call_args[1u64])
+                                    vm.mutations.push(.SetStyleById {
+                                        element_id: dom_id
+                                        property: prop
+                                        value: val_s
+                                    })
+                                }
+                            } else if (dkind == 1u8 || !dom_id.is_empty()) && method == "setAttribute" && call_args.len() >= 2u64 {
+                                let aname = vm.heap.val_to_string(call_args[0u64])
+                                let aval = vm.heap.val_to_string(call_args[1u64])
+                                if aname == "id" {
+                                    vm.heap.objects[oi].dom_id = aval.clone()
+                                }
+                                let cur_dom_id = vm.heap.objects[oi].dom_id.clone()
+                                if !cur_dom_id.is_empty() && (vm.heap.objects[oi].dom_attached || dkind == 0u8) {
+                                    vm.mutations.push(.SetAttrById {
+                                        element_id: cur_dom_id
+                                        name: aname
+                                        value: aval
+                                    })
+                                }
+                            } else if (dkind == 1u8 || !dom_id.is_empty()) && (method == "appendChild" || method == "append") && !call_args.is_empty() {
+                                if !dom_id.is_empty() && call_args[0u64] is .Obj { id: cid } && cid.is_some() && cid.index() < vm.heap.objects.len() {
+                                    let ci = cid.index()
+                                    let raw_tag = vm.heap.objects[ci].dom_tag.clone()
+                                    let tag = if raw_tag.is_empty() { "div" } else { raw_tag }
+                                    let child_id = vm.heap.objects[ci].dom_id.clone()
+                                    let tc = vm.heap.get_prop(cid, "textContent")
+                                    let text = if !(tc is .Undefined) {
+                                        vm.heap.val_to_string(tc)
+                                    } else {
+                                        let it = vm.heap.get_prop(cid, "innerText")
+                                        if !(it is .Undefined) { vm.heap.val_to_string(it) } else { "" }
+                                    }
+                                    vm.heap.objects[ci].dom_attached = true
+                                    vm.mutations.push(.AppendTextElement {
+                                        parent_id: dom_id
+                                        tag
+                                        id: child_id
+                                        text
+                                    })
+                                    ret = .Obj { id: cid }
+                                }
+                            } else if vm.heap.objects[oi].is_array {
+                                let custom = vm.heap.get_prop(id, method)
+                                if custom is .Closure { .. } || custom is .Func { .. } || custom is .NativeFn { .. } {
+                                    ret = vm.invoke_val(custom, recv, call_args, depth + 1u64)
+                                } else {
+                                    ret = call_array_method(mut vm, id, method, call_args, depth)
+                                }
+                            } else {
+                                let fval = vm.heap.get_prop(id, method)
+                                if fval is .Closure { .. } || fval is .Func { .. } || fval is .NativeFn { .. } {
+                                    ret = vm.invoke_val(fval, recv, call_args, depth + 1u64)
+                                } else if method == "hasOwnProperty" && !call_args.is_empty() {
+                                    let key = vm.heap.val_to_string(call_args[0u64])
+                                    let found = for p in vm.heap.objects[oi].props {
+                                        if p.key == key { break true }
+                                    } else {
+                                        false
+                                    }
+                                    ret = .Bool { v: found }
+                                }
                             }
                         }
                     }
+                    _ => ()
                 }
-                stack.push(ret)
+
+                if vm.has_exception {
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm.unwind_exception(base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    } else {
+                        vm.truncate_try_frames(base_try)
+                        vm.truncate_active_envs(base_env_len)
+                        vm.truncate_stack(bp)
+                        return .Undefined
+                    }
+                }
+                vm.stack.push(ret)
+                vm.maybe_gc()
+            }
+            .PushTry { catch_target, finally_target } => {
+                vm.try_frames.push(TryFrame {
+                    catch_target
+                    finally_target
+                    stack_len: vm.stack.len()
+                    env_id: cur_env
+                    in_finally: false
+                    pending_throw: false
+                    pending_throw_val: .Undefined
+                    pending_return: false
+                    pending_return_val: .Undefined
+                })
+            }
+            .PopTry => {
+                if vm.try_frames.len() > base_try {
+                    vm.truncate_try_frames(vm.try_frames.len() - 1u64)
+                }
+            }
+            .EnterFinally => {
+                if vm.try_frames.len() > base_try {
+                    let top = vm.try_frames.len() - 1u64
+                    vm.try_frames[top].catch_target = NO_TARGET
+                    vm.try_frames[top].in_finally = true
+                }
+            }
+            .EndFinally => {
+                if vm.try_frames.len() > base_try {
+                    let tf = vm.try_frames.pop() ?? TryFrame {
+                        catch_target: NO_TARGET
+                        finally_target: NO_TARGET
+                        stack_len: bp
+                        env_id: cur_env
+                        in_finally: true
+                        pending_throw: false
+                        pending_throw_val: .Undefined
+                        pending_return: false
+                        pending_return_val: .Undefined
+                    }
+                    if tf.pending_throw {
+                        if vm.unwind_exception(base_try, cur_env_slot, tf.pending_throw_val) is .Some(target) {
+                            cur_env = vm.active_envs[cur_env_slot]
+                            pc = target
+                            continue
+                        } else {
+                            vm.truncate_try_frames(base_try)
+                            vm.truncate_active_envs(base_env_len)
+                            vm.truncate_stack(bp)
+                            return .Undefined
+                        }
+                    } else if tf.pending_return {
+                        if vm.handle_return(base_try, cur_env_slot, tf.pending_return_val) is .Some(target) {
+                            cur_env = vm.active_envs[cur_env_slot]
+                            pc = target
+                            continue
+                        } else {
+                            vm.truncate_try_frames(base_try)
+                            vm.truncate_active_envs(base_env_len)
+                            vm.truncate_stack(bp)
+                            return tf.pending_return_val
+                        }
+                    }
+                }
+            }
+            .Throw => {
+                let err = vm.stack.pop() ?? .Undefined
+                if vm.unwind_exception(base_try, cur_env_slot, err) is .Some(target) {
+                    cur_env = vm.active_envs[cur_env_slot]
+                    pc = target
+                    continue
+                } else {
+                    vm.truncate_try_frames(base_try)
+                    vm.truncate_active_envs(base_env_len)
+                    vm.truncate_stack(bp)
+                    return .Undefined
+                }
             }
             .Return => {
-                return stack.pop() ?? .Undefined
+                let ret_val = vm.stack.pop() ?? .Undefined
+                if vm.handle_return(base_try, cur_env_slot, ret_val) is .Some(target) {
+                    cur_env = vm.active_envs[cur_env_slot]
+                    pc = target
+                    continue
+                }
+                vm.truncate_try_frames(base_try)
+                vm.truncate_active_envs(base_env_len)
+                vm.truncate_stack(bp)
+                return ret_val
             }
         }
     }
-    stack.pop() ?? .Undefined
+
+    let final_val: JsVal = if vm.stack.len() > bp { vm.stack.pop() ?? .Undefined } else { .Undefined }
+    vm.truncate_try_frames(base_try)
+    vm.truncate_active_envs(base_env_len)
+    vm.truncate_stack(bp)
+    final_val
 }
 
 /// Compile and execute JavaScript source inside a fresh Crimson VM, returning the result,
-/// console output, and any DOM mutations (`document.title`, `getElementById(...).textContent`).
+/// console output, live DOM mutations, error diagnostics, and GC telemetry.
 pub fn eval(source: str) -> EvalResult {
     let tokens = tokenize(source)
     let root_chunk = FnChunk { name: "<main>", params: [], code: [], consts: [] }
@@ -937,35 +1172,91 @@ pub fn eval(source: str) -> EvalResult {
         heap: JsHeap.new()
         chunks: move chunks
         cur_chunk: 0u64
+        loops: []
+        loop_base: 0u64
+        scope_depth: 0u64
+        try_depth: 0u64
+        tmp_counter: 0u64
         error: .None
     }
-    c.parse_program()
+    compile_program(mut c)
 
+    let global_env_id = c.heap.alloc_env(0u32)
     let doc_oid = c.heap.alloc_object(false)
     let console_oid = c.heap.alloc_object(false)
     let math_oid = c.heap.alloc_object(false)
-    let globals: Vec<EnvSlot> = []
-    globals.push(EnvSlot { name: "document", val: .Obj { id: doc_oid } })
-    globals.push(EnvSlot { name: "console", val: .Obj { id: console_oid } })
-    globals.push(EnvSlot { name: "Math", val: .Obj { id: math_oid } })
+    let object_oid = c.heap.alloc_object(false)
+    let array_oid = c.heap.alloc_object(false)
+    let json_oid = c.heap.alloc_object(false)
+
+    // Built-in constants and first-class static method properties
+    c.heap.set_prop(math_oid, "PI", .Num { v: std.f64.PI })
+    c.heap.set_prop(math_oid, "E", .Num { v: std.f64.E })
+    c.heap.set_prop(object_oid, "keys", .NativeFn { id: NAT_OBJECT_KEYS })
+    c.heap.set_prop(object_oid, "values", .NativeFn { id: NAT_OBJECT_VALUES })
+    c.heap.set_prop(object_oid, "entries", .NativeFn { id: NAT_OBJECT_ENTRIES })
+    c.heap.set_prop(object_oid, "assign", .NativeFn { id: NAT_OBJECT_ASSIGN })
+    c.heap.set_prop(array_oid, "isArray", .NativeFn { id: NAT_ARRAY_IS_ARRAY })
+    c.heap.set_prop(json_oid, "stringify", .NativeFn { id: NAT_JSON_STRINGIFY })
+    c.heap.set_prop(json_oid, "parse", .NativeFn { id: NAT_JSON_PARSE })
+
+    c.heap.env_define(global_env_id, "document", .Obj { id: doc_oid })
+    c.heap.env_define(global_env_id, "console", .Obj { id: console_oid })
+    c.heap.env_define(global_env_id, "Math", .Obj { id: math_oid })
+    c.heap.env_define(global_env_id, "Object", .Obj { id: object_oid })
+    c.heap.env_define(global_env_id, "Array", .Obj { id: array_oid })
+    c.heap.env_define(global_env_id, "JSON", .Obj { id: json_oid })
+    c.heap.env_define(global_env_id, "parseInt", .NativeFn { id: NAT_PARSE_INT })
+    c.heap.env_define(global_env_id, "parseFloat", .NativeFn { id: NAT_PARSE_FLOAT })
+    c.heap.env_define(global_env_id, "isNaN", .NativeFn { id: NAT_IS_NAN })
+    c.heap.env_define(global_env_id, "isFinite", .NativeFn { id: NAT_IS_FINITE })
+    c.heap.env_define(global_env_id, "String", .NativeFn { id: NAT_STRING })
+    c.heap.env_define(global_env_id, "Number", .NativeFn { id: NAT_NUMBER })
+    c.heap.env_define(global_env_id, "Boolean", .NativeFn { id: NAT_BOOLEAN })
+    c.heap.env_define(global_env_id, "Error", .NativeFn { id: NAT_ERROR })
+    c.heap.env_define(global_env_id, "TypeError", .NativeFn { id: NAT_TYPE_ERROR })
+    c.heap.env_define(global_env_id, "RangeError", .NativeFn { id: NAT_RANGE_ERROR })
+    c.heap.env_define(global_env_id, "SyntaxError", .NativeFn { id: NAT_SYNTAX_ERROR })
+    c.heap.env_define(global_env_id, "NaN", .Num { v: std.f64.NAN })
+    c.heap.env_define(global_env_id, "Infinity", .Num { v: std.f64.INFINITY })
+    c.heap.env_define(global_env_id, "undefined", .Undefined)
 
     let vm = Vm {
         heap: move c.heap
         chunks: move c.chunks
-        globals: move globals
+        global_env_id
+        stack: []
+        active_envs: []
+        temp_roots: []
+        try_frames: []
         logs: []
         mutations: []
         doc_oid
         console_oid
         math_oid
+        object_oid
+        array_oid
+        json_oid
+        has_exception: false
+        exception_val: .Undefined
         steps: 0u64
     }
-    let result_val = vm.exec_chunk(0u64, [], 0u64)
+    let result_val = vm.exec_chunk(0u64, 0u32, .Undefined, [], 0u64)
+    let err = move c.error
+    if err.is_none() && vm.has_exception {
+        err = .Some("Uncaught ${vm.format_exception(vm.exception_val)}")
+    }
     let val_str = vm.heap.val_to_string(result_val)
+    let live = vm.heap.live_object_count()
+    let gc_runs = vm.heap.gc_runs
+    let gc_reclaimed = vm.heap.gc_reclaimed
     EvalResult {
         value: val_str
         logs: move vm.logs
         mutations: move vm.mutations
-        error: move c.error
+        error: move err
+        gc_runs
+        gc_reclaimed
+        live_objects: live
     }
 }

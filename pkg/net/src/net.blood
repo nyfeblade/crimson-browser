@@ -1,4 +1,5 @@
-/// Network, file, and data URL fetcher (`crimson.net`) backed by Blood `pkg/http` & `pkg/brotli`.
+/// Network, file, and data URL fetcher (`crimson.net`) with bounded in-memory LRU ResourceCache,
+/// gzip/deflate/zstd/brotli decoding, and SSRF protection for agent mode.
 namespace crimson.net
 
 pub struct FetchResponse {
@@ -7,10 +8,156 @@ pub struct FetchResponse {
     pub content_type: str
     pub body: Vec<u8>
     pub error: Option<str>
+    pub from_cache: bool = false
 }
 
 pub fn FetchResponse.body_text(resp: FetchResponse) -> str {
     std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+}
+
+pub fn FetchResponse.clone_resp(resp: FetchResponse) -> FetchResponse {
+    FetchResponse {
+        url: resp.url.clone()
+        status: resp.status
+        content_type: resp.content_type.clone()
+        body: resp.body.clone()
+        error: if resp.error is .Some(e) { .Some(e.clone()) } else { .None }
+        from_cache: resp.from_cache
+    }
+}
+
+priv struct CacheEntry {
+    key: str
+    resp: FetchResponse
+    bytes_len: u64
+    stamp: u64
+}
+
+/// Bounded in-memory LRU cache for HTTP documents, stylesheets, scripts, and decoded asset bytes.
+/// Keeps Back/Forward navigation and repeated subresources sub-millisecond with strict RAM ceiling.
+pub struct ResourceCache {
+    entries: Vec<CacheEntry>
+    index: Map<str, u64>
+    total_bytes: u64
+    max_bytes: u64
+    max_entries: u64
+    clock: u64
+    pub hits: u64
+    pub misses: u64
+}
+
+pub fn ResourceCache.new(max_bytes: u64, max_entries: u64) -> ResourceCache {
+    ResourceCache {
+        entries: []
+        index: Map.new<str, u64>()
+        total_bytes: 0u64
+        max_bytes: if max_bytes == 0u64 { 32u64 * 1024u64 * 1024u64 } else { max_bytes }
+        max_entries: if max_entries == 0u64 { 256u64 } else { max_entries }
+        clock: 0u64
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+pub fn ResourceCache.default() -> ResourceCache {
+    ResourceCache.new(32u64 * 1024u64 * 1024u64, 256u64)
+}
+
+pub fn ResourceCache.get(mut cache: ResourceCache, url: str) -> Option<FetchResponse> {
+    if cache.index.lookup(url) is .Some(idx) {
+        if idx < cache.entries.len() && cache.entries[idx].key == url {
+            cache.clock += 1u64
+            cache.entries[idx].stamp = cache.clock
+            cache.hits += 1u64
+            let copy = cache.entries[idx].resp.clone_resp()
+            copy.from_cache = true
+            return .Some(move copy)
+        }
+    }
+    cache.misses += 1u64
+    .None
+}
+
+priv fn evict_lru(mut cache: ResourceCache) {
+    if cache.entries.is_empty() { return }
+    let victim: u64 = 0u64
+    let oldest = cache.entries[0u64].stamp
+    let n = cache.entries.len()
+    for i in 1..n {
+        if cache.entries[i].stamp < oldest {
+            oldest = cache.entries[i].stamp
+            victim = i
+        }
+    }
+    let removed_bytes = cache.entries[victim].bytes_len
+    let removed_key = cache.entries[victim].key.clone()
+    let _ = cache.index.remove(removed_key)
+    if cache.total_bytes >= removed_bytes {
+        cache.total_bytes -= removed_bytes
+    } else {
+        cache.total_bytes = 0u64
+    }
+    let last_idx = n - 1u64
+    if victim != last_idx {
+        let moved_key = cache.entries[last_idx].key.clone()
+        cache.entries[victim] = CacheEntry {
+            key: cache.entries[last_idx].key.clone()
+            resp: cache.entries[last_idx].resp.clone_resp()
+            bytes_len: cache.entries[last_idx].bytes_len
+            stamp: cache.entries[last_idx].stamp
+        }
+        cache.index.insert(moved_key, victim)
+    }
+    let _ = try { cache.entries.pop()? } catch { std.NotFound { .. } => return }
+}
+
+pub fn ResourceCache.put(mut cache: ResourceCache, url: str, resp: FetchResponse) {
+    if resp.error.is_some() || resp.status < 200u16 || resp.status >= 400u16 { return }
+    let blen = resp.body.len()
+    if blen > cache.max_bytes / 2u64 { return }
+    cache.clock += 1u64
+    if cache.index.lookup(url) is .Some(existing) {
+        if existing < cache.entries.len() {
+            let old_len = cache.entries[existing].bytes_len
+            if cache.total_bytes >= old_len { cache.total_bytes -= old_len } else { cache.total_bytes = 0u64 }
+            cache.entries[existing] = CacheEntry {
+                key: url.clone()
+                resp: resp.clone_resp()
+                bytes_len: blen
+                stamp: cache.clock
+            }
+            cache.total_bytes += blen
+            return
+        }
+    }
+    while !cache.entries.is_empty() && (cache.entries.len() >= cache.max_entries || cache.total_bytes + blen > cache.max_bytes) {
+        evict_lru(mut cache)
+    }
+    let slot = cache.entries.len()
+    cache.entries.push(CacheEntry {
+        key: url.clone()
+        resp: resp.clone_resp()
+        bytes_len: blen
+        stamp: cache.clock
+    })
+    cache.index.insert(url.clone(), slot)
+    cache.total_bytes += blen
+}
+
+pub fn ResourceCache.clear(mut cache: ResourceCache) {
+    cache.entries.clear()
+    cache.index = Map.new<str, u64>()
+    cache.total_bytes = 0u64
+}
+
+/// Returns `true` if `raw_url` targets a private/loopback/metadata host (SSRF defense for agent mode).
+pub fn is_private_target(raw_url: str) -> bool {
+    let .Some(u) = crimson.core.Url.parse(raw_url) else { return false }
+    let h = u.host
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" { return true }
+    if h.starts_with("127.") || h.starts_with("10.") || h.starts_with("169.254.") || h.starts_with("192.168.") { return true }
+    if h.ends_with(".local") || h.ends_with(".internal") { return true }
+    false
 }
 
 priv fn decode_body(move raw: Vec<u8>, content_encoding: str) -> Vec<u8> {
@@ -95,8 +242,8 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
         .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
     let req = try {
         base_req
-            .with_header("User-Agent", "Mozilla/5.0 (compatible; Crimson/0.1; Blood)")?
-            .with_header("Accept", "text/html,application/xhtml+xml,text/css,*/*;q=0.8")?
+            .with_header("User-Agent", "Mozilla/5.0 (compatible; Crimson/0.2; Blood)")?
+            .with_header("Accept", "text/html,application/xhtml+xml,text/css,image/*,*/*;q=0.8")?
             .with_header("Accept-Encoding", "gzip, br, identity")?
     } catch {
         http.InvalidHeader.EmptyName
@@ -129,4 +276,19 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
             error: .Some("HTTP error: $err")
         }
     }
+}
+
+/// Fetch `raw_url` through `cache` (returning cached hits immediately without network I/O).
+pub fn fetch_cached(raw_url: str, mut cache: ResourceCache) -> FetchResponse needs { std.sys.Fs, http.Client } {
+    if cache.get(raw_url) is .Some(hit) {
+        return hit
+    }
+    let resp = fetch(raw_url)
+    if resp.error.is_none() && resp.status >= 200u16 && resp.status < 400u16 {
+        cache.put(raw_url, resp)
+        if resp.url != raw_url {
+            cache.put(resp.url, resp)
+        }
+    }
+    resp
 }

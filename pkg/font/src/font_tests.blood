@@ -1,6 +1,221 @@
 /// Unit tests for `crimson.font` (pure-Blood TrueType outline rasterizer & cache).
 namespace crimson.font
 
+priv fn push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_be16_i(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    push_be16(mut out, u)
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_tag(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+}
+
+priv fn pad4(mut out: Vec<u8>) {
+    while (out.len() % 4u64) != 0u64 {
+        out.push(0u8)
+    }
+}
+
+priv fn make_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    let g: Vec<u8> = []
+    // numContours = 1
+    push_be16_i(mut g, 1i16)
+    push_be16_i(mut g, x0)
+    push_be16_i(mut g, y0)
+    push_be16_i(mut g, x1)
+    push_be16_i(mut g, y1)
+    // endPtsOfContours[0] = 3 (4 points)
+    push_be16(mut g, 3u16)
+    // instructionLength = 0
+    push_be16(mut g, 0u16)
+    // 4 flags: all on-curve (0x01), 16-bit delta coords (x_short=0, x_same=0, y_short=0, y_same=0)
+    g.push(0x01u8)
+    g.push(0x01u8)
+    g.push(0x01u8)
+    g.push(0x01u8)
+    // X deltas: (x0, y0) -> (x1, y0) -> (x1, y1) -> (x0, y1)
+    let dx = (x1.to_i64() - x0.to_i64()).to_i16()
+    let dy = (y1.to_i64() - y0.to_i64()).to_i16()
+    push_be16_i(mut g, x0)
+    push_be16_i(mut g, dx)
+    push_be16_i(mut g, 0i16)
+    push_be16_i(mut g, (-dx.to_i64()).to_i16())
+    // Y deltas
+    push_be16_i(mut g, y0)
+    push_be16_i(mut g, 0i16)
+    push_be16_i(mut g, dy)
+    push_be16_i(mut g, 0i16)
+    if (g.len() % 2u64) != 0u64 { g.push(0u8) }
+    g
+}
+
+/// Build a minimal valid in-memory TrueType (`.ttf`) font with glyphs:
+/// - gid 0: `.notdef` (adv 500)
+/// - gid 1: `' '` (U+0020, adv 300, empty outline)
+/// - gid 2: `'A'` (U+0041, adv 700, filled rect) and `'é'` (U+00E9)
+/// - gid 3: `'B'` (U+0042, adv 650, filled rect) and U+1F600 (when `use_format12` is true)
+priv fn build_synthetic_ttf(use_format12: bool) -> Vec<u8> {
+    // 1. head (54 bytes)
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    // unitsPerEm = 1000 at offset 18
+    head[18u64] = 3u8
+    head[19u64] = 232u8
+    // indexToLocFormat = 0 (short) at offset 50 (already 0)
+
+    // 2. hhea (36 bytes)
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    // ascent = 800 at offset 4
+    hhea[4u64] = 3u8
+    hhea[5u64] = 32u8
+    // descent = -200 (0xFF38) at offset 6
+    hhea[6u64] = 0xFFu8
+    hhea[7u64] = 0x38u8
+    // lineGap = 0 at offset 8
+    // numHMetrics = 4 at offset 34
+    hhea[34u64] = 0u8
+    hhea[35u64] = 4u8
+
+    // 3. maxp (6 bytes)
+    let maxp: Vec<u8> = []
+    push_be32(mut maxp, 0x00005000u32)
+    push_be16(mut maxp, 4u16)
+
+    // 4. hmtx (4 * 4 = 16 bytes)
+    let hmtx: Vec<u8> = []
+    push_be16(mut hmtx, 500u16); push_be16_i(mut hmtx, 0i16)   // gid 0
+    push_be16(mut hmtx, 300u16); push_be16_i(mut hmtx, 0i16)   // gid 1 (' ')
+    push_be16(mut hmtx, 700u16); push_be16_i(mut hmtx, 50i16)  // gid 2 ('A')
+    push_be16(mut hmtx, 650u16); push_be16_i(mut hmtx, 50i16)  // gid 3 ('B')
+
+    // 5. glyf & loca
+    let g_a = make_rect_glyph(100i16, 0i16, 600i16, 700i16)
+    let g_b = make_rect_glyph(100i16, 0i16, 550i16, 650i16)
+    let glyf: Vec<u8> = []
+    let off0 = 0u64
+    let off1 = 0u64
+    let off2 = 0u64
+    glyf.push_bytes(g_a.view_of())
+    let off3 = glyf.len()
+    glyf.push_bytes(g_b.view_of())
+    let off4 = glyf.len()
+
+    let loca: Vec<u8> = []
+    push_be16(mut loca, (off0 / 2u64).to_u16())
+    push_be16(mut loca, (off1 / 2u64).to_u16())
+    push_be16(mut loca, (off2 / 2u64).to_u16())
+    push_be16(mut loca, (off3 / 2u64).to_u16())
+    push_be16(mut loca, (off4 / 2u64).to_u16())
+
+    // 6. cmap
+    let cmap: Vec<u8> = []
+    // version = 0, numTables = 1
+    push_be16(mut cmap, 0u16)
+    push_be16(mut cmap, 1u16)
+    if use_format12 {
+        // platformID = 3, encodingID = 10, offset = 12
+        push_be16(mut cmap, 3u16)
+        push_be16(mut cmap, 10u16)
+        push_be32(mut cmap, 12u32)
+        // Format 12 header: format=12, reserved=0, length=16+4*12=64, language=0, numGroups=4
+        push_be16(mut cmap, 12u16)
+        push_be16(mut cmap, 0u16)
+        push_be32(mut cmap, 64u32)
+        push_be32(mut cmap, 0u32)
+        push_be32(mut cmap, 4u32)
+        // Group 0: ' ' (32..=32) -> gid 1
+        push_be32(mut cmap, 32u32); push_be32(mut cmap, 32u32); push_be32(mut cmap, 1u32)
+        // Group 1: 'A'..'B' (65..=66) -> gid 2..3
+        push_be32(mut cmap, 65u32); push_be32(mut cmap, 66u32); push_be32(mut cmap, 2u32)
+        // Group 2: 'é' (233..=233) -> gid 2
+        push_be32(mut cmap, 233u32); push_be32(mut cmap, 233u32); push_be32(mut cmap, 2u32)
+        // Group 3: U+1F600 -> gid 3
+        push_be32(mut cmap, 0x1F600u32); push_be32(mut cmap, 0x1F600u32); push_be32(mut cmap, 3u32)
+    } else {
+        // platformID = 3, encodingID = 1, offset = 12
+        push_be16(mut cmap, 3u16)
+        push_be16(mut cmap, 1u16)
+        push_be32(mut cmap, 12u32)
+        // Format 4 with 4 segments: [32..32], [65..66], [233..233], [0xFFFF..0xFFFF]
+        let seg_count: u16 = 4u16
+        push_be16(mut cmap, 4u16)              // format
+        push_be16(mut cmap, 48u16)             // length
+        push_be16(mut cmap, 0u16)              // language
+        push_be16(mut cmap, seg_count * 2u16)  // segCountX2
+        push_be16(mut cmap, 8u16)              // searchRange
+        push_be16(mut cmap, 2u16)              // entrySelector
+        push_be16(mut cmap, 0u16)              // rangeShift
+        // endCode
+        push_be16(mut cmap, 32u16)
+        push_be16(mut cmap, 66u16)
+        push_be16(mut cmap, 233u16)
+        push_be16(mut cmap, 0xFFFFu16)
+        // reservedPad
+        push_be16(mut cmap, 0u16)
+        // startCode
+        push_be16(mut cmap, 32u16)
+        push_be16(mut cmap, 65u16)
+        push_be16(mut cmap, 233u16)
+        push_be16(mut cmap, 0xFFFFu16)
+        // idDelta: (cp + delta) & 0xFFFF = gid
+        push_be16_i(mut cmap, -31i16)          // 32 - 31 = 1
+        push_be16_i(mut cmap, -63i16)          // 65 - 63 = 2, 66 - 63 = 3
+        push_be16_i(mut cmap, -231i16)         // 233 - 231 = 2
+        push_be16_i(mut cmap, 1i16)            // 0xFFFF + 1 = 0
+        // idRangeOffset (all 0)
+        push_be16(mut cmap, 0u16)
+        push_be16(mut cmap, 0u16)
+        push_be16(mut cmap, 0u16)
+        push_be16(mut cmap, 0u16)
+    }
+
+    // Assemble SFNT container with 7 tables
+    let num_tables: u64 = 7u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); pad4(mut body)
+
+    let out: Vec<u8> = []
+    push_be32(mut out, 0x00010000u32)
+    push_be16(mut out, num_tables.to_u16())
+    push_be16(mut out, 64u16)
+    push_be16(mut out, 2u16)
+    push_be16(mut out, 48u16)
+
+    // Table records: tag, checksum(0), offset, length
+    push_tag(mut out, 99u8, 109u8, 97u8, 112u8); push_be32(mut out, 0u32); push_be32(mut out, cmap_off.to_u32()); push_be32(mut out, cmap_len.to_u32())
+    push_tag(mut out, 103u8, 108u8, 121u8, 102u8); push_be32(mut out, 0u32); push_be32(mut out, glyf_off.to_u32()); push_be32(mut out, glyf_len.to_u32())
+    push_tag(mut out, 104u8, 101u8, 97u8, 100u8); push_be32(mut out, 0u32); push_be32(mut out, head_off.to_u32()); push_be32(mut out, head_len.to_u32())
+    push_tag(mut out, 104u8, 104u8, 101u8, 97u8); push_be32(mut out, 0u32); push_be32(mut out, hhea_off.to_u32()); push_be32(mut out, hhea_len.to_u32())
+    push_tag(mut out, 104u8, 109u8, 116u8, 120u8); push_be32(mut out, 0u32); push_be32(mut out, hmtx_off.to_u32()); push_be32(mut out, hmtx_len.to_u32())
+    push_tag(mut out, 108u8, 111u8, 99u8, 97u8); push_be32(mut out, 0u32); push_be32(mut out, loca_off.to_u32()); push_be32(mut out, loca_len.to_u32())
+    push_tag(mut out, 109u8, 97u8, 120u8, 112u8); push_be32(mut out, 0u32); push_be32(mut out, maxp_off.to_u32()); push_be32(mut out, maxp_len.to_u32())
+
+    out.push_bytes(body.view_of())
+    out
+}
+
 test "empty fontset falls back cleanly to portable metrics" {
     let fs = FontSet.empty()
     assert !fs.has_fonts()
@@ -11,4 +226,122 @@ test "empty fontset falls back cleanly to portable metrics" {
 test "parse rejects truncated data safely" {
     let tiny: Vec<u8> = [0u8, 1u8, 0u8, 0u8]
     assert FontFace.parse(tiny.view_of()).is_none()
+}
+
+test "FontFace ASCII fast-table populates gids and advances for Format 4 and Format 12" {
+    let ttf4 = build_synthetic_ttf(false)
+    let .Some(f4) = FontFace.parse(ttf4.view_of()) else {
+        assert false
+        return
+    }
+    assert f4.cmap_format == 4u16
+    assert f4.ascii_gids[0u64] == 1u16     // ' ' (32)
+    assert f4.ascii_gids[33u64] == 2u16    // 'A' (65)
+    assert f4.ascii_gids[34u64] == 3u16    // 'B' (66)
+    assert f4.ascii_gids[35u64] == 0u16    // 'C' (67, unmapped)
+    assert f4.ascii_adv[0u64] == 300u16
+    assert f4.ascii_adv[33u64] == 700u16
+    assert f4.ascii_adv[34u64] == 650u16
+    assert f4.glyph_id(65u32) == 2u16
+    assert f4.glyph_id(233u32) == 2u16     // non-ASCII BMP binary search
+    assert f4.glyph_id(234u32) == 0u16
+
+    // Advance width at 20px with units_per_em=1000 -> 700 * 0.02 = 14.0px
+    let adv_a = f4.advance_px(65u32, 20.0)
+    assert adv_a > 13.99 && adv_a < 14.01
+    let adv_sp = f4.advance_px(32u32, 20.0)
+    assert adv_sp > 5.99 && adv_sp < 6.01
+
+    // Format 12 supports both ASCII fast-table and astral plane code points
+    let ttf12 = build_synthetic_ttf(true)
+    let .Some(f12) = FontFace.parse(ttf12.view_of()) else {
+        assert false
+        return
+    }
+    assert f12.cmap_format == 12u16
+    assert f12.ascii_gids[33u64] == 2u16
+    assert f12.ascii_adv[34u64] == 650u16
+    assert f12.glyph_id(0x1F600u32) == 3u16
+}
+
+test "FontSet measure_text matches glyph_advance_px for ASCII and UTF-8" {
+    let ttf = build_synthetic_ttf(false)
+    let fs = FontSet.empty()
+    assert fs.load_regular(ttf.view_of())
+    assert fs.has_fonts()
+
+    let spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+    // "A B": 700 + 300 + 650 = 1650 units * (20 / 1000) = 33.0px
+    let m_ascii = fs.measure_text("A B", spec)
+    assert m_ascii.width > 32.99 && m_ascii.width < 33.01
+
+    // "A é B": 700 + 300 + 700 + 300 + 650 = 2650 units * 0.02 = 53.0px
+    let m_utf8 = fs.measure_text("A é B", spec)
+    assert m_utf8.width > 52.99 && m_utf8.width < 53.01
+
+    // Synthetic bold fallback adds +0.5px per glyph
+    let bold_spec = crimson.core.FontSpec { size_px: 20.0, bold: true, italic: false, monospace: false }
+    let m_bold = fs.measure_text("AB", bold_spec)
+    // 700 + 650 = 1350 * 0.02 = 27.0 + 1.0 = 28.0
+    assert m_bold.width > 27.99 && m_bold.width < 28.01
+}
+
+test "FontSet O(1) glyph cache hits with zero heap allocations and differentiates styles" {
+    let ttf = build_synthetic_ttf(false)
+    let fs = FontSet.empty()
+    assert fs.load_regular(ttf.view_of())
+
+    let spec_reg = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+    let spec_bold = crimson.core.FontSpec { size_px: 20.0, bold: true, italic: false, monospace: false }
+
+    let .Some(s_a1) = fs.get_or_rasterize(65u32, spec_reg, 40.0) else {
+        assert false
+        return
+    }
+    let .Some(s_b1) = fs.get_or_rasterize(66u32, spec_reg, 40.0) else {
+        assert false
+        return
+    }
+    let .Some(s_ab) = fs.get_or_rasterize(65u32, spec_bold, 40.0) else {
+        assert false
+        return
+    }
+
+    assert s_a1 == 0u64
+    assert s_b1 == 1u64
+    assert s_ab == 2u64
+    assert fs.cache_len() == 3u64
+    assert fs.cache_index.len() == 3u64
+
+    // Rasterized glyph 'A' has non-zero alpha coverage
+    let bmp_a = fs.cache_vals[s_a1]
+    assert bmp_a.w > 0u32 && bmp_a.h > 0u32
+    let non_zero: u64 = 0u64
+    for px in bmp_a.alpha {
+        if px > 0u8 { non_zero += 1u64 }
+    }
+    assert non_zero > 50u64
+
+    // Repeated O(1) cache lookups return identical slot with ZERO heap allocations
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0..200u64 {
+        let .Some(hit_a) = fs.get_or_rasterize(65u32, spec_reg, 40.0) else {
+            assert false
+            return
+        }
+        let .Some(hit_b) = fs.get_or_rasterize(66u32, spec_reg, 40.0) else {
+            assert false
+            return
+        }
+        assert hit_a == s_a1
+        assert hit_b == s_b1
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+    assert fs.cache_len() == 3u64
+
+    // Reloading a font clears stale cached entries
+    assert fs.load_regular(ttf.view_of())
+    assert fs.cache_len() == 0u64
+    assert fs.cache_index.is_empty()
 }

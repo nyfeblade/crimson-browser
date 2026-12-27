@@ -1,4 +1,6 @@
-/// Unit tests for `crimson.paint`.
+/// Comprehensive unit tests for `crimson.paint`:
+/// zero-alloc framebuffer reuse, direct BGRA8/RGBA8 output, viewport culling,
+/// gradients, soft shadows, AA rounded borders, `ImageBank` PNG+SVG blitting, and scrollbar.
 namespace crimson.paint
 
 test "rasterize display list and encode/diff PNG deterministically" {
@@ -33,4 +35,524 @@ test "rasterize display list and encode/diff PNG deterministically" {
     assert png.len() > 64u64
     let report = diff_png_bytes(png.view_of(), png.view_of(), 0u8)?
     assert report.passed()
+}
+
+test "Framebuffer.reset reuses backing allocation with zero heap allocs in RGBA8 and BGRA8" {
+    let fb = Framebuffer.empty()
+    let crimson_c = crimson.core.Color.rgba(220u8, 20u8, 60u8, 255u8)
+    let sky_c = crimson.core.Color.rgba(30u8, 144u8, 255u8, 255u8)
+
+    // Initial allocation
+    fb.reset(120u32, 80u32, crimson_c, true)
+    assert fb.width == 120u32 && fb.height == 80u32
+    assert fb.bgra_order
+    assert fb.rgba.len() == 120u64 * 80u64 * 4u64
+
+    // Raw bytes are BGRA8: [B=60, G=20, R=220, A=255]
+    assert fb.rgba[0u64] == 60u8
+    assert fb.rgba[1u64] == 20u8
+    assert fb.rgba[2u64] == 220u8
+    assert fb.rgba[3u64] == 255u8
+    assert fb.get_pixel(50u32, 40u32) == crimson_c
+
+    let cap0 = fb.rgba.cap()
+    let allocs_before = std.perf.heap_allocs()
+
+    // Repeated same-size, smaller, and regrown-within-cap resets perform ZERO heap allocations
+    for i in 0..16u64 {
+        let use_bgra = (i % 2u64) == 0u64
+        let c = if use_bgra { crimson_c } else { sky_c }
+        fb.reset(120u32, 80u32, c, use_bgra)
+    }
+    fb.reset(60u32, 40u32, sky_c, false)
+    assert fb.rgba.len() == 60u64 * 40u64 * 4u64
+    assert fb.rgba[0u64] == 30u8 && fb.rgba[1u64] == 144u8 && fb.rgba[2u64] == 255u8
+    assert fb.get_pixel(10u32, 10u32) == sky_c
+
+    fb.reset(100u32, 70u32, crimson_c, true)
+    let allocs_after = std.perf.heap_allocs()
+
+    assert allocs_after == allocs_before
+    assert fb.rgba.cap() == cap0
+    assert fb.get_pixel(99u32, 69u32) == crimson_c
+}
+
+test "rasterize_into matches RGBA8 vs BGRA8 byte-for-byte with zero per-frame allocations" {
+    let cmds: Vec<DisplayCommand> = []
+    cmds.push(.DrawShadow {
+        rect: crimson.core.Rect.new(16.0, 14.0, 80.0, 44.0)
+        dx: 2.0
+        dy: 4.0
+        blur: 6.0
+        color: crimson.core.Color.rgba(0u8, 0u8, 0u8, 96u8)
+        radius: 8.0
+    })
+    cmds.push(.FillGradient {
+        rect: crimson.core.Rect.new(16.0, 14.0, 80.0, 44.0)
+        start: crimson.core.Color.rgb(220u8, 20u8, 60u8)
+        end: crimson.core.Color.rgb(37u8, 99u8, 235u8)
+        horiz: true
+        radius: 8.0
+    })
+    cmds.push(.RoundedBorderRect {
+        rect: crimson.core.Rect.new(16.0, 14.0, 80.0, 44.0)
+        top: 2.0
+        right: 2.0
+        bottom: 2.0
+        left: 2.0
+        color: crimson.core.Color.rgba(255u8, 255u8, 255u8, 200u8)
+        radius: 8.0
+    })
+    cmds.push(.DrawText {
+        text: "Fast!"
+        x: 26.0
+        y: 26.0
+        w: 60.0
+        h: 20.0
+        color: crimson.core.Color.white()
+        font: crimson.core.FontSpec { size_px: 14.0, bold: true }
+        underline: true
+        strike: false
+    })
+    let dl = DisplayList { commands: move cmds }
+
+    let fonts = crimson.font.FontSet.empty()
+    let fb_rgba = Framebuffer.empty()
+    let fb_bgra = Framebuffer.empty()
+
+    rasterize_into(dl, 120u32, 80u32, 1.0, crimson.core.Color.white(), false, mut fonts, mut fb_rgba)
+    rasterize_into(dl, 120u32, 80u32, 1.0, crimson.core.Color.white(), true, mut fonts, mut fb_bgra)
+
+    // Verify native BGRA8 output equals RGBA8.to_bgra() byte-for-byte
+    assert !fb_rgba.bgra_order
+    assert fb_bgra.bgra_order
+    let converted = fb_rgba.to_bgra()
+    assert converted.len() == fb_bgra.rgba.len()
+    for i in 0..converted.len() {
+        assert converted[i] == fb_bgra.rgba[i]
+    }
+    // encode_png on BGRA8 framebuffer produces identical PNG to RGBA8 framebuffer
+    let png_r = encode_png(fb_rgba)?
+    let png_b = encode_png(fb_bgra)?
+    let diff = diff_png_bytes(png_r.view_of(), png_b.view_of(), 0u8)?
+    assert diff.passed()
+
+    // Warmed framebuffer + display list renders repeatedly with ZERO heap allocations
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0..8u64 {
+        rasterize_into(dl, 120u32, 80u32, 1.0, crimson.core.Color.white(), true, mut fonts, mut fb_bgra)
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+test "viewport culling skips completely off-screen commands cleanly" {
+    let cmds: Vec<DisplayCommand> = []
+    // Off-screen above, below, left, right
+    cmds.push(.FillRect {
+        rect: crimson.core.Rect.new(10.0, -100.0, 60.0, 50.0)
+        color: crimson.core.Color.rgb(255u8, 0u8, 0u8)
+        radius: 0.0
+    })
+    cmds.push(.FillRect {
+        rect: crimson.core.Rect.new(10.0, 200.0, 60.0, 50.0)
+        color: crimson.core.Color.rgb(0u8, 255u8, 0u8)
+        radius: 0.0
+    })
+    cmds.push(.FillGradient {
+        rect: crimson.core.Rect.new(-120.0, 10.0, 80.0, 40.0)
+        start: crimson.core.Color.black()
+        end: crimson.core.Color.rgb(255u8, 0u8, 0u8)
+        horiz: false
+        radius: 0.0
+    })
+    cmds.push(.DrawShadow {
+        rect: crimson.core.Rect.new(200.0, 20.0, 40.0, 40.0)
+        dx: 0.0
+        dy: 0.0
+        blur: 10.0
+        color: crimson.core.Color.black()
+        radius: 4.0
+    })
+    cmds.push(.DrawText {
+        text: "Offscreen text"
+        x: 10.0
+        y: 400.0
+        w: 120.0
+        h: 20.0
+        color: crimson.core.Color.black()
+        font: crimson.core.FontSpec.default()
+        underline: false
+        strike: false
+    })
+    // One visible box in center
+    cmds.push(.FillRect {
+        rect: crimson.core.Rect.new(20.0, 20.0, 40.0, 40.0)
+        color: crimson.core.Color.rgb(37u8, 99u8, 235u8)
+        radius: 0.0
+    })
+    let dl = DisplayList { commands: move cmds }
+    let fb = rasterize(dl, 100u32, 100u32, crimson.core.Color.white())
+
+    assert fb.get_pixel(5u32, 5u32) == crimson.core.Color.white()
+    assert fb.get_pixel(95u32, 95u32) == crimson.core.Color.white()
+    assert fb.get_pixel(40u32, 40u32) == crimson.core.Color.rgb(37u8, 99u8, 235u8)
+}
+
+test "linear gradients, soft shadows, and AA rounded borders render smoothly" {
+    // 1. Horizontal gradient red -> blue
+    let gcmds: Vec<DisplayCommand> = []
+    gcmds.push(.FillGradient {
+        rect: crimson.core.Rect.new(10.0, 10.0, 100.0, 40.0)
+        start: crimson.core.Color.rgb(255u8, 0u8, 0u8)
+        end: crimson.core.Color.rgb(0u8, 0u8, 255u8)
+        horiz: true
+        radius: 0.0
+    })
+    let gfb = rasterize(DisplayList { commands: move gcmds }, 120u32, 60u32, crimson.core.Color.white())
+    let p_left = gfb.get_pixel(12u32, 30u32)
+    let p_mid = gfb.get_pixel(60u32, 30u32)
+    let p_right = gfb.get_pixel(107u32, 30u32)
+    assert p_left.r > 235u8 && p_left.b < 20u8
+    assert p_mid.r > 110u8 && p_mid.r < 145u8 && p_mid.b > 110u8 && p_mid.b < 145u8
+    assert p_right.b > 235u8 && p_right.r < 20u8
+
+    // 2. Vertical gradient with rounded corners
+    let vcmds: Vec<DisplayCommand> = []
+    vcmds.push(.FillGradient {
+        rect: crimson.core.Rect.new(10.0, 10.0, 60.0, 80.0)
+        start: crimson.core.Color.rgb(0u8, 200u8, 0u8)
+        end: crimson.core.Color.rgb(0u8, 0u8, 200u8)
+        horiz: false
+        radius: 12.0
+    })
+    let vfb = rasterize(DisplayList { commands: move vcmds }, 80u32, 100u32, crimson.core.Color.white())
+    assert vfb.get_pixel(10u32, 10u32) == crimson.core.Color.white() // outside rounded corner
+    assert vfb.get_pixel(40u32, 14u32).g > 170u8
+    assert vfb.get_pixel(40u32, 86u32).b > 170u8
+
+    // 3. Soft box shadow falloff
+    let scmds: Vec<DisplayCommand> = []
+    scmds.push(.DrawShadow {
+        rect: crimson.core.Rect.new(30.0, 30.0, 60.0, 40.0)
+        dx: 0.0
+        dy: 0.0
+        blur: 10.0
+        color: crimson.core.Color.rgba(0u8, 0u8, 0u8, 160u8)
+        radius: 6.0
+    })
+    let sfb = rasterize(DisplayList { commands: move scmds }, 120u32, 100u32, crimson.core.Color.white())
+    let core = sfb.get_pixel(60u32, 50u32)
+    let edge = sfb.get_pixel(30u32, 50u32)
+    let outer = sfb.get_pixel(25u32, 50u32)
+    let far = sfb.get_pixel(5u32, 50u32)
+    assert core.r < edge.r
+    assert edge.r < outer.r
+    assert outer.r < far.r
+    assert far == crimson.core.Color.white()
+
+    // 4. Anti-aliased rounded border leaves hollow center and clipped outer corner untouched
+    let bcmds: Vec<DisplayCommand> = []
+    bcmds.push(.RoundedBorderRect {
+        rect: crimson.core.Rect.new(10.0, 10.0, 60.0, 40.0)
+        top: 3.0
+        right: 3.0
+        bottom: 3.0
+        left: 3.0
+        color: crimson.core.Color.rgb(220u8, 20u8, 60u8)
+        radius: 10.0
+    })
+    let bfb = rasterize(DisplayList { commands: move bcmds }, 80u32, 60u32, crimson.core.Color.white())
+    assert bfb.get_pixel(10u32, 10u32) == crimson.core.Color.white()       // outer rounded corner
+    assert bfb.get_pixel(40u32, 30u32) == crimson.core.Color.white()       // hollow interior
+    assert bfb.get_pixel(40u32, 11u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8) // top border
+    assert bfb.get_pixel(11u32, 30u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8) // left border
+}
+
+test "ImageBank decodes PNG and renders SVG, blitting cleanly in RGBA8 and BGRA8" {
+    // Build a 2x2 RGBA quadrant image and encode to PNG bytes
+    let src_fb = Framebuffer.new(2u32, 2u32, crimson.core.Color.white())
+    let q_pixels: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,     // (0,0) Red
+        0u8, 255u8, 0u8, 255u8,     // (1,0) Green
+        0u8, 0u8, 255u8, 255u8,     // (0,1) Blue
+        255u8, 255u8, 0u8, 255u8    // (1,1) Yellow
+    ]
+    src_fb.rgba = move q_pixels
+    let png_bytes = encode_png(src_fb)?
+
+    let bank = ImageBank.new()
+    assert bank.is_empty()
+    assert !bank.add_encoded("bad", [])
+    assert !bank.add_svg("bad_svg", [], 16u32, 16u32)
+
+    assert bank.add_encoded("quad.png", png_bytes.view_of())
+    assert bank.get_index("quad.png") is .Some(_)
+
+    let svg_src = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect x="4" y="4" width="24" height="24" fill="#16a34a"/></svg>"##
+    let svg_bytes: [u8] = svg_src
+    assert bank.add_svg("badge.svg", svg_bytes, 32u32, 32u32)
+    assert bank.get_index("badge.svg") is .Some(_)
+    assert bank.len() == 2u64
+
+    let cmds: Vec<DisplayCommand> = []
+    // Scaled 2x2 PNG -> 40x40 rect (exercises bilinear filtering)
+    cmds.push(.DrawImage {
+        rect: crimson.core.Rect.new(10.0, 10.0, 40.0, 40.0)
+        key: "quad.png"
+    })
+    // 1:1 32x32 SVG -> 32x32 rect (exercises fast 1:1 path + transparent margin)
+    cmds.push(.DrawImage {
+        rect: crimson.core.Rect.new(60.0, 10.0, 32.0, 32.0)
+        key: "badge.svg"
+    })
+    let dl = DisplayList { commands: move cmds }
+
+    let fonts = crimson.font.FontSet.empty()
+    let fb_rgba = Framebuffer.empty()
+    let fb_bgra = Framebuffer.empty()
+    rasterize_into_with_images(dl, 104u32, 60u32, 1.0, crimson.core.Color.white(), false, mut fonts, bank, mut fb_rgba)
+    rasterize_into_with_images(dl, 104u32, 60u32, 1.0, crimson.core.Color.white(), true, mut fonts, bank, mut fb_bgra)
+
+    // Quadrants of bilinear-scaled PNG
+    let tl = fb_rgba.get_pixel(15u32, 15u32)
+    let tr = fb_rgba.get_pixel(45u32, 15u32)
+    let bl = fb_rgba.get_pixel(15u32, 45u32)
+    let br = fb_rgba.get_pixel(45u32, 45u32)
+    assert tl.r > 230u8 && tl.g < 25u8 && tl.b < 25u8
+    assert tr.g > 230u8 && tr.r < 25u8 && tr.b < 25u8
+    assert bl.b > 230u8 && bl.r < 25u8 && bl.g < 25u8
+    assert br.r > 230u8 && br.g > 230u8 && br.b < 25u8
+
+    // Center of 32x32 SVG is #16a34a = (22, 163, 74); transparent outer corner remains white
+    let svg_center = fb_rgba.get_pixel(76u32, 26u32)
+    assert svg_center.r >= 20u8 && svg_center.r <= 25u8
+    assert svg_center.g >= 160u8 && svg_center.g <= 166u8
+    assert svg_center.b >= 71u8 && svg_center.b <= 77u8
+    assert fb_rgba.get_pixel(61u32, 11u32) == crimson.core.Color.white()
+
+    // BGRA8 matches RGBA8.to_bgra() identically
+    let expected_bgra = fb_rgba.to_bgra()
+    assert expected_bgra.len() == fb_bgra.rgba.len()
+    for i in 0..expected_bgra.len() {
+        assert expected_bgra[i] == fb_bgra.rgba[i]
+    }
+}
+
+test "draw_scrollbar draws pill thumb at scroll position and skips non-scrollable pages" {
+    let fb = Framebuffer.new(100u32, 100u32, crimson.core.Color.white())
+    // Non-scrollable content leaves framebuffer completely untouched
+    draw_scrollbar(mut fb, 100.0, 100.0, 90.0, 0.0, 1.0, false)
+    assert fb.get_pixel(94u32, 20u32) == crimson.core.Color.white()
+
+    // Scrollable at top (scroll_y = 0)
+    draw_scrollbar(mut fb, 100.0, 100.0, 400.0, 0.0, 1.0, false)
+    let top_px = fb.get_pixel(94u32, 15u32)
+    let bot_px = fb.get_pixel(94u32, 85u32)
+    assert top_px.r < bot_px.r // thumb near top is darker than track near bottom
+    assert bot_px.r < 255u8    // subtle track visible near bottom
+
+    // Scrollable at bottom (scroll_y = 300) in BGRA8 mode
+    fb.reset(100u32, 100u32, crimson.core.Color.white(), true)
+    draw_scrollbar(mut fb, 100.0, 100.0, 400.0, 300.0, 1.0, true)
+    let top_px2 = fb.get_pixel(94u32, 15u32)
+    let bot_px2 = fb.get_pixel(94u32, 85u32)
+    assert bot_px2.r < top_px2.r
+}
+
+priv fn push_be16_t(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_be16_it(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    push_be16_t(mut out, u)
+}
+
+priv fn push_be32_t(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_tag_t(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a); out.push(b); out.push(c); out.push(d)
+}
+
+priv fn pad4_t(mut out: Vec<u8>) {
+    while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+}
+
+/// Minimal synthetic TTF mapping `'A'` (65) -> solid square glyph (gid 1) for paint TTF tests.
+priv fn build_paint_test_ttf() -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8 // unitsPerEm = 1000
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8    // ascent = 800
+    hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8 // descent = -200
+    hhea[35u64] = 2u8                      // numHMetrics = 2
+    let maxp: Vec<u8> = []
+    push_be32_t(mut maxp, 0x00005000u32)
+    push_be16_t(mut maxp, 2u16)
+    let hmtx: Vec<u8> = []
+    push_be16_t(mut hmtx, 500u16); push_be16_it(mut hmtx, 0i16)
+    push_be16_t(mut hmtx, 700u16); push_be16_it(mut hmtx, 50i16)
+
+    // gid 1: filled square (100,0)-(600,700)
+    let glyf: Vec<u8> = []
+    push_be16_it(mut glyf, 1i16)
+    push_be16_it(mut glyf, 100i16); push_be16_it(mut glyf, 0i16)
+    push_be16_it(mut glyf, 600i16); push_be16_it(mut glyf, 700i16)
+    push_be16_t(mut glyf, 3u16)
+    push_be16_t(mut glyf, 0u16)
+    glyf.push(0x01u8); glyf.push(0x01u8); glyf.push(0x01u8); glyf.push(0x01u8)
+    push_be16_it(mut glyf, 100i16); push_be16_it(mut glyf, 500i16); push_be16_it(mut glyf, 0i16); push_be16_it(mut glyf, -500i16)
+    push_be16_it(mut glyf, 0i16); push_be16_it(mut glyf, 0i16); push_be16_it(mut glyf, 700i16); push_be16_it(mut glyf, 0i16)
+    let g_end = glyf.len()
+
+    let loca: Vec<u8> = []
+    push_be16_t(mut loca, 0u16)
+    push_be16_t(mut loca, 0u16)
+    push_be16_t(mut loca, (g_end / 2u64).to_u16())
+
+    let cmap: Vec<u8> = []
+    push_be16_t(mut cmap, 0u16); push_be16_t(mut cmap, 1u16)
+    push_be16_t(mut cmap, 3u16); push_be16_t(mut cmap, 1u16); push_be32_t(mut cmap, 12u32)
+    push_be16_t(mut cmap, 4u16); push_be16_t(mut cmap, 32u16); push_be16_t(mut cmap, 0u16)
+    push_be16_t(mut cmap, 4u16); push_be16_t(mut cmap, 4u16); push_be16_t(mut cmap, 1u16); push_be16_t(mut cmap, 0u16)
+    push_be16_t(mut cmap, 65u16); push_be16_t(mut cmap, 0xFFFFu16)
+    push_be16_t(mut cmap, 0u16)
+    push_be16_t(mut cmap, 65u16); push_be16_t(mut cmap, 0xFFFFu16)
+    push_be16_it(mut cmap, -64i16); push_be16_it(mut cmap, 1i16)
+    push_be16_t(mut cmap, 0u16); push_be16_t(mut cmap, 0u16)
+
+    let dir_end = 12u64 + 7u64 * 16u64
+    let body: Vec<u8> = []
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); pad4_t(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); pad4_t(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); pad4_t(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); pad4_t(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); pad4_t(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); pad4_t(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); pad4_t(mut body)
+
+    let out: Vec<u8> = []
+    push_be32_t(mut out, 0x00010000u32); push_be16_t(mut out, 7u16); push_be16_t(mut out, 64u16); push_be16_t(mut out, 2u16); push_be16_t(mut out, 48u16)
+    push_tag_t(mut out, 99u8, 109u8, 97u8, 112u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, cmap_off.to_u32()); push_be32_t(mut out, cmap_len.to_u32())
+    push_tag_t(mut out, 103u8, 108u8, 121u8, 102u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, glyf_off.to_u32()); push_be32_t(mut out, glyf_len.to_u32())
+    push_tag_t(mut out, 104u8, 101u8, 97u8, 100u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, head_off.to_u32()); push_be32_t(mut out, head_len.to_u32())
+    push_tag_t(mut out, 104u8, 104u8, 101u8, 97u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, hhea_off.to_u32()); push_be32_t(mut out, hhea_len.to_u32())
+    push_tag_t(mut out, 104u8, 109u8, 116u8, 120u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, hmtx_off.to_u32()); push_be32_t(mut out, hmtx_len.to_u32())
+    push_tag_t(mut out, 108u8, 111u8, 99u8, 97u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, loca_off.to_u32()); push_be32_t(mut out, loca_len.to_u32())
+    push_tag_t(mut out, 109u8, 97u8, 120u8, 112u8); push_be32_t(mut out, 0u32); push_be32_t(mut out, maxp_off.to_u32()); push_be32_t(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "TTF text culling skips glyph rasterization off-screen and matches RGBA8 vs BGRA8 at 2x HiDPI" {
+    let ttf = build_paint_test_ttf()
+    let fonts = crimson.font.FontSet.empty()
+    assert fonts.load_regular(ttf.view_of())
+
+    // 1. Off-screen DrawText is culled BEFORE touching glyph rasterizer
+    let off_cmds: Vec<DisplayCommand> = []
+    off_cmds.push(.DrawText {
+        text: "AAAA"
+        x: 10.0
+        y: 500.0
+        w: 80.0
+        h: 24.0
+        color: crimson.core.Color.rgb(220u8, 20u8, 60u8)
+        font: crimson.core.FontSpec { size_px: 20.0 }
+        underline: false
+        strike: false
+    })
+    let fb_bgra = Framebuffer.empty()
+    rasterize_into(DisplayList { commands: move off_cmds }, 100u32, 60u32, 2.0, crimson.core.Color.white(), true, mut fonts, mut fb_bgra)
+    assert fonts.cache_len() == 0u64
+
+    // 2. Visible clipped TTF text at 2x scale renders identically in RGBA8 and BGRA8
+    let vis_cmds: Vec<DisplayCommand> = []
+    vis_cmds.push(.PushClip { rect: crimson.core.Rect.new(10.0, 5.0, 30.0, 40.0) })
+    vis_cmds.push(.DrawText {
+        text: "AAAA"
+        x: 10.0
+        y: 10.0
+        w: 80.0
+        h: 24.0
+        color: crimson.core.Color.rgb(220u8, 20u8, 60u8)
+        font: crimson.core.FontSpec { size_px: 20.0 }
+        underline: true
+        strike: false
+    })
+    vis_cmds.push(.PopClip)
+    let dl = DisplayList { commands: move vis_cmds }
+
+    let fb_rgba = Framebuffer.empty()
+    rasterize_into(dl, 100u32, 60u32, 2.0, crimson.core.Color.white(), false, mut fonts, mut fb_rgba)
+    rasterize_into(dl, 100u32, 60u32, 2.0, crimson.core.Color.white(), true, mut fonts, mut fb_bgra)
+
+    assert fonts.cache_len() == 1u64
+    // Clipped region beyond x = 40*2 = 80 remains white
+    assert fb_rgba.get_pixel(95u32, 40u32) == crimson.core.Color.white()
+    // Inside clip region has crimson glyph pixels
+    let colored: u64 = 0u64
+    for py in 10..90u32 {
+        for px in 20..80u32 {
+            let p = fb_rgba.get_pixel(px, py)
+            if p.r > 200u8 && p.g < 80u8 { colored += 1u64 }
+        }
+    }
+    assert colored > 100u64
+
+    // Byte-for-byte RGBA8.to_bgra() == native BGRA8
+    let conv = fb_rgba.to_bgra()
+    assert conv.len() == fb_bgra.rgba.len()
+    for i in 0..conv.len() {
+        assert conv[i] == fb_bgra.rgba[i]
+    }
+
+    // Warmed TTF FontSet + Framebuffer performs ZERO heap allocations on subsequent frames
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0..6u64 {
+        rasterize_into(dl, 100u32, 60u32, 2.0, crimson.core.Color.white(), true, mut fonts, mut fb_bgra)
+    }
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+}
+
+test "ImageBank key replacement and clipped scaled SVG blitting preserve transparent margins" {
+    let bank = ImageBank.new()
+    let svg1 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="4" y="4" width="8" height="8" fill="#dc2626"/></svg>"##
+    let svg2 = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="4" y="4" width="8" height="8" fill="#2563eb"/></svg>"##
+    let b1: [u8] = svg1
+    let b2: [u8] = svg2
+    assert bank.add_svg("icon", b1, 16u32, 16u32)
+    assert bank.len() == 1u64
+    // Overwriting existing key replaces in-place without growing ImageBank
+    assert bank.add_svg("icon", b2, 16u32, 16u32)
+    assert bank.len() == 1u64
+
+    let cmds: Vec<DisplayCommand> = []
+    cmds.push(.PushClip { rect: crimson.core.Rect.new(0.0, 0.0, 32.0, 64.0) })
+    cmds.push(.DrawImage {
+        rect: crimson.core.Rect.new(10.0, 10.0, 40.0, 40.0)
+        key: "icon"
+    })
+    cmds.push(.PopClip)
+    let dl = DisplayList { commands: move cmds }
+
+    let fonts = crimson.font.FontSet.empty()
+    let fb = Framebuffer.empty()
+    rasterize_into_with_images(dl, 64u32, 64u32, 1.0, crimson.core.Color.white(), true, mut fonts, bank, mut fb)
+
+    // Left half of blue icon inside clip is blue (#2563eb = 37, 99, 235)
+    let inside = fb.get_pixel(26u32, 30u32)
+    assert inside.b > 210u8 && inside.r < 60u8
+    // Right half clipped out at x = 32 remains white
+    assert fb.get_pixel(36u32, 30u32) == crimson.core.Color.white()
+    // Transparent SVG margin remains pure white (no dark premultiplication fringe)
+    assert fb.get_pixel(12u32, 12u32) == crimson.core.Color.white()
 }

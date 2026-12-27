@@ -1,4 +1,5 @@
 /// Portable Browser Engine orchestrator (`crimson.engine`): zero host I/O (`caps: []`).
+/// Connects HTML5, Arena DOM, CSS RuleIndex/Cascade, Layout, ImageBank/SVG, DisplayList Paint, and JS VM.
 namespace crimson.engine
 
 pub struct Page {
@@ -8,11 +9,67 @@ pub struct Page {
     pub sheets: Vec<crimson.css.Stylesheet>
     pub styles: crimson.css.StyleTable
     pub layout: crimson.layout.LayoutTree
+    pub images: crimson.paint.ImageBank
     pub scroll_y: f32
     pub viewport_w: f32
     pub viewport_h: f32
     pub console_logs: Vec<str>
     pub js_errors: Vec<str>
+    pub js_gc_runs: u64 = 0u64
+    pub js_gc_reclaimed: u64 = 0u64
+}
+
+priv fn append_class_to_attr(existing: str, cls: str) -> str {
+    let trimmed = cls.trim()
+    if trimmed.is_empty() { return existing.clone() }
+    for part in existing.split(" ") {
+        if part.trim() == trimmed { return existing.clone() }
+    }
+    if existing.trim().is_empty() { trimmed } else { "${existing.trim()} $trimmed" }
+}
+
+priv fn remove_class_from_attr(existing: str, cls: str) -> str {
+    let trimmed = cls.trim()
+    let out = ""
+    for part in existing.split(" ") {
+        let p = part.trim()
+        if !p.is_empty() && p != trimmed {
+            if !out.is_empty() { out.push(" ") }
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn clone_subtree_into(src_doc: crimson.dom.Document, src_id: crimson.core.NodeId, mut dst_doc: crimson.dom.Document, dst_parent: crimson.core.NodeId, depth: u64) {
+    if !src_doc.is_valid(src_id) || depth > 64u64 { return }
+    let idx = src_id.index()
+    match src_doc.nodes[idx].kind {
+        .Document => {
+            for k in src_doc.children(src_id) {
+                clone_subtree_into(src_doc, k, mut dst_doc, dst_parent, depth + 1u64)
+            }
+        }
+        .Text => {
+            let tid = dst_doc.create_text(src_doc.nodes[idx].text)
+            dst_doc.append_child(dst_parent, tid)
+        }
+        .Comment => {
+            let cid = dst_doc.create_comment(src_doc.nodes[idx].text)
+            dst_doc.append_child(dst_parent, cid)
+        }
+        .Element => {
+            let eid = dst_doc.create_element(src_doc.nodes[idx].tag)
+            for a in src_doc.nodes[idx].attrs {
+                dst_doc.set_attr(eid, a.name, a.value)
+            }
+            dst_doc.append_child(dst_parent, eid)
+            for k in src_doc.children(src_id) {
+                clone_subtree_into(src_doc, k, mut dst_doc, eid, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
 }
 
 priv fn apply_js_mutations(mut doc: crimson.dom.Document, move title: str, muts: Vec<crimson.js.DomMutation>) -> str {
@@ -32,9 +89,69 @@ priv fn apply_js_mutations(mut doc: crimson.dom.Document, move title: str, muts:
                     doc.set_attr(nid, name, value)
                 }
             }
+            .SetHtmlById { element_id, html } => {
+                if doc.find_by_id(element_id) is .Some(nid) {
+                    let idx = nid.index()
+                    doc.nodes[idx].first_child = crimson.core.NodeId.none()
+                    doc.nodes[idx].last_child = crimson.core.NodeId.none()
+                    let frag = crimson.html.parse(html)
+                    clone_subtree_into(frag, frag.root, mut doc, nid, 0u64)
+                    doc.revision += 1u64
+                }
+            }
+            .AddClassById { element_id, class_name } => {
+                if doc.find_by_id(element_id) is .Some(nid) {
+                    let cur = doc.get_attr(nid, "class") ?? ""
+                    doc.set_attr(nid, "class", append_class_to_attr(cur, class_name))
+                }
+            }
+            .RemoveClassById { element_id, class_name } => {
+                if doc.find_by_id(element_id) is .Some(nid) {
+                    let cur = doc.get_attr(nid, "class") ?? ""
+                    doc.set_attr(nid, "class", remove_class_from_attr(cur, class_name))
+                }
+            }
+            .SetStyleById { element_id, property, value } => {
+                if doc.find_by_id(element_id) is .Some(nid) {
+                    let cur = doc.get_attr(nid, "style") ?? ""
+                    let next_style = if cur.trim().is_empty() {
+                        "$property: $value;"
+                    } else {
+                        "${cur.trim()}; $property: $value;"
+                    }
+                    doc.set_attr(nid, "style", next_style)
+                }
+            }
+            .AppendTextElement { parent_id, tag, id, text } => {
+                if doc.find_by_id(parent_id) is .Some(pid) {
+                    let eid = doc.create_element(tag)
+                    if !id.is_empty() { doc.set_attr(eid, "id", id) }
+                    if !text.is_empty() {
+                        let tid = doc.create_text(text)
+                        doc.append_child(eid, tid)
+                    }
+                    doc.append_child(pid, eid)
+                }
+            }
         }
     }
     cur_title
+}
+
+priv fn rasterize_inline_svgs(layout: crimson.layout.LayoutTree, mut images: crimson.paint.ImageBank) {
+    let n = layout.boxes.len()
+    for i in 0..n {
+        if !layout.boxes[i].svg_markup.is_empty() {
+            let r = layout.boxes[i].content_rect
+            let w = crimson.core.max_f32(16.0, r.w * 2.0).to_u32()
+            let h = crimson.core.max_f32(16.0, r.h * 2.0).to_u32()
+            let cw = if w > 2048u32 { 2048u32 } else { w }
+            let ch = if h > 2048u32 { 2048u32 } else { h }
+            let key = "svg:${layout.boxes[i].id.raw}"
+            let svg_bytes = std.bytes.of_str(layout.boxes[i].svg_markup)
+            let _ = images.add_svg(key, svg_bytes.view_of(), cw, ch)
+        }
+    }
 }
 
 /// Build a full laid-out `Page` from HTML, external CSS, external scripts, and TrueType `fonts`.
@@ -55,8 +172,12 @@ pub fn Page.load_full(
     // Execute external + inline <script> elements and apply resulting DOM mutations
     let console_logs: Vec<str> = []
     let js_errors: Vec<str> = []
+    let gc_runs: u64 = 0u64
+    let gc_reclaimed: u64 = 0u64
     for sc in external_js {
         let res = crimson.js.eval(sc)
+        gc_runs += res.gc_runs
+        gc_reclaimed += res.gc_reclaimed
         for line in res.logs { console_logs.push(line.clone()) }
         if res.error is .Some(err) { js_errors.push(err.clone()) }
         title = apply_js_mutations(mut doc, move title, res.mutations)
@@ -64,6 +185,8 @@ pub fn Page.load_full(
     let scripts = doc.extract_inline_scripts()
     for sc in scripts {
         let res = crimson.js.eval(sc)
+        gc_runs += res.gc_runs
+        gc_reclaimed += res.gc_reclaimed
         for line in res.logs {
             console_logs.push(line.clone())
         }
@@ -85,6 +208,9 @@ pub fn Page.load_full(
 
     let styles = crimson.css.compute_styles_vp(doc, sheets, viewport_w, viewport_h)
     let layout = crimson.layout.layout_document_with_fonts(doc, styles, fonts, viewport_w, viewport_h)
+    let images = crimson.paint.ImageBank.new()
+    rasterize_inline_svgs(layout, mut images)
+
     Page {
         url: url.clone()
         title
@@ -92,11 +218,14 @@ pub fn Page.load_full(
         sheets: move sheets
         styles: move styles
         layout: move layout
+        images: move images
         scroll_y: 0.0
         viewport_w
         viewport_h
         console_logs: move console_logs
         js_errors: move js_errors
+        js_gc_runs: gc_runs
+        js_gc_reclaimed: gc_reclaimed
     }
 }
 
@@ -124,25 +253,6 @@ pub fn Page.load_about(url: str, viewport_w: f32, viewport_h: f32) -> Page {
     Page.load_about_with_fonts(url, empty_fonts, viewport_w, viewport_h)
 }
 
-/// Extract relative/absolute script URLs referenced by `<script src="...">`.
-pub fn Page.script_urls(page: Page) -> Vec<str> {
-    let out: Vec<str> = []
-    let base_opt = crimson.core.Url.parse(page.url)
-    let scripts = page.doc.find_all_tag("script")
-    for sid in scripts {
-        if page.doc.get_attr(sid, "src") is .Some(src_val) {
-            if base_opt is .Some(base) {
-                if crimson.core.Url.resolve(base, src_val) is .Some(resolved) {
-                    out.push(crimson.core.Url.to_string(resolved))
-                }
-            } else {
-                out.push(src_val)
-            }
-        }
-    }
-    out
-}
-
 /// Extract relative/absolute stylesheet URLs referenced by `<link rel="stylesheet" href="...">`.
 pub fn Page.stylesheet_urls(page: Page) -> Vec<str> {
     let out: Vec<str> = []
@@ -165,12 +275,62 @@ pub fn Page.stylesheet_urls(page: Page) -> Vec<str> {
     out
 }
 
+/// Extract relative/absolute script URLs referenced by `<script src="...">`.
+pub fn Page.script_urls(page: Page) -> Vec<str> {
+    let out: Vec<str> = []
+    let base_opt = crimson.core.Url.parse(page.url)
+    let scripts = page.doc.find_all_tag("script")
+    for sid in scripts {
+        if page.doc.get_attr(sid, "src") is .Some(src_val) {
+            if base_opt is .Some(base) {
+                if crimson.core.Url.resolve(base, src_val) is .Some(resolved) {
+                    out.push(crimson.core.Url.to_string(resolved))
+                }
+            } else {
+                out.push(src_val)
+            }
+        }
+    }
+    out
+}
+
+/// Return `(raw_src_key, resolved_url)` pairs for every `<img>` in the laid-out document.
+pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let base_opt = crimson.core.Url.parse(page.url)
+    let n = page.layout.boxes.len()
+    for i in 0..n {
+        let raw_src = page.layout.boxes[i].img_src
+        if !raw_src.is_empty() {
+            let resolved = if raw_src.starts_with("http://") || raw_src.starts_with("https://") || raw_src.starts_with("data:") || raw_src.starts_with("file://") {
+                raw_src.clone()
+            } else if base_opt is .Some(base) {
+                if crimson.core.Url.resolve(base, raw_src) is .Some(u) {
+                    crimson.core.Url.to_string(u)
+                } else {
+                    raw_src.clone()
+                }
+            } else {
+                raw_src.clone()
+            }
+            out.push((raw_src.clone(), resolved))
+        }
+    }
+    out
+}
+
+/// Decode encoded PNG/JPEG/GIF/WebP bytes for `raw_src` into the page's `ImageBank`.
+pub fn Page.add_image_bytes(mut page: Page, raw_src: str, bytes: [u8]) -> bool {
+    page.images.add_encoded(raw_src, bytes)
+}
+
 pub fn Page.resize_with_fonts(mut page: Page, w: f32, h: f32, fonts: crimson.font.FontSet) {
     if w < 32.0 || h < 32.0 { return }
     page.viewport_w = w
     page.viewport_h = h
     page.styles = crimson.css.compute_styles_vp(page.doc, page.sheets, w, h)
     page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, w, h)
+    rasterize_inline_svgs(page.layout, mut page.images)
     let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
     page.scroll_y = crimson.core.clamp_f32(page.scroll_y, 0.0, max_scroll)
 }
@@ -197,13 +357,27 @@ priv fn page_canvas_bg(page: Page) -> crimson.core.Color {
     crimson.core.Color.white()
 }
 
-/// Render the current viewport at HiDPI `scale` using anti-aliased TrueType `fonts`.
-pub fn Page.render_scaled(page: Page, scale: f32, mut fonts: crimson.font.FontSet) -> crimson.paint.Framebuffer {
+/// Zero-allocation render straight into reusable `fb` (RGBA8 or native BGRA8) + overlay scrollbar.
+pub fn Page.render_into(
+    page: Page
+    scale: f32
+    bgra: bool
+    mut fonts: crimson.font.FontSet
+    mut fb: crimson.paint.Framebuffer
+) {
     let w = crimson.core.max_f32(1.0, page.viewport_w).to_u32()
     let h = crimson.core.max_f32(1.0, page.viewport_h).to_u32()
     let bg = page_canvas_bg(page)
     let dl = crimson.paint.build_display_list(page.layout, page.scroll_y)
-    crimson.paint.rasterize_scaled(dl, w, h, scale, bg, mut fonts)
+    crimson.paint.rasterize_into_with_images(dl, w, h, scale, bg, bgra, mut fonts, page.images, mut fb)
+    crimson.paint.draw_scrollbar(mut fb, page.viewport_w, page.viewport_h, page.layout.content_height, page.scroll_y, scale, bgra)
+}
+
+/// Render the current viewport at HiDPI `scale` using anti-aliased TrueType `fonts`.
+pub fn Page.render_scaled(page: Page, scale: f32, mut fonts: crimson.font.FontSet) -> crimson.paint.Framebuffer {
+    let fb = crimson.paint.Framebuffer.empty()
+    page.render_into(scale, false, mut fonts, mut fb)
+    fb
 }
 
 /// Render the current viewport at 1x scale into a portable RGBA8 `Framebuffer`.
@@ -230,13 +404,13 @@ pub fn Page.hit_link_at(page: Page, vx: f32, vy: f32) -> Option<str> {
 
 pub fn Page.devtools_summary(page: Page) -> str {
     let out = "URL: ${page.url}\nTitle: ${page.title}\n"
-    out.push("DOM nodes: ${page.doc.node_count()} | Layout boxes: ${page.layout.boxes.len()} | Content H: ${page.layout.content_height}px | Scroll Y: ${page.scroll_y}px\n")
-    out.push("--- Console (${page.console_logs.len()}) ---\n")
+    out.push("DOM: ${page.doc.node_count()} nodes | Layout: ${page.layout.boxes.len()} boxes | Images/SVGs: ${page.images.len()} | Content H: ${page.layout.content_height}px | Scroll Y: ${page.scroll_y}px\n")
+    out.push("JS GC: ${page.js_gc_runs} runs (${page.js_gc_reclaimed} reclaimed) | Console (${page.console_logs.len()}):\n")
     for line in page.console_logs {
         out.push("  > $line\n")
     }
     if !page.js_errors.is_empty() {
-        out.push("--- JS Errors ---\n")
+        out.push("JS Errors:\n")
         for err in page.js_errors {
             out.push("  ! $err\n")
         }

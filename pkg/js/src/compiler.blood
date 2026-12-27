@@ -1,0 +1,1581 @@
+/// Recursive-descent ECMAScript parser and bytecode compiler (`crimson.js`).
+/// Supports control flow (`for`, `for..of`, `while`, `do..while`, `break`, `continue`, `switch`),
+/// `try`/`catch`/`finally`/`throw`, closures, arrow functions, function expressions,
+/// template literals, bitwise & compound-assignment operators, prefix/postfix `++`/`--`,
+/// ternary, `typeof`, `void`, `new`, and indexed property assignments.
+namespace crimson.js
+
+/// Bytecode instruction set for Crimson's stack VM.
+@derive(Copy, Eq, Show)
+pub enum Op {
+    PushConst { idx: u32 }
+    PushUndef
+    PushNull
+    PushBool { v: bool }
+    Pop
+    Dup
+    LoadVar { name_id: u32 }
+    StoreVar { name_id: u32 }
+    DefineVar { name_id: u32 }
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Neg
+    Not
+    Eq
+    Neq
+    Lt
+    Lte
+    Gt
+    Gte
+    Jump { target: u32 }
+    JumpIfFalse { target: u32 }
+    NewObject
+    NewArray { count: u32 }
+    GetProp { name_id: u32 }
+    SetProp { name_id: u32 }
+    GetIndex
+    Call { argc: u32 }
+    CallMethod { name_id: u32, argc: u32 }
+    Return
+    Dup2
+    Swap
+    Rot3
+    Rot4
+    DefineVarHoist { name_id: u32 }
+    StrictEq
+    StrictNeq
+    JumpIfTrue { target: u32 }
+    JumpIfNotNullish { target: u32 }
+    Pow
+    Pos
+    ToNum
+    TypeOf
+    TypeOfVar { name_id: u32 }
+    BitAnd
+    BitOr
+    BitXor
+    BitNot
+    Shl
+    Shr
+    UShr
+    SetIndex
+    MakeClosure { fn_id: u32 }
+    NewCall { argc: u32 }
+    PushScope
+    PopScope
+    PushTry { catch_target: u32, finally_target: u32 }
+    PopTry
+    EnterFinally
+    EndFinally
+    Throw
+    GetIterLen
+    GetIterItem
+}
+
+pub struct FnChunk {
+    pub name: str
+    pub params: Vec<str>
+    pub code: Vec<Op>
+    pub consts: Vec<JsVal>
+    pub is_arrow: bool = false
+    pub is_named_expr: bool = false
+}
+
+priv const NO_TARGET: u32 = 0xFFFF_FFFFu32
+
+priv struct LoopInfo {
+    is_switch: bool
+    break_patches: Vec<u32>
+    continue_patches: Vec<u32>
+    break_scope_depth: u64
+    continue_scope_depth: u64
+    try_depth: u64
+}
+
+priv struct Compiler {
+    tokens: Vec<Token>
+    pos: u64
+    heap: JsHeap
+    chunks: Vec<FnChunk>
+    cur_chunk: u64
+    loops: Vec<LoopInfo>
+    loop_base: u64
+    scope_depth: u64
+    try_depth: u64
+    tmp_counter: u64
+    error: Option<str>
+}
+
+priv fn Compiler.peek(c: Compiler) -> Token {
+    if c.pos < c.tokens.len() {
+        Token {
+            kind: c.tokens[c.pos].kind
+            text: c.tokens[c.pos].text.clone()
+            has_newline_before: c.tokens[c.pos].has_newline_before
+        }
+    } else {
+        Token { kind: .Eof, text: "", has_newline_before: false }
+    }
+}
+
+priv fn Compiler.peek_kind(c: Compiler) -> TokKind {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].kind } else { .Eof }
+}
+
+priv fn Compiler.peek_text(c: Compiler) -> str {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].text.clone() } else { "" }
+}
+
+priv fn Compiler.peek_nl(c: Compiler) -> bool {
+    if c.pos < c.tokens.len() { c.tokens[c.pos].has_newline_before } else { false }
+}
+
+priv fn Compiler.peek_kind_at(c: Compiler, offset: u64) -> TokKind {
+    let idx = c.pos + offset
+    if idx < c.tokens.len() { c.tokens[idx].kind } else { .Eof }
+}
+
+priv fn Compiler.peek_text_at(c: Compiler, offset: u64) -> str {
+    let idx = c.pos + offset
+    if idx < c.tokens.len() { c.tokens[idx].text.clone() } else { "" }
+}
+
+priv fn Compiler.peek_nl_at(c: Compiler, offset: u64) -> bool {
+    let idx = c.pos + offset
+    if idx < c.tokens.len() { c.tokens[idx].has_newline_before } else { false }
+}
+
+priv fn Compiler.advance(mut c: Compiler) -> Token {
+    let t = c.peek()
+    if c.pos < c.tokens.len() { c.pos += 1u64 }
+    t
+}
+
+priv fn Compiler.cur_pc(c: Compiler) -> u32 {
+    c.chunks[c.cur_chunk].code.len().to_u32()
+}
+
+priv fn Compiler.emit(mut c: Compiler, op: Op) -> u32 {
+    let idx = c.chunks[c.cur_chunk].code.len().to_u32()
+    c.chunks[c.cur_chunk].code.push(op)
+    idx
+}
+
+priv fn Compiler.patch_jump(mut c: Compiler, at: u32, target: u32) {
+    let idx = at.to_u64()
+    if idx >= c.chunks[c.cur_chunk].code.len() { return }
+    let existing = c.chunks[c.cur_chunk].code[idx]
+    match existing {
+        .Jump { .. } => c.chunks[c.cur_chunk].code[idx] = .Jump { target }
+        .JumpIfFalse { .. } => c.chunks[c.cur_chunk].code[idx] = .JumpIfFalse { target }
+        .JumpIfTrue { .. } => c.chunks[c.cur_chunk].code[idx] = .JumpIfTrue { target }
+        .JumpIfNotNullish { .. } => c.chunks[c.cur_chunk].code[idx] = .JumpIfNotNullish { target }
+        _ => ()
+    }
+}
+
+priv fn Compiler.add_const(mut c: Compiler, v: JsVal) -> u32 {
+    let idx = c.chunks[c.cur_chunk].consts.len().to_u32()
+    c.chunks[c.cur_chunk].consts.push(v)
+    idx
+}
+
+priv fn Compiler.intern_name(mut c: Compiler, name: str) -> u32 {
+    match c.heap.intern_str(name) {
+        .Str { id } => id
+        _ => 0u32
+    }
+}
+
+priv fn Compiler.fresh_tmp(mut c: Compiler, prefix: str) -> u32 {
+    let n = c.tmp_counter
+    c.tmp_counter += 1u64
+    c.intern_name("__${prefix}_${n}")
+}
+
+priv fn Compiler.emit_num(mut c: Compiler, v: f64) {
+    let idx = c.add_const(.Num { v })
+    let _ = c.emit(.PushConst { idx })
+}
+
+priv fn Compiler.emit_str(mut c: Compiler, s: str) {
+    let sv = c.heap.intern_str(s)
+    let idx = c.add_const(sv)
+    let _ = c.emit(.PushConst { idx })
+}
+
+priv fn compound_op(k: TokKind) -> Option<Op> {
+    match k {
+        .PlusEq => .Some(.Add)
+        .MinusEq => .Some(.Sub)
+        .StarEq => .Some(.Mul)
+        .SlashEq => .Some(.Div)
+        .PercentEq => .Some(.Mod)
+        .AmpEq => .Some(.BitAnd)
+        .PipeEq => .Some(.BitOr)
+        .CaretEq => .Some(.BitXor)
+        .ShlEq => .Some(.Shl)
+        .ShrEq => .Some(.Shr)
+        .UShrEq => .Some(.UShr)
+        _ => .None
+    }
+}
+
+priv fn parse_num_literal(raw: str) -> f64 {
+    // Strip numeric separators `_`
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != 95u8 { buf.push_byte(b) }
+    }
+    let s = buf.to_str() ?? raw.clone()
+    if s.is_empty() { return 0.0 }
+    if s.len() >= 2u64 && s.byte(0u64) == 48u8 {
+        let p = s.byte(1u64)
+        if p == 120u8 || p == 88u8 {
+            let acc: f64 = 0.0
+            for i in 2..s.len() {
+                acc = acc * 16.0 + crimson.core.hex_val(s.byte(i)).to_f64()
+            }
+            return acc
+        }
+        if p == 98u8 || p == 66u8 {
+            let acc: f64 = 0.0
+            for i in 2..s.len() {
+                let d: f64 = if s.byte(i) == 49u8 { 1.0 } else { 0.0 }
+                acc = acc * 2.0 + d
+            }
+            return acc
+        }
+        if p == 111u8 || p == 79u8 {
+            let acc: f64 = 0.0
+            for i in 2..s.len() {
+                acc = acc * 8.0 + (s.byte(i) - 48u8).to_f64()
+            }
+            return acc
+        }
+    }
+    let normalized = if s.byte(0u64) == 46u8 { "0$s" } else { s }
+    std.num.parse_f64(normalized) ?? 0.0
+}
+
+priv fn compile_program(mut c: Compiler) {
+    c.parse_program()
+}
+
+priv fn Compiler.parse_program(mut c: Compiler) {
+    let emitted_value = false
+    while !(c.peek_kind() is .Eof) && c.error.is_none() {
+        emitted_value = c.parse_stmt()
+    }
+    if !emitted_value {
+        let _ = c.emit(.PushUndef)
+    }
+    let _ = c.emit(.Return)
+}
+
+priv fn Compiler.parse_block_raw(mut c: Compiler) {
+    if c.peek_kind() is .LBrace { let _ = c.advance() }
+    while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+        let pushed = c.parse_stmt()
+        if pushed { let _ = c.emit(.Pop) }
+    }
+    if c.peek_kind() is .RBrace { let _ = c.advance() }
+}
+
+priv fn Compiler.parse_block_scoped(mut c: Compiler) {
+    let _ = c.emit(.PushScope)
+    c.scope_depth += 1u64
+    c.parse_block_raw()
+    let _ = c.emit(.PopScope)
+    c.scope_depth -= 1u64
+}
+
+priv fn Compiler.compile_function_body(
+    mut c: Compiler
+    fname: str
+    is_arrow: bool
+    is_named_expr: bool
+    single_param: Option<str>
+) -> u32 {
+    let fn_id = c.chunks.len().to_u32()
+    let parent_chunk = c.cur_chunk
+    let saved_loop_base = c.loop_base
+    let saved_scope = c.scope_depth
+    let saved_try = c.try_depth
+
+    c.chunks.push(FnChunk {
+        name: fname.clone()
+        params: []
+        code: []
+        consts: []
+        is_arrow
+        is_named_expr
+    })
+    c.cur_chunk = fn_id.to_u64()
+    c.loop_base = c.loops.len()
+    c.scope_depth = 0u64
+    c.try_depth = 0u64
+
+    if single_param is .Some(pname) {
+        c.chunks[c.cur_chunk].params.push(pname.clone())
+    } else {
+        if c.peek_kind() is .LParen { let _ = c.advance() }
+        while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+            let pn = c.advance().text
+            c.chunks[c.cur_chunk].params.push(pn.clone())
+            if c.peek_kind() is .Eq {
+                // Default parameter value: if (param === undefined) param = defaultExpr
+                let _ = c.advance()
+                let pid = c.intern_name(pn)
+                let _ = c.emit(.LoadVar { name_id: pid })
+                let _ = c.emit(.PushUndef)
+                let _ = c.emit(.StrictEq)
+                let jf = c.emit(.JumpIfFalse { target: 0u32 })
+                c.parse_assignment()
+                let _ = c.emit(.StoreVar { name_id: pid })
+                let _ = c.emit(.Pop)
+                c.patch_jump(jf, c.cur_pc())
+            }
+            if c.peek_kind() is .Comma { let _ = c.advance() }
+        }
+        if c.peek_kind() is .RParen { let _ = c.advance() }
+    }
+
+    if is_arrow {
+        if c.peek_kind() is .Arrow { let _ = c.advance() }
+        if c.peek_kind() is .LBrace {
+            c.parse_block_raw()
+            let _ = c.emit(.PushUndef)
+            let _ = c.emit(.Return)
+        } else {
+            c.parse_assignment()
+            let _ = c.emit(.Return)
+        }
+    } else {
+        c.parse_block_raw()
+        let _ = c.emit(.PushUndef)
+        let _ = c.emit(.Return)
+    }
+
+    c.cur_chunk = parent_chunk
+    c.loop_base = saved_loop_base
+    c.scope_depth = saved_scope
+    c.try_depth = saved_try
+    fn_id
+}
+
+priv fn Compiler.is_for_of(c: Compiler) -> bool {
+    // Current token is right after `for (`
+    let k0 = c.peek_kind()
+    if !(k0 is .Ident) { return false }
+    let t0 = c.peek_text()
+    if t0 == "let" || t0 == "const" || t0 == "var" {
+        return c.peek_kind_at(1u64) is .Ident
+            && c.peek_kind_at(2u64) is .Ident
+            && c.peek_text_at(2u64) == "of"
+    }
+    c.peek_kind_at(1u64) is .Ident && c.peek_text_at(1u64) == "of"
+}
+
+priv fn Compiler.parse_for_stmt(mut c: Compiler) {
+    let _ = c.advance() // `for`
+    if c.peek_kind() is .LParen { let _ = c.advance() }
+
+    if c.is_for_of() {
+        let is_decl = false
+        let is_var = false
+        let t0 = c.peek_text()
+        if t0 == "let" || t0 == "const" || t0 == "var" {
+            is_decl = true
+            is_var = t0 == "var"
+            let _ = c.advance()
+        }
+        let vname = c.advance().text
+        let vid = c.intern_name(vname)
+        let _ = c.advance() // `of`
+        c.parse_expr()
+        if c.peek_kind() is .RParen { let _ = c.advance() }
+
+        let _ = c.emit(.PushScope)
+        c.scope_depth += 1u64
+        let outer_scope = c.scope_depth
+
+        let iter_id = c.fresh_tmp("iter")
+        let len_id = c.fresh_tmp("len")
+        let idx_id = c.fresh_tmp("idx")
+
+        let _ = c.emit(.GetIterLen)
+        let _ = c.emit(.DefineVar { name_id: len_id })
+        let _ = c.emit(.DefineVar { name_id: iter_id })
+        c.emit_num(0.0)
+        let _ = c.emit(.DefineVar { name_id: idx_id })
+
+        let cond_pc = c.cur_pc()
+        let _ = c.emit(.LoadVar { name_id: idx_id })
+        let _ = c.emit(.LoadVar { name_id: len_id })
+        let _ = c.emit(.Lt)
+        let jf = c.emit(.JumpIfFalse { target: 0u32 })
+
+        c.loops.push(LoopInfo {
+            is_switch: false
+            break_patches: []
+            continue_patches: []
+            break_scope_depth: outer_scope
+            continue_scope_depth: outer_scope
+            try_depth: c.try_depth
+        })
+
+        let _ = c.emit(.PushScope)
+        c.scope_depth += 1u64
+
+        let _ = c.emit(.LoadVar { name_id: iter_id })
+        let _ = c.emit(.LoadVar { name_id: idx_id })
+        let _ = c.emit(.GetIterItem)
+        if is_decl {
+            if is_var {
+                let _ = c.emit(.DefineVarHoist { name_id: vid })
+            } else {
+                let _ = c.emit(.DefineVar { name_id: vid })
+            }
+        } else {
+            let _ = c.emit(.StoreVar { name_id: vid })
+            let _ = c.emit(.Pop)
+        }
+
+        let pb = c.parse_stmt()
+        if pb { let _ = c.emit(.Pop) }
+
+        let _ = c.emit(.PopScope)
+        c.scope_depth -= 1u64
+
+        let update_pc = c.cur_pc()
+        let _ = c.emit(.LoadVar { name_id: idx_id })
+        c.emit_num(1.0)
+        let _ = c.emit(.Add)
+        let _ = c.emit(.StoreVar { name_id: idx_id })
+        let _ = c.emit(.Pop)
+        let _ = c.emit(.Jump { target: cond_pc })
+
+        let end_pc = c.cur_pc()
+        c.patch_jump(jf, end_pc)
+        let li = c.loops.pop() ?? LoopInfo {
+            is_switch: false
+            break_patches: []
+            continue_patches: []
+            break_scope_depth: outer_scope
+            continue_scope_depth: outer_scope
+            try_depth: c.try_depth
+        }
+        for cp in li.continue_patches { c.patch_jump(cp, update_pc) }
+        for bp in li.break_patches { c.patch_jump(bp, end_pc) }
+
+        let _ = c.emit(.PopScope)
+        c.scope_depth -= 1u64
+        return
+    }
+
+    // Standard C-style `for (init; cond; update) body`
+    let _ = c.emit(.PushScope)
+    c.scope_depth += 1u64
+    let outer_scope = c.scope_depth
+    let let_vars: Vec<u32> = []
+
+    if c.peek_kind() is .Semi {
+        let _ = c.advance()
+    } else if c.peek_kind() is .Ident && (c.peek_text() == "let" || c.peek_text() == "const" || c.peek_text() == "var") {
+        let kw = c.advance().text
+        let is_var = kw == "var"
+        while true {
+            let vname = c.advance().text
+            let nid = c.intern_name(vname)
+            if !is_var { let_vars.push(nid) }
+            if c.peek_kind() is .Eq {
+                let _ = c.advance()
+                c.parse_assignment()
+            } else {
+                let _ = c.emit(.PushUndef)
+            }
+            if is_var {
+                let _ = c.emit(.DefineVarHoist { name_id: nid })
+            } else {
+                let _ = c.emit(.DefineVar { name_id: nid })
+            }
+            if c.peek_kind() is .Comma {
+                let _ = c.advance()
+            } else {
+                break
+            }
+        }
+        if c.peek_kind() is .Semi { let _ = c.advance() }
+    } else {
+        c.parse_expr()
+        let _ = c.emit(.Pop)
+        while c.peek_kind() is .Comma {
+            let _ = c.advance()
+            c.parse_expr()
+            let _ = c.emit(.Pop)
+        }
+        if c.peek_kind() is .Semi { let _ = c.advance() }
+    }
+
+    let cond_pc = c.cur_pc()
+    let jf_opt: Option<u32> = .None
+    if !(c.peek_kind() is .Semi) && !(c.peek_kind() is .Eof) {
+        c.parse_expr()
+        jf_opt = .Some(c.emit(.JumpIfFalse { target: 0u32 }))
+    }
+    if c.peek_kind() is .Semi { let _ = c.advance() }
+
+    let jmp_body = c.emit(.Jump { target: 0u32 })
+    let update_pc = c.cur_pc()
+    if !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+        c.parse_expr()
+        let _ = c.emit(.Pop)
+        while c.peek_kind() is .Comma {
+            let _ = c.advance()
+            c.parse_expr()
+            let _ = c.emit(.Pop)
+        }
+    }
+    if c.peek_kind() is .RParen { let _ = c.advance() }
+    let _ = c.emit(.Jump { target: cond_pc })
+
+    let body_pc = c.cur_pc()
+    c.patch_jump(jmp_body, body_pc)
+
+    let has_lex = !let_vars.is_empty()
+    if has_lex {
+        let _ = c.emit(.PushScope)
+        c.scope_depth += 1u64
+        for nid in let_vars {
+            let _ = c.emit(.LoadVar { name_id: nid })
+            let _ = c.emit(.DefineVar { name_id: nid })
+        }
+    }
+
+    c.loops.push(LoopInfo {
+        is_switch: false
+        break_patches: []
+        continue_patches: []
+        break_scope_depth: outer_scope
+        continue_scope_depth: c.scope_depth
+        try_depth: c.try_depth
+    })
+
+    let pb = c.parse_stmt()
+    if pb { let _ = c.emit(.Pop) }
+
+    let copyback_pc = c.cur_pc()
+    if has_lex {
+        for nid in let_vars {
+            let _ = c.emit(.LoadVar { name_id: nid })
+        }
+        let _ = c.emit(.PopScope)
+        c.scope_depth -= 1u64
+        let ri = let_vars.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let _ = c.emit(.StoreVar { name_id: let_vars[ri] })
+            let _ = c.emit(.Pop)
+        }
+    }
+    let _ = c.emit(.Jump { target: update_pc })
+
+    let end_pc = c.cur_pc()
+    if jf_opt is .Some(jf) { c.patch_jump(jf, end_pc) }
+
+    let li = c.loops.pop() ?? LoopInfo {
+        is_switch: false
+        break_patches: []
+        continue_patches: []
+        break_scope_depth: outer_scope
+        continue_scope_depth: outer_scope
+        try_depth: c.try_depth
+    }
+    for cp in li.continue_patches { c.patch_jump(cp, copyback_pc) }
+    for bp in li.break_patches { c.patch_jump(bp, end_pc) }
+
+    let _ = c.emit(.PopScope)
+    c.scope_depth -= 1u64
+}
+
+priv fn Compiler.parse_switch_stmt(mut c: Compiler) {
+    let _ = c.advance() // `switch`
+    if c.peek_kind() is .LParen { let _ = c.advance() }
+    c.parse_expr()
+    if c.peek_kind() is .RParen { let _ = c.advance() }
+    if c.peek_kind() is .LBrace { let _ = c.advance() }
+
+    let _ = c.emit(.PushScope)
+    c.scope_depth += 1u64
+    let sw_scope = c.scope_depth
+    let sw_id = c.fresh_tmp("sw")
+    let _ = c.emit(.DefineVar { name_id: sw_id })
+
+    c.loops.push(LoopInfo {
+        is_switch: true
+        break_patches: []
+        continue_patches: []
+        break_scope_depth: sw_scope
+        continue_scope_depth: sw_scope
+        try_depth: c.try_depth
+    })
+
+    let prev_test_fail: Option<u32> = .None
+    let prev_fallthrough: Option<u32> = .None
+
+    while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+        if c.peek_kind() is .Ident && c.peek_text() == "case" {
+            let _ = c.advance()
+            let test_pc = c.cur_pc()
+            if prev_test_fail is .Some(j) { c.patch_jump(j, test_pc) }
+            let _ = c.emit(.LoadVar { name_id: sw_id })
+            c.parse_expr()
+            if c.peek_kind() is .Colon { let _ = c.advance() }
+            let _ = c.emit(.StrictEq)
+            prev_test_fail = .Some(c.emit(.JumpIfFalse { target: 0u32 }))
+
+            let body_pc = c.cur_pc()
+            if prev_fallthrough is .Some(j) {
+                c.patch_jump(j, body_pc)
+                prev_fallthrough = .None
+            }
+
+            while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+                if c.peek_kind() is .Ident && (c.peek_text() == "case" || c.peek_text() == "default") {
+                    break
+                }
+                let p = c.parse_stmt()
+                if p { let _ = c.emit(.Pop) }
+            }
+            if c.peek_kind() is .Ident && (c.peek_text() == "case" || c.peek_text() == "default") {
+                prev_fallthrough = .Some(c.emit(.Jump { target: 0u32 }))
+            }
+        } else if c.peek_kind() is .Ident && c.peek_text() == "default" {
+            let _ = c.advance()
+            if c.peek_kind() is .Colon { let _ = c.advance() }
+            let def_pc = c.cur_pc()
+            if prev_test_fail is .Some(j) {
+                c.patch_jump(j, def_pc)
+                prev_test_fail = .None
+            }
+            if prev_fallthrough is .Some(j) {
+                c.patch_jump(j, def_pc)
+                prev_fallthrough = .None
+            }
+            while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+                if c.peek_kind() is .Ident && (c.peek_text() == "case" || c.peek_text() == "default") {
+                    break
+                }
+                let p = c.parse_stmt()
+                if p { let _ = c.emit(.Pop) }
+            }
+            if c.peek_kind() is .Ident && c.peek_text() == "case" {
+                prev_fallthrough = .Some(c.emit(.Jump { target: 0u32 }))
+            }
+        } else {
+            let _ = c.advance()
+        }
+    }
+    if c.peek_kind() is .RBrace { let _ = c.advance() }
+
+    let end_pc = c.cur_pc()
+    if prev_test_fail is .Some(j) { c.patch_jump(j, end_pc) }
+    if prev_fallthrough is .Some(j) { c.patch_jump(j, end_pc) }
+
+    let li = c.loops.pop() ?? LoopInfo {
+        is_switch: true
+        break_patches: []
+        continue_patches: []
+        break_scope_depth: sw_scope
+        continue_scope_depth: sw_scope
+        try_depth: c.try_depth
+    }
+    for bp in li.break_patches { c.patch_jump(bp, end_pc) }
+
+    let _ = c.emit(.PopScope)
+    c.scope_depth -= 1u64
+}
+
+priv fn Compiler.parse_try_stmt(mut c: Compiler) {
+    let _ = c.advance() // `try`
+    let push_try_pc = c.emit(.PushTry { catch_target: NO_TARGET, finally_target: NO_TARGET })
+    c.try_depth += 1u64
+
+    c.parse_block_scoped()
+
+    let has_catch = c.peek_kind() is .Ident && c.peek_text() == "catch"
+    let catch_pc = NO_TARGET
+    let jmp_after_try = 0u32
+
+    if has_catch {
+        // Defer deciding whether try needs PopTry until we know if `finally` follows
+        jmp_after_try = c.emit(.Jump { target: 0u32 })
+        let _ = c.advance() // `catch`
+        catch_pc = c.cur_pc()
+
+        let catch_var: Option<u32> = .None
+        if c.peek_kind() is .LParen {
+            let _ = c.advance()
+            if c.peek_kind() is .Ident {
+                catch_var = .Some(c.intern_name(c.advance().text))
+            }
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+        }
+
+        let _ = c.emit(.PushScope)
+        c.scope_depth += 1u64
+        if catch_var is .Some(cid) {
+            let _ = c.emit(.DefineVar { name_id: cid })
+        } else {
+            let _ = c.emit(.Pop)
+        }
+        c.parse_block_raw()
+        let _ = c.emit(.PopScope)
+        c.scope_depth -= 1u64
+    }
+
+    let has_finally = c.peek_kind() is .Ident && c.peek_text() == "finally"
+    if has_finally {
+        let _ = c.advance() // `finally`
+        let enter_finally_pc = c.cur_pc()
+        if has_catch {
+            c.patch_jump(jmp_after_try, enter_finally_pc)
+        }
+        let _ = c.emit(.EnterFinally)
+        let finally_pc = c.cur_pc()
+        c.chunks[c.cur_chunk].code[push_try_pc.to_u64()] = .PushTry {
+            catch_target: catch_pc
+            finally_target: finally_pc
+        }
+        c.parse_block_scoped()
+        c.try_depth -= 1u64
+        let _ = c.emit(.EndFinally)
+    } else {
+        // Catch-only (or bare try): both normal try exit and normal catch exit share one PopTry
+        let pop_pc = c.cur_pc()
+        if has_catch {
+            c.patch_jump(jmp_after_try, pop_pc)
+        }
+        let _ = c.emit(.PopTry)
+        c.chunks[c.cur_chunk].code[push_try_pc.to_u64()] = .PushTry {
+            catch_target: if has_catch { catch_pc } else { NO_TARGET }
+            finally_target: NO_TARGET
+        }
+        c.try_depth -= 1u64
+    }
+}
+
+/// Parse a statement. Returns `true` if the statement left an expression value on the stack.
+priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
+    let tk = c.peek_kind()
+    if tk is .Semi {
+        let _ = c.advance()
+        return false
+    }
+    if tk is .LBrace {
+        c.parse_block_scoped()
+        return false
+    }
+    if tk is .Ident {
+        let kw = c.peek_text()
+        if kw == "let" || kw == "const" || kw == "var" {
+            let _ = c.advance()
+            let is_var = kw == "var"
+            while true {
+                let vname = c.advance().text
+                let nid = c.intern_name(vname)
+                if c.peek_kind() is .Eq {
+                    let _ = c.advance()
+                    c.parse_assignment()
+                } else {
+                    let _ = c.emit(.PushUndef)
+                }
+                if is_var {
+                    let _ = c.emit(.DefineVarHoist { name_id: nid })
+                } else {
+                    let _ = c.emit(.DefineVar { name_id: nid })
+                }
+                if c.peek_kind() is .Comma {
+                    let _ = c.advance()
+                } else {
+                    break
+                }
+            }
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            return false
+        }
+        if kw == "if" {
+            let _ = c.advance()
+            if c.peek_kind() is .LParen { let _ = c.advance() }
+            c.parse_expr()
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+            let jf = c.emit(.JumpIfFalse { target: 0u32 })
+            let p1 = c.parse_stmt()
+            if p1 { let _ = c.emit(.Pop) }
+            if c.peek_kind() is .Ident && c.peek_text() == "else" {
+                let _ = c.advance()
+                let jmp_end = c.emit(.Jump { target: 0u32 })
+                c.patch_jump(jf, c.cur_pc())
+                let p2 = c.parse_stmt()
+                if p2 { let _ = c.emit(.Pop) }
+                c.patch_jump(jmp_end, c.cur_pc())
+            } else {
+                c.patch_jump(jf, c.cur_pc())
+            }
+            return false
+        }
+        if kw == "while" {
+            let _ = c.advance()
+            let loop_start = c.cur_pc()
+            if c.peek_kind() is .LParen { let _ = c.advance() }
+            c.parse_expr()
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+            let jf = c.emit(.JumpIfFalse { target: 0u32 })
+            c.loops.push(LoopInfo {
+                is_switch: false
+                break_patches: []
+                continue_patches: []
+                break_scope_depth: c.scope_depth
+                continue_scope_depth: c.scope_depth
+                try_depth: c.try_depth
+            })
+            let pb = c.parse_stmt()
+            if pb { let _ = c.emit(.Pop) }
+            let _ = c.emit(.Jump { target: loop_start })
+            let end_pc = c.cur_pc()
+            c.patch_jump(jf, end_pc)
+            let li = c.loops.pop() ?? LoopInfo {
+                is_switch: false
+                break_patches: []
+                continue_patches: []
+                break_scope_depth: c.scope_depth
+                continue_scope_depth: c.scope_depth
+                try_depth: c.try_depth
+            }
+            for cp in li.continue_patches { c.patch_jump(cp, loop_start) }
+            for bp in li.break_patches { c.patch_jump(bp, end_pc) }
+            return false
+        }
+        if kw == "do" {
+            let _ = c.advance()
+            let body_pc = c.cur_pc()
+            c.loops.push(LoopInfo {
+                is_switch: false
+                break_patches: []
+                continue_patches: []
+                break_scope_depth: c.scope_depth
+                continue_scope_depth: c.scope_depth
+                try_depth: c.try_depth
+            })
+            let pb = c.parse_stmt()
+            if pb { let _ = c.emit(.Pop) }
+            let cond_pc = c.cur_pc()
+            if c.peek_kind() is .Ident && c.peek_text() == "while" { let _ = c.advance() }
+            if c.peek_kind() is .LParen { let _ = c.advance() }
+            c.parse_expr()
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            let _ = c.emit(.JumpIfTrue { target: body_pc })
+            let end_pc = c.cur_pc()
+            let li = c.loops.pop() ?? LoopInfo {
+                is_switch: false
+                break_patches: []
+                continue_patches: []
+                break_scope_depth: c.scope_depth
+                continue_scope_depth: c.scope_depth
+                try_depth: c.try_depth
+            }
+            for cp in li.continue_patches { c.patch_jump(cp, cond_pc) }
+            for bp in li.break_patches { c.patch_jump(bp, end_pc) }
+            return false
+        }
+        if kw == "for" {
+            c.parse_for_stmt()
+            return false
+        }
+        if kw == "switch" {
+            c.parse_switch_stmt()
+            return false
+        }
+        if kw == "try" {
+            c.parse_try_stmt()
+            return false
+        }
+        if kw == "throw" {
+            let _ = c.advance()
+            c.parse_expr()
+            let _ = c.emit(.Throw)
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            return false
+        }
+        if kw == "break" {
+            let _ = c.advance()
+            if c.loops.len() > c.loop_base {
+                let top = c.loops.len() - 1u64
+                let pops = c.scope_depth - c.loops[top].break_scope_depth
+                for _ in 0..pops { let _ = c.emit(.PopScope) }
+                let try_pops = c.try_depth - c.loops[top].try_depth
+                for _ in 0..try_pops { let _ = c.emit(.PopTry) }
+                let j = c.emit(.Jump { target: 0u32 })
+                c.loops[top].break_patches.push(j)
+            }
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            return false
+        }
+        if kw == "continue" {
+            let _ = c.advance()
+            let found = false
+            let idx = c.loops.len()
+            while idx > c.loop_base {
+                idx -= 1u64
+                if !c.loops[idx].is_switch {
+                    found = true
+                    break
+                }
+            }
+            if found {
+                let pops = c.scope_depth - c.loops[idx].continue_scope_depth
+                for _ in 0..pops { let _ = c.emit(.PopScope) }
+                let try_pops = c.try_depth - c.loops[idx].try_depth
+                for _ in 0..try_pops { let _ = c.emit(.PopTry) }
+                let j = c.emit(.Jump { target: 0u32 })
+                c.loops[idx].continue_patches.push(j)
+            }
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            return false
+        }
+        if kw == "return" {
+            let _ = c.advance()
+            if c.peek_kind() is .Semi || c.peek_kind() is .RBrace || c.peek_kind() is .Eof || c.peek_nl() {
+                let _ = c.emit(.PushUndef)
+            } else {
+                c.parse_expr()
+            }
+            let _ = c.emit(.Return)
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            return false
+        }
+        if kw == "function" {
+            let _ = c.advance()
+            let fname = c.advance().text
+            let fn_id = c.compile_function_body(fname, false, false, .None)
+            let _ = c.emit(.MakeClosure { fn_id })
+            let nid = c.intern_name(fname)
+            let _ = c.emit(.DefineVar { name_id: nid })
+            return false
+        }
+    }
+
+    c.parse_expr()
+    while c.peek_kind() is .Semi { let _ = c.advance() }
+    // Keep last expression value only if next token is Eof
+    if !(c.peek_kind() is .Eof) {
+        let _ = c.emit(.Pop)
+        return false
+    }
+    true
+}
+
+priv fn Compiler.parse_expr(mut c: Compiler) {
+    c.parse_assignment()
+}
+
+priv fn Compiler.is_arrow_fn(c: Compiler) -> bool {
+    if c.peek_kind() is .Ident && c.peek_kind_at(1u64) is .Arrow && !c.peek_nl_at(1u64) {
+        return true
+    }
+    if c.peek_kind() is .LParen {
+        let i = c.pos + 1u64
+        let depth: u64 = 1u64
+        let n = c.tokens.len()
+        while i < n && depth > 0u64 {
+            let k = c.tokens[i].kind
+            if k is .LParen || k is .LBracket || k is .LBrace {
+                depth += 1u64
+            } else if k is .RParen || k is .RBracket || k is .RBrace {
+                depth -= 1u64
+            }
+            i += 1u64
+        }
+        if depth == 0u64 && i < n && c.tokens[i].kind is .Arrow && !c.tokens[i].has_newline_before {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Compiler.parse_assignment(mut c: Compiler) {
+    if c.is_arrow_fn() {
+        if c.peek_kind() is .Ident {
+            let pname = c.advance().text
+            let fn_id = c.compile_function_body("<arrow>", true, false, .Some(pname))
+            let _ = c.emit(.MakeClosure { fn_id })
+            return
+        }
+        let fn_id = c.compile_function_body("<arrow>", true, false, .None)
+        let _ = c.emit(.MakeClosure { fn_id })
+        return
+    }
+    if c.peek_kind() is .Ident {
+        let next_k = c.peek_kind_at(1u64)
+        if next_k is .Eq {
+            let name = c.advance().text
+            let _ = c.advance()
+            c.parse_assignment()
+            let nid = c.intern_name(name)
+            let _ = c.emit(.StoreVar { name_id: nid })
+            return
+        }
+        if compound_op(next_k) is .Some(bin_op) {
+            let name = c.advance().text
+            let _ = c.advance()
+            let nid = c.intern_name(name)
+            let _ = c.emit(.LoadVar { name_id: nid })
+            c.parse_assignment()
+            let _ = c.emit(bin_op)
+            let _ = c.emit(.StoreVar { name_id: nid })
+            return
+        }
+    }
+    c.parse_ternary()
+}
+
+priv fn Compiler.parse_ternary(mut c: Compiler) {
+    c.parse_nullish()
+    if c.peek_kind() is .Question {
+        let _ = c.advance()
+        let jf = c.emit(.JumpIfFalse { target: 0u32 })
+        c.parse_assignment()
+        let jend = c.emit(.Jump { target: 0u32 })
+        if c.peek_kind() is .Colon { let _ = c.advance() }
+        c.patch_jump(jf, c.cur_pc())
+        c.parse_assignment()
+        c.patch_jump(jend, c.cur_pc())
+    }
+}
+
+priv fn Compiler.parse_nullish(mut c: Compiler) {
+    c.parse_or()
+    while c.peek_kind() is .QuestionQuestion {
+        let _ = c.advance()
+        let _ = c.emit(.Dup)
+        let jnn = c.emit(.JumpIfNotNullish { target: 0u32 })
+        let _ = c.emit(.Pop)
+        c.parse_or()
+        c.patch_jump(jnn, c.cur_pc())
+    }
+}
+
+priv fn Compiler.parse_or(mut c: Compiler) {
+    c.parse_and()
+    while c.peek_kind() is .OrOr {
+        let _ = c.advance()
+        let _ = c.emit(.Dup)
+        let jt = c.emit(.JumpIfTrue { target: 0u32 })
+        let _ = c.emit(.Pop)
+        c.parse_and()
+        c.patch_jump(jt, c.cur_pc())
+    }
+}
+
+priv fn Compiler.parse_and(mut c: Compiler) {
+    c.parse_bit_or()
+    while c.peek_kind() is .AndAnd {
+        let _ = c.advance()
+        let _ = c.emit(.Dup)
+        let jf = c.emit(.JumpIfFalse { target: 0u32 })
+        let _ = c.emit(.Pop)
+        c.parse_bit_or()
+        c.patch_jump(jf, c.cur_pc())
+    }
+}
+
+priv fn Compiler.parse_bit_or(mut c: Compiler) {
+    c.parse_bit_xor()
+    while c.peek_kind() is .Pipe {
+        let _ = c.advance()
+        c.parse_bit_xor()
+        let _ = c.emit(.BitOr)
+    }
+}
+
+priv fn Compiler.parse_bit_xor(mut c: Compiler) {
+    c.parse_bit_and()
+    while c.peek_kind() is .Caret {
+        let _ = c.advance()
+        c.parse_bit_and()
+        let _ = c.emit(.BitXor)
+    }
+}
+
+priv fn Compiler.parse_bit_and(mut c: Compiler) {
+    c.parse_equality()
+    while c.peek_kind() is .Amp {
+        let _ = c.advance()
+        c.parse_equality()
+        let _ = c.emit(.BitAnd)
+    }
+}
+
+priv fn Compiler.parse_equality(mut c: Compiler) {
+    c.parse_comparison()
+    while c.peek_kind() is .EqEq || c.peek_kind() is .EqEqEq || c.peek_kind() is .NotEq || c.peek_kind() is .NotEqEq {
+        let k = c.advance().kind
+        c.parse_comparison()
+        match k {
+            .EqEq => { let _ = c.emit(.Eq) }
+            .EqEqEq => { let _ = c.emit(.StrictEq) }
+            .NotEq => { let _ = c.emit(.Neq) }
+            _ => { let _ = c.emit(.StrictNeq) }
+        }
+    }
+}
+
+priv fn Compiler.parse_comparison(mut c: Compiler) {
+    c.parse_shift()
+    while c.peek_kind() is .Lt || c.peek_kind() is .Lte || c.peek_kind() is .Gt || c.peek_kind() is .Gte {
+        let k = c.advance().kind
+        c.parse_shift()
+        match k {
+            .Lt => { let _ = c.emit(.Lt) }
+            .Lte => { let _ = c.emit(.Lte) }
+            .Gt => { let _ = c.emit(.Gt) }
+            _ => { let _ = c.emit(.Gte) }
+        }
+    }
+}
+
+priv fn Compiler.parse_shift(mut c: Compiler) {
+    c.parse_additive()
+    while c.peek_kind() is .Shl || c.peek_kind() is .Shr || c.peek_kind() is .UShr {
+        let k = c.advance().kind
+        c.parse_additive()
+        match k {
+            .Shl => { let _ = c.emit(.Shl) }
+            .Shr => { let _ = c.emit(.Shr) }
+            _ => { let _ = c.emit(.UShr) }
+        }
+    }
+}
+
+priv fn Compiler.parse_additive(mut c: Compiler) {
+    c.parse_multiplicative()
+    while c.peek_kind() is .Plus || c.peek_kind() is .Minus {
+        let k = c.advance().kind
+        c.parse_multiplicative()
+        if k is .Plus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+    }
+}
+
+priv fn Compiler.parse_multiplicative(mut c: Compiler) {
+    c.parse_exponentiation()
+    while c.peek_kind() is .Star || c.peek_kind() is .Slash || c.peek_kind() is .Percent {
+        let k = c.advance().kind
+        c.parse_exponentiation()
+        if k is .Star { let _ = c.emit(.Mul) }
+        else if k is .Slash { let _ = c.emit(.Div) }
+        else { let _ = c.emit(.Mod) }
+    }
+}
+
+priv fn Compiler.parse_exponentiation(mut c: Compiler) {
+    c.parse_unary()
+    if c.peek_kind() is .StarStar {
+        let _ = c.advance()
+        c.parse_exponentiation()
+        let _ = c.emit(.Pow)
+    }
+}
+
+priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
+    let op: Op = if is_inc { .Add } else { .Sub }
+    if c.peek_kind() is .Ident {
+        let next_k = c.peek_kind_at(1u64)
+        if !(next_k is .Dot) && !(next_k is .LBracket) && !(next_k is .LParen) {
+            let name = c.advance().text
+            let nid = c.intern_name(name)
+            let _ = c.emit(.LoadVar { name_id: nid })
+            let _ = c.emit(.ToNum)
+            c.emit_num(1.0)
+            let _ = c.emit(op)
+            let _ = c.emit(.StoreVar { name_id: nid })
+            return
+        }
+    }
+    c.parse_primary()
+    while true {
+        if c.peek_kind() is .Dot {
+            let _ = c.advance()
+            let prop = c.advance().text
+            let pid = c.intern_name(prop)
+            let nk = c.peek_kind()
+            if nk is .Dot || nk is .LBracket || nk is .LParen {
+                if nk is .LParen {
+                    let _ = c.advance()
+                    let argc: u32 = 0u32
+                    while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+                        c.parse_expr()
+                        argc += 1u32
+                        if c.peek_kind() is .Comma { let _ = c.advance() }
+                    }
+                    if c.peek_kind() is .RParen { let _ = c.advance() }
+                    let _ = c.emit(.CallMethod { name_id: pid, argc })
+                } else {
+                    let _ = c.emit(.GetProp { name_id: pid })
+                }
+            } else {
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.GetProp { name_id: pid })
+                let _ = c.emit(.ToNum)
+                c.emit_num(1.0)
+                let _ = c.emit(op)
+                let _ = c.emit(.SetProp { name_id: pid })
+                return
+            }
+        } else if c.peek_kind() is .LBracket {
+            let _ = c.advance()
+            c.parse_expr()
+            if c.peek_kind() is .RBracket { let _ = c.advance() }
+            let nk = c.peek_kind()
+            if nk is .Dot || nk is .LBracket || nk is .LParen {
+                let _ = c.emit(.GetIndex)
+            } else {
+                let _ = c.emit(.Dup2)
+                let _ = c.emit(.GetIndex)
+                let _ = c.emit(.ToNum)
+                c.emit_num(1.0)
+                let _ = c.emit(op)
+                let _ = c.emit(.SetIndex)
+                return
+            }
+        } else if c.peek_kind() is .LParen {
+            let _ = c.advance()
+            let argc: u32 = 0u32
+            while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+                c.parse_expr()
+                argc += 1u32
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+            }
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+            let _ = c.emit(.Call { argc })
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_literal_keyword(s: str) -> bool {
+    s == "true" || s == "false" || s == "null" || s == "undefined"
+        || s == "function" || s == "typeof" || s == "void" || s == "new"
+}
+
+priv fn Compiler.parse_unary(mut c: Compiler) {
+    let k = c.peek_kind()
+    if k is .Bang {
+        let _ = c.advance()
+        c.parse_unary()
+        let _ = c.emit(.Not)
+        return
+    }
+    if k is .Minus {
+        let _ = c.advance()
+        c.parse_unary()
+        let _ = c.emit(.Neg)
+        return
+    }
+    if k is .Plus {
+        let _ = c.advance()
+        c.parse_unary()
+        let _ = c.emit(.Pos)
+        return
+    }
+    if k is .Tilde {
+        let _ = c.advance()
+        c.parse_unary()
+        let _ = c.emit(.BitNot)
+        return
+    }
+    if k is .PlusPlus {
+        let _ = c.advance()
+        c.parse_prefix_update(true)
+        return
+    }
+    if k is .MinusMinus {
+        let _ = c.advance()
+        c.parse_prefix_update(false)
+        return
+    }
+    if k is .Ident {
+        let kw = c.peek_text()
+        if kw == "typeof" {
+            let _ = c.advance()
+            if c.peek_kind() is .Ident && !is_literal_keyword(c.peek_text()) {
+                let nk = c.peek_kind_at(1u64)
+                if !(nk is .Dot) && !(nk is .LBracket) && !(nk is .LParen) {
+                    let name = c.advance().text
+                    let nid = c.intern_name(name)
+                    let _ = c.emit(.TypeOfVar { name_id: nid })
+                    return
+                }
+            }
+            c.parse_unary()
+            let _ = c.emit(.TypeOf)
+            return
+        }
+        if kw == "void" {
+            let _ = c.advance()
+            c.parse_unary()
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.PushUndef)
+            return
+        }
+        if kw == "new" {
+            let _ = c.advance()
+            c.parse_primary()
+            while c.peek_kind() is .Dot || c.peek_kind() is .LBracket {
+                if c.peek_kind() is .Dot {
+                    let _ = c.advance()
+                    let prop = c.advance().text
+                    let pid = c.intern_name(prop)
+                    let _ = c.emit(.GetProp { name_id: pid })
+                } else {
+                    let _ = c.advance()
+                    c.parse_expr()
+                    if c.peek_kind() is .RBracket { let _ = c.advance() }
+                    let _ = c.emit(.GetIndex)
+                }
+            }
+            let argc: u32 = 0u32
+            if c.peek_kind() is .LParen {
+                let _ = c.advance()
+                while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+                    c.parse_expr()
+                    argc += 1u32
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                }
+                if c.peek_kind() is .RParen { let _ = c.advance() }
+            }
+            let _ = c.emit(.NewCall { argc })
+            return
+        }
+    }
+    c.parse_postfix()
+}
+
+priv fn Compiler.parse_postfix(mut c: Compiler) {
+    // Handle `ident++` / `ident--`
+    if c.peek_kind() is .Ident && !is_literal_keyword(c.peek_text()) {
+        let nk = c.peek_kind_at(1u64)
+        if (nk is .PlusPlus || nk is .MinusMinus) && !c.peek_nl_at(1u64) {
+            let name = c.advance().text
+            let op_tok = c.advance().kind
+            let nid = c.intern_name(name)
+            let _ = c.emit(.LoadVar { name_id: nid })
+            let _ = c.emit(.ToNum)
+            let _ = c.emit(.Dup)
+            c.emit_num(1.0)
+            if op_tok is .PlusPlus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+            let _ = c.emit(.StoreVar { name_id: nid })
+            let _ = c.emit(.Pop)
+            return
+        }
+    }
+
+    c.parse_primary()
+    while true {
+        if c.peek_kind() is .Dot {
+            let _ = c.advance()
+            let prop = c.advance().text
+            let pid = c.intern_name(prop)
+            let nk = c.peek_kind()
+            if nk is .LParen {
+                let _ = c.advance()
+                let argc: u32 = 0u32
+                while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+                    c.parse_expr()
+                    argc += 1u32
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                }
+                if c.peek_kind() is .RParen { let _ = c.advance() }
+                let _ = c.emit(.CallMethod { name_id: pid, argc })
+            } else if nk is .Eq {
+                let _ = c.advance()
+                c.parse_assignment()
+                let _ = c.emit(.SetProp { name_id: pid })
+                break
+            } else if compound_op(nk) is .Some(bin_op) {
+                let _ = c.advance()
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.GetProp { name_id: pid })
+                c.parse_assignment()
+                let _ = c.emit(bin_op)
+                let _ = c.emit(.SetProp { name_id: pid })
+                break
+            } else if (nk is .PlusPlus || nk is .MinusMinus) && !c.peek_nl() {
+                let _ = c.advance()
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.GetProp { name_id: pid })
+                let _ = c.emit(.ToNum)
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.Rot3)
+                c.emit_num(1.0)
+                if nk is .PlusPlus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+                let _ = c.emit(.SetProp { name_id: pid })
+                let _ = c.emit(.Pop)
+                break
+            } else {
+                let _ = c.emit(.GetProp { name_id: pid })
+            }
+        } else if c.peek_kind() is .LParen {
+            let _ = c.advance()
+            let argc: u32 = 0u32
+            while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
+                c.parse_expr()
+                argc += 1u32
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+            }
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+            let _ = c.emit(.Call { argc })
+        } else if c.peek_kind() is .LBracket {
+            let _ = c.advance()
+            c.parse_expr()
+            if c.peek_kind() is .RBracket { let _ = c.advance() }
+            let nk = c.peek_kind()
+            if nk is .Eq {
+                let _ = c.advance()
+                c.parse_assignment()
+                let _ = c.emit(.SetIndex)
+                break
+            } else if compound_op(nk) is .Some(bin_op) {
+                let _ = c.advance()
+                let _ = c.emit(.Dup2)
+                let _ = c.emit(.GetIndex)
+                c.parse_assignment()
+                let _ = c.emit(bin_op)
+                let _ = c.emit(.SetIndex)
+                break
+            } else if (nk is .PlusPlus || nk is .MinusMinus) && !c.peek_nl() {
+                let _ = c.advance()
+                let _ = c.emit(.Dup2)
+                let _ = c.emit(.GetIndex)
+                let _ = c.emit(.ToNum)
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.Rot4)
+                c.emit_num(1.0)
+                if nk is .PlusPlus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+                let _ = c.emit(.SetIndex)
+                let _ = c.emit(.Pop)
+                break
+            } else {
+                let _ = c.emit(.GetIndex)
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Compiler.parse_primary(mut c: Compiler) {
+    let tok = c.advance()
+    match tok.kind {
+        .Num => {
+            let v = parse_num_literal(tok.text)
+            c.emit_num(v)
+        }
+        .Str => {
+            c.emit_str(tok.text)
+        }
+        .TemplateHead => {
+            c.emit_str(tok.text)
+            while true {
+                c.parse_expr()
+                let _ = c.emit(.Add)
+                if c.peek_kind() is .TemplateMiddle {
+                    let mid = c.advance().text
+                    if !mid.is_empty() {
+                        c.emit_str(mid)
+                        let _ = c.emit(.Add)
+                    }
+                } else if c.peek_kind() is .TemplateTail {
+                    let tail = c.advance().text
+                    if !tail.is_empty() {
+                        c.emit_str(tail)
+                        let _ = c.emit(.Add)
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+        }
+        .Ident => {
+            if tok.text == "true" { let _ = c.emit(.PushBool { v: true }) }
+            else if tok.text == "false" { let _ = c.emit(.PushBool { v: false }) }
+            else if tok.text == "null" { let _ = c.emit(.PushNull) }
+            else if tok.text == "undefined" { let _ = c.emit(.PushUndef) }
+            else if tok.text == "function" {
+                let fname = ""
+                let is_named = false
+                if c.peek_kind() is .Ident {
+                    fname = c.advance().text
+                    is_named = true
+                }
+                let fn_id = c.compile_function_body(fname, false, is_named, .None)
+                let _ = c.emit(.MakeClosure { fn_id })
+            } else {
+                let nid = c.intern_name(tok.text)
+                let _ = c.emit(.LoadVar { name_id: nid })
+            }
+        }
+        .LParen => {
+            c.parse_expr()
+            if c.peek_kind() is .RParen { let _ = c.advance() }
+        }
+        .LBracket => {
+            let count: u32 = 0u32
+            while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) {
+                c.parse_expr()
+                count += 1u32
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+            }
+            if c.peek_kind() is .RBracket { let _ = c.advance() }
+            let _ = c.emit(.NewArray { count })
+        }
+        .LBrace => {
+            let _ = c.emit(.NewObject)
+            while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) {
+                let ktok = c.advance()
+                let k = ktok.text
+                let pid = c.intern_name(k)
+                let _ = c.emit(.Dup)
+                if c.peek_kind() is .Colon {
+                    let _ = c.advance()
+                    c.parse_assignment()
+                    let _ = c.emit(.SetProp { name_id: pid })
+                    let _ = c.emit(.Pop)
+                } else if c.peek_kind() is .LParen {
+                    // Method shorthand: { foo(a, b) { ... } }
+                    let fn_id = c.compile_function_body(k, false, false, .None)
+                    let _ = c.emit(.MakeClosure { fn_id })
+                    let _ = c.emit(.SetProp { name_id: pid })
+                    let _ = c.emit(.Pop)
+                } else {
+                    // Property shorthand: { a, b }
+                    let _ = c.emit(.LoadVar { name_id: pid })
+                    let _ = c.emit(.SetProp { name_id: pid })
+                    let _ = c.emit(.Pop)
+                }
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+            }
+            if c.peek_kind() is .RBrace { let _ = c.advance() }
+        }
+        _ => {
+            let _ = c.emit(.PushUndef)
+        }
+    }
+}
