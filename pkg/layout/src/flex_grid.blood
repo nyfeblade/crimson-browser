@@ -112,14 +112,76 @@ priv fn clamp_border_height(kst: crimson.css.ComputedStyle, bh: f32, container_h
     res
 }
 
-priv fn item_min_border_height(kst: crimson.css.ComputedStyle, container_h: f32) -> f32 {
+@derive(Copy, Eq, Show)
+priv enum BaseProbeState {
+    Probed
+    Explicit
+}
+
+priv fn probe_natural_border_h(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    vk: crimson.core.NodeId
+    kst: crimson.css.ComputedStyle
+    cw: f32
+    ref_h: f32
+    eff_align: crimson.css.AlignItems
+    child_ctx: LayoutCtx
+    depth: u64
+) -> f32 {
     let vert_extra = kst.padding_top + kst.padding_bottom + kst.border_top + kst.border_bottom
-    if !kst.min_height.is_auto() {
-        let raw = kst.min_height.resolve_px(container_h, 0.0)
-        if kst.box_sizing is .BorderBox { crimson.core.max_f32(vert_extra, raw) } else { crimson.core.max_f32(0.0, raw) + vert_extra }
+    let probe_boxes: Vec<LayoutBox> = []
+    let empty_floats: Vec<FloatRect> = []
+    let want_shrink = kst.width.is_auto() && !(eff_align is .Stretch)
+    let ov = LayoutOverrides { ignore_explicit_height: true, suppress_auto_margins: true }
+    let pb = layout_node_with_floats(doc, styles, fonts, mut probe_boxes, vk, 0.0, 0.0, cw, ref_h, want_shrink, child_ctx, ov, mut empty_floats, depth + 1u64)
+    if pb.is_some() && pb.index() < probe_boxes.len() {
+        crimson.core.max_f32(vert_extra, probe_boxes[pb.index()].border_rect.h)
     } else {
         vert_extra
     }
+}
+
+priv fn item_min_border_height(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    vk: crimson.core.NodeId
+    kst: crimson.css.ComputedStyle
+    cw: f32
+    container_h: f32
+    base_bh: f32
+    probe_state: BaseProbeState
+    eff_align: crimson.css.AlignItems
+    child_ctx: LayoutCtx
+    depth: u64
+) -> f32 {
+    let vert_extra = kst.padding_top + kst.padding_bottom + kst.border_top + kst.border_bottom
+    if !kst.min_height.is_auto() {
+        let raw = kst.min_height.resolve_px(container_h, 0.0)
+        return if kst.box_sizing is .BorderBox { crimson.core.max_f32(vert_extra, raw) } else { crimson.core.max_f32(0.0, raw) + vert_extra }
+    }
+    // CSS Flexbox §4.5 automatic minimum height (`min-height: auto` when `overflow: visible`)
+    if kst.overflow is .Visible {
+        let nat_bh = if probe_state is .Probed {
+            base_bh
+        } else {
+            probe_natural_border_h(doc, styles, fonts, vk, kst, cw, container_h, eff_align, child_ctx, depth)
+        }
+        let auto_min = nat_bh
+        if height_is_definite(kst.height, container_h) {
+            let spec_bh = resolve_height(kst, 0.0, container_h) + vert_extra
+            if spec_bh < auto_min { auto_min = spec_bh }
+        }
+        if height_is_definite(kst.max_height, container_h) {
+            let raw_mx = kst.max_height.resolve_px(container_h, 0.0)
+            let cap = if kst.box_sizing is .BorderBox { crimson.core.max_f32(vert_extra, raw_mx) } else { crimson.core.max_f32(0.0, raw_mx) + vert_extra }
+            if cap < auto_min { auto_min = cap }
+        }
+        return crimson.core.max_f32(vert_extra, auto_min)
+    }
+    vert_extra
 }
 
 priv fn item_max_border_height(kst: crimson.css.ComputedStyle, container_h: f32) -> (bool, f32) {
@@ -315,7 +377,7 @@ priv fn flex_item_base_border_h(
         }
         return (bh, true)
     }
-    if !kst.height.is_auto() {
+    if height_is_definite(kst.height, ref_h) {
         let content_h = resolve_height(kst, 0.0, ref_h)
         return (content_h + vert_extra, true)
     }
@@ -393,6 +455,7 @@ priv fn layout_flex_container(
     cy: f32
     cw: f32
     avail_h: f32
+    parent_avail_h: f32
     def_h: Option<f32>
     child_ctx: LayoutCtx
     mut abs_kids: Vec<crimson.core.NodeId>
@@ -534,6 +597,7 @@ priv fn layout_flex_container(
                 let ov = LayoutOverrides {
                     has_forced_bw: forced_w
                     forced_bw: if forced_w { target_bw } else { 0.0 }
+                    suppress_auto_margins: true
                 }
                 let item_avail = if forced_w {
                     target_bw + kst.margin_left + kst.margin_right
@@ -552,7 +616,7 @@ priv fn layout_flex_container(
                 boxes[box_id.index()].children.push(kb)
             }
 
-            // Compute actual free space after layout for justify-content
+            // Compute actual free space after layout for CSS Flexbox §8.1 auto margins & justify-content
             let actual_used: f32 = 0.0
             for fb in line_boxes { actual_used += boxes[fb.index()].margin_rect.w }
             if line_boxes.len() > 1u64 {
@@ -560,7 +624,29 @@ priv fn layout_flex_container(
             }
             if actual_used > max_used_w { max_used_w = actual_used }
             let rem_free = crimson.core.max_f32(0.0, cw - actual_used)
-            apply_justify_horizontal(mut boxes, line_boxes, eff_jc, rem_free)
+            let auto_count: u64 = 0u64
+            for fb in line_boxes {
+                let kst = boxes[fb.index()].style
+                if kst.margin_left_auto { auto_count += 1u64 }
+                if kst.margin_right_auto { auto_count += 1u64 }
+            }
+            if auto_count > 0u64 {
+                if rem_free > 0.5 {
+                    let per_auto = rem_free / auto_count.to_f32()
+                    let cum_shift: f32 = 0.0
+                    for fb in line_boxes {
+                        let kst = boxes[fb.index()].style
+                        if kst.margin_left_auto { cum_shift += per_auto }
+                        if cum_shift > 0.01 || cum_shift < -0.01 {
+                            shift_subtree(mut boxes, fb, cum_shift, 0.0)
+                        }
+                        if kst.margin_right_auto { cum_shift += per_auto }
+                    }
+                    if actual_used + rem_free > max_used_w { max_used_w = actual_used + rem_free }
+                }
+            } else {
+                apply_justify_horizontal(mut boxes, line_boxes, eff_jc, rem_free)
+            }
 
             // Apply align-items / align-self vertically on every line
             for fb in line_boxes {
@@ -615,10 +701,16 @@ priv fn layout_flex_container(
     // multi-column flex-wrap, justify-content, align-items/align-self, and align-content!
     let has_def_h = def_h.is_some()
     let def_container_h = def_h ?? 0.0
-    let max_h_limit: f32 = if height_is_definite(st.max_height, avail_h) {
-        let ve = st.padding_top + st.padding_bottom + st.border_top + st.border_bottom
-        let raw = st.max_height.resolve_px(avail_h, 0.0)
-        if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, raw - ve) } else { crimson.core.max_f32(0.0, raw) }
+    let st_ve = st.padding_top + st.padding_bottom + st.border_top + st.border_bottom
+    let max_h_limit: f32 = if height_is_definite(st.max_height, parent_avail_h) {
+        let raw = st.max_height.resolve_px(parent_avail_h, 0.0)
+        if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, raw - st_ve) } else { crimson.core.max_f32(0.0, raw) }
+    } else {
+        0.0
+    }
+    let min_container_h: f32 = if !has_def_h && height_is_definite(st.min_height, parent_avail_h) {
+        let raw = st.min_height.resolve_px(parent_avail_h, 0.0)
+        if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, raw - st_ve) } else { crimson.core.max_f32(0.0, raw) }
     } else {
         0.0
     }
@@ -627,8 +719,8 @@ priv fn layout_flex_container(
 
     let need_main_sizing = has_def_h || (st.flex_wrap && wrap_limit_h > 0.0)
 
-    // Fast path: auto-height non-wrapping column flex (no flex-grow/shrink/wrap possible,
-    // except explicit flex-basis/height/min-height/max-height on items!)
+    // Fast path: auto-height non-wrapping column flex (preserving natural heights for `flex: 1`
+    // and distributing free vertical space when container has definite `min-height` like `100vh`)
     if !need_main_sizing {
         let ordered_indices: Vec<u64> = []
         if is_rev {
@@ -643,6 +735,8 @@ priv fn layout_flex_container(
 
         let cursor_y = cy
         let max_used_w: f32 = 0.0
+        let col_boxes: Vec<crimson.core.BoxId> = []
+        let col_vis_idx: Vec<u64> = []
         for pos in 0..vn {
             let vi = ordered_indices[pos]
             let vk = visible_kids[vi]
@@ -651,11 +745,22 @@ priv fn layout_flex_container(
             let want_shrink = kst.width.is_auto() && !(eff_align is .Stretch)
             let ov = LayoutOverrides {}
             if height_is_definite(kst.flex_basis, ref_h) {
-                let ve = kst.padding_top + kst.padding_bottom + kst.border_top + kst.border_bottom
                 let raw = kst.flex_basis.resolve_px(ref_h, 0.0)
-                let bh = if kst.box_sizing is .BorderBox { crimson.core.max_f32(ve, raw) } else { crimson.core.max_f32(0.0, raw) + ve }
-                ov.has_forced_bh = true
-                ov.forced_bh = clamp_border_height(kst, bh, ref_h)
+                if !(kst.flex_grow > 0.0 && raw <= 0.0) {
+                    let ve = kst.padding_top + kst.padding_bottom + kst.border_top + kst.border_bottom
+                    let bh = if kst.box_sizing is .BorderBox { crimson.core.max_f32(ve, raw) } else { crimson.core.max_f32(0.0, raw) + ve }
+                    let clamped_basis = clamp_border_height(kst, bh, ref_h)
+                    if kst.min_height.is_auto() && (kst.overflow is .Visible) {
+                        let nat_bh = probe_natural_border_h(doc, styles, fonts, vk, kst, cw, ref_h, eff_align, child_ctx, depth)
+                        if clamped_basis > nat_bh + 0.5 {
+                            ov.has_forced_bh = true
+                            ov.forced_bh = clamped_basis
+                        }
+                    } else {
+                        ov.has_forced_bh = true
+                        ov.forced_bh = clamped_basis
+                    }
+                }
             }
             let empty_floats: Vec<FloatRect> = []
             let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cx, cursor_y, cw, ref_h, want_shrink, child_ctx, ov, mut empty_floats, depth + 1u64)
@@ -672,9 +777,64 @@ priv fn layout_flex_container(
             }
             cursor_y += mh
             if pos + 1u64 < vn { cursor_y += rgap }
+            col_boxes.push(kb)
+            col_vis_idx.push(vi)
             boxes[box_id.index()].children.push(kb)
         }
-        return (cursor_y - cy, max_used_w)
+
+        let sum_h = cursor_y - cy
+        if min_container_h > sum_h + 0.5 && !col_boxes.is_empty() {
+            let has_grow = for ci in 0..col_boxes.len() {
+                if styles.get(visible_kids[col_vis_idx[ci]]).flex_grow > 0.0 { break true }
+            } else {
+                false
+            }
+            if has_grow {
+                let grow_items: Vec<FlexSolveItem> = []
+                for ci in 0..col_boxes.len() {
+                    let kb = col_boxes[ci]
+                    let kst = styles.get(visible_kids[col_vis_idx[ci]])
+                    let cur_bh = boxes[kb.index()].border_rect.h
+                    let (has_mx, max_bh) = item_max_border_height(kst, min_container_h)
+                    grow_items.push(FlexSolveItem {
+                        base_size: cur_bh
+                        margin_sum: kst.margin_top + kst.margin_bottom
+                        min_size: cur_bh
+                        max_size: max_bh
+                        has_max: has_mx
+                        grow: kst.flex_grow
+                        shrink: 0.0
+                        has_explicit: true
+                    })
+                }
+                let (resolved_hs, _) = solve_flex_line_sizes(grow_items, min_container_h, rgap)
+                let cum_shift: f32 = 0.0
+                for ci in 0..col_boxes.len() {
+                    let kb = col_boxes[ci]
+                    if cum_shift > 0.01 || cum_shift < -0.01 {
+                        shift_subtree(mut boxes, kb, 0.0, cum_shift)
+                    }
+                    let delta = resolved_hs[ci] - boxes[kb.index()].border_rect.h
+                    if delta > 0.01 {
+                        boxes[kb.index()].content_rect.h += delta
+                        boxes[kb.index()].padding_rect.h += delta
+                        boxes[kb.index()].border_rect.h += delta
+                        boxes[kb.index()].margin_rect.h += delta
+                        cum_shift += delta
+                    }
+                }
+                cursor_y += cum_shift
+                let leftover = min_container_h - (cursor_y - cy)
+                if leftover > 0.5 {
+                    apply_justify_vertical(mut boxes, col_boxes, eff_jc, leftover)
+                }
+                return (crimson.core.max_f32(cursor_y - cy, min_container_h), max_used_w)
+            } else {
+                apply_justify_vertical(mut boxes, col_boxes, eff_jc, min_container_h - sum_h)
+                return (min_container_h, max_used_w)
+            }
+        }
+        return (sum_h, max_used_w)
     }
 
     // Full definite-height / wrapping Column Flexbox
@@ -753,7 +913,9 @@ priv fn layout_flex_container(
         for idx in col_indices {
             let vk = visible_kids[idx]
             let kst = styles.get(vk)
-            let min_bh = item_min_border_height(kst, ref_h)
+            let eff_align = effective_item_align(st.align_items, kst.align_self)
+            let pstate: BaseProbeState = if has_exp_h[idx] { .Explicit } else { .Probed }
+            let min_bh = item_min_border_height(doc, styles, fonts, vk, kst, cw, ref_h, base_bhs[idx], pstate, eff_align, child_ctx, depth)
             let (has_mx, max_bh) = item_max_border_height(kst, ref_h)
             solve_items.push(FlexSolveItem {
                 base_size: base_bhs[idx]
@@ -1006,6 +1168,143 @@ priv fn resolve_row_placement(start_line: i16, end_line: i16, span_hint: u16, ex
     (0u64, sp)
 }
 
+priv fn resolve_grid_item_col(
+    styles: crimson.css.StyleTable
+    st: crimson.css.ComputedStyle
+    kst: crimson.css.ComputedStyle
+    num_cols: u64
+) -> (bool, u64, u64, bool) {
+    let sp: u64 = if kst.grid_col_span < 1u16 { 1u64 } else { kst.grid_col_span.to_u64() }
+    let has_s_name = kst.grid_col_start_name_id > 0u32
+    let has_e_name = kst.grid_col_end_name_id > 0u32
+    if has_s_name || has_e_name {
+        if has_s_name && !has_e_name && kst.grid_col_end == 0i16 {
+            if styles.col_named_range(st.grid_col_tracks_id, kst.grid_col_start_name_id) is .Some(rng) {
+                let s = rng.start.to_u64()
+                let e = rng.end.to_u64()
+                let cs = if s >= num_cols { num_cols - 1u64 } else { s }
+                let raw_sp = if e > cs { e - cs } else { 1u64 }
+                let clamped_sp = if cs + raw_sp > num_cols { num_cols - cs } else { raw_sp }
+                return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp }, true)
+            }
+            if styles.col_named_line(st.grid_col_tracks_id, kst.grid_col_start_name_id) is .Some(s16) {
+                let s = s16.to_u64()
+                let cs = if s >= num_cols { num_cols - 1u64 } else { s }
+                let clamped_sp = if cs + sp > num_cols { num_cols - cs } else { sp }
+                return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp }, false)
+            }
+        } else {
+            let s_opt: Option<u64> = if has_s_name {
+                if styles.col_named_line(st.grid_col_tracks_id, kst.grid_col_start_name_id) is .Some(v) { .Some(v.to_u64()) } else { .None }
+            } else if kst.grid_col_start != 0i16 {
+                .Some(resolve_grid_line(kst.grid_col_start, num_cols))
+            } else {
+                .None
+            }
+            let e_opt: Option<u64> = if has_e_name {
+                if styles.col_named_line(st.grid_col_tracks_id, kst.grid_col_end_name_id) is .Some(v) { .Some(v.to_u64()) } else { .None }
+            } else if kst.grid_col_end != 0i16 {
+                .Some(resolve_grid_line(kst.grid_col_end, num_cols))
+            } else {
+                .None
+            }
+            if s_opt is .Some(s) {
+                let cs = if s >= num_cols { num_cols - 1u64 } else { s }
+                if e_opt is .Some(e) {
+                    let raw_sp = if e > cs { e - cs } else { 1u64 }
+                    let clamped_sp = if cs + raw_sp > num_cols { num_cols - cs } else { raw_sp }
+                    return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp }, false)
+                }
+                let clamped_sp = if cs + sp > num_cols { num_cols - cs } else { sp }
+                return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp }, false)
+            }
+            if e_opt is .Some(e) {
+                let clamped_sp = if sp > num_cols { num_cols } else { sp }
+                let cs = if e >= clamped_sp { e - clamped_sp } else { 0u64 }
+                return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp }, false)
+            }
+        }
+    }
+    if kst.grid_col_start != 0i16 || kst.grid_col_end != 0i16 {
+        let (hc, c0, csp) = resolve_axis_placement(kst.grid_col_start, kst.grid_col_end, kst.grid_col_span, num_cols)
+        return (hc, c0, csp, false)
+    }
+    if kst.grid_area_name_id > 0u32 {
+        if styles.col_named_range(st.grid_col_tracks_id, kst.grid_area_name_id) is .Some(rng) {
+            let s = rng.start.to_u64()
+            let e = rng.end.to_u64()
+            let cs = if s >= num_cols { num_cols - 1u64 } else { s }
+            let raw_sp = if e > cs { e - cs } else { 1u64 }
+            let clamped_sp = if cs + raw_sp > num_cols { num_cols - cs } else { raw_sp }
+            return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp }, true)
+        }
+    }
+    let (_, _, def_sp) = resolve_axis_placement(0i16, 0i16, kst.grid_col_span, num_cols)
+    (false, 0u64, def_sp, false)
+}
+
+priv fn resolve_grid_item_row(
+    styles: crimson.css.StyleTable
+    st: crimson.css.ComputedStyle
+    kst: crimson.css.ComputedStyle
+    explicit_rows: u64
+) -> (bool, u64, u64) {
+    let sp: u64 = if kst.grid_row_span < 1u16 { 1u64 } else { kst.grid_row_span.to_u64() }
+    let has_s_name = kst.grid_row_start_name_id > 0u32
+    let has_e_name = kst.grid_row_end_name_id > 0u32
+    if has_s_name || has_e_name {
+        if has_s_name && !has_e_name && kst.grid_row_end == 0i16 {
+            if styles.row_named_range(st.grid_row_tracks_id, kst.grid_row_start_name_id) is .Some(rng) {
+                let s = rng.start.to_u64()
+                let e = rng.end.to_u64()
+                return (true, s, if e > s { e - s } else { 1u64 })
+            }
+            if styles.row_named_line(st.grid_row_tracks_id, kst.grid_row_start_name_id) is .Some(s16) {
+                return (true, s16.to_u64(), sp)
+            }
+        } else {
+            let s_opt: Option<u64> = if has_s_name {
+                if styles.row_named_line(st.grid_row_tracks_id, kst.grid_row_start_name_id) is .Some(v) { .Some(v.to_u64()) } else { .None }
+            } else if kst.grid_row_start != 0i16 {
+                let (r0, _) = resolve_row_placement(kst.grid_row_start, 0i16, 1u16, explicit_rows)
+                .Some(r0)
+            } else {
+                .None
+            }
+            let e_opt: Option<u64> = if has_e_name {
+                if styles.row_named_line(st.grid_row_tracks_id, kst.grid_row_end_name_id) is .Some(v) { .Some(v.to_u64()) } else { .None }
+            } else if kst.grid_row_end != 0i16 {
+                let e_val: u64 = if kst.grid_row_end > 0i16 { (kst.grid_row_end - 1i16).to_u64() } else { resolve_grid_line(kst.grid_row_end, explicit_rows) }
+                .Some(e_val)
+            } else {
+                .None
+            }
+            if s_opt is .Some(s) {
+                if e_opt is .Some(e) {
+                    return (true, s, if e > s { e - s } else { 1u64 })
+                }
+                return (true, s, sp)
+            }
+            if e_opt is .Some(e) {
+                let r0 = if e >= sp { e - sp } else { 0u64 }
+                return (true, r0, sp)
+            }
+        }
+    }
+    if kst.grid_row_start != 0i16 || kst.grid_row_end != 0i16 {
+        let (r0, rsp) = resolve_row_placement(kst.grid_row_start, kst.grid_row_end, kst.grid_row_span, explicit_rows)
+        return (true, r0, rsp)
+    }
+    if kst.grid_area_name_id > 0u32 {
+        if styles.row_named_range(st.grid_row_tracks_id, kst.grid_area_name_id) is .Some(rng) {
+            let s = rng.start.to_u64()
+            let e = rng.end.to_u64()
+            return (true, s, if e > s { e - s } else { 1u64 })
+        }
+    }
+    (false, 0u64, sp)
+}
+
 priv fn layout_grid_container(
     doc: crimson.dom.Document
     styles: crimson.css.StyleTable
@@ -1100,7 +1399,7 @@ priv fn layout_grid_container(
     let placements: Vec<GridPlacement> = Vec.filled<GridPlacement>(vn, GridPlacement { node_idx: 0u64, col_start: 0u64, col_span: 1u64, row_start: 0u64, row_span: 1u64 })
     let placed: Vec<bool> = Vec.filled<bool>(vn, false)
 
-    // Pass 0: named `grid-area` items and items with both definite row and definite column
+    // Pass 0: named `grid-area` items (from `grid-template-areas` or named line ranges) and items with both definite row and definite column
     for vi in 0..vn {
         let kst = styles.get(visible_kids[vi])
         if kst.grid_area_name_id > 0u32 {
@@ -1118,25 +1417,22 @@ priv fn layout_grid_container(
                 }
             }
         }
-        let has_row = kst.grid_row_start != 0i16 || kst.grid_row_end != 0i16
-        let has_col = kst.grid_col_start != 0i16 || kst.grid_col_end != 0i16
+        let (has_col, c0, cspan, _) = resolve_grid_item_col(styles, st, kst, num_cols)
+        let (has_row, r0, rspan) = resolve_grid_item_row(styles, st, kst, explicit_row_count)
         if has_row && has_col {
-            let (_, c0, cspan) = resolve_axis_placement(kst.grid_col_start, kst.grid_col_end, kst.grid_col_span, num_cols)
-            let (r0, rspan) = resolve_row_placement(kst.grid_row_start, kst.grid_row_end, kst.grid_row_span, explicit_row_count)
             mark_grid_rect(mut occ, r0, rspan, c0, cspan, num_cols)
             placements[vi] = GridPlacement { node_idx: vi, col_start: c0, col_span: cspan, row_start: r0, row_span: rspan }
             placed[vi] = true
         }
     }
 
-    // Pass A: items with an explicit grid-row placement (auto column)
+    // Pass A: items with an explicit grid-row placement (numeric, named line, or row named range; auto column)
     for vi in 0..vn {
         if placed[vi] { continue }
         let kst = styles.get(visible_kids[vi])
-        let has_row = kst.grid_row_start != 0i16 || kst.grid_row_end != 0i16
+        let (has_row, r0, rspan) = resolve_grid_item_row(styles, st, kst, explicit_row_count)
         if !has_row { continue }
-        let (_, _, cspan) = resolve_axis_placement(kst.grid_col_start, kst.grid_col_end, kst.grid_col_span, num_cols)
-        let (r0, rspan) = resolve_row_placement(kst.grid_row_start, kst.grid_row_end, kst.grid_row_span, explicit_row_count)
+        let (_, _, cspan, _) = resolve_grid_item_col(styles, st, kst, num_cols)
         let cc: u64 = 0
         while !grid_rect_free(occ, r0, rspan, cc, cspan, num_cols) && cc + cspan <= num_cols {
             cc += 1u64
@@ -1147,17 +1443,17 @@ priv fn layout_grid_container(
         placed[vi] = true
     }
 
-    // Pass B: auto-row items (both explicit-column and fully-auto) in document order,
-    // supporting both sparse cursor and `grid-auto-flow: dense` backfilling!
+    // Pass B: auto-row items (both explicit-column / named-column-area and fully-auto) in document order,
+    // supporting sparse cursor, named-column-area side-by-side placement, and `grid-auto-flow: dense` backfilling!
     let cur_r: u64 = 0
     let cur_c: u64 = 0
     for vi in 0..vn {
         if placed[vi] { continue }
         let kst = styles.get(visible_kids[vi])
-        let (has_col, exp_c0, cspan) = resolve_axis_placement(kst.grid_col_start, kst.grid_col_end, kst.grid_col_span, num_cols)
+        let (has_col, exp_c0, cspan, from_named_area) = resolve_grid_item_col(styles, st, kst, num_cols)
         let rspan: u64 = if kst.grid_row_span < 1u16 { 1u64 } else { kst.grid_row_span.to_u64() }
 
-        if st.grid_auto_flow_dense {
+        if st.grid_auto_flow_dense || (has_col && from_named_area) {
             if has_col {
                 let rr: u64 = 0
                 while !grid_rect_free(occ, rr, rspan, exp_c0, cspan, num_cols) && rr < 512u64 {
@@ -1228,6 +1524,7 @@ priv fn layout_grid_container(
     let auto_min: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
     let auto_max: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
     let used_fixed: f32 = 0.0
+    let min_fr_base: f32 = 0.0
     let total_fr: f32 = 0.0
     let has_auto_col = false
     let has_flex_minmax = false
@@ -1252,6 +1549,7 @@ priv fn layout_grid_container(
                 col_w[ci] = tr.value
                 if tr.max_is_fr {
                     total_fr += tr.max_value
+                    min_fr_base += tr.value
                 } else {
                     used_fixed += tr.value
                     has_flex_minmax = true
@@ -1342,7 +1640,7 @@ priv fn layout_grid_container(
 
     // Pass 2b: Maximize non-fr `minmax(min_px, max_px)` tracks within remaining available space (CSS Grid §11.5)
     if has_flex_minmax {
-        let rem_mm = crimson.core.max_f32(0.0, avail_track_w - used_non_fr)
+        let rem_mm = crimson.core.max_f32(0.0, avail_track_w - used_non_fr - min_fr_base)
         let total_grow: f32 = 0.0
         for ci in 0..num_cols {
             let tr = col_tracks[ci]

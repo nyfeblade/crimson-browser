@@ -212,7 +212,7 @@ priv struct LineAtomicBox {
 }
 
 priv fn is_inline_atomic_tag(tag: str) -> bool {
-    tag == "img" || tag == "svg" || tag == "input" || tag == "textarea" || tag == "button" || tag == "select"
+    tag == "img" || tag == "svg" || tag == "canvas" || tag == "input" || tag == "textarea" || tag == "button" || tag == "select"
 }
 
 priv fn inline_needs_box(
@@ -404,6 +404,92 @@ priv fn truncate_line_ellipsis(
     (runs[cut_idx].x + runs[cut_idx].w) - line_x
 }
 
+@derive(Copy, Eq, Show)
+priv enum LineEndKind {
+    SoftWrap
+    HardOrFinal
+}
+
+@derive(Copy)
+priv struct JustifySlot {
+    is_atomic: bool
+    idx: u64
+    x: f32
+    right: f32
+}
+
+priv fn justify_inline_line(
+    mut boxes: Vec<LayoutBox>
+    mut runs: Vec<TextFragment>
+    line_atomics: Vec<LineAtomicBox>
+    line_start_run: u64
+    line_max_w: f32
+    eff_used_w: f32
+) -> f32 {
+    let extra_w = line_max_w - eff_used_w
+    if extra_w <= 0.5 { return eff_used_w }
+    let slots: Vec<JustifySlot> = []
+    let end_run = runs.len()
+    for ri in line_start_run..end_run {
+        slots.push(JustifySlot {
+            is_atomic: false
+            idx: ri
+            x: runs[ri].x
+            right: runs[ri].x + runs[ri].w
+        })
+    }
+    for ai in 0..line_atomics.len() {
+        let bid = line_atomics[ai].box_id
+        if bid.is_some() && bid.index() < boxes.len() {
+            let mr = boxes[bid.index()].margin_rect
+            slots.push(JustifySlot {
+                is_atomic: true
+                idx: ai
+                x: mr.x
+                right: mr.right()
+            })
+        }
+    }
+    let sn = slots.len()
+    if sn < 2u64 { return eff_used_w }
+
+    // Sort slots left-to-right by x
+    for i in 1..sn {
+        let key = slots[i]
+        let j = i
+        while j > 0u64 && slots[j - 1u64].x > key.x {
+            slots[j] = slots[j - 1u64]
+            j -= 1u64
+        }
+        slots[j] = key
+    }
+
+    // Count word gaps between consecutive inline slots
+    let gap_count: u64 = 0u64
+    for i in 1..sn {
+        if slots[i].x > slots[i - 1u64].right + 0.25 {
+            gap_count += 1u64
+        }
+    }
+    if gap_count == 0u64 { return eff_used_w }
+
+    let add_per_gap = extra_w / gap_count.to_f32()
+    let cum_shift: f32 = 0.0
+    for i in 1..sn {
+        if slots[i].x > slots[i - 1u64].right + 0.25 {
+            cum_shift += add_per_gap
+        }
+        if cum_shift > 0.01 {
+            if slots[i].is_atomic {
+                shift_subtree(mut boxes, line_atomics[slots[i].idx].box_id, cum_shift, 0.0)
+            } else {
+                runs[slots[i].idx].x += cum_shift
+            }
+        }
+    }
+    line_max_w
+}
+
 priv fn finalize_inline_line(
     fonts: crimson.font.FontSet
     mut boxes: Vec<LayoutBox>
@@ -415,6 +501,7 @@ priv fn finalize_inline_line(
     used_w: f32
     line_h: f32
     container_st: crimson.css.ComputedStyle
+    end_kind: LineEndKind
 ) -> f32 {
     let eff_used_w = used_w
     let want_ellipsis = (container_st.text_overflow is .Ellipsis) && !(container_st.overflow is .Visible)
@@ -449,18 +536,25 @@ priv fn finalize_inline_line(
 
     // Horizontal text-align across both text fragments and atomic inline boxes
     if eff_used_w < line_max_w {
-        let shift: f32 = match container_st.text_align {
-            .Left => 0.0
-            .Center => (line_max_w - eff_used_w) * 0.5
-            .Right => line_max_w - eff_used_w
-        }
-        if shift > 0.01 {
-            let end_run = runs.len()
-            for ri in line_start_run..end_run {
-                runs[ri].x += shift
+        if container_st.text_align is .Justify {
+            if end_kind is .SoftWrap {
+                eff_used_w = justify_inline_line(mut boxes, mut runs, line_atomics, line_start_run, line_max_w, eff_used_w)
             }
-            for ab in line_atomics {
-                shift_subtree(mut boxes, ab.box_id, shift, 0.0)
+        } else {
+            let shift: f32 = match container_st.text_align {
+                .Left => 0.0
+                .Center => (line_max_w - eff_used_w) * 0.5
+                .Right => line_max_w - eff_used_w
+                .Justify => 0.0
+            }
+            if shift > 0.01 {
+                let end_run = runs.len()
+                for ri in line_start_run..end_run {
+                    runs[ri].x += shift
+                }
+                for ab in line_atomics {
+                    shift_subtree(mut boxes, ab.box_id, shift, 0.0)
+                }
             }
         }
     }
@@ -612,7 +706,7 @@ priv fn layout_inline_items(
         }
 
         if item.kind is .LineBreak {
-            let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+            let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
             if used_w > max_line_w { max_line_w = used_w }
             cur_y += if line_h > 0.0 { line_h } else { lh }
             let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -642,7 +736,7 @@ priv fn layout_inline_items(
 
             // Wrap onto next line if exceeding remaining line width (unless white-space: nowrap)
             if !(kst.white_space is .NoWrap) && !(container_st.white_space is .NoWrap) && cur_x > line_x && cur_x + bw > line_right + 0.5 {
-                let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
                 if used_w > max_line_w { max_line_w = used_w }
                 cur_y += if line_h > 0.0 { line_h } else { lh }
                 let (nx, nr) = float_band_bounds(floats, cur_y, bh, container_x, container_w)
@@ -722,7 +816,7 @@ priv fn layout_inline_items(
                     any_content = true
                 }
                 if li + 1u64 < ln_count {
-                    let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                    let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
                     if used_w > max_line_w { max_line_w = used_w }
                     cur_y += if line_h > 0.0 { line_h } else { lh }
                     let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -749,7 +843,7 @@ priv fn layout_inline_items(
                     let tw = measure_text_ls(fonts, tok, font, ls)
                     let is_spaces = !tok.is_empty() && (tok.byte(0u64) == 32u8 || tok.byte(0u64) == 9u8)
                     if !is_spaces && cur_x > line_x && cur_x + tw > line_right + 0.5 {
-                        let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                        let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
                         if used_w > max_line_w { max_line_w = used_w }
                         cur_y += if line_h > 0.0 { line_h } else { lh }
                         let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -766,7 +860,7 @@ priv fn layout_inline_items(
                     any_content = true
                 }
                 if li + 1u64 < ln_count {
-                    let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                    let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
                     if used_w > max_line_w { max_line_w = used_w }
                     cur_y += if line_h > 0.0 { line_h } else { lh }
                     let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -832,7 +926,7 @@ priv fn layout_inline_items(
                         }
                     }
                     if !word.is_empty() {
-                        let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                        let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
                         if used_w > max_line_w { max_line_w = used_w }
                         cur_y += if line_h > 0.0 { line_h } else { lh }
                         let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -880,7 +974,7 @@ priv fn layout_inline_items(
                             any_content = true
                         }
                         if tail.is_empty() { break }
-                        let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                        let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
                         if used_w > max_line_w { max_line_w = used_w }
                         cur_y += if line_h > 0.0 { line_h } else { lh }
                         let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -898,14 +992,15 @@ priv fn layout_inline_items(
 
                 if !word.is_empty() {
                     cur_x += prefix_w
-                    emit_text_chunk(mut runs, line_start_idx, item.node, word, cur_x, cur_y, word_w, lh, item.style, font, prefix_w > 0.0, space_w)
+                    let allow_coalesce = prefix_w > 0.0 && !(container_st.text_align is .Justify)
+                    emit_text_chunk(mut runs, line_start_idx, item.node, word, cur_x, cur_y, word_w, lh, item.style, font, allow_coalesce, space_w)
                     cur_x += word_w
                     if lh > line_h { line_h = lh }
                     any_content = true
                 }
             }
             if nli + 1u64 < nlc {
-                let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+                let used_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
                 if used_w > max_line_w { max_line_w = used_w }
                 cur_y += if line_h > 0.0 { line_h } else { lh }
                 let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
@@ -924,7 +1019,7 @@ priv fn layout_inline_items(
         }
     }
 
-    let final_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st)
+    let final_w = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
     if final_w > max_line_w { max_line_w = final_w }
     let total_h = if any_content { (cur_y - start_y) + line_h } else { 0.0 }
     InlineFlowResult {
