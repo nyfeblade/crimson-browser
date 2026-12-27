@@ -1,0 +1,1344 @@
+/// Comprehensive Phase 7 unit & differential test suite for `crimson.js` performance subsystems
+/// and ES Modules: Hidden Classes / Object Shapes, Monomorphic/Polymorphic/Megamorphic Inline
+/// Caches, Bytecode Peephole & Constant-Folding Optimizer, and Pure-Blood ES Modules.
+namespace crimson.js
+
+// ============================================================================
+// 1. Hidden Classes / Object Shapes (12 tests)
+// ============================================================================
+
+test "shapes root shape and deterministic add transition reuse" {
+    let table = ShapeTable.new()
+    let root = table.root_shape()
+    assert root == ShapeId.root()
+    assert table.shape_count() == 1u64
+    assert !table.is_dictionary(root)
+    assert table.lookup_slot(root, "x").is_none()
+
+    let s1 = table.transition_add(root, "x")
+    let s2 = table.transition_add(s1, "y")
+    assert table.shape_count() == 3u64
+    assert table.lookup_slot(s2, "x") == .Some(0u32)
+    assert table.lookup_slot(s2, "y") == .Some(1u32)
+    assert table.lookup_slot(s2, "z").is_none()
+
+    // Second object following the exact same property addition path reuses identical ShapeIds
+    let r1 = table.transition_add(root, "x")
+    let r2 = table.transition_add(r1, "y")
+    assert table.is_same_shape(s1, r1)
+    assert table.is_same_shape(s2, r2)
+    assert table.shape_count() == 3u64
+}
+
+test "shapes branching transition tree and property order sensitivity" {
+    let table = ShapeTable.new()
+    let root = table.root_shape()
+    let s_ab = table.transition_add(table.transition_add(root, "a"), "b")
+    let s_ba = table.transition_add(table.transition_add(root, "b"), "a")
+
+    assert !table.is_same_shape(s_ab, s_ba)
+    assert table.lookup_slot(s_ab, "a") == .Some(0u32)
+    assert table.lookup_slot(s_ab, "b") == .Some(1u32)
+    assert table.lookup_slot(s_ba, "b") == .Some(0u32)
+    assert table.lookup_slot(s_ba, "a") == .Some(1u32)
+    assert table.shape_count() == 5u64
+}
+
+test "shapes idempotent transition when adding existing property" {
+    let table = ShapeTable.new()
+    let root = table.root_shape()
+    let s = table.transition_add(table.transition_add(root, "alpha"), "beta")
+    let count_before = table.shape_count()
+    let s_again = table.transition_add(s, "alpha")
+    assert s_again == s
+    assert table.shape_count() == count_before
+}
+
+test "shapes property_names, parent_shape, and descriptor metadata" {
+    let table = ShapeTable.new()
+    let root = table.root_shape()
+    let s1 = table.transition_add(root, "id")
+    let s2 = table.transition_add(s1, "name")
+    let s3 = table.transition_add(s2, "active")
+
+    assert table.property_count(s3) == 3u32
+    assert table.parent_shape(s3) == s2
+    assert table.parent_shape(s2) == s1
+    assert table.descriptor_prop_name(s3) == "active"
+    assert table.descriptor_slot_index(s3) == 2u32
+
+    let names = table.property_names(s3)
+    assert names.len() == 3u64
+    assert names[0u64] == "id"
+    assert names[1u64] == "name"
+    assert names[2u64] == "active"
+
+    let desc_opt = table.get_descriptor(s2)
+    assert desc_opt.is_some()
+    if desc_opt is .Some(desc) {
+        assert desc.id == s2
+        assert desc.parent == s1
+        assert desc.prop_name == "name"
+        assert desc.slot_index == 1u32
+        assert desc.prop_count == 2u32
+        assert !desc.is_dictionary
+    }
+}
+
+test "shapes transition_delete enters dictionary mode and disables slot lookup" {
+    let table = ShapeTable.new()
+    let root = table.root_shape()
+    let s = table.transition_add(table.transition_add(root, "x"), "y")
+    let d1 = table.transition_delete(s)
+
+    assert table.is_dictionary(d1)
+    assert table.lookup_slot(d1, "x").is_none()
+    assert table.lookup_slot(d1, "y").is_none()
+    assert table.property_names(d1).is_empty()
+    assert !table.is_same_shape(d1, d1)
+
+    // Repeat delete or add on dictionary shape stays in dictionary mode without extra growth
+    let count_after_del = table.shape_count()
+    assert table.transition_delete(d1) == d1
+    assert table.transition_add(d1, "z") == d1
+    assert table.shape_count() == count_after_del
+}
+
+test "shapes exceeding SHAPE_DICTIONARY_THRESHOLD transitions to dictionary mode" {
+    let table = ShapeTable.new()
+    let cur = table.root_shape()
+    for i in 0..SHAPE_DICTIONARY_THRESHOLD.to_u64() {
+        cur = table.transition_add(cur, "p_${i}")
+        assert !table.is_dictionary(cur)
+    }
+    assert table.property_count(cur) == SHAPE_DICTIONARY_THRESHOLD
+    assert table.lookup_slot(cur, "p_0") == .Some(0u32)
+    assert table.lookup_slot(cur, "p_63") == .Some(63u32)
+
+    let overflow = table.transition_add(cur, "p_64")
+    assert table.is_dictionary(overflow)
+    assert table.lookup_slot(overflow, "p_0").is_none()
+}
+
+test "shapes live VM object literals with same keys share identical ShapeId" {
+    let sess = JsSession.new()
+    let res = sess.eval("var p1 = { x: 1, y: 2, z: 3 }; var p2 = { x: 10, y: 20, z: 30 }; p1.x + p2.z")
+    assert res.error.is_none()
+    assert res.value == "31"
+    let s1 = sess.var_shape_id("p1")
+    let s2 = sess.var_shape_id("p2")
+    assert s1.is_some()
+    assert s1 == s2
+    assert !sess.is_var_dictionary_shape("p1")
+    assert !sess.is_var_dictionary_shape("p2")
+}
+
+test "shapes live VM class instances share identical ShapeId" {
+    let sess = JsSession.new()
+    let code = r#"
+    class Vec3 {
+        constructor(x, y, z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+    }
+    var v1 = new Vec3(1, 2, 3);
+    var v2 = new Vec3(4, 5, 6);
+    v1.x + v2.y
+    "#
+    let res = sess.eval(code)
+    assert res.error.is_none()
+    assert res.value == "6"
+    let s1 = sess.var_shape_id("v1")
+    let s2 = sess.var_shape_id("v2")
+    assert s1.is_some()
+    assert s1 == s2
+    assert !sess.is_var_dictionary_shape("v1")
+}
+
+test "shapes live VM different key order produces distinct shapes" {
+    let sess = JsSession.new()
+    let res = sess.eval("var o1 = { a: 1, b: 2 }; var o2 = { b: 2, a: 1 }; o1.a + o2.a")
+    assert res.error.is_none()
+    assert res.value == "2"
+    let s1 = sess.var_shape_id("o1")
+    let s2 = sess.var_shape_id("o2")
+    assert s1.is_some()
+    assert s2.is_some()
+    assert s1 != s2
+}
+
+test "shapes live VM property deletion transitions object to dictionary mode" {
+    let sess = JsSession.new()
+    let res = sess.eval(r#"var a = { x: 10, y: 20, z: 30 }; var b = { x: 1, y: 2, z: 3 }; delete a.y; `${a.x}|${a.y}|${a.z}|${b.y}`"#)
+    assert res.error.is_none()
+    assert res.value == "10|undefined|30|2"
+    assert sess.is_var_dictionary_shape("a")
+    assert !sess.is_var_dictionary_shape("b")
+}
+
+test "shapes live VM symbol property and accessor safely transition to dictionary mode" {
+    let sess = JsSession.new()
+    let code = r#"
+    const sym = Symbol("k");
+    var o1 = { a: 1 };
+    o1[sym] = 99;
+    o1.b = 2;
+    var o2 = { x: 5 };
+    Object.defineProperty(o2, "doubled", { get() { return this.x * 2; } });
+    `${o1.a}|${o1.b}|${o1[sym]}|${o2.x}|${o2.doubled}`
+    "#
+    let res = sess.eval(code)
+    assert res.error.is_none()
+    assert res.value == "1|2|99|5|10"
+    assert sess.is_var_dictionary_shape("o1")
+    assert sess.is_var_dictionary_shape("o2")
+}
+
+test "shapes live VM GC resets shapes cleanly on reclaimed object slots" {
+    let code = r#"
+    let sum = 0;
+    for (let i = 0; i < 600; i++) {
+        const tmp = { a: i, b: i + 1 };
+        if (i % 7 === 0) { delete tmp.a; }
+        sum += tmp.b;
+    }
+    const fresh = { u: 7, v: 8 };
+    `${sum}|${fresh.u + fresh.v}`
+    "#
+    let res = eval(code)
+    assert res.error.is_none()
+    assert res.value == "180300|15"
+}
+
+// ============================================================================
+// 2. Monomorphic, Polymorphic & Megamorphic Inline Caches (10 tests)
+// ============================================================================
+
+test "ic unit test Uninitialized -> Monomorphic hits and hit_rate" {
+    let ic = IcTable.new()
+    let site = ic.alloc_prop_ic()
+    assert ic.prop_state(site) is .Uninitialized
+    assert ic.prop_ic_count() == 1u64
+
+    let s1 = ShapeId { raw: 5u32 }
+    assert ic.lookup_prop(site, s1).is_none()
+    assert ic.total_misses() == 1u64
+    assert ic.total_hits() == 0u64
+
+    ic.update_prop(site, s1, 2u32)
+    assert ic.prop_state(site) is .Monomorphic
+
+    assert ic.lookup_prop(site, s1) == .Some(2u32)
+    assert ic.lookup_prop(site, s1) == .Some(2u32)
+    assert ic.lookup_prop(site, s1) == .Some(2u32)
+    assert ic.total_hits() == 3u64
+    assert ic.total_misses() == 1u64
+    assert ic.hit_rate() == 0.75
+}
+
+test "ic unit test Polymorphic 2..4 shapes dispatch exact slot indices" {
+    let ic = IcTable.new()
+    let site = ic.alloc_prop_ic()
+    let s1 = ShapeId { raw: 1u32 }
+    let s2 = ShapeId { raw: 2u32 }
+    let s3 = ShapeId { raw: 3u32 }
+    let s4 = ShapeId { raw: 4u32 }
+
+    ic.update_prop(site, s1, 0u32)
+    assert ic.prop_state(site) is .Monomorphic
+    ic.update_prop(site, s2, 3u32)
+    assert ic.prop_state(site) is .Polymorphic
+    ic.update_prop(site, s3, 1u32)
+    ic.update_prop(site, s4, 7u32)
+    assert ic.prop_state(site) is .Polymorphic
+
+    assert ic.lookup_prop(site, s1) == .Some(0u32)
+    assert ic.lookup_prop(site, s2) == .Some(3u32)
+    assert ic.lookup_prop(site, s3) == .Some(1u32)
+    assert ic.lookup_prop(site, s4) == .Some(7u32)
+    assert ic.total_hits() == 4u64
+    assert ic.total_misses() == 0u64
+}
+
+test "ic unit test 5th shape transitions Polymorphic -> Megamorphic fallback" {
+    let ic = IcTable.new()
+    let site = ic.alloc_prop_ic()
+    for r in 1..5 {
+        ic.update_prop(site, ShapeId { raw: r.to_u32() }, r.to_u32())
+    }
+    assert ic.prop_state(site) is .Polymorphic
+
+    // 5th distinct shape exceeds IC_POLY_LIMIT (4) -> Megamorphic
+    ic.update_prop(site, ShapeId { raw: 5u32 }, 5u32)
+    assert ic.prop_state(site) is .Megamorphic
+    assert ic.lookup_prop(site, ShapeId { raw: 1u32 }).is_none()
+    assert ic.lookup_prop(site, ShapeId { raw: 5u32 }).is_none()
+    assert ic.total_misses() == 2u64
+}
+
+test "ic unit test CallIc monomorphic hits and megamorphic transition" {
+    let ic = IcTable.new()
+    let site = ic.alloc_call_ic()
+    assert ic.call_state(site) is .Uninitialized
+    assert ic.call_ic_count() == 1u64
+
+    let s1 = ShapeId { raw: 10u32 }
+    let s2 = ShapeId { raw: 20u32 }
+    assert ic.lookup_call(site, s1).is_none()
+    ic.update_call(site, s1, 42u32)
+    assert ic.call_state(site) is .Monomorphic
+    assert ic.lookup_call(site, s1) == .Some(42u32)
+    assert ic.lookup_call(site, s1) == .Some(42u32)
+    assert ic.total_hits() == 2u64
+
+    ic.update_call(site, s2, 99u32)
+    assert ic.call_state(site) is .Megamorphic
+    assert ic.lookup_call(site, s1).is_none()
+    assert ic.lookup_call(site, s2).is_none()
+}
+
+test "ic live VM monomorphic loop over same-shape objects records real IC hits" {
+    let sess = JsSession.new()
+    let code = r#"
+    const p = { x: 3, y: 5, z: 7 };
+    let total = 0;
+    for (let i = 0; i < 200; i++) {
+        total += p.x + p.y + p.z;
+    }
+    total
+    "#
+    let res = sess.eval(code)
+    assert res.error.is_none()
+    assert res.value == "3000"
+    assert res.ic_hits >= 590u64
+    assert res.ic_misses <= 10u64
+    assert sess.ic_hits() == res.ic_hits
+    assert sess.ic_hit_rate() > 0.95
+}
+
+test "ic live VM monomorphic loop over constructor instances achieves high IC hits" {
+    let code = r#"
+    class Item {
+        constructor(price, qty) {
+            this.price = price;
+            this.qty = qty;
+        }
+    }
+    const items = [];
+    for (let i = 1; i <= 50; i++) {
+        items.push(new Item(i, 2));
+    }
+    let sum = 0;
+    for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        sum += it.price * it.qty;
+    }
+    sum
+    "#
+    let res = eval(code)
+    assert res.error.is_none()
+    assert res.value == "2550"
+    assert res.ic_hits >= 90u64
+}
+
+test "ic live VM polymorphic 3-shape loop hits IC across differing slot offsets" {
+    let code = r#"
+    function readX(o) { return o.x; }
+    const a = { x: 1, pad1: 0 };
+    const b = { pad1: 0, x: 2 };
+    const c = { pad1: 0, pad2: 0, x: 3 };
+    const arr = [a, b, c];
+    let sum = 0;
+    for (let i = 0; i < 60; i++) {
+        sum += readX(arr[i % 3]);
+    }
+    sum
+    "#
+    let res = eval(code)
+    assert res.error.is_none()
+    assert res.value == "120"
+    assert res.ic_hits >= 50u64
+}
+
+test "ic live VM megamorphic 6-shape loop falls back cleanly with exact results" {
+    let code = r#"
+    function readV(o) { return o.v; }
+    const objs = [
+        { v: 1 },
+        { a: 0, v: 2 },
+        { a: 0, b: 0, v: 3 },
+        { a: 0, b: 0, c: 0, v: 4 },
+        { a: 0, b: 0, c: 0, d: 0, v: 5 },
+        { a: 0, b: 0, c: 0, d: 0, e: 0, v: 6 }
+    ];
+    let sum = 0;
+    for (let i = 0; i < 30; i++) {
+        sum += readV(objs[i % 6]);
+    }
+    sum
+    "#
+    let res = eval(code)
+    assert res.error.is_none()
+    assert res.value == "105"
+    assert res.ic_misses >= 5u64
+}
+
+test "ic live VM dictionary-mode object after delete bypasses IC accurately" {
+    let code = r#"
+    function getB(o) { return o.b; }
+    const o1 = { a: 1, b: 10, c: 100 };
+    const o2 = { a: 2, b: 20, c: 200 };
+    let sum = getB(o1) + getB(o2);
+    delete o1.a;
+    sum += getB(o1) + getB(o2);
+    sum
+    "#
+    let res = eval(code)
+    assert res.error.is_none()
+    assert res.value == "60"
+}
+
+test "ic live VM preserves getters, prototype lookups, Proxy traps, and DOM document.title" {
+    let sess = JsSession.new()
+    sess.set_dom_value("document", "title", "Initial")
+    let code = r#"
+    const proto = { inherited: 77 };
+    const child = Object.create(proto);
+    child.own = 3;
+    const withGetter = { n: 4, get val() { return this.n * 10; } };
+    const p = new Proxy({ k: 1 }, { get(t, prop) { return prop === "k" ? 99 : t[prop]; } });
+    let acc = 0;
+    for (let i = 0; i < 10; i++) {
+        acc += child.own + child.inherited + withGetter.val + p.k;
+    }
+    const t1 = document.title;
+    document.title = "Updated";
+    `${acc}|${t1}|${document.title}`
+    "#
+    let res1 = sess.eval(code)
+    assert res1.error.is_none()
+    assert res1.value == "2190|Initial|Updated"
+
+    sess.set_dom_value("document", "title", "HostChanged")
+    let res2 = sess.eval("document.title")
+    assert res2.error.is_none()
+    assert res2.value == "HostChanged"
+}
+
+// ============================================================================
+// 3. Bytecode Peephole & Constant-Folding Optimizer (12 tests)
+// ============================================================================
+
+test "optimizer constant folding reduces arithmetic, bitwise, and comparison bytecode" {
+    let raw_res = compile_chunks_raw("const x = (10 + 20 * 3 - 5) + ((8 | 3) ^ 1) + (2 ** 5); x === 107")
+    assert raw_res.is_ok()
+    if raw_res is .Ok(chunks) {
+        let before_len = chunks[0u64].code.len()
+        let stats = optimize_chunks(mut chunks)
+        assert stats.folded_consts >= 6u64
+        assert chunks[0u64].code.len() < before_len
+    }
+    let res = eval(r#"const x = (10 + 20 * 3 - 5) + ((8 | 3) ^ 1) + (2 ** 5); `${x}|${x === 107}`"#)
+    assert res.error.is_none()
+    assert res.value == "107|true"
+}
+
+test "optimizer constant branch folding eliminates dead else branch" {
+    let src = "let x = 0; if (2 + 2 === 4) { x = 42; } else { x = 999; x = x + 1; } x"
+    let raw_res = compile_chunks_raw(src)
+    assert raw_res.is_ok()
+    if raw_res is .Ok(chunks) {
+        let before_len = chunks[0u64].code.len()
+        let stats = optimize_chunks(mut chunks)
+        assert stats.folded_consts >= 2u64
+        assert stats.removed_dead_ops >= 3u64
+        assert chunks[0u64].code.len() < before_len
+    }
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert opt.value == "42"
+    assert opt.value == unopt.value
+}
+
+test "optimizer eliminates unreachable bytecode after return" {
+    let src = "function f(a) { return a * 2; const dead1 = 10; const dead2 = dead1 + 20; return dead2; } f(21)"
+    let raw_res = compile_chunks_raw(src)
+    assert raw_res.is_ok()
+    if raw_res is .Ok(chunks) {
+        assert chunks.len() >= 2u64
+        let fn_before = chunks[1u64].code.len()
+        let stats = optimize_chunk(mut chunks[1u64])
+        assert stats.removed_dead_ops >= 4u64
+        assert chunks[1u64].code.len() < fn_before
+    }
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert opt.value == "42"
+    assert opt.value == unopt.value
+}
+
+test "optimizer removes redundant PushConst+Pop, Dup+Pop, Swap+Swap and remaps jumps" {
+    let chunk = FnChunk {
+        name: "synthetic"
+        params: []
+        code: [
+            .PushConst { idx: 0u32 }
+            .Pop
+            .PushUndef
+            .Pop
+            .PushConst { idx: 1u32 }
+            .Dup
+            .Pop
+            .Swap
+            .Swap
+            .Jump { target: 11u32 }
+            .PushConst { idx: 0u32 }
+            .Return
+        ]
+        consts: [.Num { v: 99.0 }, .Num { v: 7.0 }]
+    }
+    let stats = optimize_chunk(mut chunk)
+    assert stats.removed_dead_ops >= 9u64
+    // Only PushConst(1) and Return should remain!
+    assert chunk.code.len() == 2u64
+    assert chunk.code[0u64] == .PushConst { idx: 1u32 }
+    assert chunk.code[1u64] == .Return
+}
+
+test "optimizer jump threading collapses multi-hop jumps and handles cycles safely" {
+    let chain = FnChunk {
+        name: "jump_chain"
+        params: []
+        code: [
+            .JumpIfFalse { target: 2u32 }
+            .Return
+            .Jump { target: 4u32 }
+            .Return
+            .Jump { target: 5u32 }
+            .PushConst { idx: 0u32 }
+            .Return
+        ]
+        consts: [.Num { v: 123.0 }]
+    }
+    let st1 = optimize_chunk(mut chain)
+    assert st1.threaded_jumps >= 1u64
+    if chain.code[0u64] is .JumpIfFalse { target } {
+        assert chain.code[target.to_u64()] == .PushConst { idx: 0u32 }
+    } else {
+        assert false
+    }
+
+    // Self-looping Jump cycle must terminate instantly (bounded hop count)
+    let cycle = FnChunk {
+        name: "jump_cycle"
+        params: []
+        code: [
+            .Jump { target: 1u32 }
+            .Jump { target: 0u32 }
+        ]
+        consts: []
+    }
+    let _ = optimize_chunk(mut cycle)
+    assert cycle.code.len() <= 2u64
+}
+
+test "optimizer superop fusion fuses Not+Jump, LoadVar+GetProp, and StoreVar+Pop" {
+    let src = r#"
+    const o = { v: 10 };
+    let sum = 0;
+    let flag = false;
+    if (!flag) {
+        sum = o.v + 5;
+        sum = sum + 1;
+    }
+    sum
+    "#
+    let raw_res = compile_chunks_raw(src)
+    assert raw_res.is_ok()
+    if raw_res is .Ok(chunks) {
+        let stats = optimize_chunks(mut chunks)
+        assert stats.fused_superops >= 3u64
+    }
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert opt.value == "16"
+    assert opt.value == unopt.value
+}
+
+test "optimizer differential parity: arithmetic edge cases (NaN, Infinity, div0, mod, bitwise, strings)" {
+    let src = r#"
+    const a = 1 / 0;
+    const b = -1 / 0;
+    const c = 0 / 0;
+    const d = 10 % 0;
+    const e = 7 % Infinity;
+    const f = ~5;
+    const g = -8 >> 1;
+    const h = -8 >>> 1;
+    const i = "foo" + 1;
+    const j = null ?? 42;
+    const k = 0 ?? 42;
+    `${a}|${b}|${Number.isNaN(c)}|${Number.isNaN(d)}|${e}|${f}|${g}|${h}|${i}|${j}|${k}`
+    "#
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert unopt.error.is_none()
+    assert opt.value == unopt.value
+    assert opt.value == "Infinity|-Infinity|true|true|7|-6|-4|2147483644|foo1|42|0"
+}
+
+test "optimizer differential parity: closures, block scopes, and recursion" {
+    let src = r#"
+    const fns = [];
+    for (let i = 0; i < 5; i++) {
+        fns.push(() => i * i);
+    }
+    function fib(n) {
+        if (n <= 1) return n;
+        return fib(n - 1) + fib(n - 2);
+    }
+    function makeAdder(base) {
+        let acc = base;
+        return (x) => { acc += x; return acc; };
+    }
+    const add = makeAdder(10);
+    `${fns.map(f => f()).join(",")}|${fib(8)}|${add(5)}|${add(7)}`
+    "#
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert unopt.error.is_none()
+    assert opt.value == unopt.value
+    assert opt.value == "0,1,4,9,16|21|15|22"
+}
+
+test "optimizer differential parity: exceptions and try/catch/finally control flow" {
+    let src = r#"
+    const trace = [];
+    function run(mode) {
+        try {
+            trace.push("try:" + mode);
+            if (mode === 1) throw new Error("boom");
+            if (mode === 2) return "early";
+            return "normal";
+        } catch (e) {
+            trace.push("catch:" + e.message);
+            return "caught";
+        } finally {
+            trace.push("fin:" + mode);
+            if (mode === 2) return "override";
+        }
+    }
+    const r0 = run(0);
+    const r1 = run(1);
+    const r2 = run(2);
+    `${r0}|${r1}|${r2}|${trace.join(",")}`
+    "#
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert unopt.error.is_none()
+    assert opt.value == unopt.value
+    assert opt.value == "normal|caught|override|try:0,fin:0,try:1,catch:boom,fin:1,try:2,fin:2"
+}
+
+test "optimizer differential parity: generators (function*, yield, yield*, return)" {
+    let src = r#"
+    function* inner() {
+        yield 2;
+        yield 3;
+        return 99;
+    }
+    function* outer() {
+        yield 1;
+        const r = yield* inner();
+        yield r;
+    }
+    const vals = [...outer()];
+    function* withCleanup() {
+        try {
+            yield "a";
+            yield "b";
+        } finally {
+            console.log("cleaned");
+        }
+    }
+    const g = withCleanup();
+    const first = g.next().value;
+    const ret = g.return("stop");
+    `${vals.join(",")}|${first}|${ret.value}:${ret.done}`
+    "#
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert unopt.error.is_none()
+    assert opt.value == unopt.value
+    assert opt.logs.len() == unopt.logs.len()
+    assert opt.value == "1,2,3,99|a|stop:true"
+}
+
+test "optimizer differential parity: async/await and Promise rejection handling" {
+    let src = r#"
+    let result = "";
+    async function compute(x) {
+        const a = await Promise.resolve(x * 2);
+        let b = 0;
+        try {
+            await Promise.reject("err");
+        } catch (e) {
+            b = e.length;
+        }
+        return a + b;
+    }
+    compute(15).then(v => { result = "val=" + v; console.log(result); });
+    "#
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert unopt.error.is_none()
+    assert opt.logs.len() == 1u64
+    assert unopt.logs.len() == 1u64
+    assert opt.logs[0u64] == unopt.logs[0u64]
+    assert opt.logs[0u64] == "val=33"
+}
+
+test "optimizer differential parity: classes, extends, super, private #fields, and Proxy" {
+    let src = r#"
+    class Base {
+        #secret = 10;
+        constructor(v) { this.v = v; }
+        getSecret() { return this.#secret + this.v; }
+    }
+    class Child extends Base {
+        constructor(v, k) {
+            super(v);
+            this.k = k;
+        }
+        total() { return super.getSecret() * this.k; }
+    }
+    const c = new Child(5, 3);
+    const p = new Proxy(c, {
+        get(t, prop, r) {
+            if (prop === "bonus") return 7;
+            return Reflect.get(t, prop, t);
+        }
+    });
+    `${c.total()}|${p.bonus}|${p.v}`
+    "#
+    let opt = eval(src)
+    let unopt = eval_unoptimized(src)
+    assert opt.error.is_none()
+    assert unopt.error.is_none()
+    assert opt.value == unopt.value
+    assert opt.value == "45|7|5"
+}
+
+// ============================================================================
+// 4. ES Modules (`import` / `export`) Parser, Linker & Live Runtime (18 tests)
+// ============================================================================
+
+test "esm normalize_module_path and resolve_module_specifier across ./ ../ and /" {
+    assert normalize_module_path("./utils.js") == "utils.js"
+    assert normalize_module_path("/src/app/../lib/./math.js") == "/src/lib/math.js"
+    assert normalize_module_path("a/b/c/../../d.js") == "a/d.js"
+
+    assert resolve_module_specifier("/app/main.js", "./utils.js") == "/app/utils.js"
+    assert resolve_module_specifier("/app/sub/index.js", "../lib/math.js") == "/app/lib/math.js"
+    assert resolve_module_specifier("/a/b/c/mod.js", "../../shared/const.js") == "/a/shared/const.js"
+    assert resolve_module_specifier("main.js", "./helper.js") == "helper.js"
+    assert resolve_module_specifier("/app/main.js", "/root/abs.js") == "/root/abs.js"
+    assert resolve_module_specifier("/app/main.js", "bare-pkg") == "bare-pkg"
+}
+
+test "esm parse_module extracts imports, exports, and dependencies" {
+    let src = r#"
+    import def, { a, b as alias } from "./dep1.js";
+    import * as ns from "../shared/ns.js";
+    import "./init.js";
+    export const x = 1;
+    export function fn() { return x; }
+    export class Widget {}
+    export default 42;
+    export { k as renamed } from "./dep2.js";
+    export * from "./dep3.js";
+    export * as sub from "./dep4.js";
+    "#
+    let rec_res = parse_module(ModuleSource { specifier: "/app/main.js", source: src })
+    assert rec_res.is_ok()
+    if rec_res is .Ok(rec) {
+        assert rec.specifier == "/app/main.js"
+        assert rec.imports.len() == 5u64
+        assert rec.imports[0u64].kind is .Default
+        assert rec.imports[1u64].kind is .Named
+        assert rec.imports[2u64].import_name == "b"
+        assert rec.imports[2u64].local_name == "alias"
+        assert rec.imports[3u64].kind is .Namespace
+        assert rec.imports[3u64].resolved == "/shared/ns.js"
+        assert rec.imports[4u64].kind is .SideEffect
+        assert rec.exports.len() == 7u64
+        assert rec.dependencies.len() == 6u64
+    }
+}
+
+test "esm export const, let, var, multiple declarators, and destructuring" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/src/data.js"
+        source: r#"
+        export const a = 10, b = 20;
+        export let total = a + b;
+        const pair = { x: 7, y: 8 };
+        export const { x, y: renamedY } = pair;
+        export const [first, , third] = [100, 200, 300];
+        "#
+    })
+    let res = reg.evaluate("/src/data.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("a").map_or("", { move v => v.to_owned() }) == "10"
+        assert out.exports.get_view_str("b").map_or("", { move v => v.to_owned() }) == "20"
+        assert out.exports.get_view_str("total").map_or("", { move v => v.to_owned() }) == "30"
+        assert out.exports.get_view_str("x").map_or("", { move v => v.to_owned() }) == "7"
+        assert out.exports.get_view_str("renamedY").map_or("", { move v => v.to_owned() }) == "8"
+        assert out.exports.get_view_str("first").map_or("", { move v => v.to_owned() }) == "100"
+        assert out.exports.get_view_str("third").map_or("", { move v => v.to_owned() }) == "300"
+    }
+}
+
+test "esm export function, async function, and class imported across modules" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/math.js"
+        source: r#"
+        export function add(a, b) { return a + b; }
+        export async function doubleAsync(x) { return await Promise.resolve(x * 2); }
+        export class Accumulator {
+            constructor(init) { this.val = init; }
+            add(n) { this.val += n; return this.val; }
+        }
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import { add, doubleAsync, Accumulator } from "./math.js";
+        const acc = new Accumulator(add(3, 4));
+        export const syncVal = acc.add(5);
+        export let asyncVal = 0;
+        doubleAsync(syncVal).then(v => { asyncVal = v; });
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("syncVal").map_or("", { move v => v.to_owned() }) == "12"
+        assert out.exports.get_view_str("asyncVal").map_or("", { move v => v.to_owned() }) == "24"
+    }
+}
+
+test "esm export default expression, named function, anonymous function, and class" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/expr.js"
+        source: "export default 6 * 7;"
+    })
+    reg.register(ModuleSource {
+        specifier: "/named_fn.js"
+        source: "export default function triple(n) { return n * 3; }"
+    })
+    reg.register(ModuleSource {
+        specifier: "/anon_fn.js"
+        source: "export default function(n) { return n + 1; }"
+    })
+    reg.register(ModuleSource {
+        specifier: "/cls.js"
+        source: "export default class Box { constructor(v) { this.v = v; } }"
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import answer from "./expr.js";
+        import triple from "./named_fn.js";
+        import inc from "./anon_fn.js";
+        import Box from "./cls.js";
+        export const summary = `${answer}|${triple(4)}|${inc(9)}|${new Box("ok").v}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("summary").map_or("", { move v => v.to_owned() }) == "42|12|10|ok"
+    }
+}
+
+test "esm named export list and aliases (export { a, b as c } and import { c as d })" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/lib.js"
+        source: r#"
+        const alpha = 11;
+        const beta = 22;
+        function sum() { return alpha + beta; }
+        export { alpha, beta as second, sum as default };
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import getSum, { alpha as a1, second as b2 } from "./lib.js";
+        export const out = `${a1}|${b2}|${getSum()}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("out").map_or("", { move v => v.to_owned() }) == "11|22|33"
+    }
+}
+
+test "esm combined default + named import and default-as-named import" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/mod.js"
+        source: r#"
+        export const tag = "v1";
+        export const factor = 5;
+        export default function scale(x) { return x * factor; }
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import scale, { tag, factor as f } from "./mod.js";
+        import { default as scale2 } from "./mod.js";
+        export const result = `${tag}:${f}:${scale(4)}:${scale2(6)}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("result").map_or("", { move v => v.to_owned() }) == "v1:5:20:30"
+    }
+}
+
+test "esm namespace import (import * as ns) and Object.keys enumeration" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/colors.js"
+        source: r##"
+        export const red = "#f00";
+        export const green = "#0f0";
+        export default "palette";
+        "##
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import * as colors from "./colors.js";
+        export const info = `${colors.red}|${colors.green}|${colors.default}|${Object.keys(colors).join(",")}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("info").map_or("", { move v => v.to_owned() }) == "#f00|#0f0|palette|red,green,default"
+    }
+}
+
+test "esm named re-exports including default aliasing" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/leaf.js"
+        source: r#"
+        export const x = 3;
+        export const y = 4;
+        export default 5;
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/mid.js"
+        source: r#"
+        export { x, y as height, default as hyp } from "./leaf.js";
+        export { x as default } from "./leaf.js";
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import defX, { x, height, hyp } from "./mid.js";
+        export const out = `${defX}|${x}|${height}|${hyp}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("out").map_or("", { move v => v.to_owned() }) == "3|3|4|5"
+    }
+}
+
+test "esm star re-export (export * from) transitive barrels, default exclusion, and local override" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/a.js"
+        source: r#"
+        export const a = 1;
+        export const shared = "from-a";
+        export default "ignored-default";
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/b.js"
+        source: r#"
+        export const b = 2;
+        export * from "./a.js";
+        export const shared = "override-in-b";
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/barrel.js"
+        source: r#"
+        export * from "./b.js";
+        export const c = 3;
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import * as all from "./barrel.js";
+        import { a, b, c, shared } from "./barrel.js";
+        export const out = `${a}|${b}|${c}|${shared}|${"default" in all}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("out").map_or("", { move v => v.to_owned() }) == "1|2|3|override-in-b|false"
+    }
+}
+
+test "esm namespace re-export (export * as ns from ...)" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/ops.js"
+        source: r#"
+        export function sq(n) { return n * n; }
+        export const PI_APPROX = 3;
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/index.js"
+        source: r#"export * as mathOps from "./ops.js";"#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import { mathOps } from "./index.js";
+        export const area = mathOps.PI_APPROX * mathOps.sq(4);
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("area").map_or("", { move v => v.to_owned() }) == "48"
+    }
+}
+
+test "esm side-effect imports, diamond dependency deduplication, and evaluation order" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/shared.js"
+        source: r#"
+        console.log("eval:shared");
+        export const seed = 10;
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/side.js"
+        source: r#"
+        import "./shared.js";
+        console.log("eval:side");
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/worker.js"
+        source: r#"
+        import { seed } from "./shared.js";
+        console.log("eval:worker");
+        export const val = seed * 2;
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import "./side.js";
+        import { val } from "./worker.js";
+        console.log("eval:main");
+        export const done = val;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("done").map_or("", { move v => v.to_owned() }) == "20"
+        assert out.logs.len() == 4u64
+        assert out.logs[0u64] == "eval:shared"
+        assert out.logs[1u64] == "eval:side"
+        assert out.logs[2u64] == "eval:worker"
+        assert out.logs[3u64] == "eval:main"
+        assert out.eval_order.len() == 4u64
+        assert out.eval_order[0u64] == "/shared.js"
+        assert out.eval_order[3u64] == "/main.js"
+    }
+}
+
+test "esm multi-directory relative ./ and ../ graph resolution" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/constants.js"
+        source: "export const SCALE = 100;"
+    })
+    reg.register(ModuleSource {
+        specifier: "/shared/math.js"
+        source: r#"
+        import { SCALE } from "../constants.js";
+        export function scaled(x) { return x * SCALE; }
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/app/features/calc.js"
+        source: r#"
+        import { scaled } from "../../shared/math.js";
+        export function run(n) { return scaled(n + 1); }
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/app/main.js"
+        source: r#"
+        import { run } from "./features/calc.js";
+        export const answer = run(4);
+        "#
+    })
+    assert reg.module_count() == 4u64
+    assert reg.has_module("/app/./main.js")
+    let res = reg.evaluate("/app/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("answer").map_or("", { move v => v.to_owned() }) == "500"
+    }
+}
+
+test "esm true live bindings across named imports, namespace imports, and re-exports" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/counter.js"
+        source: r#"
+        export let count = 0;
+        export function inc(step) { count += step; }
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/proxy.js"
+        source: r#"export { count, inc } from "./counter.js";"#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import { count, inc } from "./counter.js";
+        import * as ns from "./counter.js";
+        import { count as reCount, inc as reInc } from "./proxy.js";
+        const before = `${count}:${ns.count}:${reCount}`;
+        inc(3);
+        const mid = `${count}:${ns.count}:${reCount}`;
+        reInc(7);
+        const after = `${count}:${ns.count}:${reCount}`;
+        export const timeline = `${before}|${mid}|${after}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("timeline").map_or("", { move v => v.to_owned() }) == "0:0:0|3:3:3|10:10:10"
+    }
+}
+
+test "esm circular imports with mutually recursive hoisted functions" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/even.js"
+        source: r#"
+        import { isOdd } from "./odd.js";
+        export function isEven(n) {
+            if (n === 0) return true;
+            return isOdd(n - 1);
+        }
+        export const check4 = isEven(4);
+        export const check5 = isEven(5);
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/odd.js"
+        source: r#"
+        import { isEven } from "./even.js";
+        export function isOdd(n) {
+            if (n === 0) return false;
+            return isEven(n - 1);
+        }
+        // Top-level call into hoisted function across circular dependency!
+        export const check3 = isOdd(3);
+        "#
+    })
+    let res = reg.evaluate("/even.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("check4").map_or("", { move v => v.to_owned() }) == "true"
+        assert out.exports.get_view_str("check5").map_or("", { move v => v.to_owned() }) == "false"
+        assert out.eval_order.len() == 2u64
+    }
+}
+
+test "esm identifier rewriter preserves property accesses, object keys, shorthands, templates, and shadowing" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/vals.js"
+        source: "export const x = 50;"
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import { x } from "./vals.js";
+        const obj = { x: 1 };
+        const shortObj = { x };
+        const shadowArrow = (x) => x + 2;
+        const shadowSingle = x => x * 3;
+        function shadowFn(x) { return x - 1; }
+        let blockVal = 0;
+        {
+            const x = 9;
+            blockVal = x;
+        }
+        export const out = `${x}|${obj.x}|${shortObj.x}|${shadowArrow(4)}|${shadowSingle(4)}|${shadowFn(4)}|${blockVal}|tmpl:${x}`;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.exports.get_view_str("out").map_or("", { move v => v.to_owned() }) == "50|1|50|6|12|3|9|tmpl:50"
+    }
+}
+
+test "esm static error diagnostics for missing module, missing named export, missing default, and missing re-export" {
+    let reg1 = ModuleRegistry.new()
+    reg1.register(ModuleSource { specifier: "/a.js", source: r#"import { x } from "./nope.js";"# })
+    let e1 = reg1.evaluate("/a.js")
+    assert e1.is_err()
+    if e1 is .Err(msg) {
+        assert msg.contains("Module not found")
+    }
+
+    let reg2 = ModuleRegistry.new()
+    reg2.register(ModuleSource { specifier: "/dep.js", source: "export const a = 1;" })
+    reg2.register(ModuleSource { specifier: "/main.js", source: r#"import { missing } from "./dep.js";"# })
+    let e2 = reg2.evaluate("/main.js")
+    assert e2.is_err()
+    if e2 is .Err(msg) {
+        assert msg.contains("missing")
+    }
+
+    let reg3 = ModuleRegistry.new()
+    reg3.register(ModuleSource { specifier: "/dep.js", source: "export const a = 1;" })
+    reg3.register(ModuleSource { specifier: "/main.js", source: r#"import def from "./dep.js";"# })
+    let e3 = reg3.evaluate("/main.js")
+    assert e3.is_err()
+    if e3 is .Err(msg) {
+        assert msg.contains("default")
+    }
+
+    let reg4 = ModuleRegistry.new()
+    reg4.register(ModuleSource { specifier: "/leaf.js", source: "export const a = 1;" })
+    reg4.register(ModuleSource { specifier: "/re.js", source: r#"export { bogus } from "./leaf.js";"# })
+    let e4 = reg4.evaluate("/re.js")
+    assert e4.is_err()
+    if e4 is .Err(msg) {
+        assert msg.contains("bogus")
+    }
+}
+
+test "esm integration with shapes and inline caches inside multi-module hot loop" {
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/point.js"
+        source: r#"
+        export class Point {
+            constructor(x, y) {
+                this.x = x;
+                this.y = y;
+            }
+        }
+        export function makePoints(n) {
+            const arr = [];
+            for (let i = 0; i < n; i++) {
+                arr.push(new Point(i, i * 2));
+            }
+            return arr;
+        }
+        "#
+    })
+    reg.register(ModuleSource {
+        specifier: "/main.js"
+        source: r#"
+        import { makePoints } from "./point.js";
+        const pts = makePoints(80);
+        let total = 0;
+        for (let i = 0; i < pts.length; i++) {
+            const p = pts[i];
+            total += p.x + p.y;
+        }
+        export const sum = total;
+        "#
+    })
+    let res = reg.evaluate("/main.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        // sum_{i=0}^{79} 3*i = 3 * (79*80/2) = 9480
+        assert out.get_export("sum") == .Some("9480")
+        assert out.ic_hits >= 150u64
+    }
+}
+
+test "esm evaluate_in_session interacts with persistent JsSession globals and DOM" {
+    let sess = JsSession.new()
+    sess.set_dom_value("document", "title", "BeforeMod")
+    let seed_res = sess.eval("var HOST_FACTOR = 7;")
+    assert seed_res.error.is_none()
+
+    let reg = ModuleRegistry.new()
+    reg.register(ModuleSource {
+        specifier: "/lib.js"
+        source: "export function mulHost(n) { return n * HOST_FACTOR; }"
+    })
+    reg.register(ModuleSource {
+        specifier: "/entry.js"
+        source: r#"
+        import { mulHost } from "./lib.js";
+        export const prevTitle = document.title;
+        document.title = "AfterMod";
+        export const computed = mulHost(6);
+        "#
+    })
+    let res = reg.evaluate_in_session(mut sess, "/entry.js")
+    assert res.is_ok()
+    if res is .Ok(out) {
+        assert out.get_export("prevTitle") == .Some("BeforeMod")
+        assert out.get_export("computed") == .Some("42")
+        assert out.get_export("missing").is_none()
+    }
+    let check_title = sess.eval("document.title")
+    assert check_title.error.is_none()
+    assert check_title.value == "AfterMod"
+}

@@ -1,0 +1,672 @@
+/// Bytecode Peephole & Constant-Folding Optimizer (`OptimizerStats`, `optimize_chunk`, `optimize_chunks`)
+/// for `crimson.js` stack-VM bytecode (zero unsafe, `caps: []`).
+/// Performs fixpoint constant folding, dead-code & redundant push/pop elimination,
+/// bounded jump-threading, and semantically exact superop fusion while preserving exact
+/// jump/exception/iterator target remapping across all ECMAScript control-flow constructs.
+namespace crimson.js
+
+/// Telemetry counters produced by bytecode optimization passes.
+@derive(Copy, Eq, Show)
+pub struct OptimizerStats {
+    pub folded_consts: u64
+    pub removed_dead_ops: u64
+    pub threaded_jumps: u64
+    pub fused_superops: u64
+}
+
+pub fn OptimizerStats.empty() -> OptimizerStats {
+    OptimizerStats {
+        folded_consts: 0u64
+        removed_dead_ops: 0u64
+        threaded_jumps: 0u64
+        fused_superops: 0u64
+    }
+}
+
+pub fn OptimizerStats.total_optimizations(s: OptimizerStats) -> u64 {
+    s.folded_consts + s.removed_dead_ops + s.threaded_jumps + s.fused_superops
+}
+
+pub fn OptimizerStats.merge(mut dst: OptimizerStats, other: OptimizerStats) {
+    dst.folded_consts += other.folded_consts
+    dst.removed_dead_ops += other.removed_dead_ops
+    dst.threaded_jumps += other.threaded_jumps
+    dst.fused_superops += other.fused_superops
+}
+
+priv fn mark_jump_target(mut targets: Vec<bool>, target: u32, limit: u64) {
+    if target == NO_TARGET { return }
+    let t = target.to_u64()
+    if t <= limit { targets[t] = true }
+}
+
+priv fn compute_jump_targets(code: [Op]) -> Vec<bool> {
+    let n = code.len()
+    let targets = Vec.filled<bool>(n + 1u64, false)
+    for op in code {
+        match op {
+            .Jump { target } => mark_jump_target(mut targets, target, n)
+            .JumpIfFalse { target } => mark_jump_target(mut targets, target, n)
+            .JumpIfTrue { target } => mark_jump_target(mut targets, target, n)
+            .JumpIfNotNullish { target } => mark_jump_target(mut targets, target, n)
+            .IterStep { done_target } => mark_jump_target(mut targets, done_target, n)
+            .PushTry { catch_target, finally_target } => {
+                mark_jump_target(mut targets, catch_target, n)
+                mark_jump_target(mut targets, finally_target, n)
+            }
+            _ => ()
+        }
+    }
+    targets
+}
+
+priv fn remap_target_pc(t: u32, old_to_new: [u32]) -> u32 {
+    if t == NO_TARGET { return NO_TARGET }
+    let idx = t.to_u64()
+    if idx < old_to_new.len() { old_to_new[idx] } else { t }
+}
+
+priv fn remap_all_jump_targets(mut code: Vec<Op>, old_to_new: [u32]) {
+    let n = code.len()
+    for i in 0..n {
+        let op = code[i]
+        match op {
+            .Jump { target } => code[i] = .Jump { target: remap_target_pc(target, old_to_new) }
+            .JumpIfFalse { target } => code[i] = .JumpIfFalse { target: remap_target_pc(target, old_to_new) }
+            .JumpIfTrue { target } => code[i] = .JumpIfTrue { target: remap_target_pc(target, old_to_new) }
+            .JumpIfNotNullish { target } => code[i] = .JumpIfNotNullish { target: remap_target_pc(target, old_to_new) }
+            .IterStep { done_target } => code[i] = .IterStep { done_target: remap_target_pc(done_target, old_to_new) }
+            .PushTry { catch_target, finally_target } => code[i] = .PushTry {
+                catch_target: remap_target_pc(catch_target, old_to_new)
+                finally_target: remap_target_pc(finally_target, old_to_new)
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn const_num_of(op: Op, consts: [JsVal]) -> Option<f64> {
+    if op is .PushConst { idx } {
+        let ci = idx.to_u64()
+        if ci < consts.len() {
+            if consts[ci] is .Num { v } { return .Some(v) }
+        }
+    }
+    .None
+}
+
+priv fn const_bool_of(op: Op, consts: [JsVal]) -> Option<bool> {
+    match op {
+        .PushBool { v } => .Some(v)
+        .PushConst { idx } => {
+            let ci = idx.to_u64()
+            if ci < consts.len() {
+                if consts[ci] is .Bool { v } { return .Some(v) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn const_truthiness(op: Op, consts: [JsVal]) -> Option<bool> {
+    match op {
+        .PushBool { v } => .Some(v)
+        .PushNull | .PushUndef => .Some(false)
+        .PushConst { idx } => {
+            let ci = idx.to_u64()
+            if ci < consts.len() {
+                match consts[ci] {
+                    .Num { v } => .Some(v != 0.0 && !std.f64.is_nan(v))
+                    .Bool { v } => .Some(v)
+                    .Null | .Undefined => .Some(false)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn const_is_nullish(op: Op, consts: [JsVal]) -> Option<bool> {
+    match op {
+        .PushNull | .PushUndef => .Some(true)
+        .PushBool { .. } => .Some(false)
+        .PushConst { idx } => {
+            let ci = idx.to_u64()
+            if ci < consts.len() {
+                match consts[ci] {
+                    .Null | .Undefined => .Some(true)
+                    .Num { .. } | .Bool { .. } | .Str { .. } | .BigInt { .. } => .Some(false)
+                    _ => .None
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_side_effect_free_push(op: Op) -> bool {
+    match op {
+        .PushConst { .. } | .PushUndef | .PushNull | .PushBool { .. } | .LoadVar { .. } => true
+        _ => false
+    }
+}
+
+priv fn fold_binary_num_arith(op: Op, a: f64, b: f64) -> Option<f64> {
+    match op {
+        .Add => .Some(a + b)
+        .Sub => .Some(a - b)
+        .Mul => .Some(a * b)
+        .Div => {
+            let res = if b == 0.0 {
+                if a == 0.0 || std.f64.is_nan(a) { std.f64.NAN }
+                else if a > 0.0 { std.f64.INFINITY }
+                else { std.f64.NEG_INFINITY }
+            } else {
+                a / b
+            }
+            .Some(res)
+        }
+        .Mod => {
+            let res = if b == 0.0 || std.f64.is_nan(a) || std.f64.is_nan(b) || std.f64.is_infinite(a) {
+                std.f64.NAN
+            } else if std.f64.is_infinite(b) {
+                a
+            } else {
+                a - std.f64.trunc(a / b) * b
+            }
+            .Some(res)
+        }
+        .Pow => .Some(std.f64.pow(a, b))
+        .BitAnd => .Some((f64_to_i32(a) & f64_to_i32(b)).to_f64())
+        .BitOr => .Some((f64_to_i32(a) | f64_to_i32(b)).to_f64())
+        .BitXor => .Some((f64_to_i32(a) ^ f64_to_i32(b)).to_f64())
+        .Shl => {
+            let lhs = f64_to_u32(a)
+            let sh = f64_to_u32(b) & 31u32
+            .Some((lhs << sh).to_i32().to_f64())
+        }
+        .Shr => {
+            let lhs = f64_to_i32(a)
+            let sh = (f64_to_u32(b) & 31u32).to_i32()
+            .Some((lhs >> sh).to_f64())
+        }
+        .UShr => {
+            let lhs = f64_to_u32(a)
+            let sh = f64_to_u32(b) & 31u32
+            .Some((lhs >> sh).to_f64())
+        }
+        _ => .None
+    }
+}
+
+priv fn fold_binary_num_cmp(op: Op, a: f64, b: f64) -> Option<bool> {
+    let any_nan = std.f64.is_nan(a) || std.f64.is_nan(b)
+    match op {
+        .Lt => .Some(!any_nan && a < b)
+        .Lte => .Some(!any_nan && a <= b)
+        .Gt => .Some(!any_nan && a > b)
+        .Gte => .Some(!any_nan && a >= b)
+        .Eq | .StrictEq => .Some(a == b)
+        .Neq | .StrictNeq => .Some(a != b)
+        _ => .None
+    }
+}
+
+priv fn fold_unary_num(op: Op, a: f64) -> Option<f64> {
+    match op {
+        .Neg => .Some(-a)
+        .Pos | .ToNum | .ToNumeric => .Some(a)
+        .AddOne => .Some(a + 1.0)
+        .SubOne => .Some(a - 1.0)
+        .BitNot => .Some(((f64_to_u32(a) ^ 0xFFFF_FFFFu32).to_i32()).to_f64())
+        _ => .None
+    }
+}
+
+priv fn push_num_const(mut consts: Vec<JsVal>, v: f64) -> u32 {
+    let idx = consts.len().to_u32()
+    consts.push(.Num { v })
+    idx
+}
+
+/// Peephole constant-folding, redundant push/pop removal, and superop fusion pass.
+priv fn pass_peephole_fold(mut chunk: FnChunk, mut stats: OptimizerStats) -> bool {
+    let n = chunk.code.len()
+    if n == 0u64 { return false }
+    let targets = compute_jump_targets(chunk.code.view_of())
+    let old_to_new = Vec.filled<u32>(n + 1u64, 0u32)
+    let out: Vec<Op> = []
+    let changed = false
+
+    let i: u64 = 0u64
+    while i < n {
+        let new_pos = out.len().to_u32()
+        old_to_new[i] = new_pos
+        let op0 = chunk.code[i]
+
+        // 3-instruction peephole patterns (inner instructions must not be jump targets)
+        if i + 2u64 < n && !targets[i + 1u64] && !targets[i + 2u64] {
+            let op1 = chunk.code[i + 1u64]
+            let op2 = chunk.code[i + 2u64]
+
+            // StoreVar(x), Pop, LoadVar(x) -> StoreVar(x)
+            if op0 is .StoreVar { name_id: a } && op1 is .Pop && op2 is .LoadVar { name_id: b } && a == b {
+                old_to_new[i + 1u64] = new_pos
+                old_to_new[i + 2u64] = new_pos
+                out.push(.StoreVar { name_id: a })
+                stats.fused_superops += 1u64
+                changed = true
+                i += 3u64
+                continue
+            }
+
+            // Numeric constant folding: Const(a), Const(b), BinOp -> Const(res) / PushBool(res)
+            if const_num_of(op0, chunk.consts.view_of()) is .Some(a)
+                && const_num_of(op1, chunk.consts.view_of()) is .Some(b) {
+                if fold_binary_num_arith(op2, a, b) is .Some(res) {
+                    let cidx = push_num_const(mut chunk.consts, res)
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushConst { idx: cidx })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+                if fold_binary_num_cmp(op2, a, b) is .Some(bres) {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: bres })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+            }
+
+            // Boolean constant equality folding
+            if const_bool_of(op0, chunk.consts.view_of()) is .Some(ba)
+                && const_bool_of(op1, chunk.consts.view_of()) is .Some(bb) {
+                if op2 is .StrictEq || op2 is .Eq {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: ba == bb })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+                if op2 is .StrictNeq || op2 is .Neq {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: ba != bb })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+            }
+
+            // Null/Undefined equality folding
+            if (op0 is .PushNull || op0 is .PushUndef) && (op1 is .PushNull || op1 is .PushUndef) {
+                let same_kind = (op0 is .PushNull && op1 is .PushNull) || (op0 is .PushUndef && op1 is .PushUndef)
+                if op2 is .StrictEq {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: same_kind })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+                if op2 is .StrictNeq {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: !same_kind })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+                if op2 is .Eq {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: true })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+                if op2 is .Neq {
+                    old_to_new[i + 1u64] = new_pos
+                    old_to_new[i + 2u64] = new_pos
+                    out.push(.PushBool { v: false })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+
+        // 2-instruction peephole patterns (second instruction must not be a jump target)
+        if i + 1u64 < n && !targets[i + 1u64] {
+            let op1 = chunk.code[i + 1u64]
+
+            // Redundant side-effect-free Push + Pop -> eliminated
+            if is_side_effect_free_push(op0) && op1 is .Pop {
+                old_to_new[i + 1u64] = new_pos
+                stats.removed_dead_ops += 2u64
+                changed = true
+                i += 2u64
+                continue
+            }
+
+            // Dup + Pop or Swap + Swap -> eliminated
+            if (op0 is .Dup && op1 is .Pop) || (op0 is .Swap && op1 is .Swap) {
+                old_to_new[i + 1u64] = new_pos
+                stats.removed_dead_ops += 2u64
+                changed = true
+                i += 2u64
+                continue
+            }
+
+            // Unary numeric constant folding
+            if const_num_of(op0, chunk.consts.view_of()) is .Some(a) {
+                if fold_unary_num(op1, a) is .Some(res) {
+                    let cidx = push_num_const(mut chunk.consts, res)
+                    old_to_new[i + 1u64] = new_pos
+                    out.push(.PushConst { idx: cidx })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 2u64
+                    continue
+                }
+            }
+
+            // Constant boolean negation: ConstPrim + Not -> PushBool
+            if op1 is .Not {
+                if const_truthiness(op0, chunk.consts.view_of()) is .Some(t) {
+                    old_to_new[i + 1u64] = new_pos
+                    out.push(.PushBool { v: !t })
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 2u64
+                    continue
+                }
+            }
+
+            // Constant conditional jump folding
+            if op1 is .JumpIfFalse { target } {
+                if const_truthiness(op0, chunk.consts.view_of()) is .Some(t) {
+                    old_to_new[i + 1u64] = new_pos
+                    if !t { out.push(.Jump { target }) }
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 2u64
+                    continue
+                }
+            }
+            if op1 is .JumpIfTrue { target } {
+                if const_truthiness(op0, chunk.consts.view_of()) is .Some(t) {
+                    old_to_new[i + 1u64] = new_pos
+                    if t { out.push(.Jump { target }) }
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 2u64
+                    continue
+                }
+            }
+            if op1 is .JumpIfNotNullish { target } {
+                if const_is_nullish(op0, chunk.consts.view_of()) is .Some(is_null) {
+                    old_to_new[i + 1u64] = new_pos
+                    if !is_null { out.push(.Jump { target }) }
+                    stats.folded_consts += 1u64
+                    changed = true
+                    i += 2u64
+                    continue
+                }
+            }
+
+            // Superop fusion: Not + JumpIfFalse -> JumpIfTrue / Not + JumpIfTrue -> JumpIfFalse
+            if op0 is .Not && op1 is .JumpIfFalse { target } {
+                old_to_new[i + 1u64] = new_pos
+                out.push(.JumpIfTrue { target })
+                stats.fused_superops += 1u64
+                changed = true
+                i += 2u64
+                continue
+            }
+            if op0 is .Not && op1 is .JumpIfTrue { target } {
+                old_to_new[i + 1u64] = new_pos
+                out.push(.JumpIfFalse { target })
+                stats.fused_superops += 1u64
+                changed = true
+                i += 2u64
+                continue
+            }
+
+            // Idempotent numeric coercion fusion: (ToNum|Pos) + (ToNum|Pos) -> ToNum
+            if (op0 is .ToNum || op0 is .Pos) && (op1 is .ToNum || op1 is .Pos) {
+                old_to_new[i + 1u64] = new_pos
+                out.push(.ToNum)
+                stats.fused_superops += 1u64
+                changed = true
+                i += 2u64
+                continue
+            }
+
+            // Superop fusion: LoadVar + GetProp -> LoadGetProp (IC-accelerated)
+            if op0 is .LoadVar { name_id: vid } && op1 is .GetProp { name_id: pid } {
+                old_to_new[i + 1u64] = new_pos
+                out.push(.LoadGetProp { var_id: vid, prop_id: pid })
+                stats.fused_superops += 1u64
+                changed = true
+                i += 2u64
+                continue
+            }
+
+            // Superop fusion: StoreVar + Pop -> StorePopVar
+            if op0 is .StoreVar { name_id } && op1 is .Pop {
+                old_to_new[i + 1u64] = new_pos
+                out.push(.StorePopVar { name_id })
+                stats.fused_superops += 1u64
+                changed = true
+                i += 2u64
+                continue
+            }
+        }
+
+        // Redundant fallthrough Jump { target: i + 1 } -> eliminated
+        if op0 is .Jump { target } && target.to_u64() == i + 1u64 {
+            stats.removed_dead_ops += 1u64
+            changed = true
+            i += 1u64
+            continue
+        }
+
+        out.push(op0)
+        i += 1u64
+    }
+
+    old_to_new[n] = out.len().to_u32()
+    if changed {
+        remap_all_jump_targets(mut out, old_to_new.view_of())
+        chunk.code = move out
+    }
+    changed
+}
+
+/// Eliminate unreachable instructions following unconditional `Jump`, `Return`, or `Throw`
+/// up to the next live jump/exception target.
+priv fn pass_dead_code(mut chunk: FnChunk, mut stats: OptimizerStats) -> bool {
+    let n = chunk.code.len()
+    if n == 0u64 { return false }
+    let targets = compute_jump_targets(chunk.code.view_of())
+    let old_to_new = Vec.filled<u32>(n + 1u64, 0u32)
+    let out: Vec<Op> = []
+    let reachable = true
+    let changed = false
+
+    for i in 0..n {
+        if targets[i] { reachable = true }
+        old_to_new[i] = out.len().to_u32()
+        if !reachable {
+            stats.removed_dead_ops += 1u64
+            changed = true
+            continue
+        }
+        let op = chunk.code[i]
+        out.push(op)
+        if op is .Jump { .. } || op is .Return || op is .Throw {
+            reachable = false
+        }
+    }
+
+    old_to_new[n] = out.len().to_u32()
+    if changed {
+        remap_all_jump_targets(mut out, old_to_new.view_of())
+        chunk.code = move out
+    }
+    changed
+}
+
+priv fn follow_jump_chain(code: [Op], start: u32) -> u32 {
+    if start == NO_TARGET { return NO_TARGET }
+    let cur = start
+    let hops: u32 = 0u32
+    while hops < 16u32 && cur.to_u64() < code.len() {
+        if code[cur.to_u64()] is .Jump { target: next } {
+            if next == cur || next == NO_TARGET { break }
+            cur = next
+            hops += 1u32
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Rewrite jumps targeting an unconditional `Jump` directly to the final target
+/// (bounded hop count guarantees termination even on infinite `Jump` cycles).
+priv fn pass_thread_jumps(mut chunk: FnChunk, mut stats: OptimizerStats) -> bool {
+    let n = chunk.code.len()
+    if n == 0u64 { return false }
+    let changed = false
+    for i in 0..n {
+        let op = chunk.code[i]
+        match op {
+            .Jump { target } => {
+                let fin = follow_jump_chain(chunk.code.view_of(), target)
+                if fin != target {
+                    chunk.code[i] = .Jump { target: fin }
+                    stats.threaded_jumps += 1u64
+                    changed = true
+                }
+            }
+            .JumpIfFalse { target } => {
+                let fin = follow_jump_chain(chunk.code.view_of(), target)
+                if fin != target {
+                    chunk.code[i] = .JumpIfFalse { target: fin }
+                    stats.threaded_jumps += 1u64
+                    changed = true
+                }
+            }
+            .JumpIfTrue { target } => {
+                let fin = follow_jump_chain(chunk.code.view_of(), target)
+                if fin != target {
+                    chunk.code[i] = .JumpIfTrue { target: fin }
+                    stats.threaded_jumps += 1u64
+                    changed = true
+                }
+            }
+            .JumpIfNotNullish { target } => {
+                let fin = follow_jump_chain(chunk.code.view_of(), target)
+                if fin != target {
+                    chunk.code[i] = .JumpIfNotNullish { target: fin }
+                    stats.threaded_jumps += 1u64
+                    changed = true
+                }
+            }
+            .IterStep { done_target } => {
+                let fin = follow_jump_chain(chunk.code.view_of(), done_target)
+                if fin != done_target {
+                    chunk.code[i] = .IterStep { done_target: fin }
+                    stats.threaded_jumps += 1u64
+                    changed = true
+                }
+            }
+            .PushTry { catch_target, finally_target } => {
+                let fin_c = follow_jump_chain(chunk.code.view_of(), catch_target)
+                let fin_f = follow_jump_chain(chunk.code.view_of(), finally_target)
+                if fin_c != catch_target || fin_f != finally_target {
+                    chunk.code[i] = .PushTry { catch_target: fin_c, finally_target: fin_f }
+                    if fin_c != catch_target { stats.threaded_jumps += 1u64 }
+                    if fin_f != finally_target { stats.threaded_jumps += 1u64 }
+                    changed = true
+                }
+            }
+            _ => ()
+        }
+    }
+    changed
+}
+
+/// Optimize a single `FnChunk` in place via fixpoint peephole constant folding,
+/// dead-code elimination, jump-threading, and superop fusion.
+pub fn optimize_chunk(mut chunk: FnChunk) -> OptimizerStats {
+    let stats = OptimizerStats.empty()
+    let pass_num: u32 = 0u32
+    while pass_num < 6u32 {
+        let c1 = pass_peephole_fold(mut chunk, mut stats)
+        let c2 = pass_dead_code(mut chunk, mut stats)
+        let c3 = pass_thread_jumps(mut chunk, mut stats)
+        if !c1 && !c2 && !c3 { break }
+        pass_num += 1u32
+    }
+    stats
+}
+
+/// Optimize every `FnChunk` in `chunks` and return aggregated `OptimizerStats`.
+pub fn optimize_chunks(mut chunks: Vec<FnChunk>) -> OptimizerStats {
+    let total = OptimizerStats.empty()
+    let n = chunks.len()
+    for i in 0..n {
+        let st = optimize_chunk(mut chunks[i])
+        total.merge(st)
+    }
+    total
+}
+
+/// Compile `source` into unoptimized `FnChunk`s (useful for optimizer inspection and differential testing).
+pub fn compile_chunks_raw(source: str) -> Result<Vec<FnChunk>, str> {
+    let tokens = tokenize(source)
+    let root_chunk = FnChunk { name: "<main>", params: [], code: [], consts: [], is_script: true }
+    let chunks: Vec<FnChunk> = []
+    chunks.push(move root_chunk)
+    let c = Compiler {
+        tokens: move tokens
+        pos: 0u64
+        heap: JsHeap.new()
+        chunks: move chunks
+        cur_chunk: 0u64
+        loops: []
+        loop_base: 0u64
+        scope_depth: 0u64
+        try_depth: 0u64
+        tmp_counter: 0u64
+        next_brand_id: 1u32
+        error: .None
+    }
+    compile_program(mut c)
+    if c.error is .Some(err_msg) {
+        return .Err(err_msg)
+    }
+    .Ok(move c.chunks)
+}

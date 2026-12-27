@@ -1,0 +1,231 @@
+/// Hidden Classes / Object Shapes (`ShapeId`, `ShapeDescriptor`, `ShapeTable`) for `crimson.js`.
+/// Provides a deterministic property-addition transition tree mapping plain JS object shapes
+/// to O(1) dense property slot indices, with automatic fallback to dictionary mode on property
+/// deletion or when property count exceeds `SHAPE_DICTIONARY_THRESHOLD` (zero unsafe, `caps: []`).
+namespace crimson.js
+
+/// Maximum number of fast-mode properties before an object transitions to dictionary mode.
+pub const SHAPE_DICTIONARY_THRESHOLD: u32 = 64u32
+
+/// Compact handle identifying a hidden class / shape node in a `ShapeTable`.
+@derive(Copy, Eq, Show)
+pub struct ShapeId {
+    pub raw: u32
+}
+
+pub fn ShapeId.root() -> ShapeId {
+    ShapeId { raw: 0u32 }
+}
+
+/// Metadata for a single shape in the deterministic transition tree.
+pub struct ShapeDescriptor {
+    pub id: ShapeId
+    pub parent: ShapeId
+    pub prop_name: str
+    pub slot_index: u32
+    pub prop_count: u32
+    pub slot_keys: Vec<str>
+    pub is_dictionary: bool
+    slot_map: Map<str, u32>
+    transitions: Map<str, u32>
+}
+
+/// Transition tree managing hidden classes / object shapes for a `JsHeap`.
+/// Objects that add the same string properties in the same order converge deterministically
+/// onto the exact same `ShapeId`, enabling O(1) inline-cached property slot access.
+pub struct ShapeTable {
+    descriptors: Vec<ShapeDescriptor>
+}
+
+pub fn ShapeTable.new() -> ShapeTable {
+    let root = ShapeDescriptor {
+        id: ShapeId.root()
+        parent: ShapeId.root()
+        prop_name: ""
+        slot_index: 0u32
+        prop_count: 0u32
+        slot_keys: []
+        is_dictionary: false
+        slot_map: Map.new<str, u32>()
+        transitions: Map.new<str, u32>()
+    }
+    let descriptors: Vec<ShapeDescriptor> = []
+    descriptors.push(move root)
+    ShapeTable { descriptors: move descriptors }
+}
+
+/// Return the root (empty-object) shape id (`ShapeId { raw: 0u32 }`).
+pub fn ShapeTable.root_shape(table: ShapeTable) -> ShapeId {
+    let _ = table.descriptors.len()
+    ShapeId.root()
+}
+
+/// Return `true` if `shape` is a dictionary-mode (slow / uncacheable) shape.
+pub fn ShapeTable.is_dictionary(table: ShapeTable, shape: ShapeId) -> bool {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return true }
+    table.descriptors[idx].is_dictionary
+}
+
+/// Transition `from` into a dictionary-mode shape (e.g. after property deletion,
+/// symbol/accessor addition, or exceeding `SHAPE_DICTIONARY_THRESHOLD`).
+/// If `from` is already in dictionary mode, returns `from` unchanged without allocating.
+pub fn ShapeTable.transition_delete(mut table: ShapeTable, from: ShapeId) -> ShapeId {
+    let fidx = from.raw.to_u64()
+    if fidx < table.descriptors.len() && table.descriptors[fidx].is_dictionary {
+        return from
+    }
+    let new_raw = table.descriptors.len().to_u32()
+    let sid = ShapeId { raw: new_raw }
+    table.descriptors.push(ShapeDescriptor {
+        id: sid
+        parent: from
+        prop_name: ""
+        slot_index: 0u32
+        prop_count: 0u32
+        slot_keys: []
+        is_dictionary: true
+        slot_map: Map.new<str, u32>()
+        transitions: Map.new<str, u32>()
+    })
+    sid
+}
+
+/// Deterministic shape transition when adding property `prop_name` to an object with shape `from`.
+/// - Reuses an existing child transition if `(from, prop_name)` was previously seen.
+/// - Returns `from` unchanged if `prop_name` already exists on `from` or `from` is already dictionary mode.
+/// - Transitions to dictionary mode when `prop_count >= SHAPE_DICTIONARY_THRESHOLD`.
+pub fn ShapeTable.transition_add(mut table: ShapeTable, from: ShapeId, prop_name: str) -> ShapeId {
+    let fidx = from.raw.to_u64()
+    if fidx >= table.descriptors.len() {
+        return table.transition_delete(from)
+    }
+    if table.descriptors[fidx].is_dictionary {
+        return from
+    }
+    if table.descriptors[fidx].slot_map.get_view_str(prop_name).is_some() {
+        return from
+    }
+    if table.descriptors[fidx].transitions.get_view_str(prop_name) is .Some(existing_raw) {
+        return ShapeId { raw: existing_raw.to_owned() }
+    }
+    let parent_count = table.descriptors[fidx].prop_count
+    if parent_count >= SHAPE_DICTIONARY_THRESHOLD {
+        return table.transition_delete(from)
+    }
+
+    let new_raw = table.descriptors.len().to_u32()
+    let new_id = ShapeId { raw: new_raw }
+    let slot_idx = parent_count
+    let new_keys: Vec<str> = []
+    let new_map: Map<str, u32> = Map.new<str, u32>()
+    let pkn = table.descriptors[fidx].slot_keys.len()
+    for i in 0..pkn {
+        let k = table.descriptors[fidx].slot_keys[i].clone()
+        new_map.insert(k.clone(), i.to_u32())
+        new_keys.push(k)
+    }
+    new_keys.push(prop_name.clone())
+    new_map.insert(prop_name.clone(), slot_idx)
+
+    table.descriptors[fidx].transitions.insert(prop_name.clone(), new_raw)
+    table.descriptors.push(ShapeDescriptor {
+        id: new_id
+        parent: from
+        prop_name: prop_name.clone()
+        slot_index: slot_idx
+        prop_count: parent_count + 1u32
+        slot_keys: move new_keys
+        is_dictionary: false
+        slot_map: move new_map
+        transitions: Map.new<str, u32>()
+    })
+    new_id
+}
+
+/// O(1) property slot index lookup for fast-mode `shape`.
+/// Returns `.None` if `shape` is in dictionary mode or does not contain `prop_name`.
+pub fn ShapeTable.lookup_slot(table: ShapeTable, shape: ShapeId, prop_name: str) -> Option<u32> {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return .None }
+    if table.descriptors[idx].is_dictionary { return .None }
+    if table.descriptors[idx].slot_map.get_view_str(prop_name) is .Some(slot) {
+        return .Some(slot.to_owned())
+    }
+    .None
+}
+
+/// Return `true` if `a` and `b` denote the exact same fast-mode shape.
+pub fn ShapeTable.is_same_shape(table: ShapeTable, a: ShapeId, b: ShapeId) -> bool {
+    a == b && !table.is_dictionary(a)
+}
+
+/// Total number of shapes currently allocated in `table` (including the root shape).
+pub fn ShapeTable.shape_count(table: ShapeTable) -> u64 {
+    table.descriptors.len()
+}
+
+/// Return the ordered list of property slot names belonging to `shape` (empty for root or dictionary shapes).
+pub fn ShapeTable.property_names(table: ShapeTable, shape: ShapeId) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() || table.descriptors[idx].is_dictionary {
+        return out
+    }
+    for k in table.descriptors[idx].slot_keys {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Return the number of fast-mode properties described by `shape`.
+pub fn ShapeTable.property_count(table: ShapeTable, shape: ShapeId) -> u32 {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return 0u32 }
+    table.descriptors[idx].prop_count
+}
+
+/// Return the parent shape id of `shape`.
+pub fn ShapeTable.parent_shape(table: ShapeTable, shape: ShapeId) -> ShapeId {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return ShapeId.root() }
+    table.descriptors[idx].parent
+}
+
+/// Return the property name introduced by the transition that created `shape`.
+pub fn ShapeTable.descriptor_prop_name(table: ShapeTable, shape: ShapeId) -> str {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return "" }
+    table.descriptors[idx].prop_name.clone()
+}
+
+/// Return the slot index assigned by the transition that created `shape`.
+pub fn ShapeTable.descriptor_slot_index(table: ShapeTable, shape: ShapeId) -> u32 {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return 0u32 }
+    table.descriptors[idx].slot_index
+}
+
+/// Return a snapshot copy of the `ShapeDescriptor` metadata for `shape` if in range.
+pub fn ShapeTable.get_descriptor(table: ShapeTable, shape: ShapeId) -> Option<ShapeDescriptor> {
+    let idx = shape.raw.to_u64()
+    if idx >= table.descriptors.len() { return .None }
+    let keys: Vec<str> = []
+    let smap: Map<str, u32> = Map.new<str, u32>()
+    for i in 0..table.descriptors[idx].slot_keys.len() {
+        let k = table.descriptors[idx].slot_keys[i].clone()
+        smap.insert(k.clone(), i.to_u32())
+        keys.push(k)
+    }
+    .Some(ShapeDescriptor {
+        id: table.descriptors[idx].id
+        parent: table.descriptors[idx].parent
+        prop_name: table.descriptors[idx].prop_name.clone()
+        slot_index: table.descriptors[idx].slot_index
+        prop_count: table.descriptors[idx].prop_count
+        slot_keys: move keys
+        is_dictionary: table.descriptors[idx].is_dictionary
+        slot_map: move smap
+        transitions: Map.new<str, u32>()
+    })
+}
