@@ -1,0 +1,967 @@
+/// Pure-Blood step-bounded ECMAScript RegExp compiler and backtracking bytecode engine (zero unsafe).
+/// Supports literals, `.`, `^`, `$`, `\b`/`\B`, `*`/`+`/`?`/`{n,m}` (greedy & lazy),
+/// `[a-z]`/`[^...]`, `\d`/`\w`/`\s`/`\D`/`\W`/`\S`, `|`, `(...)` captures, `(?:...)`,
+/// `\1`..`\9` backreferences, lookahead `(?=...)`/`(?!...)`, and `i`/`g`/`m`/`s` flags.
+namespace crimson.js
+
+@derive(Copy, Eq)
+priv enum ReOp {
+    Match
+    Lit { cp: u32 }
+    Dot
+    CharClass { class_id: u32 }
+    DigitClass { negated: bool }
+    WordClass { negated: bool }
+    SpaceClass { negated: bool }
+    AnchorStart
+    AnchorEnd
+    WordBoundary { negated: bool }
+    BackRef { group: u32 }
+    SaveCap { slot: u32 }
+    ClearCaps { start_slot: u32, end_slot: u32 }
+    SaveProgress { slot: u32 }
+    CheckProgress { slot: u32 }
+    Jump { target: u32 }
+    Split { first: u32, second: u32 }
+    Lookahead { sub_idx: u32, negated: bool }
+}
+
+@derive(Copy)
+priv struct CharRange {
+    lo: u32
+    hi: u32
+}
+
+priv struct CharClassSpec {
+    negated: bool
+    ranges: Vec<CharRange>
+    has_digit: bool
+    has_non_digit: bool
+    has_word: bool
+    has_non_word: bool
+    has_space: bool
+    has_non_space: bool
+}
+
+priv struct ReProg {
+    ops: Vec<ReOp>
+    classes: Vec<CharClassSpec>
+    num_caps: u32
+    num_prog_slots: u32
+    sub_progs: Vec<ReProg>
+    ignore_case: bool
+    multiline: bool
+    dot_all: bool
+    global: bool
+}
+
+priv struct ReMatch {
+    start: u64
+    end: u64
+    caps: Vec<Option<str>>
+}
+
+priv struct ReCompiler {
+    pat: Vec<u32>
+    pos: u64
+    ops: Vec<ReOp>
+    classes: Vec<CharClassSpec>
+    sub_progs: Vec<ReProg>
+    num_caps: u32
+    num_prog_slots: u32
+    ignore_case: bool
+    multiline: bool
+    dot_all: bool
+    global: bool
+    err: Option<str>
+}
+
+priv fn re_lower_cp(cp: u32) -> u32 {
+    if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+}
+
+priv fn re_is_digit(cp: u32) -> bool {
+    cp >= 48u32 && cp <= 57u32
+}
+
+priv fn re_is_word(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32)
+        || (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || cp == 95u32
+}
+
+priv fn re_is_space(cp: u32) -> bool {
+    cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 13u32 || cp == 12u32 || cp == 11u32
+        || cp == 0xA0u32 || cp == 0xFEFFu32
+}
+
+priv fn re_is_line_term(cp: u32) -> bool {
+    cp == 10u32 || cp == 13u32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+priv fn re_hex_digit(cp: u32) -> Option<u32> {
+    if cp >= 48u32 && cp <= 57u32 { return .Some(cp - 48u32) }
+    if cp >= 65u32 && cp <= 70u32 { return .Some(cp - 65u32 + 10u32) }
+    if cp >= 97u32 && cp <= 102u32 { return .Some(cp - 97u32 + 10u32) }
+    .None
+}
+
+priv fn ReCompiler.peek(rc: ReCompiler) -> u32 {
+    if rc.pos < rc.pat.len() { rc.pat[rc.pos] } else { 0u32 }
+}
+
+priv fn ReCompiler.at_end(rc: ReCompiler) -> bool {
+    rc.pos >= rc.pat.len()
+}
+
+priv fn ReCompiler.emit(mut rc: ReCompiler, op: ReOp) -> u32 {
+    let idx = rc.ops.len().to_u32()
+    rc.ops.push(op)
+    idx
+}
+
+priv fn ReCompiler.parse_escape_char(mut rc: ReCompiler) -> u32 {
+    if rc.at_end() { return 92u32 }
+    let c = rc.pat[rc.pos]
+    rc.pos += 1u64
+    if c == 110u32 { return 10u32 }  // \n
+    if c == 116u32 { return 9u32 }   // \t
+    if c == 114u32 { return 13u32 }  // \r
+    if c == 102u32 { return 12u32 }  // \f
+    if c == 118u32 { return 11u32 }  // \v
+    if c == 48u32 { return 0u32 }    // \0
+    if c == 120u32 && rc.pos + 2u64 <= rc.pat.len() {
+        if re_hex_digit(rc.pat[rc.pos]) is .Some(h1) {
+            if re_hex_digit(rc.pat[rc.pos + 1u64]) is .Some(h2) {
+                rc.pos += 2u64
+                return (h1 << 4u32) | h2
+            }
+        }
+    }
+    if c == 117u32 && rc.pos + 4u64 <= rc.pat.len() {
+        if re_hex_digit(rc.pat[rc.pos]) is .Some(h1) {
+            if re_hex_digit(rc.pat[rc.pos + 1u64]) is .Some(h2) {
+                if re_hex_digit(rc.pat[rc.pos + 2u64]) is .Some(h3) {
+                    if re_hex_digit(rc.pat[rc.pos + 3u64]) is .Some(h4) {
+                        rc.pos += 4u64
+                        return (h1 << 12u32) | (h2 << 8u32) | (h3 << 4u32) | h4
+                    }
+                }
+            }
+        }
+    }
+    c
+}
+
+priv fn ReCompiler.parse_char_class(mut rc: ReCompiler) -> u32 {
+    rc.pos += 1u64 // consume `[`
+    let negated = false
+    if !rc.at_end() && rc.peek() == 94u32 {
+        negated = true
+        rc.pos += 1u64
+    }
+    let spec = CharClassSpec {
+        negated
+        ranges: []
+        has_digit: false
+        has_non_digit: false
+        has_word: false
+        has_non_word: false
+        has_space: false
+        has_non_space: false
+    }
+    let first = true
+    while !rc.at_end() {
+        let ch = rc.peek()
+        if ch == 93u32 && !first {
+            rc.pos += 1u64
+            let cid = rc.classes.len().to_u32()
+            rc.classes.push(move spec)
+            return cid
+        }
+        first = false
+        let single_cp: Option<u32> = .None
+        if ch == 92u32 {
+            rc.pos += 1u64
+            if rc.at_end() {
+                single_cp = .Some(92u32)
+            } else {
+                let esc = rc.peek()
+                if esc == 100u32 { rc.pos += 1u64; spec.has_digit = true }
+                else if esc == 68u32 { rc.pos += 1u64; spec.has_non_digit = true }
+                else if esc == 119u32 { rc.pos += 1u64; spec.has_word = true }
+                else if esc == 87u32 { rc.pos += 1u64; spec.has_non_word = true }
+                else if esc == 115u32 { rc.pos += 1u64; spec.has_space = true }
+                else if esc == 83u32 { rc.pos += 1u64; spec.has_non_space = true }
+                else if esc == 98u32 { rc.pos += 1u64; single_cp = .Some(8u32) }
+                else { single_cp = .Some(rc.parse_escape_char()) }
+            }
+        } else {
+            rc.pos += 1u64
+            single_cp = .Some(ch)
+        }
+
+        if single_cp is .Some(lo) {
+            if !rc.at_end() && rc.peek() == 45u32 && rc.pos + 1u64 < rc.pat.len() && rc.pat[rc.pos + 1u64] != 93u32 {
+                let saved = rc.pos
+                rc.pos += 1u64 // consume `-`
+                let hi_opt: Option<u32> = .None
+                if rc.peek() == 92u32 {
+                    rc.pos += 1u64
+                    if !rc.at_end() {
+                        let e2 = rc.peek()
+                        if e2 == 100u32 || e2 == 68u32 || e2 == 119u32 || e2 == 87u32 || e2 == 115u32 || e2 == 83u32 {
+                            rc.pos = saved
+                        } else {
+                            hi_opt = .Some(rc.parse_escape_char())
+                        }
+                    }
+                } else {
+                    hi_opt = .Some(rc.pat[rc.pos])
+                    rc.pos += 1u64
+                }
+                if hi_opt is .Some(hi) {
+                    if lo <= hi {
+                        spec.ranges.push(CharRange { lo, hi })
+                    } else {
+                        rc.err = .Some("Range out of order in character class")
+                        spec.ranges.push(CharRange { lo: hi, hi: lo })
+                    }
+                } else {
+                    spec.ranges.push(CharRange { lo, hi: lo })
+                }
+            } else {
+                spec.ranges.push(CharRange { lo, hi: lo })
+            }
+        }
+    }
+    rc.err = .Some("Unterminated character class")
+    let cid = rc.classes.len().to_u32()
+    rc.classes.push(move spec)
+    cid
+}
+
+priv fn ReCompiler.parse_brace_quant(mut rc: ReCompiler) -> Option<(u32, Option<u32>)> {
+    let saved = rc.pos
+    rc.pos += 1u64 // consume `{`
+    let min_v: u32 = 0u32
+    let has_d = false
+    while !rc.at_end() && re_is_digit(rc.peek()) {
+        has_d = true
+        let d = rc.peek() - 48u32
+        if min_v < 100000u32 { min_v = min_v * 10u32 + d }
+        rc.pos += 1u64
+    }
+    if !has_d || rc.at_end() {
+        rc.pos = saved
+        return .None
+    }
+    if rc.peek() == 125u32 {
+        rc.pos += 1u64
+        return .Some((min_v, .Some(min_v)))
+    }
+    if rc.peek() != 44u32 {
+        rc.pos = saved
+        return .None
+    }
+    rc.pos += 1u64 // consume `,`
+    if !rc.at_end() && rc.peek() == 125u32 {
+        rc.pos += 1u64
+        return .Some((min_v, .None))
+    }
+    let max_v: u32 = 0u32
+    let has_max = false
+    while !rc.at_end() && re_is_digit(rc.peek()) {
+        has_max = true
+        let d = rc.peek() - 48u32
+        if max_v < 100000u32 { max_v = max_v * 10u32 + d }
+        rc.pos += 1u64
+    }
+    if !has_max || rc.at_end() || rc.peek() != 125u32 {
+        rc.pos = saved
+        return .None
+    }
+    rc.pos += 1u64
+    if max_v < min_v {
+        rc.err = .Some("Numbers out of order in {} quantifier")
+        return .Some((min_v, .Some(min_v)))
+    }
+    .Some((min_v, .Some(max_v)))
+}
+
+priv fn ReCompiler.parse_disjunction(mut rc: ReCompiler, depth: u64) {
+    if depth > 64u64 {
+        rc.err = .Some("RegExp nesting too deep")
+        return
+    }
+    let jump_pcs: Vec<u32> = []
+
+    let alt_start = rc.ops.len().to_u32()
+    rc.parse_alternative(depth)
+    if rc.at_end() || rc.peek() != 124u32 {
+        return
+    }
+
+    // Multiple alternatives: rewrite cleanly using extracted slices
+    let alts: Vec<Vec<ReOp>> = []
+    let first_alt: Vec<ReOp> = []
+    for i in alt_start.to_u64()..rc.ops.len() {
+        first_alt.push(rc.ops[i])
+    }
+    while rc.ops.len() > alt_start.to_u64() {
+        let _ = rc.ops.pop() ?? .Match
+    }
+    alts.push(move first_alt)
+
+    while !rc.at_end() && rc.peek() == 124u32 && rc.err.is_none() {
+        rc.pos += 1u64
+        let seg_start = rc.ops.len()
+        rc.parse_alternative(depth)
+        let seg: Vec<ReOp> = []
+        for i in seg_start..rc.ops.len() {
+            seg.push(rc.ops[i])
+        }
+        while rc.ops.len() > seg_start {
+            let _ = rc.ops.pop() ?? .Match
+        }
+        alts.push(move seg)
+    }
+
+    let n = alts.len()
+    for ai in 0..n {
+        let is_last = ai + 1u64 == n
+        let sp = 0u32
+        if !is_last {
+            sp = rc.emit(.Split { first: 0u32, second: 0u32 })
+        }
+        let body_start = rc.ops.len().to_u32()
+        if !is_last {
+            rc.ops[sp.to_u64()] = .Split { first: body_start, second: 0u32 }
+        }
+        let delta = body_start.to_i64() - alt_start.to_i64()
+        append_relocated_ops(mut rc.ops, alts[ai].view_of(), alt_start, delta)
+        if !is_last {
+            let jmp = rc.emit(.Jump { target: 0u32 })
+            jump_pcs.push(jmp)
+            let next_alt = rc.ops.len().to_u32()
+            rc.ops[sp.to_u64()] = .Split { first: body_start, second: next_alt }
+        }
+    }
+    let end_pc = rc.ops.len().to_u32()
+    for jp in jump_pcs {
+        rc.ops[jp.to_u64()] = .Jump { target: end_pc }
+    }
+}
+
+priv fn append_relocated_ops(mut dst: Vec<ReOp>, src: [ReOp], orig_base: u32, delta: i64) {
+    let base_i = orig_base.to_i64()
+    for op in src {
+        match op {
+            .Jump { target } => {
+                let nt = if target.to_i64() >= base_i { (target.to_i64() + delta).to_u32() } else { target }
+                dst.push(.Jump { target: nt })
+            }
+            .Split { first, second } => {
+                let nf = if first.to_i64() >= base_i { (first.to_i64() + delta).to_u32() } else { first }
+                let ns = if second.to_i64() >= base_i { (second.to_i64() + delta).to_u32() } else { second }
+                dst.push(.Split { first: nf, second: ns })
+            }
+            _ => dst.push(op)
+        }
+    }
+}
+
+priv fn ReCompiler.parse_alternative(mut rc: ReCompiler, depth: u64) {
+    while !rc.at_end() && rc.err.is_none() {
+        let ch = rc.peek()
+        if ch == 124u32 || ch == 41u32 { break }
+        rc.parse_term(depth)
+    }
+}
+
+priv fn ReCompiler.parse_term(mut rc: ReCompiler, depth: u64) {
+    let ch = rc.peek()
+    // Assertions (not quantifiable in standard JS)
+    if ch == 94u32 {
+        rc.pos += 1u64
+        let _ = rc.emit(.AnchorStart)
+        return
+    }
+    if ch == 36u32 {
+        rc.pos += 1u64
+        let _ = rc.emit(.AnchorEnd)
+        return
+    }
+    if ch == 92u32 && rc.pos + 1u64 < rc.pat.len() {
+        let next = rc.pat[rc.pos + 1u64]
+        if next == 98u32 {
+            rc.pos += 2u64
+            let _ = rc.emit(.WordBoundary { negated: false })
+            return
+        }
+        if next == 66u32 {
+            rc.pos += 2u64
+            let _ = rc.emit(.WordBoundary { negated: true })
+            return
+        }
+    }
+
+    let atom_start = rc.ops.len().to_u32()
+    let cap_start = rc.num_caps
+
+    if ch == 46u32 {
+        rc.pos += 1u64
+        let _ = rc.emit(.Dot)
+    } else if ch == 91u32 {
+        let cid = rc.parse_char_class()
+        let _ = rc.emit(.CharClass { class_id: cid })
+    } else if ch == 40u32 {
+        rc.pos += 1u64 // consume `(`
+        let is_non_cap = false
+        let is_la = false
+        let la_neg = false
+        if rc.pos + 1u64 < rc.pat.len() && rc.pat[rc.pos] == 63u32 {
+            let marker = rc.pat[rc.pos + 1u64]
+            if marker == 58u32 {
+                // `(?:...)`
+                is_non_cap = true
+                rc.pos += 2u64
+            } else if marker == 61u32 {
+                // `(?=...)`
+                is_la = true
+                la_neg = false
+                rc.pos += 2u64
+            } else if marker == 33u32 {
+                // `(?!...)`
+                is_la = true
+                la_neg = true
+                rc.pos += 2u64
+            }
+        }
+        if is_la {
+            // Compile lookahead into a sub-program sharing capture count tracking (simple non-capturing sub)
+            let sub_start_pos = rc.pos
+            let paren_d: u64 = 1u64
+            let in_cls = false
+            while rc.pos < rc.pat.len() && paren_d > 0u64 {
+                let c2 = rc.pat[rc.pos]
+                if c2 == 92u32 && rc.pos + 1u64 < rc.pat.len() {
+                    rc.pos += 2u64
+                    continue
+                }
+                if in_cls {
+                    if c2 == 93u32 { in_cls = false }
+                } else {
+                    if c2 == 91u32 { in_cls = true }
+                    else if c2 == 40u32 { paren_d += 1u64 }
+                    else if c2 == 41u32 { paren_d -= 1u64 }
+                }
+                rc.pos += 1u64
+            }
+            let sub_end_pos = if paren_d == 0u64 { rc.pos - 1u64 } else { rc.pos }
+            let sub_pat: Vec<u32> = []
+            for si in sub_start_pos..sub_end_pos { sub_pat.push(rc.pat[si]) }
+            let sub_c = ReCompiler {
+                pat: move sub_pat
+                pos: 0u64
+                ops: []
+                classes: []
+                sub_progs: []
+                num_caps: 1u32
+                num_prog_slots: 0u32
+                ignore_case: rc.ignore_case
+                multiline: rc.multiline
+                dot_all: rc.dot_all
+                global: false
+                err: .None
+            }
+            sub_c.parse_disjunction(depth + 1u64)
+            let _ = sub_c.emit(.Match)
+            if sub_c.err is .Some(msg) { rc.err = .Some(msg) }
+            let sub_idx = rc.sub_progs.len().to_u32()
+            rc.sub_progs.push(ReProg {
+                ops: move sub_c.ops
+                classes: move sub_c.classes
+                num_caps: sub_c.num_caps
+                num_prog_slots: sub_c.num_prog_slots
+                sub_progs: move sub_c.sub_progs
+                ignore_case: sub_c.ignore_case
+                multiline: sub_c.multiline
+                dot_all: sub_c.dot_all
+                global: false
+            })
+            let _ = rc.emit(.Lookahead { sub_idx, negated: la_neg })
+            return
+        } else if is_non_cap {
+            rc.parse_disjunction(depth + 1u64)
+            if !rc.at_end() && rc.peek() == 41u32 { rc.pos += 1u64 }
+            else { rc.err = .Some("Unterminated group") }
+        } else {
+            let gid = rc.num_caps
+            rc.num_caps += 1u32
+            let _ = rc.emit(.SaveCap { slot: gid * 2u32 })
+            rc.parse_disjunction(depth + 1u64)
+            let _ = rc.emit(.SaveCap { slot: gid * 2u32 + 1u32 })
+            if !rc.at_end() && rc.peek() == 41u32 { rc.pos += 1u64 }
+            else { rc.err = .Some("Unterminated group") }
+        }
+    } else if ch == 92u32 {
+        rc.pos += 1u64
+        if rc.at_end() {
+            let _ = rc.emit(.Lit { cp: 92u32 })
+        } else {
+            let esc = rc.peek()
+            if esc == 100u32 { rc.pos += 1u64; let _ = rc.emit(.DigitClass { negated: false }) }
+            else if esc == 68u32 { rc.pos += 1u64; let _ = rc.emit(.DigitClass { negated: true }) }
+            else if esc == 119u32 { rc.pos += 1u64; let _ = rc.emit(.WordClass { negated: false }) }
+            else if esc == 87u32 { rc.pos += 1u64; let _ = rc.emit(.WordClass { negated: true }) }
+            else if esc == 115u32 { rc.pos += 1u64; let _ = rc.emit(.SpaceClass { negated: false }) }
+            else if esc == 83u32 { rc.pos += 1u64; let _ = rc.emit(.SpaceClass { negated: true }) }
+            else if esc >= 49u32 && esc <= 57u32 {
+                rc.pos += 1u64
+                let _ = rc.emit(.BackRef { group: esc - 48u32 })
+            } else {
+                let cp = rc.parse_escape_char()
+                let _ = rc.emit(.Lit { cp })
+            }
+        }
+    } else {
+        rc.pos += 1u64
+        let _ = rc.emit(.Lit { cp: ch })
+    }
+
+    let cap_end = rc.num_caps
+
+    // Check for quantifier
+    if rc.at_end() { return }
+    let qch = rc.peek()
+    let q_bounds: Option<(u32, Option<u32>)> = .None
+    if qch == 42u32 {
+        rc.pos += 1u64
+        q_bounds = .Some((0u32, .None))
+    } else if qch == 43u32 {
+        rc.pos += 1u64
+        q_bounds = .Some((1u32, .None))
+    } else if qch == 63u32 {
+        rc.pos += 1u64
+        q_bounds = .Some((0u32, .Some(1u32)))
+    } else if qch == 123u32 {
+        q_bounds = rc.parse_brace_quant()
+    }
+
+    if q_bounds is .Some((qmin, qmax_opt)) {
+        let lazy = false
+        if !rc.at_end() && rc.peek() == 63u32 {
+            lazy = true
+            rc.pos += 1u64
+        }
+        // Extract atom bytecode
+        let atom_ops: Vec<ReOp> = []
+        for i in atom_start.to_u64()..rc.ops.len() {
+            atom_ops.push(rc.ops[i])
+        }
+        while rc.ops.len() > atom_start.to_u64() {
+            let _ = rc.ops.pop() ?? .Match
+        }
+
+        let capped_min = if qmin > 512u32 { 512u32 } else { qmin }
+        // Emit mandatory `capped_min` repetitions
+        for _ in 0..capped_min.to_u64() {
+            let cur_base = rc.ops.len().to_u32()
+            let delta = cur_base.to_i64() - atom_start.to_i64()
+            append_relocated_ops(mut rc.ops, atom_ops.view_of(), atom_start, delta)
+        }
+
+        if qmax_opt is .Some(qmax) {
+            let extra = if qmax > capped_min { qmax - capped_min } else { 0u32 }
+            let capped_extra = if extra > 512u32 { 512u32 } else { extra }
+            for _ in 0..capped_extra.to_u64() {
+                let sp = rc.emit(.Split { first: 0u32, second: 0u32 })
+                let body_pc = rc.ops.len().to_u32()
+                if cap_end > cap_start {
+                    let _ = rc.emit(.ClearCaps { start_slot: cap_start * 2u32, end_slot: cap_end * 2u32 })
+                }
+                let copy_base = rc.ops.len().to_u32()
+                let delta = copy_base.to_i64() - atom_start.to_i64()
+                append_relocated_ops(mut rc.ops, atom_ops.view_of(), atom_start, delta)
+                let after_pc = rc.ops.len().to_u32()
+                if lazy {
+                    rc.ops[sp.to_u64()] = .Split { first: after_pc, second: body_pc }
+                } else {
+                    rc.ops[sp.to_u64()] = .Split { first: body_pc, second: after_pc }
+                }
+            }
+        } else {
+            // Unbounded tail: `*` (greedy or lazy) with empty-match progress guard
+            let pslot = rc.num_prog_slots
+            rc.num_prog_slots += 1u32
+            let loop_pc = rc.emit(.Split { first: 0u32, second: 0u32 })
+            let body_pc = rc.ops.len().to_u32()
+            let _ = rc.emit(.SaveProgress { slot: pslot })
+            if cap_end > cap_start {
+                let _ = rc.emit(.ClearCaps { start_slot: cap_start * 2u32, end_slot: cap_end * 2u32 })
+            }
+            let copy_base = rc.ops.len().to_u32()
+            let delta = copy_base.to_i64() - atom_start.to_i64()
+            append_relocated_ops(mut rc.ops, atom_ops.view_of(), atom_start, delta)
+            let _ = rc.emit(.CheckProgress { slot: pslot })
+            let _ = rc.emit(.Jump { target: loop_pc })
+            let end_pc = rc.ops.len().to_u32()
+            if lazy {
+                rc.ops[loop_pc.to_u64()] = .Split { first: end_pc, second: body_pc }
+            } else {
+                rc.ops[loop_pc.to_u64()] = .Split { first: body_pc, second: end_pc }
+            }
+        }
+    }
+}
+
+priv fn compile_regexp(pattern: str, flags: str) -> Result<ReProg, str> {
+    let global = str_contains_byte(flags, 103u8)
+    let ignore_case = str_contains_byte(flags, 105u8)
+    let multiline = str_contains_byte(flags, 109u8)
+    let dot_all = str_contains_byte(flags, 115u8)
+
+    // Validate flags
+    for i in 0..flags.len() {
+        let fb = flags.byte(i)
+        if fb != 103u8 && fb != 105u8 && fb != 109u8 && fb != 115u8 && fb != 117u8 && fb != 121u8 && fb != 100u8 {
+            return .Err("Invalid regular expression flags")
+        }
+    }
+
+    let pat_chars = str_to_chars(pattern)
+    let rc = ReCompiler {
+        pat: move pat_chars
+        pos: 0u64
+        ops: []
+        classes: []
+        sub_progs: []
+        num_caps: 1u32
+        num_prog_slots: 0u32
+        ignore_case
+        multiline
+        dot_all
+        global
+        err: .None
+    }
+    let _ = rc.emit(.SaveCap { slot: 0u32 })
+    rc.parse_disjunction(0u64)
+    let _ = rc.emit(.SaveCap { slot: 1u32 })
+    let _ = rc.emit(.Match)
+    if rc.err is .Some(msg) {
+        return .Err(msg)
+    }
+    .Ok(ReProg {
+        ops: move rc.ops
+        classes: move rc.classes
+        num_caps: rc.num_caps
+        num_prog_slots: rc.num_prog_slots
+        sub_progs: move rc.sub_progs
+        ignore_case
+        multiline
+        dot_all
+        global
+    })
+}
+
+priv fn match_char_class(spec: CharClassSpec, cp: u32, ignore_case: bool) -> bool {
+    let matched = false
+    if spec.has_digit && re_is_digit(cp) { matched = true }
+    if !matched && spec.has_non_digit && !re_is_digit(cp) { matched = true }
+    if !matched && spec.has_word && re_is_word(cp) { matched = true }
+    if !matched && spec.has_non_word && !re_is_word(cp) { matched = true }
+    if !matched && spec.has_space && re_is_space(cp) { matched = true }
+    if !matched && spec.has_non_space && !re_is_space(cp) { matched = true }
+    if !matched {
+        let cmp_cp = if ignore_case { re_lower_cp(cp) } else { cp }
+        matched = for r in spec.ranges {
+            if ignore_case {
+                let lo = re_lower_cp(r.lo)
+                let hi = re_lower_cp(r.hi)
+                if (cmp_cp >= lo && cmp_cp <= hi) || (cp >= r.lo && cp <= r.hi) {
+                    break true
+                }
+            } else {
+                if cp >= r.lo && cp <= r.hi {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+    }
+    if spec.negated { !matched } else { matched }
+}
+
+@derive(Copy)
+priv struct CapUndo {
+    is_prog: bool
+    slot: u32
+    prev: i64
+}
+
+@derive(Copy)
+priv struct BtFrame {
+    pc: u32
+    pos: u64
+    undo_len: u64
+}
+
+priv fn re_exec_at(prog: ReProg, chars: [u32], start_pos: u64, mut step_budget: u64) -> Option<Vec<i64>> {
+    let n = chars.len()
+    let cap_slots = (prog.num_caps * 2u32).to_u64()
+    let caps: Vec<i64> = Vec.filled<i64>(cap_slots, -1)
+    let progs: Vec<i64> = Vec.filled<i64>(prog.num_prog_slots.to_u64(), -1)
+    let undos: Vec<CapUndo> = []
+    let bt: Vec<BtFrame> = []
+
+    let pc: u32 = 0u32
+    let pos: u64 = start_pos
+
+    while step_budget > 0u64 {
+        step_budget -= 1u64
+        let op = prog.ops[pc.to_u64()]
+        let failed = false
+
+        match op {
+            .Match => return .Some(caps)
+            .Lit { cp } => {
+                if pos < n {
+                    let c = chars[pos]
+                    let ok = if prog.ignore_case { re_lower_cp(c) == re_lower_cp(cp) } else { c == cp }
+                    if ok { pos += 1u64; pc += 1u32 } else { failed = true }
+                } else {
+                    failed = true
+                }
+            }
+            .Dot => {
+                if pos < n && (prog.dot_all || !re_is_line_term(chars[pos])) {
+                    pos += 1u64
+                    pc += 1u32
+                } else {
+                    failed = true
+                }
+            }
+            .CharClass { class_id } => {
+                if pos < n && match_char_class(prog.classes[class_id.to_u64()], chars[pos], prog.ignore_case) {
+                    pos += 1u64
+                    pc += 1u32
+                } else {
+                    failed = true
+                }
+            }
+            .DigitClass { negated } => {
+                if pos < n && (re_is_digit(chars[pos]) != negated) {
+                    pos += 1u64
+                    pc += 1u32
+                } else {
+                    failed = true
+                }
+            }
+            .WordClass { negated } => {
+                if pos < n && (re_is_word(chars[pos]) != negated) {
+                    pos += 1u64
+                    pc += 1u32
+                } else {
+                    failed = true
+                }
+            }
+            .SpaceClass { negated } => {
+                if pos < n && (re_is_space(chars[pos]) != negated) {
+                    pos += 1u64
+                    pc += 1u32
+                } else {
+                    failed = true
+                }
+            }
+            .AnchorStart => {
+                let ok = pos == 0u64 || (prog.multiline && pos > 0u64 && re_is_line_term(chars[pos - 1u64]))
+                if ok { pc += 1u32 } else { failed = true }
+            }
+            .AnchorEnd => {
+                let ok = pos == n || (prog.multiline && pos < n && re_is_line_term(chars[pos]))
+                if ok { pc += 1u32 } else { failed = true }
+            }
+            .WordBoundary { negated } => {
+                let prev_w = pos > 0u64 && re_is_word(chars[pos - 1u64])
+                let cur_w = pos < n && re_is_word(chars[pos])
+                let is_b = prev_w != cur_w
+                if is_b != negated { pc += 1u32 } else { failed = true }
+            }
+            .BackRef { group } => {
+                let g = group.to_u64()
+                if g < prog.num_caps.to_u64() {
+                    let s = caps[g * 2u64]
+                    let e = caps[g * 2u64 + 1u64]
+                    if s < 0 || e < 0 {
+                        // Unmatched capture group matches empty string per ECMAScript spec
+                        pc += 1u32
+                    } else {
+                        let glen = (e - s).to_u64()
+                        if pos + glen <= n {
+                            let ok = for k in 0..glen {
+                                let ca = chars[s.to_u64() + k]
+                                let cb = chars[pos + k]
+                                let eq = if prog.ignore_case { re_lower_cp(ca) == re_lower_cp(cb) } else { ca == cb }
+                                if !eq { break false }
+                            } else {
+                                true
+                            }
+                            if ok {
+                                pos += glen
+                                pc += 1u32
+                            } else {
+                                failed = true
+                            }
+                        } else {
+                            failed = true
+                        }
+                    }
+                } else {
+                    failed = true
+                }
+            }
+            .SaveCap { slot } => {
+                let si = slot.to_u64()
+                if si < caps.len() {
+                    undos.push(CapUndo { is_prog: false, slot, prev: caps[si] })
+                    caps[si] = pos.to_i64()
+                }
+                pc += 1u32
+            }
+            .ClearCaps { start_slot, end_slot } => {
+                for si in start_slot.to_u64()..end_slot.to_u64() {
+                    if si < caps.len() && caps[si] != -1 {
+                        undos.push(CapUndo { is_prog: false, slot: si.to_u32(), prev: caps[si] })
+                        caps[si] = -1
+                    }
+                }
+                pc += 1u32
+            }
+            .SaveProgress { slot } => {
+                let si = slot.to_u64()
+                if si < progs.len() {
+                    undos.push(CapUndo { is_prog: true, slot, prev: progs[si] })
+                    progs[si] = pos.to_i64()
+                }
+                pc += 1u32
+            }
+            .CheckProgress { slot } => {
+                let si = slot.to_u64()
+                if si < progs.len() && progs[si] == pos.to_i64() {
+                    failed = true
+                } else {
+                    pc += 1u32
+                }
+            }
+            .Jump { target } => pc = target
+            .Split { first, second } => {
+                if bt.len() < 4096u64 {
+                    bt.push(BtFrame { pc: second, pos, undo_len: undos.len() })
+                }
+                pc = first
+            }
+            .Lookahead { sub_idx, negated } => {
+                let sub_res = re_exec_at(prog.sub_progs[sub_idx.to_u64()], chars, pos, mut step_budget)
+                let ok = sub_res.is_some() != negated
+                if ok { pc += 1u32 } else { failed = true }
+            }
+        }
+
+        if failed {
+            if bt.is_empty() { return .None }
+            let frame = bt.pop() ?? BtFrame { pc: 0u32, pos: 0u64, undo_len: 0u64 }
+            while undos.len() > frame.undo_len {
+                let u = undos.pop() ?? CapUndo { is_prog: false, slot: 0u32, prev: -1 }
+                if u.is_prog {
+                    progs[u.slot.to_u64()] = u.prev
+                } else {
+                    caps[u.slot.to_u64()] = u.prev
+                }
+            }
+            pc = frame.pc
+            pos = frame.pos
+        }
+    }
+    .None
+}
+
+priv fn re_find_from(prog: ReProg, chars: [u32], from_pos: u64) -> Option<ReMatch> {
+    let n = chars.len()
+    if from_pos > n { return .None }
+    let budget: u64 = 200000u64
+    let p = from_pos
+    while p <= n && budget > 0u64 {
+        if re_exec_at(prog, chars, p, mut budget) is .Some(raw_caps) {
+            let start = if raw_caps.len() >= 2u64 && raw_caps[0u64] >= 0 { raw_caps[0u64].to_u64() } else { p }
+            let end = if raw_caps.len() >= 2u64 && raw_caps[1u64] >= 0 { raw_caps[1u64].to_u64() } else { p }
+            let cap_strs: Vec<Option<str>> = []
+            for g in 0..prog.num_caps.to_u64() {
+                let cs = raw_caps[g * 2u64]
+                let ce = raw_caps[g * 2u64 + 1u64]
+                if cs >= 0 && ce >= cs {
+                    cap_strs.push(.Some(chars_slice_to_str(chars, cs.to_u64(), ce.to_u64())))
+                } else {
+                    cap_strs.push(.None)
+                }
+            }
+            return .Some(ReMatch { start, end, caps: move cap_strs })
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Expand ECMAScript replacement pattern (`$$`, `$&`, `` $` ``, `$'`, `$1`..`$99`) for a single match.
+priv fn expand_re_replacement(repl: str, chars: [u32], m: ReMatch) -> str {
+    let n = repl.len()
+    let buf = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b = repl.byte(i)
+        if b == 36u8 && i + 1u64 < n {
+            let b2 = repl.byte(i + 1u64)
+            if b2 == 36u8 {
+                buf.push_byte(36u8)
+                i += 2u64
+                continue
+            }
+            if b2 == 38u8 {
+                if !m.caps.is_empty() && m.caps[0u64] is .Some(full) { buf.push_str(full) }
+                i += 2u64
+                continue
+            }
+            if b2 == 96u8 {
+                buf.push_str(chars_slice_to_str(chars, 0u64, m.start))
+                i += 2u64
+                continue
+            }
+            if b2 == 39u8 {
+                buf.push_str(chars_slice_to_str(chars, m.end, chars.len()))
+                i += 2u64
+                continue
+            }
+            if b2 >= 49u8 && b2 <= 57u8 {
+                let gidx = (b2 - 48u8).to_u64()
+                let adv = 2u64
+                if i + 2u64 < n && repl.byte(i + 2u64) >= 48u8 && repl.byte(i + 2u64) <= 57u8 {
+                    let g2 = gidx * 10u64 + (repl.byte(i + 2u64) - 48u8).to_u64()
+                    if g2 < m.caps.len() {
+                        gidx = g2
+                        adv = 3u64
+                    }
+                }
+                if gidx < m.caps.len() {
+                    if m.caps[gidx] is .Some(cs) { buf.push_str(cs) }
+                    i += adv
+                    continue
+                }
+            }
+        }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    buf.to_str() ?? ""
+}
