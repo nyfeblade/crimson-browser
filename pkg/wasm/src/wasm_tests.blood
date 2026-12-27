@@ -1,0 +1,1063 @@
+/// Comprehensive binary-level unit test suite for `crimson.wasm`.
+/// Builds real WebAssembly 1.0 `.wasm` binaries and verifies decoding, static validation,
+/// structured control flow, recursion, linear memory, tables, globals, host imports,
+/// start functions, fuel exhaustion, and adversarial invalid-binary rejection.
+namespace crimson.wasm
+
+// ============================================================================
+// Binary Wasm 1.0 Assembler Helpers (Test-Only)
+// ============================================================================
+
+priv fn w_push_uleb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    while true {
+        let byte = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+}
+
+priv fn w_push_sleb32(mut out: Vec<u8>, val: i32) {
+    let v = val
+    while true {
+        let byte = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let sign_bit = (byte & 0x40u8) != 0u8
+        if (v == 0i32 && !sign_bit) || (v == -1i32 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+priv fn w_push_sleb64(mut out: Vec<u8>, val: i64) {
+    let v = val
+    while true {
+        let byte = (v & 0x7Fi64).to_u8()
+        v = v >> 7i64
+        let sign_bit = (byte & 0x40u8) != 0u8
+        if (v == 0i64 && !sign_bit) || (v == -1i64 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+priv fn w_push_f32_le(mut out: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn w_push_f64_le(mut out: Vec<u8>, v: f64) {
+    let bits = std.f64.to_bits(v)
+    for shift in 0..8u64 {
+        out.push(((bits >> (shift * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn w_push_bytes(mut out: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+}
+
+priv fn w_push_name(mut out: Vec<u8>, s: str) {
+    w_push_uleb(mut out, s.len().to_u32())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn w_module_header() -> Vec<u8> {
+    [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+}
+
+priv fn w_push_section(mut out: Vec<u8>, sec_id: u8, payload: [u8]) {
+    out.push(sec_id)
+    w_push_uleb(mut out, payload.len().to_u32())
+    w_push_bytes(mut out, payload)
+}
+
+priv fn w_encode_functype(params: [u8], results: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0x60u8]
+    w_push_uleb(mut b, params.len().to_u32())
+    w_push_bytes(mut b, params)
+    w_push_uleb(mut b, results.len().to_u32())
+    w_push_bytes(mut b, results)
+    b
+}
+
+priv fn w_encode_body(locals: [(u32, u8)], body_ops: [u8]) -> Vec<u8> {
+    let inner: Vec<u8> = []
+    w_push_uleb(mut inner, locals.len().to_u32())
+    for i in 0..locals.len() {
+        w_push_uleb(mut inner, locals[i].0)
+        inner.push(locals[i].1)
+    }
+    w_push_bytes(mut inner, body_ops)
+    inner.push(0x0Bu8) // end
+    let out: Vec<u8> = []
+    w_push_uleb(mut out, inner.len().to_u32())
+    w_push_bytes(mut out, inner.view_of())
+    out
+}
+
+priv fn w_single_fn_module(export_name: str, params: [u8], results: [u8], locals: [(u32, u8)], body_ops: [u8]) -> Vec<u8> {
+    let wasm = w_module_header()
+    // Type section (1)
+    let ts: Vec<u8> = [1u8]
+    let ft = w_encode_functype(params, results)
+    w_push_bytes(mut ts, ft.view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    // Function section (3)
+    w_push_section(mut wasm, 3u8, [1u8, 0u8])
+    // Export section (7)
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, export_name)
+    es.push(0x00u8)
+    es.push(0x00u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // Code section (10)
+    let cs: Vec<u8> = [1u8]
+    let bd = w_encode_body(locals, body_ops)
+    w_push_bytes(mut cs, bd.view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+    wasm
+}
+
+priv fn host_add_scaled(args: [WasmVal]) -> Result<Vec<WasmVal>, str> {
+    let .Some(a) = args[0u64].as_i32() else { return .Err("expected i32") }
+    let .Some(b) = args[1u64].as_i32() else { return .Err("expected i32") }
+    .Ok([WasmVal.i32_val(a * 10i32 + b)])
+}
+
+priv fn host_sum_mem(mut mem: WasmMemory, args: [WasmVal]) -> Result<Vec<WasmVal>, str> {
+    let .Some(ptr) = args[0u64].as_i32() else { return .Err("expected ptr") }
+    let .Some(len) = args[1u64].as_i32() else { return .Err("expected len") }
+    let slice = mem.read_bytes(ptr.to_u32(), len.to_u32())?
+    let sum: i32 = 0i32
+    for i in 0..slice.len() {
+        sum += slice[i].to_i32()
+    }
+    mem.store_u32_le(ptr.to_u32(), 64u32, sum.to_u32())?
+    .Ok([WasmVal.i32_val(sum)])
+}
+
+// ============================================================================
+// Tests (28 Comprehensive WebAssembly 1.0 Binary & VM Tests)
+// ============================================================================
+
+test "wasm decoder validates header magic, version, and custom sections" {
+    assert decode_module([0x00u8, 0x61u8]).is_err()
+    assert decode_module([0x01u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]).is_err()
+    assert decode_module([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]).is_err()
+
+    let wasm = w_module_header()
+    let custom: Vec<u8> = []
+    w_push_name(mut custom, "producers")
+    w_push_bytes(mut custom, [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    w_push_section(mut wasm, 0u8, custom.view_of())
+
+    let .Ok(m) = decode_module(wasm.view_of()) else { assert false; return }
+    assert m.custom_sections.len() == 1u64
+    assert m.custom_sections[0u64].name == "producers"
+    assert m.custom_sections[0u64].data.len() == 4u64
+    assert validate_module(m).is_ok()
+}
+
+test "wasm LEB128 decoders handle boundary values and reject overflow" {
+    let .Ok((u0, p0)) = decode_uleb128_u32([0xE5u8, 0x8Eu8, 0x26u8], 0u64) else { assert false; return }
+    assert u0 == 624485u32 && p0 == 3u64
+
+    // u32::MAX = 0xFFFFFFFF -> [FF, FF, FF, FF, 0F]
+    let .Ok((umax, _)) = decode_uleb128_u32([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8], 0u64) else { assert false; return }
+    assert umax == 0xFFFFFFFFu32
+    // Overflow on 5th byte (0x10 has bit 4 set)
+    assert decode_uleb128_u32([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x10u8], 0u64).is_err()
+
+    // Signed -123456 -> [0xC0, 0xBB, 0x78]
+    let .Ok((s1, _)) = decode_sleb128_i32([0xC0u8, 0xBBu8, 0x78u8], 0u64) else { assert false; return }
+    assert s1 == -123456i32
+    // i32::MIN = -2147483648 -> [80, 80, 80, 80, 78]
+    let .Ok((smin, _)) = decode_sleb128_i32([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x78u8], 0u64) else { assert false; return }
+    assert smin == std.i32.MIN
+    // Invalid sign extension on 5th byte
+    assert decode_sleb128_i32([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x70u8], 0u64).is_err()
+
+    // i64 roundtrip
+    let buf64: Vec<u8> = []
+    w_push_sleb64(mut buf64, -9000000000000i64)
+    let .Ok((s64, _)) = decode_sleb128_i64(buf64.view_of(), 0u64) else { assert false; return }
+    assert s64 == -9000000000000i64
+}
+
+test "wasm decoder rejects out-of-order sections, unknown opcodes, and truncated sections" {
+    // Export (7) before Type (1)
+    let bad_order = w_module_header()
+    w_push_section(mut bad_order, 7u8, [0u8])
+    w_push_section(mut bad_order, 1u8, [0u8])
+    assert decode_module(bad_order.view_of()).is_err()
+
+    // Duplicate Type section
+    let dup = w_module_header()
+    w_push_section(mut dup, 1u8, [0u8])
+    w_push_section(mut dup, 1u8, [0u8])
+    assert decode_module(dup.view_of()).is_err()
+
+    // Truncated section length
+    let trunc = w_module_header()
+    trunc.push(1u8)
+    trunc.push(50u8)
+    trunc.push(0u8)
+    assert decode_module(trunc.view_of()).is_err()
+
+    // Illegal opcode 0xFE
+    let bad_op = w_single_fn_module("f", [], [], [], [0xFEu8])
+    assert decode_module(bad_op.view_of()).is_err()
+}
+
+test "wasm recursive factorial computes fact(10) == 3628800" {
+    // fn fact(n: i32) -> i32 { if n <= 1 { 1 } else { n * fact(n - 1) } }
+    let ops: Vec<u8> = [
+        0x20u8, 0x00u8,       // local.get 0
+        0x41u8, 0x01u8,       // i32.const 1
+        0x4Cu8,               // i32.le_s
+        0x04u8, 0x7Fu8,       // if (result i32)
+        0x41u8, 0x01u8,       //   i32.const 1
+        0x05u8,               // else
+        0x20u8, 0x00u8,       //   local.get 0
+        0x20u8, 0x00u8,       //   local.get 0
+        0x41u8, 0x01u8,       //   i32.const 1
+        0x6Bu8,               //   i32.sub
+        0x10u8, 0x00u8,       //   call 0 (fact)
+        0x6Cu8,               //   i32.mul
+        0x0Bu8,               // end
+    ]
+    let wasm = w_single_fn_module("fact", [0x7Fu8], [0x7Fu8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+
+    let .Ok(r0) = inst.call_export("fact", [WasmVal.i32_val(0i32)]) else { assert false; return }
+    assert r0[0u64] == WasmVal.i32_val(1i32)
+
+    let .Ok(r10) = inst.call_export("fact", [WasmVal.i32_val(10i32)]) else { assert false; return }
+    assert r10[0u64] == WasmVal.i32_val(3628800i32)
+}
+
+test "wasm recursive fibonacci computes fib(12) == 144" {
+    let ops: Vec<u8> = [
+        0x20u8, 0x00u8,       // local.get 0
+        0x41u8, 0x02u8,       // i32.const 2
+        0x48u8,               // i32.lt_s
+        0x04u8, 0x7Fu8,       // if (result i32)
+        0x20u8, 0x00u8,       //   local.get 0
+        0x05u8,               // else
+        0x20u8, 0x00u8,       //   local.get 0
+        0x41u8, 0x01u8,       //   i32.const 1
+        0x6Bu8,               //   i32.sub
+        0x10u8, 0x00u8,       //   call 0
+        0x20u8, 0x00u8,       //   local.get 0
+        0x41u8, 0x02u8,       //   i32.const 2
+        0x6Bu8,               //   i32.sub
+        0x10u8, 0x00u8,       //   call 0
+        0x6Au8,               //   i32.add
+        0x0Bu8,               // end
+    ]
+    let wasm = w_single_fn_module("fib", [0x7Fu8], [0x7Fu8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+
+    let .Ok(r12) = inst.call_export("fib", [WasmVal.i32_val(12i32)]) else { assert false; return }
+    assert r12[0u64] == WasmVal.i32_val(144i32)
+    assert inst.last_steps_used() > 100u64
+}
+
+test "wasm iterative loop with block, br_if, and local.tee sums 1..=n" {
+    // locals: 0=n, 1=i, 2=acc
+    let ops: Vec<u8> = [
+        0x02u8, 0x40u8,       // block $exit
+        0x03u8, 0x40u8,       //   loop $cont
+        0x20u8, 0x01u8,       //     local.get 1 (i)
+        0x20u8, 0x00u8,       //     local.get 0 (n)
+        0x4Au8,               //     i32.gt_s
+        0x0Du8, 0x01u8,       //     br_if 1 ($exit)
+        0x20u8, 0x02u8,       //     local.get 2 (acc)
+        0x20u8, 0x01u8,       //     local.get 1 (i)
+        0x6Au8,               //     i32.add
+        0x21u8, 0x02u8,       //     local.set 2 (acc)
+        0x20u8, 0x01u8,       //     local.get 1 (i)
+        0x41u8, 0x01u8,       //     i32.const 1
+        0x6Au8,               //     i32.add
+        0x22u8, 0x01u8,       //     local.tee 1 (i)
+        0x1Au8,               //     drop
+        0x0Cu8, 0x00u8,       //     br 0 ($cont)
+        0x0Bu8,               //   end loop
+        0x0Bu8,               // end block
+        0x20u8, 0x02u8,       // local.get 2 (acc)
+    ]
+    let wasm = w_single_fn_module("sum_to", [0x7Fu8], [0x7Fu8], [(2u32, 0x7Fu8)], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+
+    let .Ok(r) = inst.call_export("sum_to", [WasmVal.i32_val(100i32)]) else { assert false; return }
+    assert r[0u64] == WasmVal.i32_val(5050i32)
+}
+
+test "wasm br_table switch dispatches exact cases and default target in O(1)" {
+    // block $out (result i32)
+    //   block $def
+    //     block $c2
+    //       block $c1
+    //         block $c0
+    //           local.get 0
+    //           br_table [0, 1, 2] default=3
+    //         end -> i32.const 10; br 3
+    //       end -> i32.const 20; br 2
+    //     end -> i32.const 30; br 1
+    //   end -> i32.const 99
+    // end
+    let ops: Vec<u8> = [
+        0x02u8, 0x7Fu8,
+        0x02u8, 0x40u8,
+        0x02u8, 0x40u8,
+        0x02u8, 0x40u8,
+        0x02u8, 0x40u8,
+        0x20u8, 0x00u8,
+        0x0Eu8, 0x03u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8,
+        0x0Bu8,
+        0x41u8, 10u8, 0x0Cu8, 0x03u8,
+        0x0Bu8,
+        0x41u8, 20u8, 0x0Cu8, 0x02u8,
+        0x0Bu8,
+        0x41u8, 30u8, 0x0Cu8, 0x01u8,
+        0x0Bu8,
+        0x41u8, 0xE3u8, 0x00u8, // sleb32(99)
+        0x0Bu8,
+    ]
+    let wasm = w_single_fn_module("sw", [0x7Fu8], [0x7Fu8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+
+    let .Ok(r0) = inst.call_export("sw", [WasmVal.i32_val(0i32)]) else { assert false; return }
+    let .Ok(r1) = inst.call_export("sw", [WasmVal.i32_val(1i32)]) else { assert false; return }
+    let .Ok(r2) = inst.call_export("sw", [WasmVal.i32_val(2i32)]) else { assert false; return }
+    let .Ok(rd) = inst.call_export("sw", [WasmVal.i32_val(77i32)]) else { assert false; return }
+    let .Ok(rn) = inst.call_export("sw", [WasmVal.i32_val(-1i32)]) else { assert false; return }
+    assert r0[0u64] == WasmVal.i32_val(10i32)
+    assert r1[0u64] == WasmVal.i32_val(20i32)
+    assert r2[0u64] == WasmVal.i32_val(30i32)
+    assert rd[0u64] == WasmVal.i32_val(99i32)
+    assert rn[0u64] == WasmVal.i32_val(99i32)
+}
+
+test "wasm i32 arithmetic wrapping, shifts, rotates, clz/ctz/popcnt, and div/rem traps" {
+    // Test wrapping i32.add: i32::MAX + 1 == i32::MIN
+    let add_w = w_single_fn_module("add", [0x7Fu8, 0x7Fu8], [0x7Fu8], [], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8])
+    let .Ok(inst) = WasmInstance.from_bytes(add_w.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r_wrap) = inst.call_export("add", [WasmVal.i32_val(std.i32.MAX), WasmVal.i32_val(1i32)]) else { assert false; return }
+    assert r_wrap[0u64] == WasmVal.i32_val(std.i32.MIN)
+
+    // Test clz, ctz, popcnt, rotl, rotr
+    let bit_ops: Vec<u8> = [
+        0x20u8, 0x00u8, 0x67u8, // clz(0x00F00000) == 8
+        0x20u8, 0x00u8, 0x68u8, // ctz(0x00F00000) == 20
+        0x6Au8,                 // 28
+        0x20u8, 0x00u8, 0x69u8, // popcnt(0x00F00000) == 4
+        0x6Au8,                 // 32
+    ]
+    let bw = w_single_fn_module("bits", [0x7Fu8], [0x7Fu8], [], bit_ops.view_of())
+    let .Ok(bi) = WasmInstance.from_bytes(bw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(rb) = bi.call_export("bits", [WasmVal.i32_val(0x00F00000i32)]) else { assert false; return }
+    assert rb[0u64] == WasmVal.i32_val(32i32)
+
+    // Test rotl(0x80000001, 1) == 0x00000003
+    let rw = w_single_fn_module("rotl", [0x7Fu8, 0x7Fu8], [0x7Fu8], [], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x77u8])
+    let .Ok(ri) = WasmInstance.from_bytes(rw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(rr) = ri.call_export("rotl", [WasmVal.i32_val(0x80000001u32.to_i32()), WasmVal.i32_val(1i32)]) else { assert false; return }
+    assert rr[0u64] == WasmVal.i32_val(3i32)
+
+    // Test div_s trap on zero and MIN / -1, and rem_s MIN % -1 == 0
+    let dw = w_single_fn_module("divs", [0x7Fu8, 0x7Fu8], [0x7Fu8], [], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Du8])
+    let .Ok(di) = WasmInstance.from_bytes(dw.view_of(), WasmImports.new()) else { assert false; return }
+    assert di.call_export("divs", [WasmVal.i32_val(10i32), WasmVal.i32_val(0i32)]).is_err()
+    assert di.call_export("divs", [WasmVal.i32_val(std.i32.MIN), WasmVal.i32_val(-1i32)]).is_err()
+
+    let remw = w_single_fn_module("rems", [0x7Fu8, 0x7Fu8], [0x7Fu8], [], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Fu8])
+    let .Ok(remi) = WasmInstance.from_bytes(remw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(rem_min) = remi.call_export("rems", [WasmVal.i32_val(std.i32.MIN), WasmVal.i32_val(-1i32)]) else { assert false; return }
+    assert rem_min[0u64] == WasmVal.i32_val(0i32)
+}
+
+test "wasm i64 arithmetic, bitwise, sign extensions, and wrap/extend conversions" {
+    // fn f(a: i64, b: i64) -> i64 { (a * b + 1) ^ (a >> 4) }
+    let ops: Vec<u8> = [
+        0x20u8, 0x00u8, // local.get 0
+        0x20u8, 0x01u8, // local.get 1
+        0x7Eu8,         // i64.mul
+        0x42u8, 0x01u8, // i64.const 1
+        0x7Cu8,         // i64.add
+        0x20u8, 0x00u8, // local.get 0
+        0x42u8, 0x04u8, // i64.const 4
+        0x87u8,         // i64.shr_s
+        0x85u8,         // i64.xor
+    ]
+    let wasm = w_single_fn_module("calc64", [0x7Eu8, 0x7Eu8], [0x7Eu8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(res) = inst.call_export("calc64", [WasmVal.i64_val(-160i64), WasmVal.i64_val(1000000i64)]) else { assert false; return }
+    let expected = ((-160i64 * 1000000i64) + 1i64) ^ (-10i64)
+    assert res[0u64] == WasmVal.i64_val(expected)
+
+    // Test i64.extend_i32_u vs i64.extend_i32_s on -1i32
+    let ext_ops: Vec<u8> = [
+        0x20u8, 0x00u8, 0xADu8, // i64.extend_i32_u (-1 -> 0xFFFFFFFF)
+        0x20u8, 0x00u8, 0xACu8, // i64.extend_i32_s (-1 -> -1)
+        0x7Du8,                 // i64.sub -> 0x100000000
+    ]
+    let ew = w_single_fn_module("ext", [0x7Fu8], [0x7Eu8], [], ext_ops.view_of())
+    let .Ok(ei) = WasmInstance.from_bytes(ew.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(er) = ei.call_export("ext", [WasmVal.i32_val(-1i32)]) else { assert false; return }
+    assert er[0u64] == WasmVal.i64_val(4294967296i64)
+}
+
+test "wasm f32 and f64 math: sqrt, nearest ties-to-even, min/max, copysign, conversions" {
+    // f64.sqrt(a*a + b*b)
+    let hypot_ops: Vec<u8> = [
+        0x20u8, 0x00u8, 0x20u8, 0x00u8, 0xA2u8, // a*a
+        0x20u8, 0x01u8, 0x20u8, 0x01u8, 0xA2u8, // b*b
+        0xA0u8,                                  // add
+        0x9Fu8,                                  // f64.sqrt
+    ]
+    let hw = w_single_fn_module("hypot", [0x7Cu8, 0x7Cu8], [0x7Cu8], [], hypot_ops.view_of())
+    let .Ok(hi) = WasmInstance.from_bytes(hw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(hr) = hi.call_export("hypot", [WasmVal.f64_val(3.0), WasmVal.f64_val(4.0)]) else { assert false; return }
+    assert hr[0u64] == WasmVal.f64_val(5.0)
+
+    // f64.nearest ties-to-even: nearest(2.5) == 2.0, nearest(3.5) == 4.0
+    let nw = w_single_fn_module("near", [0x7Cu8], [0x7Cu8], [], [0x20u8, 0x00u8, 0x9Eu8])
+    let .Ok(ni) = WasmInstance.from_bytes(nw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(n2) = ni.call_export("near", [WasmVal.f64_val(2.5)]) else { assert false; return }
+    let .Ok(n3) = ni.call_export("near", [WasmVal.f64_val(3.5)]) else { assert false; return }
+    assert n2[0u64] == WasmVal.f64_val(2.0)
+    assert n3[0u64] == WasmVal.f64_val(4.0)
+
+    // f32.min(-0.0, +0.0) preserves -0.0 sign bit, NaN propagates
+    let mw = w_single_fn_module("fmin", [0x7Du8, 0x7Du8], [0x7Du8], [], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x96u8])
+    let .Ok(mi) = WasmInstance.from_bytes(mw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(m0) = mi.call_export("fmin", [WasmVal.f32_val(-0.0), WasmVal.f32_val(0.0)]) else { assert false; return }
+    let .Some(m0_f) = m0[0u64].as_f32() else { assert false; return }
+    assert (std.f32.to_bits(m0_f) & std.f32.SIGN) != 0u32
+    let .Ok(mnan) = mi.call_export("fmin", [WasmVal.f32_val(std.f32.NAN), WasmVal.f32_val(1.0)]) else { assert false; return }
+    let .Some(mnan_f) = mnan[0u64].as_f32() else { assert false; return }
+    assert std.f32.is_nan(mnan_f)
+
+    // i32.trunc_f64_s traps on NaN and out-of-range
+    let tw = w_single_fn_module("trunc", [0x7Cu8], [0x7Fu8], [], [0x20u8, 0x00u8, 0xAAu8])
+    let .Ok(ti) = WasmInstance.from_bytes(tw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(tok) = ti.call_export("trunc", [WasmVal.f64_val(-42.9)]) else { assert false; return }
+    assert tok[0u64] == WasmVal.i32_val(-42i32)
+    assert ti.call_export("trunc", [WasmVal.f64_val(std.f64.NAN)]).is_err()
+    assert ti.call_export("trunc", [WasmVal.f64_val(3000000000.0)]).is_err()
+}
+
+test "wasm linear memory data segment, sub-width load/store, and bounds traps" {
+    let wasm = w_module_header()
+    // Types: 0: (i32) -> (i32), 1: (i32, i32) -> ()
+    let ts: Vec<u8> = [2u8]
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8], [0x7Fu8]).view_of())
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8, 0x7Fu8], []).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    // Functions: 0 (read_i32), 1 (write_i32), 2 (load8_s)
+    w_push_section(mut wasm, 3u8, [3u8, 0u8, 1u8, 0u8])
+    // Memory: min 1 page, max 2 pages
+    w_push_section(mut wasm, 5u8, [1u8, 0x01u8, 1u8, 2u8])
+    // Exports
+    let es: Vec<u8> = [3u8]
+    w_push_name(mut es, "load32"); es.push(0x00u8); es.push(0x00u8)
+    w_push_name(mut es, "store32"); es.push(0x00u8); es.push(0x01u8)
+    w_push_name(mut es, "load8s"); es.push(0x00u8); es.push(0x02u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // Code
+    let cs: Vec<u8> = [3u8]
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x28u8, 0x02u8, 0x04u8]).view_of()) // i32.load offset=4
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x36u8, 0x02u8, 0x00u8]).view_of()) // i32.store
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x2Cu8, 0x00u8, 0x00u8]).view_of()) // i32.load8_s
+    w_push_section(mut wasm, 10u8, cs.view_of())
+    // Data segment at offset 16: "Hi!\xFE"
+    let ds: Vec<u8> = [1u8, 0x00u8, 0x41u8, 16u8, 0x0Bu8, 4u8, 0x48u8, 0x69u8, 0x21u8, 0xFEu8]
+    w_push_section(mut wasm, 11u8, ds.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    // Verify data segment loaded
+    let .Ok(raw) = inst.read_memory(16u32, 4u32) else { assert false; return }
+    assert raw[0u64] == 0x48u8 && raw[1u64] == 0x69u8 && raw[2u64] == 0x21u8 && raw[3u64] == 0xFEu8
+    // Signed load8_s of 0xFE == -2
+    let .Ok(s8) = inst.call_export("load8s", [WasmVal.i32_val(19i32)]) else { assert false; return }
+    assert s8[0u64] == WasmVal.i32_val(-2i32)
+
+    // Store & load with static offset=4
+    assert inst.call_export("store32", [WasmVal.i32_val(104i32), WasmVal.i32_val(0x12345678i32)]).is_ok()
+    let .Ok(ld) = inst.call_export("load32", [WasmVal.i32_val(100i32)]) else { assert false; return }
+    assert ld[0u64] == WasmVal.i32_val(0x12345678i32)
+
+    // Bounds trap: reading past 65536 AND u32 wrap-around attempt (0xFFFFFFFC + offset 4) MUST trap!
+    assert inst.call_export("load32", [WasmVal.i32_val(65532i32)]).is_err()
+    assert inst.call_export("load32", [WasmVal.i32_val(0xFFFFFFFCu32.to_i32())]).is_err()
+}
+
+test "wasm memory.size, memory.grow, and sandbox max_memory_pages cap" {
+    let wasm = w_module_header()
+    let ts: Vec<u8> = [2u8]
+    w_push_bytes(mut ts, w_encode_functype([], [0x7Fu8]).view_of())
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8], [0x7Fu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    w_push_section(mut wasm, 3u8, [2u8, 0u8, 1u8])
+    // Memory: min 1, max 10
+    w_push_section(mut wasm, 5u8, [1u8, 0x01u8, 1u8, 10u8])
+    let es: Vec<u8> = [2u8]
+    w_push_name(mut es, "sz"); es.push(0x00u8); es.push(0x00u8)
+    w_push_name(mut es, "grow"); es.push(0x00u8); es.push(0x01u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    let cs: Vec<u8> = [2u8]
+    w_push_bytes(mut cs, w_encode_body([], [0x3Fu8, 0x00u8]).view_of())
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x40u8, 0x00u8]).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    // Cap sandbox to 3 pages even though module declares max 10
+    let cfg = WasmConfig { max_memory_pages: 3u32 }
+    let .Ok(inst) = WasmInstance.from_bytes_with_config(wasm.view_of(), WasmImports.new(), cfg) else { assert false; return }
+    assert inst.memory_size_pages() == 1u32
+
+    let .Ok(g1) = inst.call_export("grow", [WasmVal.i32_val(2i32)]) else { assert false; return }
+    assert g1[0u64] == WasmVal.i32_val(1i32)
+    assert inst.memory_size_pages() == 3u32
+
+    // Growing by 1 more exceeds sandbox cap 3 -> must return -1, NOT trap or OOM!
+    let .Ok(g2) = inst.call_export("grow", [WasmVal.i32_val(1i32)]) else { assert false; return }
+    assert g2[0u64] == WasmVal.i32_val(-1i32)
+    assert inst.memory_size_pages() == 3u32
+
+    // Hostile module requesting min=50 pages fails instantiation under cap=3
+    let hostile = w_module_header()
+    w_push_section(mut hostile, 5u8, [1u8, 0x00u8, 50u8])
+    assert WasmInstance.from_bytes_with_config(hostile.view_of(), WasmImports.new(), cfg).is_err()
+}
+
+test "wasm call_indirect via table & element section dispatches and traps on mismatch" {
+    let wasm = w_module_header()
+    // Type 0: (i32) -> (i32), Type 1: (i32, i32) -> (i32)
+    let ts: Vec<u8> = [2u8]
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8], [0x7Fu8]).view_of())
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8, 0x7Fu8], [0x7Fu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    // Funcs: 0=double (type 0), 1=square (type 0), 2=add (type 1), 3=dispatch (type 1: (x, idx) -> call_indirect type 0)
+    w_push_section(mut wasm, 3u8, [4u8, 0u8, 0u8, 1u8, 1u8])
+    // Table: funcref 0x70, min 4
+    w_push_section(mut wasm, 4u8, [1u8, 0x70u8, 0x00u8, 4u8])
+    // Export dispatch (func 3)
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "dispatch"); es.push(0x00u8); es.push(3u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // Element segment at table 0, offset 0: [func 0, func 1, func 2] (slot 3 left uninitialized)
+    w_push_section(mut wasm, 9u8, [1u8, 0x00u8, 0x41u8, 0x00u8, 0x0Bu8, 3u8, 0u8, 1u8, 2u8])
+    // Code
+    let cs: Vec<u8> = [4u8]
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x41u8, 0x02u8, 0x6Cu8]).view_of()) // x*2
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x20u8, 0x00u8, 0x6Cu8]).view_of()) // x*x
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8]).view_of()) // x+y
+    w_push_bytes(mut cs, w_encode_body([], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x11u8, 0x00u8, 0x00u8]).view_of()) // call_indirect type 0
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r0) = inst.call_export("dispatch", [WasmVal.i32_val(7i32), WasmVal.i32_val(0i32)]) else { assert false; return }
+    let .Ok(r1) = inst.call_export("dispatch", [WasmVal.i32_val(7i32), WasmVal.i32_val(1i32)]) else { assert false; return }
+    assert r0[0u64] == WasmVal.i32_val(14i32)
+    assert r1[0u64] == WasmVal.i32_val(49i32)
+    // Slot 2 has wrong signature (type 1 != type 0) -> trap!
+    assert inst.call_export("dispatch", [WasmVal.i32_val(7i32), WasmVal.i32_val(2i32)]).is_err()
+    // Slot 3 is uninitialized -> trap!
+    assert inst.call_export("dispatch", [WasmVal.i32_val(7i32), WasmVal.i32_val(3i32)]).is_err()
+    // Slot 9 is out of bounds -> trap!
+    assert inst.call_export("dispatch", [WasmVal.i32_val(7i32), WasmVal.i32_val(9i32)]).is_err()
+}
+
+test "wasm globals and start function execute automatically at instantiation" {
+    let wasm = w_module_header()
+    // Type 0: () -> (), Type 1: () -> (i32)
+    let ts: Vec<u8> = [2u8]
+    w_push_bytes(mut ts, w_encode_functype([], []).view_of())
+    w_push_bytes(mut ts, w_encode_functype([], [0x7Fu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    // Func 0: start (sets global 0 = 42 and stores 99 at mem[0]), Func 1: inc_and_get
+    w_push_section(mut wasm, 3u8, [2u8, 0u8, 1u8])
+    w_push_section(mut wasm, 5u8, [1u8, 0x00u8, 1u8])
+    // Global 0: mut i32 = 10
+    w_push_section(mut wasm, 6u8, [1u8, 0x7Fu8, 0x01u8, 0x41u8, 10u8, 0x0Bu8])
+    // Exports: inc (func 1), counter (global 0)
+    let es: Vec<u8> = [2u8]
+    w_push_name(mut es, "inc"); es.push(0x00u8); es.push(1u8)
+    w_push_name(mut es, "counter"); es.push(0x03u8); es.push(0u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // Start section (8): func 0
+    w_push_section(mut wasm, 8u8, [0u8])
+    // Code
+    let cs: Vec<u8> = [2u8]
+    w_push_bytes(mut cs, w_encode_body([], [
+        0x41u8, 42u8, 0x24u8, 0x00u8,             // global.set 0 = 42
+        0x41u8, 0x00u8, 0x41u8, 0xE3u8, 0x00u8, 0x36u8, 0x02u8, 0x00u8, // mem[0] = 99
+    ]).view_of())
+    w_push_bytes(mut cs, w_encode_body([], [
+        0x23u8, 0x00u8, 0x41u8, 0x01u8, 0x6Au8, 0x24u8, 0x00u8,
+        0x23u8, 0x00u8,
+    ]).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(g0) = inst.get_global("counter") else { assert false; return }
+    assert g0 == WasmVal.i32_val(42i32)
+    let .Ok(m0) = inst.memories[0u64].load_i32_le(0u32, 0u32) else { assert false; return }
+    assert m0 == 99i32
+
+    let .Ok(r1) = inst.call_export("inc", []) else { assert false; return }
+    assert r1[0u64] == WasmVal.i32_val(43i32)
+}
+
+test "wasm host imports: pure callback, memory callback, and recorded log" {
+    let wasm = w_module_header()
+    // Type 0: (i32, i32) -> (i32), Type 1: (i32) -> ()
+    let ts: Vec<u8> = [2u8]
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8, 0x7Fu8], [0x7Fu8]).view_of())
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8], []).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    // Imports: 0=env.scale (type 0), 1=env.sum_mem (type 0), 2=env.trace (type 1)
+    let imps: Vec<u8> = [3u8]
+    w_push_name(mut imps, "env"); w_push_name(mut imps, "scale"); imps.push(0x00u8); imps.push(0u8)
+    w_push_name(mut imps, "env"); w_push_name(mut imps, "sum_mem"); imps.push(0x00u8); imps.push(0u8)
+    w_push_name(mut imps, "env"); w_push_name(mut imps, "trace"); imps.push(0x00u8); imps.push(1u8)
+    w_push_section(mut wasm, 2u8, imps.view_of())
+    // Func 3 (local 0): type 0 -> calls scale(a,b), traces result, returns sum_mem(0, 4) + scale(a,b)
+    w_push_section(mut wasm, 3u8, [1u8, 0u8])
+    w_push_section(mut wasm, 5u8, [1u8, 0x00u8, 1u8])
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "run"); es.push(0x00u8); es.push(3u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([(1u32, 0x7Fu8)], [
+        0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x10u8, 0x00u8, // call scale(a, b)
+        0x22u8, 0x02u8,                                 // local.tee 2
+        0x10u8, 0x02u8,                                 // call trace(res)
+        0x41u8, 0x00u8, 0x41u8, 0x04u8, 0x10u8, 0x01u8, // call sum_mem(0, 4)
+        0x20u8, 0x02u8, 0x6Au8,                         // + local 2
+    ]).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+    // Data segment at offset 0: [10, 20, 30, 40] (sum = 100)
+    w_push_section(mut wasm, 11u8, [1u8, 0x00u8, 0x41u8, 0x00u8, 0x0Bu8, 4u8, 10u8, 20u8, 30u8, 40u8])
+
+    let host = WasmImports.new()
+    host.register_func(ImportName { module: "env", name: "scale" }, host_add_scaled)
+    host.register_mem_func(ImportName { module: "env", name: "sum_mem" }, host_sum_mem)
+    host.register_record_func(ImportName { module: "env", name: "trace" })
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), host) else { assert false; return }
+    let .Ok(res) = inst.call_export("run", [WasmVal.i32_val(5i32), WasmVal.i32_val(7i32)]) else { assert false; return }
+    // scale(5, 7) = 57; sum_mem(0, 4) = 100; total = 157
+    assert res[0u64] == WasmVal.i32_val(157i32)
+    // Verify host_sum_mem wrote 100 at offset 64 in linear memory
+    let .Ok(written) = inst.memories[0u64].load_i32_le(0u32, 64u32) else { assert false; return }
+    assert written == 100i32
+    // Verify recorded trace call
+    assert inst.host_calls.len() == 3u64
+    assert inst.host_calls[1u64].name == "trace"
+    assert inst.host_calls[1u64].args[0u64] == WasmVal.i32_val(57i32)
+}
+
+test "wasm fuel budget traps infinite loop and recursion cap traps infinite recursion" {
+    // Infinite loop: loop { br 0 }
+    let loop_wasm = w_single_fn_module("spin", [], [], [], [0x03u8, 0x40u8, 0x0Cu8, 0x00u8, 0x0Bu8])
+    let cfg = WasmConfig { max_steps: 250u64, max_call_depth: 32u32 }
+    let .Ok(inst) = WasmInstance.from_bytes_with_config(loop_wasm.view_of(), WasmImports.new(), cfg) else { assert false; return }
+    let res = inst.call_export("spin", [])
+    assert res is .Err(msg) && msg == "fuel exhausted"
+
+    // Infinite recursion: fn rec() { call 0 }
+    let rec_wasm = w_single_fn_module("rec", [], [], [], [0x10u8, 0x00u8])
+    let .Ok(rinst) = WasmInstance.from_bytes_with_config(rec_wasm.view_of(), WasmImports.new(), cfg) else { assert false; return }
+    let rres = rinst.call_export("rec", [])
+    assert rres is .Err(rmsg) && rmsg == "call stack exhausted"
+}
+
+test "wasm validator rejects type mismatch, immutable global.set, bad start, bad align, and dup export" {
+    // 1. Stack type mismatch: function returns i32 but pushes i64.const
+    let bad_type = w_single_fn_module("f", [], [0x7Fu8], [], [0x42u8, 0x01u8])
+    let .Ok(m_type) = decode_module(bad_type.view_of()) else { assert false; return }
+    assert validate_module(m_type).is_err()
+
+    // 2. Operand stack underflow: i32.add with only 1 operand
+    let underflow = w_single_fn_module("f", [0x7Fu8], [0x7Fu8], [], [0x20u8, 0x00u8, 0x6Au8])
+    let .Ok(m_uf) = decode_module(underflow.view_of()) else { assert false; return }
+    assert validate_module(m_uf).is_err()
+
+    // 3. global.set on immutable global
+    let imm_g = w_module_header()
+    let ts: Vec<u8> = [1u8]
+    w_push_bytes(mut ts, w_encode_functype([], []).view_of())
+    w_push_section(mut imm_g, 1u8, ts.view_of())
+    w_push_section(mut imm_g, 3u8, [1u8, 0u8])
+    w_push_section(mut imm_g, 6u8, [1u8, 0x7Fu8, 0x00u8, 0x41u8, 0x00u8, 0x0Bu8]) // Const global
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([], [0x41u8, 0x01u8, 0x24u8, 0x00u8]).view_of())
+    w_push_section(mut imm_g, 10u8, cs.view_of())
+    let .Ok(m_ig) = decode_module(imm_g.view_of()) else { assert false; return }
+    assert validate_module(m_ig).is_err()
+
+    // 4. Start function with non-empty signature
+    let bad_start = w_module_header()
+    let ts2: Vec<u8> = [1u8]
+    w_push_bytes(mut ts2, w_encode_functype([], [0x7Fu8]).view_of())
+    w_push_section(mut bad_start, 1u8, ts2.view_of())
+    w_push_section(mut bad_start, 3u8, [1u8, 0u8])
+    w_push_section(mut bad_start, 8u8, [0u8])
+    let cs2: Vec<u8> = [1u8]
+    w_push_bytes(mut cs2, w_encode_body([], [0x41u8, 0x00u8]).view_of())
+    w_push_section(mut bad_start, 10u8, cs2.view_of())
+    let .Ok(m_bs) = decode_module(bad_start.view_of()) else { assert false; return }
+    assert validate_module(m_bs).is_err()
+
+    // 5. Alignment exceeding natural alignment (align=3 on i32.load, max is 2)
+    let bad_align = w_module_header()
+    let ts3: Vec<u8> = [1u8]
+    w_push_bytes(mut ts3, w_encode_functype([], [0x7Fu8]).view_of())
+    w_push_section(mut bad_align, 1u8, ts3.view_of())
+    w_push_section(mut bad_align, 3u8, [1u8, 0u8])
+    w_push_section(mut bad_align, 5u8, [1u8, 0x00u8, 1u8])
+    let cs3: Vec<u8> = [1u8]
+    w_push_bytes(mut cs3, w_encode_body([], [0x41u8, 0x00u8, 0x28u8, 0x03u8, 0x00u8]).view_of())
+    w_push_section(mut bad_align, 10u8, cs3.view_of())
+    let .Ok(m_ba) = decode_module(bad_align.view_of()) else { assert false; return }
+    assert validate_module(m_ba).is_err()
+
+    // 6. Duplicate export name
+    let dup_ex = w_module_header()
+    let ts4: Vec<u8> = [1u8]
+    w_push_bytes(mut ts4, w_encode_functype([], []).view_of())
+    w_push_section(mut dup_ex, 1u8, ts4.view_of())
+    w_push_section(mut dup_ex, 3u8, [1u8, 0u8])
+    let es4: Vec<u8> = [2u8]
+    w_push_name(mut es4, "dup"); es4.push(0x00u8); es4.push(0u8)
+    w_push_name(mut es4, "dup"); es4.push(0x00u8); es4.push(0u8)
+    w_push_section(mut dup_ex, 7u8, es4.view_of())
+    let cs4: Vec<u8> = [1u8]
+    w_push_bytes(mut cs4, w_encode_body([], []).view_of())
+    w_push_section(mut dup_ex, 10u8, cs4.view_of())
+    let .Ok(m_de) = decode_module(dup_ex.view_of()) else { assert false; return }
+    assert validate_module(m_de).is_err()
+}
+
+test "wasm parametric select, early return, unreachable trap, and reinterpretations" {
+    // select(a, b, cond)
+    let sw = w_single_fn_module("sel", [0x7Fu8, 0x7Fu8, 0x7Fu8], [0x7Fu8], [], [
+        0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x20u8, 0x02u8, 0x1Bu8,
+    ])
+    let .Ok(si) = WasmInstance.from_bytes(sw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(st) = si.call_export("sel", [WasmVal.i32_val(11i32), WasmVal.i32_val(22i32), WasmVal.i32_val(1i32)]) else { assert false; return }
+    let .Ok(sf) = si.call_export("sel", [WasmVal.i32_val(11i32), WasmVal.i32_val(22i32), WasmVal.i32_val(0i32)]) else { assert false; return }
+    assert st[0u64] == WasmVal.i32_val(11i32) && sf[0u64] == WasmVal.i32_val(22i32)
+
+    // Early return skips unreachable
+    let rw = w_single_fn_module("early", [], [0x7Fu8], [], [0x41u8, 7u8, 0x0Fu8, 0x00u8])
+    let .Ok(ri) = WasmInstance.from_bytes(rw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(rr) = ri.call_export("early", []) else { assert false; return }
+    assert rr[0u64] == WasmVal.i32_val(7i32)
+
+    // Unreachable traps
+    let uw = w_single_fn_module("trap", [], [], [], [0x00u8])
+    let .Ok(ui) = WasmInstance.from_bytes(uw.view_of(), WasmImports.new()) else { assert false; return }
+    assert ui.call_export("trap", []).is_err()
+
+    // i32.reinterpret_f32(1.0) == 0x3F800000
+    let reint = w_single_fn_module("bits32", [0x7Du8], [0x7Fu8], [], [0x20u8, 0x00u8, 0xBCu8])
+    let .Ok(bi) = WasmInstance.from_bytes(reint.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(br) = bi.call_export("bits32", [WasmVal.f32_val(1.0)]) else { assert false; return }
+    assert br[0u64] == WasmVal.i32_val(0x3F800000i32)
+}
+
+test "wasm sign-extension instructions i32.extend8_s, i32.extend16_s, i64.extend32_s" {
+    let ops: Vec<u8> = [
+        0x20u8, 0x00u8, 0xC0u8, // i32.extend8_s(0xFF) == -1
+        0x20u8, 0x01u8, 0xC1u8, // i32.extend16_s(0x8000) == -32768
+        0x6Au8,                 // -32769
+    ]
+    let w = w_single_fn_module("sext", [0x7Fu8, 0x7Fu8], [0x7Fu8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(w.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r) = inst.call_export("sext", [WasmVal.i32_val(0xFFi32), WasmVal.i32_val(0x8000i32)]) else { assert false; return }
+    assert r[0u64] == WasmVal.i32_val(-32769i32)
+}
+
+test "wasm imported memory and imported immutable global used in data offset expr" {
+    let wasm = w_module_header()
+    let ts: Vec<u8> = [1u8]
+    w_push_bytes(mut ts, w_encode_functype([], [0x7Fu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    // Import memory env.mem (min 1) and global env.base (const i32)
+    let imps: Vec<u8> = [2u8]
+    w_push_name(mut imps, "env"); w_push_name(mut imps, "mem"); imps.push(0x02u8); imps.push(0x00u8); imps.push(1u8)
+    w_push_name(mut imps, "env"); w_push_name(mut imps, "base"); imps.push(0x03u8); imps.push(0x7Fu8); imps.push(0x00u8)
+    w_push_section(mut wasm, 2u8, imps.view_of())
+    w_push_section(mut wasm, 3u8, [1u8, 0u8])
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "read_base"); es.push(0x00u8); es.push(0u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // Code: i32.load(global.get 0)
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([], [0x23u8, 0x00u8, 0x28u8, 0x02u8, 0x00u8]).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+    // Data segment at offset (global.get 0): [0x39, 0x05, 0x00, 0x00] = 1337
+    w_push_section(mut wasm, 11u8, [1u8, 0x00u8, 0x23u8, 0x00u8, 0x0Bu8, 4u8, 0x39u8, 0x05u8, 0x00u8, 0x00u8])
+
+    let .Ok(mem) = WasmMemory.new(1u32, .None, DEFAULT_MAX_MEMORY_PAGES) else { assert false; return }
+    let host = WasmImports.new()
+    host.register_memory(ImportName { module: "env", name: "mem" }, move mem)
+    host.register_global(ImportName { module: "env", name: "base" }, WasmVal.i32_val(256i32), .Const)
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), host) else { assert false; return }
+    let .Ok(r) = inst.call_export("read_base", []) else { assert false; return }
+    assert r[0u64] == WasmVal.i32_val(1337i32)
+}
+
+test "wasm f32/f64 constants, memory load/store, promote/demote, and comparisons" {
+    let wasm = w_module_header()
+    let ts: Vec<u8> = [1u8]
+    w_push_bytes(mut ts, w_encode_functype([], [0x7Cu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    w_push_section(mut wasm, 3u8, [1u8, 0u8])
+    w_push_section(mut wasm, 5u8, [1u8, 0x00u8, 1u8])
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "fp_test"); es.push(0x00u8); es.push(0u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    let ops: Vec<u8> = []
+    // store f32 1.5 at addr 0, store f64 2.25 at addr 8, load both, promote f32 -> f64, add -> 3.75
+    ops.push(0x41u8); ops.push(0u8)
+    ops.push(0x43u8); w_push_f32_le(mut ops, 1.5)
+    ops.push(0x38u8); ops.push(2u8); ops.push(0u8) // f32.store
+    ops.push(0x41u8); ops.push(8u8)
+    ops.push(0x44u8); w_push_f64_le(mut ops, 2.25)
+    ops.push(0x39u8); ops.push(3u8); ops.push(0u8) // f64.store
+    ops.push(0x41u8); ops.push(0u8); ops.push(0x2Au8); ops.push(2u8); ops.push(0u8) // f32.load
+    ops.push(0xBBu8) // f64.promote_f32
+    ops.push(0x41u8); ops.push(8u8); ops.push(0x2Bu8); ops.push(3u8); ops.push(0u8) // f64.load
+    ops.push(0xA0u8) // f64.add
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([], ops.view_of()).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r) = inst.call_export("fp_test", []) else { assert false; return }
+    assert r[0u64] == WasmVal.f64_val(3.75)
+}
+
+test "wasm i64 memory load/store sub-widths and bitwise shifts/rotates" {
+    let wasm = w_module_header()
+    let ts: Vec<u8> = [1u8]
+    w_push_bytes(mut ts, w_encode_functype([0x7Eu8], [0x7Eu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    w_push_section(mut wasm, 3u8, [1u8, 0u8])
+    w_push_section(mut wasm, 5u8, [1u8, 0x00u8, 1u8])
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "mem64"); es.push(0x00u8); es.push(0u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // Store i64 at 0, reload low 32 bits unsigned via i64.load32_u, rotr by 4, rotl by 4
+    let ops: Vec<u8> = [
+        0x41u8, 0u8, 0x20u8, 0u8, 0x37u8, 3u8, 0u8, // i64.store
+        0x41u8, 0u8, 0x35u8, 2u8, 0u8,              // i64.load32_u
+        0x42u8, 4u8, 0x8Au8,                         // i64.rotr 4
+        0x42u8, 4u8, 0x89u8,                         // i64.rotl 4
+    ]
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([], ops.view_of()).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r) = inst.call_export("mem64", [WasmVal.i64_val(0x11223344AABBCCDDi64)]) else { assert false; return }
+    assert r[0u64] == WasmVal.i64_val(0x00000000AABBCCDDi64)
+}
+
+test "wasm nested if/else without else clause and typed block results" {
+    // if (x > 10) { x = x + 5 } (no else); return block(result i32) { if x == 15 { br 1 (99) } x }
+    let ops: Vec<u8> = [
+        0x20u8, 0u8, 0x41u8, 10u8, 0x4Au8, // x > 10
+        0x04u8, 0x40u8,                     // if ()
+        0x20u8, 0u8, 0x41u8, 5u8, 0x6Au8, 0x21u8, 0u8, // x = x + 5
+        0x0Bu8,                             // end if (no else)
+        0x02u8, 0x7Fu8,                     // block (result i32)
+        0x20u8, 0u8, 0x41u8, 15u8, 0x46u8,  // x == 15
+        0x04u8, 0x40u8,                     // if ()
+        0x41u8, 0xE3u8, 0x00u8,             // i32.const 99
+        0x0Cu8, 0x01u8,                     // br 1 (out of block with 99)
+        0x0Bu8,                             // end if
+        0x20u8, 0u8,                        // local.get 0
+        0x0Bu8,                             // end block
+    ]
+    let w = w_single_fn_module("branchy", [0x7Fu8], [0x7Fu8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(w.view_of(), WasmImports.new()) else { assert false; return }
+
+    let .Ok(r1) = inst.call_export("branchy", [WasmVal.i32_val(10i32)]) else { assert false; return }
+    assert r1[0u64] == WasmVal.i32_val(10i32)
+    let .Ok(r2) = inst.call_export("branchy", [WasmVal.i32_val(15i32)]) else { assert false; return }
+    assert r2[0u64] == WasmVal.i32_val(20i32)
+    let .Ok(r3) = inst.call_export("branchy", [WasmVal.i32_val(11i32)]) else { assert false; return }
+    assert r3[0u64] == WasmVal.i32_val(16i32)
+}
+
+test "wasm memory helper methods and write_memory/read_memory roundtrip" {
+    let .Ok(mem) = WasmMemory.new(1u32, .Some(2u32), 4u32) else { assert false; return }
+    assert mem.page_count() == 1u32
+    assert mem.byte_len() == WASM_PAGE_SIZE
+    assert mem.write_bytes(128u32, [1u8, 2u8, 3u8, 4u8]).is_ok()
+    let .Ok(rd) = mem.read_bytes(128u32, 4u32) else { assert false; return }
+    assert rd.len() == 4u64 && rd[0u64] == 1u8 && rd[3u64] == 4u8
+    assert mem.store_f64_le(200u32, 8u32, -123.456).is_ok()
+    let .Ok(fv) = mem.load_f64_le(200u32, 8u32) else { assert false; return }
+    assert fv == -123.456
+    assert mem.grow(1u32) == 1i32
+    assert mem.grow(1u32) == -1i32 // exceeds module max=2
+}
+
+test "wasm multi-value block type index and typed loop parameters" {
+    // Type 0: (i32, i32) -> (i32, i32)
+    // Type 1: (i32, i32) -> (i32)
+    // Function swaps two i32s inside a typed block (block_type = TypeIndex 0), then subtracts
+    let wasm = w_module_header()
+    let ts: Vec<u8> = [2u8]
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8, 0x7Fu8], [0x7Fu8, 0x7Fu8]).view_of())
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8, 0x7Fu8], [0x7Fu8]).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    w_push_section(mut wasm, 3u8, [1u8, 1u8])
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "rev_sub"); es.push(0x00u8); es.push(0u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    let ops: Vec<u8> = [
+        0x20u8, 0u8,       // a
+        0x20u8, 1u8,       // b
+        0x02u8, 0x00u8,    // block (type 0: i32, i32 -> i32, i32)
+        0x21u8, 1u8,       //   local.set 1 (b)
+        0x21u8, 0u8,       //   local.set 0 (a)
+        0x20u8, 1u8,       //   push b
+        0x20u8, 0u8,       //   push a
+        0x0Bu8,            // end block -> stack has (b, a)
+        0x6Bu8,            // i32.sub -> b - a
+    ]
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([], ops.view_of()).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r) = inst.call_export("rev_sub", [WasmVal.i32_val(10i32), WasmVal.i32_val(35i32)]) else { assert false; return }
+    assert r[0u64] == WasmVal.i32_val(25i32)
+}
+
+test "wasm i64 div/rem traps, unsigned compare, and clz/ctz/popcnt" {
+    // i64.clz(1) == 63, i64.ctz(8) == 3, i64.popcnt(0xFF) == 8
+    let ops: Vec<u8> = [
+        0x42u8, 1u8, 0x79u8,            // clz(1) = 63
+        0x42u8, 8u8, 0x7Au8,            // ctz(8) = 3
+        0x7Cu8,                          // 66
+        0x42u8, 0xFFu8, 0x01u8, 0x7Bu8, // popcnt(255) = 8
+        0x7Cu8,                          // 74
+    ]
+    let w = w_single_fn_module("bits64", [], [0x7Eu8], [], ops.view_of())
+    let .Ok(bi) = WasmInstance.from_bytes(w.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(br) = bi.call_export("bits64", []) else { assert false; return }
+    assert br[0u64] == WasmVal.i64_val(74i64)
+
+    // i64.div_s traps on /0 and MIN/-1; i64.rem_s MIN%-1 == 0
+    let dw = w_single_fn_module("div64", [0x7Eu8, 0x7Eu8], [0x7Eu8], [], [0x20u8, 0u8, 0x20u8, 1u8, 0x7Fu8])
+    let .Ok(di) = WasmInstance.from_bytes(dw.view_of(), WasmImports.new()) else { assert false; return }
+    assert di.call_export("div64", [WasmVal.i64_val(5i64), WasmVal.i64_val(0i64)]).is_err()
+    assert di.call_export("div64", [WasmVal.i64_val(std.i64.MIN), WasmVal.i64_val(-1i64)]).is_err()
+
+    let rw = w_single_fn_module("rem64", [0x7Eu8, 0x7Eu8], [0x7Eu8], [], [0x20u8, 0u8, 0x20u8, 1u8, 0x81u8])
+    let .Ok(ri) = WasmInstance.from_bytes(rw.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(rr) = ri.call_export("rem64", [WasmVal.i64_val(std.i64.MIN), WasmVal.i64_val(-1i64)]) else { assert false; return }
+    assert rr[0u64] == WasmVal.i64_val(0i64)
+}
+
+test "wasm f32 unary ops (abs, neg, ceil, floor, trunc, sqrt) and copysign" {
+    let ops: Vec<u8> = [
+        0x20u8, 0u8, 0x8Bu8, // abs(-3.7) = 3.7
+        0x8Eu8,              // floor(3.7) = 3.0
+        0x20u8, 0u8, 0x8Du8, // ceil(-3.7) = -3.0
+        0x8Cu8,              // neg(-3.0) = 3.0
+        0x92u8,              // add = 6.0
+        0x43u8, 0x00u8, 0x00u8, 0x40u8, 0x40u8, // f32.const 3.0
+        0x92u8,              // add = 9.0
+        0x91u8,              // sqrt(9.0) = 3.0
+        0x20u8, 0u8, 0x98u8, // copysign(3.0, -3.7) = -3.0
+    ]
+    let w = w_single_fn_module("f32ops", [0x7Du8], [0x7Du8], [], ops.view_of())
+    let .Ok(inst) = WasmInstance.from_bytes(w.view_of(), WasmImports.new()) else { assert false; return }
+    let .Ok(r) = inst.call_export("f32ops", [WasmVal.f32_val(-3.7)]) else { assert false; return }
+    assert r[0u64] == WasmVal.f32_val(-3.0)
+}
+
+test "wasm call_export rejects unknown export, wrong arg count, and wrong arg type" {
+    let w = w_single_fn_module("id", [0x7Fu8], [0x7Fu8], [], [0x20u8, 0u8])
+    let .Ok(inst) = WasmInstance.from_bytes(w.view_of(), WasmImports.new()) else { assert false; return }
+    assert inst.call_export("missing", []).is_err()
+    assert inst.call_export("id", []).is_err()
+    assert inst.call_export("id", [WasmVal.i64_val(1i64)]).is_err()
+    let .Ok(ok) = inst.call_export("id", [WasmVal.i32_val(123i32)]) else { assert false; return }
+    assert ok[0u64] == WasmVal.i32_val(123i32)
+}
+
+test "wasm host write_memory and read_memory integrate with guest memory mutation" {
+    // Guest function adds 1 to every byte in [ptr, ptr+len)
+    let wasm = w_module_header()
+    let ts: Vec<u8> = [1u8]
+    w_push_bytes(mut ts, w_encode_functype([0x7Fu8, 0x7Fu8], []).view_of())
+    w_push_section(mut wasm, 1u8, ts.view_of())
+    w_push_section(mut wasm, 3u8, [1u8, 0u8])
+    w_push_section(mut wasm, 5u8, [1u8, 0x00u8, 1u8])
+    let es: Vec<u8> = [1u8]
+    w_push_name(mut es, "inc_buf"); es.push(0x00u8); es.push(0u8)
+    w_push_section(mut wasm, 7u8, es.view_of())
+    // locals: 0=ptr, 1=len, 2=i
+    let ops: Vec<u8> = [
+        0x02u8, 0x40u8,
+        0x03u8, 0x40u8,
+        0x20u8, 2u8, 0x20u8, 1u8, 0x4Eu8, 0x0Du8, 1u8, // if i >= len break
+        0x20u8, 0u8, 0x20u8, 2u8, 0x6Au8,              // addr = ptr + i
+        0x20u8, 0u8, 0x20u8, 2u8, 0x6Au8, 0x2Du8, 0u8, 0u8, // load8_u(addr)
+        0x41u8, 1u8, 0x6Au8,                            // + 1
+        0x3Au8, 0u8, 0u8,                               // store8(addr, v+1)
+        0x20u8, 2u8, 0x41u8, 1u8, 0x6Au8, 0x21u8, 2u8, // i += 1
+        0x0Cu8, 0u8,
+        0x0Bu8,
+        0x0Bu8,
+    ]
+    let cs: Vec<u8> = [1u8]
+    w_push_bytes(mut cs, w_encode_body([(1u32, 0x7Fu8)], ops.view_of()).view_of())
+    w_push_section(mut wasm, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(wasm.view_of(), WasmImports.new()) else { assert false; return }
+    assert inst.write_memory(32u32, [65u8, 66u8, 67u8]).is_ok() // "ABC"
+    assert inst.call_export("inc_buf", [WasmVal.i32_val(32i32), WasmVal.i32_val(3i32)]).is_ok()
+    let .Ok(out) = inst.read_memory(32u32, 3u32) else { assert false; return }
+    assert out[0u64] == 66u8 && out[1u64] == 67u8 && out[2u64] == 68u8 // "BCD"
+}
+
+test "wasm memory boundary checks enforce exact upper bound on zero and nonzero widths" {
+    let .Ok(mem) = WasmMemory.new(1u32, .Some(1u32), 1u32) else { assert false; return }
+    assert mem.load_u8(65535u32, 0u32).is_ok()
+    assert mem.load_u8(65536u32, 0u32).is_err()
+    assert mem.load_u16_le(65534u32, 0u32).is_ok()
+    assert mem.load_u16_le(65535u32, 0u32).is_err()
+    assert mem.load_u64_le(65528u32, 0u32).is_ok()
+    assert mem.load_u64_le(65529u32, 0u32).is_err()
+    assert mem.read_bytes(65536u32, 0u32).is_ok()
+    assert mem.read_bytes(65536u32, 1u32).is_err()
+}

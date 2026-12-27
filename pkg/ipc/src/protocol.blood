@@ -1,0 +1,876 @@
+/// Versioned, CRC32-integrity-checked binary IPC protocol (`crimson.ipc`).
+/// Wire format:
+///   `[magic:u32 LE ("CRI2")][payload_len:u32 LE][seq_id:u64 LE][crc32:u32 LE][tag:u8][fields...]`
+/// The IEEE 802.3 CRC32 covers `[seq_id:u64 LE || payload_bytes]` so tampering with either
+/// the sequence ID or any payload byte is detected immediately before routing.
+namespace crimson.ipc
+
+pub const IPC_V2_MAGIC: u32 = 0x43524932u32
+pub const IPC_V2_HEADER_BYTES: u64 = 20u64
+pub const IPC_V2_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const IPC_V2_MAX_STRING_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const IPC_V2_MAX_DIRTY_RECTS: u64 = 256u64
+pub const IPC_V2_MAX_HEADERS: u64 = 128u64
+
+@derive(Copy, Eq, Show)
+pub struct DirtyRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+pub fn DirtyRect.new(x: u32, y: u32, width: u32, height: u32) -> DirtyRect {
+    DirtyRect { x, y, width, height }
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputEventKind {
+    MouseDown
+    MouseUp
+    MouseMove
+    Wheel
+    KeyDown
+    KeyUp
+    TextInput
+    Focus
+    Blur
+}
+
+@derive(Eq, Show)
+pub struct IpcHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub enum IpcMessage {
+    Navigate { tab_id: u32, nav_id: u64, url: str, origin_lock: str }
+    CommitNavigation { tab_id: u32, nav_id: u64, final_url: str, title: str, content_height: u32 }
+    RenderFrameReady { tab_id: u32, frame_seq: u64, slot_idx: u8, width: u32, height: u32, dirty_rects: Vec<DirtyRect> }
+    InputEvent { tab_id: u32, kind: InputEventKind, x: i32, y: i32, key_code: u32, modifiers: u32, text: str }
+    JsEvalRequest { tab_id: u32, req_id: u64, source: str }
+    JsEvalReply { tab_id: u32, req_id: u64, value: str, error: Option<str> }
+    NetworkFetchRequest { tab_id: u32, req_id: u64, method: str, url: str, body: Vec<u8>, content_type: str, origin: str }
+    NetworkFetchReply { tab_id: u32, req_id: u64, status: u16, headers: Vec<IpcHeader>, body: Vec<u8> }
+    RendererHealth { worker_id: u32, rss_kb: u64, active_tabs: u32, frame_ms: u32 }
+    RendererCrashed { worker_id: u32, reason: str }
+}
+
+@derive(Eq, Show)
+pub struct FramedIpcPacket {
+    pub seq_id: u64
+    pub crc32: u32
+    pub message: IpcMessage
+}
+
+@derive(Eq, Show)
+pub enum FrameDecodeError {
+    NeedMore
+    InvalidMagic
+    EmptyPayload
+    OversizedFrame { declared_len: u64, max_len: u64 }
+    TruncatedFrame
+    ChecksumMismatch { expected: u32, actual: u32 }
+    InvalidUtf8
+    UnknownTag(u8)
+    MalformedField(str)
+    TrailingBytes
+}
+
+@derive(Eq, Show)
+pub enum FrameDecodeResult {
+    Ok(FramedIpcPacket)
+    Err(FrameDecodeError)
+}
+
+/// Wire tag byte identifying the `IpcMessage` variant.
+pub fn IpcMessage.tag(msg: IpcMessage) -> u8 {
+    match msg {
+        .Navigate { .. } => 1u8
+        .CommitNavigation { .. } => 2u8
+        .RenderFrameReady { .. } => 3u8
+        .InputEvent { .. } => 4u8
+        .JsEvalRequest { .. } => 5u8
+        .JsEvalReply { .. } => 6u8
+        .NetworkFetchRequest { .. } => 7u8
+        .NetworkFetchReply { .. } => 8u8
+        .RendererHealth { .. } => 9u8
+        .RendererCrashed { .. } => 10u8
+    }
+}
+
+/// Human-readable variant name for `IpcMessage`.
+pub fn IpcMessage.variant_name(msg: IpcMessage) -> str {
+    match msg {
+        .Navigate { .. } => "Navigate"
+        .CommitNavigation { .. } => "CommitNavigation"
+        .RenderFrameReady { .. } => "RenderFrameReady"
+        .InputEvent { .. } => "InputEvent"
+        .JsEvalRequest { .. } => "JsEvalRequest"
+        .JsEvalReply { .. } => "JsEvalReply"
+        .NetworkFetchRequest { .. } => "NetworkFetchRequest"
+        .NetworkFetchReply { .. } => "NetworkFetchReply"
+        .RendererHealth { .. } => "RendererHealth"
+        .RendererCrashed { .. } => "RendererCrashed"
+    }
+}
+
+/// Return the tab ID associated with tab-scoped `IpcMessage` variants.
+pub fn IpcMessage.tab_id(msg: IpcMessage) -> Option<u32> {
+    match msg {
+        .Navigate { tab_id, .. } => .Some(tab_id)
+        .CommitNavigation { tab_id, .. } => .Some(tab_id)
+        .RenderFrameReady { tab_id, .. } => .Some(tab_id)
+        .InputEvent { tab_id, .. } => .Some(tab_id)
+        .JsEvalRequest { tab_id, .. } => .Some(tab_id)
+        .JsEvalReply { tab_id, .. } => .Some(tab_id)
+        .NetworkFetchRequest { tab_id, .. } => .Some(tab_id)
+        .NetworkFetchReply { tab_id, .. } => .Some(tab_id)
+        .RendererHealth { .. } => .None
+        .RendererCrashed { .. } => .None
+    }
+}
+
+priv fn input_kind_to_u8(kind: InputEventKind) -> u8 {
+    match kind {
+        .MouseDown => 0u8
+        .MouseUp => 1u8
+        .MouseMove => 2u8
+        .Wheel => 3u8
+        .KeyDown => 4u8
+        .KeyUp => 5u8
+        .TextInput => 6u8
+        .Focus => 7u8
+        .Blur => 8u8
+    }
+}
+
+priv fn input_kind_from_u8(b: u8) -> Option<InputEventKind> {
+    if b == 0u8 {
+        .Some(.MouseDown)
+    } else if b == 1u8 {
+        .Some(.MouseUp)
+    } else if b == 2u8 {
+        .Some(.MouseMove)
+    } else if b == 3u8 {
+        .Some(.Wheel)
+    } else if b == 4u8 {
+        .Some(.KeyDown)
+    } else if b == 5u8 {
+        .Some(.KeyUp)
+    } else if b == 6u8 {
+        .Some(.TextInput)
+    } else if b == 7u8 {
+        .Some(.Focus)
+    } else if b == 8u8 {
+        .Some(.Blur)
+    } else {
+        .None
+    }
+}
+
+/// Update an IEEE 802.3 CRC32 accumulator over `data` (polynomial 0xEDB88320).
+priv fn crc32_update(seed: u32, data: [u8]) -> u32 {
+    let crc = seed
+    let n = data.len()
+    for i in 0..n {
+        crc = crc ^ data[i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc
+}
+
+/// Compute standard IEEE 802.3 CRC32 checksum of `data`.
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    crc32_update(0xFFFFFFFFu32, data) ^ 0xFFFFFFFFu32
+}
+
+/// Compute the framed IPC checksum covering `[seq_id:u64 LE || payload]`.
+pub fn compute_frame_checksum(seq_id: u64, payload: [u8]) -> u32 {
+    let seq_buf: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    push_u64_le(mut seq_buf, seq_id)
+    let mid = crc32_update(0xFFFFFFFFu32, seq_buf.view_of())
+    crc32_update(mid, payload) ^ 0xFFFFFFFFu32
+}
+
+priv fn serialize_v2_payload(msg: IpcMessage) -> Vec<u8> {
+    let body: Vec<u8> = []
+    match msg {
+        .Navigate { tab_id, nav_id, url, origin_lock } => {
+            body.push(1u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, nav_id)
+            push_str_lp(mut body, url)
+            push_str_lp(mut body, origin_lock)
+        }
+        .CommitNavigation { tab_id, nav_id, final_url, title, content_height } => {
+            body.push(2u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, nav_id)
+            push_str_lp(mut body, final_url)
+            push_str_lp(mut body, title)
+            push_u32_le(mut body, content_height)
+        }
+        .RenderFrameReady { tab_id, frame_seq, slot_idx, width, height, dirty_rects } => {
+            body.push(3u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, frame_seq)
+            body.push(slot_idx)
+            push_u32_le(mut body, width)
+            push_u32_le(mut body, height)
+            let rn = dirty_rects.len()
+            push_u32_le(mut body, rn.to_u32())
+            for i in 0..rn {
+                let r = dirty_rects[i]
+                push_u32_le(mut body, r.x)
+                push_u32_le(mut body, r.y)
+                push_u32_le(mut body, r.width)
+                push_u32_le(mut body, r.height)
+            }
+        }
+        .InputEvent { tab_id, kind, x, y, key_code, modifiers, text } => {
+            body.push(4u8)
+            push_u32_le(mut body, tab_id)
+            body.push(input_kind_to_u8(kind))
+            push_u32_le(mut body, x.to_u32())
+            push_u32_le(mut body, y.to_u32())
+            push_u32_le(mut body, key_code)
+            push_u32_le(mut body, modifiers)
+            push_str_lp(mut body, text)
+        }
+        .JsEvalRequest { tab_id, req_id, source } => {
+            body.push(5u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, req_id)
+            push_str_lp(mut body, source)
+        }
+        .JsEvalReply { tab_id, req_id, value, error } => {
+            body.push(6u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, req_id)
+            push_str_lp(mut body, value)
+            if error is .Some(err_str) {
+                body.push(1u8)
+                push_str_lp(mut body, err_str)
+            } else {
+                body.push(0u8)
+            }
+        }
+        .NetworkFetchRequest { tab_id, req_id, method, url, body: req_body, content_type, origin } => {
+            body.push(7u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, req_id)
+            push_str_lp(mut body, method)
+            push_str_lp(mut body, url)
+            push_bytes_lp(mut body, req_body.view_of())
+            push_str_lp(mut body, content_type)
+            push_str_lp(mut body, origin)
+        }
+        .NetworkFetchReply { tab_id, req_id, status, headers, body: resp_body } => {
+            body.push(8u8)
+            push_u32_le(mut body, tab_id)
+            push_u64_le(mut body, req_id)
+            push_u16_le(mut body, status)
+            let hn = headers.len()
+            push_u32_le(mut body, hn.to_u32())
+            for i in 0..hn {
+                push_str_lp(mut body, headers[i].name)
+                push_str_lp(mut body, headers[i].value)
+            }
+            push_bytes_lp(mut body, resp_body.view_of())
+        }
+        .RendererHealth { worker_id, rss_kb, active_tabs, frame_ms } => {
+            body.push(9u8)
+            push_u32_le(mut body, worker_id)
+            push_u64_le(mut body, rss_kb)
+            push_u32_le(mut body, active_tabs)
+            push_u32_le(mut body, frame_ms)
+        }
+        .RendererCrashed { worker_id, reason } => {
+            body.push(10u8)
+            push_u32_le(mut body, worker_id)
+            push_str_lp(mut body, reason)
+        }
+    }
+    body
+}
+
+/// Encode `msg` with sequence ID `seq_id` into a CRC32-authenticated binary IPC frame.
+pub fn encode_framed_message(seq_id: u64, msg: IpcMessage) -> Vec<u8> {
+    let payload = serialize_v2_payload(msg)
+    let crc = compute_frame_checksum(seq_id, payload.view_of())
+    let out: Vec<u8> = Vec.with_capacity<u8>(IPC_V2_HEADER_BYTES + payload.len())
+    push_u32_le(mut out, IPC_V2_MAGIC)
+    push_u32_le(mut out, payload.len().to_u32())
+    push_u64_le(mut out, seq_id)
+    push_u32_le(mut out, crc)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+/// Encode `msg` if its serialized payload fits within `max_payload_bytes`, else return `.None`.
+pub fn encode_framed_message_capped(seq_id: u64, msg: IpcMessage, max_payload_bytes: u64) -> Option<Vec<u8>> {
+    let cap = if max_payload_bytes > IPC_V2_MAX_MESSAGE_BYTES {
+        IPC_V2_MAX_MESSAGE_BYTES
+    } else {
+        max_payload_bytes
+    }
+    let payload = serialize_v2_payload(msg)
+    if payload.len() > cap {
+        return .None
+    }
+    let crc = compute_frame_checksum(seq_id, payload.view_of())
+    let out: Vec<u8> = Vec.with_capacity<u8>(IPC_V2_HEADER_BYTES + payload.len())
+    push_u32_le(mut out, IPC_V2_MAGIC)
+    push_u32_le(mut out, payload.len().to_u32())
+    push_u64_le(mut out, seq_id)
+    push_u32_le(mut out, crc)
+    out.push_bytes(payload.view_of())
+    .Some(move out)
+}
+
+priv fn map_str_err(reason: str) -> FrameDecodeError {
+    if reason == "invalid utf-8 in string field" {
+        .InvalidUtf8
+    } else {
+        .MalformedField(reason.clone())
+    }
+}
+
+priv fn decode_v2_payload_result(payload: [u8], max_bytes: u64, max_str: u64) -> FrameDecodeResult {
+    let plen = payload.len()
+    if plen == 0u64 {
+        return .Err(.EmptyPayload)
+    }
+    let tag = payload[0u64]
+    if tag == 1u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated Navigate.tab_id"))
+        }
+        let .Some(nav_id) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated Navigate.nav_id"))
+        }
+        match read_str_lp(payload, 13u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: url, next_off: off1 } => {
+                match read_str_lp(payload, off1, max_str) {
+                    .Err { reason } => .Err(map_str_err(reason))
+                    .Ok { value: origin_lock, next_off: off2 } => {
+                        if off2 != plen { return .Err(.TrailingBytes) }
+                        .Ok(FramedIpcPacket {
+                            seq_id: 0u64
+                            crc32: 0u32
+                            message: .Navigate { tab_id, nav_id, url, origin_lock }
+                        })
+                    }
+                }
+            }
+        }
+    } else if tag == 2u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated CommitNavigation.tab_id"))
+        }
+        let .Some(nav_id) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated CommitNavigation.nav_id"))
+        }
+        match read_str_lp(payload, 13u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: final_url, next_off: off1 } => {
+                match read_str_lp(payload, off1, max_str) {
+                    .Err { reason } => .Err(map_str_err(reason))
+                    .Ok { value: title, next_off: off2 } => {
+                        let .Some(content_height) = read_u32_le(payload, off2) else {
+                            return .Err(.MalformedField("truncated CommitNavigation.content_height"))
+                        }
+                        if off2 + 4u64 != plen { return .Err(.TrailingBytes) }
+                        .Ok(FramedIpcPacket {
+                            seq_id: 0u64
+                            crc32: 0u32
+                            message: .CommitNavigation { tab_id, nav_id, final_url, title, content_height }
+                        })
+                    }
+                }
+            }
+        }
+    } else if tag == 3u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated RenderFrameReady.tab_id"))
+        }
+        let .Some(frame_seq) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated RenderFrameReady.frame_seq"))
+        }
+        if 14u64 > plen {
+            return .Err(.MalformedField("truncated RenderFrameReady.slot_idx"))
+        }
+        let slot_idx = payload[13u64]
+        let .Some(width) = read_u32_le(payload, 14u64) else {
+            return .Err(.MalformedField("truncated RenderFrameReady.width"))
+        }
+        let .Some(height) = read_u32_le(payload, 18u64) else {
+            return .Err(.MalformedField("truncated RenderFrameReady.height"))
+        }
+        let .Some(rect_count32) = read_u32_le(payload, 22u64) else {
+            return .Err(.MalformedField("truncated RenderFrameReady.dirty_rects"))
+        }
+        let rect_count = rect_count32.to_u64()
+        if rect_count > IPC_V2_MAX_DIRTY_RECTS {
+            return .Err(.MalformedField("RenderFrameReady dirty_rects exceeds cap"))
+        }
+        let expected_end = 26u64 + rect_count * 16u64
+        if expected_end > plen {
+            return .Err(.MalformedField("truncated RenderFrameReady dirty rect array"))
+        }
+        if expected_end != plen {
+            return .Err(.TrailingBytes)
+        }
+        let rects: Vec<DirtyRect> = Vec.with_capacity<DirtyRect>(rect_count)
+        let off: u64 = 26u64
+        for _ in 0..rect_count {
+            let .Some(rx) = read_u32_le(payload, off) else {
+                return .Err(.MalformedField("truncated DirtyRect.x"))
+            }
+            let .Some(ry) = read_u32_le(payload, off + 4u64) else {
+                return .Err(.MalformedField("truncated DirtyRect.y"))
+            }
+            let .Some(rw) = read_u32_le(payload, off + 8u64) else {
+                return .Err(.MalformedField("truncated DirtyRect.width"))
+            }
+            let .Some(rh) = read_u32_le(payload, off + 12u64) else {
+                return .Err(.MalformedField("truncated DirtyRect.height"))
+            }
+            rects.push(DirtyRect { x: rx, y: ry, width: rw, height: rh })
+            off += 16u64
+        }
+        .Ok(FramedIpcPacket {
+            seq_id: 0u64
+            crc32: 0u32
+            message: .RenderFrameReady { tab_id, frame_seq, slot_idx, width, height, dirty_rects: move rects }
+        })
+    } else if tag == 4u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated InputEvent.tab_id"))
+        }
+        if 6u64 > plen {
+            return .Err(.MalformedField("truncated InputEvent.kind"))
+        }
+        let .Some(kind) = input_kind_from_u8(payload[5u64]) else {
+            return .Err(.MalformedField("invalid InputEventKind"))
+        }
+        let .Some(x_raw) = read_u32_le(payload, 6u64) else {
+            return .Err(.MalformedField("truncated InputEvent.x"))
+        }
+        let .Some(y_raw) = read_u32_le(payload, 10u64) else {
+            return .Err(.MalformedField("truncated InputEvent.y"))
+        }
+        let .Some(key_code) = read_u32_le(payload, 14u64) else {
+            return .Err(.MalformedField("truncated InputEvent.key_code"))
+        }
+        let .Some(modifiers) = read_u32_le(payload, 18u64) else {
+            return .Err(.MalformedField("truncated InputEvent.modifiers"))
+        }
+        match read_str_lp(payload, 22u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: text, next_off } => {
+                if next_off != plen { return .Err(.TrailingBytes) }
+                .Ok(FramedIpcPacket {
+                    seq_id: 0u64
+                    crc32: 0u32
+                    message: .InputEvent {
+                        tab_id
+                        kind
+                        x: x_raw.to_i32()
+                        y: y_raw.to_i32()
+                        key_code
+                        modifiers
+                        text
+                    }
+                })
+            }
+        }
+    } else if tag == 5u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated JsEvalRequest.tab_id"))
+        }
+        let .Some(req_id) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated JsEvalRequest.req_id"))
+        }
+        match read_str_lp(payload, 13u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: source, next_off } => {
+                if next_off != plen { return .Err(.TrailingBytes) }
+                .Ok(FramedIpcPacket {
+                    seq_id: 0u64
+                    crc32: 0u32
+                    message: .JsEvalRequest { tab_id, req_id, source }
+                })
+            }
+        }
+    } else if tag == 6u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated JsEvalReply.tab_id"))
+        }
+        let .Some(req_id) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated JsEvalReply.req_id"))
+        }
+        match read_str_lp(payload, 13u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: value, next_off: off1 } => {
+                if off1 >= plen {
+                    return .Err(.MalformedField("truncated JsEvalReply.error tag"))
+                }
+                let has_err = payload[off1]
+                if has_err == 0u8 {
+                    if off1 + 1u64 != plen { return .Err(.TrailingBytes) }
+                    .Ok(FramedIpcPacket {
+                        seq_id: 0u64
+                        crc32: 0u32
+                        message: .JsEvalReply { tab_id, req_id, value, error: .None }
+                    })
+                } else if has_err == 1u8 {
+                    match read_str_lp(payload, off1 + 1u64, max_str) {
+                        .Err { reason } => .Err(map_str_err(reason))
+                        .Ok { value: err_str, next_off: off2 } => {
+                            if off2 != plen { return .Err(.TrailingBytes) }
+                            .Ok(FramedIpcPacket {
+                                seq_id: 0u64
+                                crc32: 0u32
+                                message: .JsEvalReply { tab_id, req_id, value, error: .Some(err_str) }
+                            })
+                        }
+                    }
+                } else {
+                    .Err(.MalformedField("invalid JsEvalReply error presence byte"))
+                }
+            }
+        }
+    } else if tag == 7u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated NetworkFetchRequest.tab_id"))
+        }
+        let .Some(req_id) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated NetworkFetchRequest.req_id"))
+        }
+        match read_str_lp(payload, 13u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: method, next_off: off1 } => {
+                match read_str_lp(payload, off1, max_str) {
+                    .Err { reason } => .Err(map_str_err(reason))
+                    .Ok { value: url, next_off: off2 } => {
+                        match read_bytes_lp(payload, off2, max_bytes) {
+                            .Err { reason } => .Err(.MalformedField(reason))
+                            .Ok { value: req_body, next_off: off3 } => {
+                                match read_str_lp(payload, off3, max_str) {
+                                    .Err { reason } => .Err(map_str_err(reason))
+                                    .Ok { value: content_type, next_off: off4 } => {
+                                        match read_str_lp(payload, off4, max_str) {
+                                            .Err { reason } => .Err(map_str_err(reason))
+                                            .Ok { value: origin, next_off: off5 } => {
+                                                if off5 != plen { return .Err(.TrailingBytes) }
+                                                .Ok(FramedIpcPacket {
+                                                    seq_id: 0u64
+                                                    crc32: 0u32
+                                                    message: .NetworkFetchRequest {
+                                                        tab_id
+                                                        req_id
+                                                        method
+                                                        url
+                                                        body: move req_body
+                                                        content_type
+                                                        origin
+                                                    }
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if tag == 8u8 {
+        let .Some(tab_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated NetworkFetchReply.tab_id"))
+        }
+        let .Some(req_id) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated NetworkFetchReply.req_id"))
+        }
+        let .Some(status) = read_u16_le(payload, 13u64) else {
+            return .Err(.MalformedField("truncated NetworkFetchReply.status"))
+        }
+        let .Some(hdr_count32) = read_u32_le(payload, 15u64) else {
+            return .Err(.MalformedField("truncated NetworkFetchReply.headers"))
+        }
+        let hdr_count = hdr_count32.to_u64()
+        if hdr_count > IPC_V2_MAX_HEADERS {
+            return .Err(.MalformedField("NetworkFetchReply headers exceed cap"))
+        }
+        let headers: Vec<IpcHeader> = Vec.with_capacity<IpcHeader>(hdr_count)
+        let off: u64 = 19u64
+        for _ in 0..hdr_count {
+            match read_str_lp(payload, off, max_str) {
+                .Err { reason } => return .Err(map_str_err(reason))
+                .Ok { value: hname, next_off: n1 } => {
+                    match read_str_lp(payload, n1, max_str) {
+                        .Err { reason } => return .Err(map_str_err(reason))
+                        .Ok { value: hval, next_off: n2 } => {
+                            headers.push(IpcHeader { name: hname, value: hval })
+                            off = n2
+                        }
+                    }
+                }
+            }
+        }
+        match read_bytes_lp(payload, off, max_bytes) {
+            .Err { reason } => .Err(.MalformedField(reason))
+            .Ok { value: resp_body, next_off } => {
+                if next_off != plen { return .Err(.TrailingBytes) }
+                .Ok(FramedIpcPacket {
+                    seq_id: 0u64
+                    crc32: 0u32
+                    message: .NetworkFetchReply {
+                        tab_id
+                        req_id
+                        status
+                        headers: move headers
+                        body: move resp_body
+                    }
+                })
+            }
+        }
+    } else if tag == 9u8 {
+        if plen != 21u64 {
+            return .Err(.MalformedField("invalid RendererHealth frame length"))
+        }
+        let .Some(worker_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated RendererHealth.worker_id"))
+        }
+        let .Some(rss_kb) = read_u64_le(payload, 5u64) else {
+            return .Err(.MalformedField("truncated RendererHealth.rss_kb"))
+        }
+        let .Some(active_tabs) = read_u32_le(payload, 13u64) else {
+            return .Err(.MalformedField("truncated RendererHealth.active_tabs"))
+        }
+        let .Some(frame_ms) = read_u32_le(payload, 17u64) else {
+            return .Err(.MalformedField("truncated RendererHealth.frame_ms"))
+        }
+        .Ok(FramedIpcPacket {
+            seq_id: 0u64
+            crc32: 0u32
+            message: .RendererHealth { worker_id, rss_kb, active_tabs, frame_ms }
+        })
+    } else if tag == 10u8 {
+        let .Some(worker_id) = read_u32_le(payload, 1u64) else {
+            return .Err(.MalformedField("truncated RendererCrashed.worker_id"))
+        }
+        match read_str_lp(payload, 5u64, max_str) {
+            .Err { reason } => .Err(map_str_err(reason))
+            .Ok { value: reason, next_off } => {
+                if next_off != plen { return .Err(.TrailingBytes) }
+                .Ok(FramedIpcPacket {
+                    seq_id: 0u64
+                    crc32: 0u32
+                    message: .RendererCrashed { worker_id, reason }
+                })
+            }
+        }
+    } else {
+        .Err(.UnknownTag(tag))
+    }
+}
+
+/// Decode a single CRC32-authenticated framed IPC message with a custom payload size limit.
+pub fn decode_framed_message_with_limit(frame: [u8], max_payload_bytes: u64) -> FrameDecodeResult {
+    let cap = if max_payload_bytes == 0u64 {
+        1u64
+    } else if max_payload_bytes > IPC_V2_MAX_MESSAGE_BYTES {
+        IPC_V2_MAX_MESSAGE_BYTES
+    } else {
+        max_payload_bytes
+    }
+    let str_cap = if cap < IPC_V2_MAX_STRING_BYTES { cap } else { IPC_V2_MAX_STRING_BYTES }
+
+    if frame.len() < IPC_V2_HEADER_BYTES {
+        return .Err(.TruncatedFrame)
+    }
+    let .Some(magic) = read_u32_le(frame, 0u64) else {
+        return .Err(.TruncatedFrame)
+    }
+    if magic != IPC_V2_MAGIC {
+        return .Err(.InvalidMagic)
+    }
+    let .Some(plen32) = read_u32_le(frame, 4u64) else {
+        return .Err(.TruncatedFrame)
+    }
+    let plen = plen32.to_u64()
+    if plen == 0u64 {
+        return .Err(.EmptyPayload)
+    }
+    if plen > cap {
+        return .Err(.OversizedFrame { declared_len: plen, max_len: cap })
+    }
+    let total_expected = IPC_V2_HEADER_BYTES + plen
+    if frame.len() < total_expected {
+        return .Err(.TruncatedFrame)
+    }
+    if frame.len() > total_expected {
+        return .Err(.TrailingBytes)
+    }
+    let .Some(seq_id) = read_u64_le(frame, 8u64) else {
+        return .Err(.TruncatedFrame)
+    }
+    let .Some(wire_crc) = read_u32_le(frame, 16u64) else {
+        return .Err(.TruncatedFrame)
+    }
+    let payload = frame[IPC_V2_HEADER_BYTES..total_expected]
+    let computed_crc = compute_frame_checksum(seq_id, payload)
+    if computed_crc != wire_crc {
+        return .Err(.ChecksumMismatch { expected: computed_crc, actual: wire_crc })
+    }
+    match decode_v2_payload_result(payload, cap, str_cap) {
+        .Ok(pkt) => .Ok(FramedIpcPacket { seq_id, crc32: wire_crc, message: move pkt.message })
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Decode a single CRC32-authenticated framed IPC message under the global 16 MiB cap.
+pub fn decode_framed_message(frame: [u8]) -> FrameDecodeResult {
+    decode_framed_message_with_limit(frame, IPC_V2_MAX_MESSAGE_BYTES)
+}
+
+/// Streaming decoder for CRC32-authenticated `IpcMessage` frames over byte streams/pipes.
+pub struct FramedStreamDecoder {
+    priv buf: Vec<u8>
+    priv read_pos: u64
+    pub max_payload_bytes: u64
+    pub max_buffer_bytes: u64
+    priv poisoned: Option<FrameDecodeError>
+    priv frames_decoded: u64
+}
+
+pub fn FramedStreamDecoder.new(max_payload_bytes: u64) -> FramedStreamDecoder {
+    let cap = if max_payload_bytes == 0u64 {
+        1u64
+    } else if max_payload_bytes > IPC_V2_MAX_MESSAGE_BYTES {
+        IPC_V2_MAX_MESSAGE_BYTES
+    } else {
+        max_payload_bytes
+    }
+    FramedStreamDecoder {
+        buf: []
+        read_pos: 0u64
+        max_payload_bytes: cap
+        max_buffer_bytes: (cap + IPC_V2_HEADER_BYTES) * 2u64
+        poisoned: .None
+        frames_decoded: 0u64
+    }
+}
+
+pub fn FramedStreamDecoder.buffered_bytes(dec: FramedStreamDecoder) -> u64 {
+    if dec.read_pos >= dec.buf.len() { 0u64 } else { dec.buf.len() - dec.read_pos }
+}
+
+pub fn FramedStreamDecoder.frames_decoded(dec: FramedStreamDecoder) -> u64 {
+    dec.frames_decoded
+}
+
+pub fn FramedStreamDecoder.is_poisoned(dec: FramedStreamDecoder) -> bool {
+    dec.poisoned is .Some(_)
+}
+
+priv fn compact_v2_decoder(mut dec: FramedStreamDecoder) {
+    if dec.read_pos == 0u64 { return }
+    let total = dec.buf.len()
+    if dec.read_pos >= total {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        return
+    }
+    let rem = total - dec.read_pos
+    let fresh: Vec<u8> = Vec.with_capacity<u8>(rem)
+    fresh.push_bytes(dec.buf.view_of()[dec.read_pos..total])
+    dec.buf = move fresh
+    dec.read_pos = 0u64
+}
+
+pub fn FramedStreamDecoder.push(mut dec: FramedStreamDecoder, chunk: [u8]) {
+    if dec.poisoned is .Some(_) || chunk.len() == 0u64 { return }
+    let unread = dec.buffered_bytes()
+    if dec.read_pos > 0u64 && (dec.buf.len() + chunk.len() > dec.max_buffer_bytes || dec.read_pos >= 4096u64) {
+        compact_v2_decoder(mut dec)
+    }
+    if unread + chunk.len() > dec.max_buffer_bytes {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poisoned = .Some(.OversizedFrame { declared_len: unread + chunk.len(), max_len: dec.max_buffer_bytes })
+        return
+    }
+    dec.buf.push_bytes(chunk)
+}
+
+pub fn FramedStreamDecoder.next_packet(mut dec: FramedStreamDecoder) -> FrameDecodeResult {
+    if dec.poisoned is .Some(err) {
+        return .Err(err.clone())
+    }
+    let avail = dec.buffered_bytes()
+    if avail < IPC_V2_HEADER_BYTES {
+        return .Err(.NeedMore)
+    }
+    let view = dec.buf.view_of()
+    let .Some(magic) = read_u32_le(view, dec.read_pos) else {
+        return .Err(.NeedMore)
+    }
+    if magic != IPC_V2_MAGIC {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poisoned = .Some(.InvalidMagic)
+        return .Err(.InvalidMagic)
+    }
+    let .Some(plen32) = read_u32_le(view, dec.read_pos + 4u64) else {
+        return .Err(.NeedMore)
+    }
+    let plen = plen32.to_u64()
+    if plen == 0u64 {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poisoned = .Some(.EmptyPayload)
+        return .Err(.EmptyPayload)
+    }
+    if plen > dec.max_payload_bytes {
+        let err = FrameDecodeError.OversizedFrame { declared_len: plen, max_len: dec.max_payload_bytes }
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poisoned = .Some(err.clone())
+        return .Err(err)
+    }
+    let needed = IPC_V2_HEADER_BYTES + plen
+    if avail < needed {
+        return .Err(.NeedMore)
+    }
+    let start = dec.read_pos
+    let end = start + needed
+    match decode_framed_message_with_limit(view[start..end], dec.max_payload_bytes) {
+        .Ok(pkt) => {
+            dec.read_pos = end
+            dec.frames_decoded += 1u64
+            if dec.read_pos >= dec.buf.len() || dec.read_pos >= 4096u64 {
+                compact_v2_decoder(mut dec)
+            }
+            .Ok(move pkt)
+        }
+        .Err(err) => {
+            dec.buf.clear()
+            dec.read_pos = 0u64
+            dec.poisoned = .Some(err.clone())
+            .Err(err)
+        }
+    }
+}

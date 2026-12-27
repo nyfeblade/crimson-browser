@@ -1794,3 +1794,1177 @@ test "decode_bmp decodes 8-bit paletted BMP and overflow-safe timestamp math han
     let _ = p.tick(0xFFFFFFFFFFFFFFu64)
     assert p.ended && p.current_time_ms == 1000u64
 }
+
+// ============================================================================
+// Pure-Blood Bit Writer Helper for Authentic FLAC / H.264 / VP9 / AV1 Tests
+// ============================================================================
+
+priv struct TestBitWriter {
+    bytes: Vec<u8> = []
+    cur: u8 = 0u8
+    bits: u8 = 0u8
+}
+
+priv fn tbw_write_bits(mut w: TestBitWriter, val: u64, count: u32) {
+    let i = count
+    while i > 0u32 {
+        i -= 1u32
+        let bit = ((val >> i.to_u64()) & 1u64).to_u8()
+        w.cur = (w.cur << 1u8) | bit
+        w.bits += 1u8
+        if w.bits == 8u8 {
+            w.bytes.push(w.cur)
+            w.cur = 0u8
+            w.bits = 0u8
+        }
+    }
+}
+
+priv fn tbw_write_signed(mut w: TestBitWriter, val: i32, count: u32) {
+    let mask: u64 = if count == 32u32 { 0xFFFFFFFFu64 } else { (1u64 << count.to_u64()) - 1u64 }
+    tbw_write_bits(mut w, val.to_u32().to_u64() & mask, count)
+}
+
+priv fn tbw_align_zero(mut w: TestBitWriter) {
+    if w.bits > 0u8 {
+        let rem = (8u8 - w.bits).to_u32()
+        tbw_write_bits(mut w, 0u64, rem)
+    }
+}
+
+priv fn tbw_write_ue(mut w: TestBitWriter, val: u32) {
+    let code = val.to_u64() + 1u64
+    let bits: u32 = 0u32
+    let tmp = code
+    while tmp > 0u64 {
+        bits += 1u32
+        tmp = tmp >> 1u64
+    }
+    let zeros = bits - 1u32
+    tbw_write_bits(mut w, 0u64, zeros)
+    tbw_write_bits(mut w, code, bits)
+}
+
+priv fn tbw_write_se(mut w: TestBitWriter, val: i32) {
+    let code: u32 = if val == 0i32 {
+        0u32
+    } else if val > 0i32 {
+        (val * 2i32 - 1i32).to_u32()
+    } else {
+        ((-val) * 2i32).to_u32()
+    }
+    tbw_write_ue(mut w, code)
+}
+
+priv fn tbw_write_rice(mut w: TestBitWriter, residual: i32, param: u32) {
+    let folded: u64 = if residual >= 0i32 {
+        (residual.to_u64()) << 1u64
+    } else {
+        ((-residual - 1i32).to_u64() << 1u64) | 1u64
+    }
+    let q = (folded >> param.to_u64()).to_u32()
+    let rem = folded & ((1u64 << param.to_u64()) - 1u64)
+    tbw_write_bits(mut w, 0u64, q)
+    tbw_write_bits(mut w, 1u64, 1u32)
+    tbw_write_bits(mut w, rem, param)
+}
+
+priv fn t_build_flac_header(sample_rate: u32, channels: u8, bps: u8, total_samples: u64, block_size: u16) -> Vec<u8> {
+    let w = TestBitWriter {}
+    // "fLaC"
+    tbw_write_bits(mut w, 0x664C6143u64, 32u32)
+    // Last metadata block (1) | STREAMINFO (0), length = 34
+    tbw_write_bits(mut w, 0x80u64, 8u32)
+    tbw_write_bits(mut w, 34u64, 24u32)
+    // min/max block size
+    tbw_write_bits(mut w, block_size.to_u64(), 16u32)
+    tbw_write_bits(mut w, block_size.to_u64(), 16u32)
+    // min/max frame size = 0
+    tbw_write_bits(mut w, 0u64, 24u32)
+    tbw_write_bits(mut w, 0u64, 24u32)
+    // sample_rate (20b), channels-1 (3b), bps-1 (5b), total_samples (36b)
+    tbw_write_bits(mut w, sample_rate.to_u64(), 20u32)
+    tbw_write_bits(mut w, (channels - 1u8).to_u64(), 3u32)
+    tbw_write_bits(mut w, (bps - 1u8).to_u64(), 5u32)
+    tbw_write_bits(mut w, total_samples, 36u32)
+    // 16 zero MD5 bytes
+    for _ in 0..16u64 {
+        tbw_write_bits(mut w, 0u64, 8u32)
+    }
+    w.bytes
+}
+
+priv fn t_rms(samples: [f32], start: u64, end: u64) -> f64 {
+    let sum: f64 = 0.0
+    let count = end - start
+    for i in start..end {
+        let s = samples[i].to_f64()
+        sum += s * s
+    }
+    if count == 0u64 { 0.0 } else { std.f64.sqrt(sum / count.to_f64()) }
+}
+
+// ============================================================================
+// WebAudio DSP Engine & FFT Tests
+// ============================================================================
+
+test "webaudio oscillator sine + analyser radix-2 FFT detects exact 1000 Hz spectral peak" {
+    let sr: u32 = 48000u32
+    let ctx = OfflineAudioContext.new(2048u64, sr)
+    let osc = ctx.graph.add_oscillator(OscillatorNode.new(.Sine, 1000.0))
+    let gain = ctx.graph.add_gain(GainNode.new(0.8))
+    let analyser = ctx.graph.add_analyser(AnalyserNode.new(1024u32))
+    ctx.graph.connect(osc, gain)
+    ctx.graph.connect(gain, analyser)
+    ctx.graph.connect_to_destination(analyser)
+
+    let rendered = ctx.start_rendering()
+    assert rendered.channel_count() == 2u32
+    assert rendered.frame_count() == 2048u64
+
+    let peak_hz = ctx.graph.get_analyser_peak_hz(analyser)
+    // Bin spacing = 48000 / 1024 = 46.875 Hz -> bin 21 is 984.375 Hz, bin 22 is 1031.25 Hz
+    assert std.f64.abs(peak_hz - 1000.0) < 50.0
+    let td = ctx.graph.get_analyser_time_domain(analyser)
+    assert td.len() == 1024u64
+    let mags = ctx.graph.get_analyser_magnitudes(analyser)
+    assert mags.len() == 512u64
+    // Peak magnitude around 0.4 (Hann window coherent gain is 0.5 * amplitude 0.8 = 0.4)
+    assert mags[21u64] > 0.25
+}
+
+test "webaudio oscillator square, sawtooth, triangle waveforms and detune octave shift" {
+    let sr: u32 = 48000u32
+    // Square wave outputs exact +1.0 and -1.0
+    let ctx_sq = OfflineAudioContext.new(256u64, sr)
+    let sq = ctx_sq.graph.add_oscillator(OscillatorNode.new(.Square, 1000.0))
+    ctx_sq.graph.connect_to_destination(sq)
+    let b_sq = ctx_sq.start_rendering()
+    assert b_sq.channels[0u64][0u64] == 1.0
+    assert b_sq.channels[0u64][30u64] == -1.0
+
+    // Sawtooth starts at -1.0 and rises linearly
+    let ctx_saw = OfflineAudioContext.new(256u64, sr)
+    let saw = ctx_saw.graph.add_oscillator(OscillatorNode.new(.Sawtooth, 1000.0))
+    ctx_saw.graph.connect_to_destination(saw)
+    let b_saw = ctx_saw.start_rendering()
+    assert b_saw.channels[0u64][0u64] < -0.99
+    assert b_saw.channels[0u64][24u64] > -0.1 && b_saw.channels[0u64][24u64] < 0.1
+
+    // Triangle starts at 0.0, peaks at +1.0 at quarter cycle (12 samples at 1kHz/48kHz)
+    let ctx_tri = OfflineAudioContext.new(256u64, sr)
+    let tri = ctx_tri.graph.add_oscillator(OscillatorNode.new(.Triangle, 1000.0))
+    ctx_tri.graph.connect_to_destination(tri)
+    let b_tri = ctx_tri.start_rendering()
+    assert std.f32.abs(b_tri.channels[0u64][0u64]) < 0.001
+    assert std.f32.abs(b_tri.channels[0u64][12u64] - 1.0) < 0.01
+
+    // Detune +1200 cents doubles 500 Hz -> 1000 Hz
+    let ctx_det = OfflineAudioContext.new(2048u64, sr)
+    let o_node = OscillatorNode.new(.Sine, 500.0)
+    o_node.detune_cents = AudioParam.new(1200.0)
+    let o_id = ctx_det.graph.add_oscillator(move o_node)
+    let an_id = ctx_det.graph.add_analyser(AnalyserNode.new(1024u32))
+    ctx_det.graph.connect(o_id, an_id)
+    ctx_det.graph.connect_to_destination(an_id)
+    let _ = ctx_det.start_rendering()
+    let det_peak = ctx_det.graph.get_analyser_peak_hz(an_id)
+    assert std.f64.abs(det_peak - 1000.0) < 50.0
+}
+
+test "webaudio gain node linear and exponential automation ramps follow exact curves" {
+    let p_lin = AudioParam.new(0.0)
+    p_lin.set_value_at_time(0.0, 0.0)
+    p_lin.linear_ramp_to_value_at_time(1.0, 1.0)
+    assert std.f32.abs(p_lin.value_at(0.0) - 0.0) < 0.001
+    assert std.f32.abs(p_lin.value_at(0.25) - 0.25) < 0.001
+    assert std.f32.abs(p_lin.value_at(0.5) - 0.5) < 0.001
+    assert std.f32.abs(p_lin.value_at(1.0) - 1.0) < 0.001
+
+    let p_exp = AudioParam.new(0.25)
+    p_exp.set_value_at_time(0.25, 0.0)
+    p_exp.exponential_ramp_to_value_at_time(1.0, 1.0)
+    // Geometric midpoint of 0.25 and 1.0 is sqrt(0.25) = 0.5
+    assert std.f32.abs(p_exp.value_at(0.5) - 0.5) < 0.001
+
+    // End-to-end gain ramp inside OfflineAudioContext with constant DC buffer
+    let sr: u32 = 1000u32
+    let dc = AudioBuffer.from_mono(Vec.filled<f32>(1000u64, 1.0).view_of(), sr)
+    let ctx = OfflineAudioContext.new(1000u64, sr)
+    let src = ctx.graph.add_buffer_source(BufferSourceNode.new(move dc))
+    let gnode = GainNode.new(0.0)
+    gnode.gain.set_value_at_time(0.0, 0.0)
+    gnode.gain.linear_ramp_to_value_at_time(1.0, 1.0)
+    let gid = ctx.graph.add_gain(move gnode)
+    ctx.graph.connect(src, gid)
+    ctx.graph.connect_to_destination(gid)
+    let out = ctx.start_rendering()
+    assert std.f32.abs(out.channels[0u64][0u64] - 0.0) < 0.01
+    assert std.f32.abs(out.channels[0u64][500u64] - 0.5) < 0.01
+    assert std.f32.abs(out.channels[0u64][999u64] - 0.999) < 0.01
+}
+
+test "webaudio RBJ biquad lowpass, highpass, and notch filters shape spectrum accurately" {
+    let sr: u32 = 48000u32
+    // Lowpass at 800 Hz: pass 200 Hz, strongly attenuate 6000 Hz
+    let ctx_lp_low = OfflineAudioContext.new(2048u64, sr)
+    let o_low = ctx_lp_low.graph.add_oscillator(OscillatorNode.new(.Sine, 200.0))
+    let lp1 = ctx_lp_low.graph.add_biquad_filter(BiquadFilterNode.new(.Lowpass, 800.0, 0.707, 0.0))
+    ctx_lp_low.graph.connect(o_low, lp1)
+    ctx_lp_low.graph.connect_to_destination(lp1)
+    let out_low = ctx_lp_low.start_rendering()
+
+    let ctx_lp_hi = OfflineAudioContext.new(2048u64, sr)
+    let o_hi = ctx_lp_hi.graph.add_oscillator(OscillatorNode.new(.Sine, 6000.0))
+    let lp2 = ctx_lp_hi.graph.add_biquad_filter(BiquadFilterNode.new(.Lowpass, 800.0, 0.707, 0.0))
+    ctx_lp_hi.graph.connect(o_hi, lp2)
+    ctx_lp_hi.graph.connect_to_destination(lp2)
+    let out_hi = ctx_lp_hi.start_rendering()
+
+    let rms_low = t_rms(out_low.channels[0u64].view_of(), 512u64, 2048u64)
+    let rms_hi = t_rms(out_hi.channels[0u64].view_of(), 512u64, 2048u64)
+    assert rms_low > 0.65
+    assert rms_hi < 0.05
+
+    // Highpass at 2000 Hz: attenuate 200 Hz, pass 6000 Hz
+    let ctx_hp = OfflineAudioContext.new(2048u64, sr)
+    let o_hp = ctx_hp.graph.add_oscillator(OscillatorNode.new(.Sine, 200.0))
+    let hp = ctx_hp.graph.add_biquad_filter(BiquadFilterNode.new(.Highpass, 2000.0, 0.707, 0.0))
+    ctx_hp.graph.connect(o_hp, hp)
+    ctx_hp.graph.connect_to_destination(hp)
+    let out_hp = ctx_hp.start_rendering()
+    assert t_rms(out_hp.channels[0u64].view_of(), 512u64, 2048u64) < 0.05
+
+    // Notch at 1000 Hz removes 1000 Hz sine almost completely
+    let ctx_notch = OfflineAudioContext.new(2048u64, sr)
+    let o_n = ctx_notch.graph.add_oscillator(OscillatorNode.new(.Sine, 1000.0))
+    let nf = ctx_notch.graph.add_biquad_filter(BiquadFilterNode.new(.Notch, 1000.0, 2.0, 0.0))
+    ctx_notch.graph.connect(o_n, nf)
+    ctx_notch.graph.connect_to_destination(nf)
+    let out_n = ctx_notch.start_rendering()
+    assert t_rms(out_n.channels[0u64].view_of(), 1024u64, 2048u64) < 0.01
+}
+
+test "webaudio RBJ biquad bandpass, peaking, lowshelf, and highshelf coefficients are finite and valid" {
+    let bp = compute_biquad_coeffs(.Bandpass, 48000.0, 1000.0, 2.0, 0.0)
+    let pk = compute_biquad_coeffs(.Peaking, 48000.0, 1000.0, 1.0, 6.0)
+    let ls = compute_biquad_coeffs(.LowShelf, 48000.0, 250.0, 1.0, 6.0)
+    let hs = compute_biquad_coeffs(.HighShelf, 48000.0, 4000.0, 1.0, -6.0)
+    assert bp.b0 > 0.0 && bp.b1 == 0.0 && std.f64.abs(bp.b2 + bp.b0) < 0.000001
+    assert pk.b0 > 1.0
+    assert ls.b0 > 1.0
+    assert hs.b0 < 1.0
+}
+
+test "webaudio delay node delays impulse by exact sample count" {
+    let sr: u32 = 1000u32
+    let imp_data: Vec<f32> = Vec.filled<f32>(256u64, 0.0)
+    imp_data[0u64] = 1.0
+    let buf = AudioBuffer.from_mono(imp_data.view_of(), sr)
+
+    let ctx = OfflineAudioContext.new(256u64, sr)
+    let src = ctx.graph.add_buffer_source(BufferSourceNode.new(move buf))
+    // 50 ms delay at 1000 Hz == exact 50-sample delay
+    let del = ctx.graph.add_delay(DelayNode.new(0.05, 0.5, sr))
+    ctx.graph.connect(src, del)
+    ctx.graph.connect_to_destination(del)
+
+    let out = ctx.start_rendering()
+    assert out.channels[0u64][0u64] == 0.0
+    assert out.channels[0u64][49u64] == 0.0
+    assert std.f32.abs(out.channels[0u64][50u64] - 1.0) < 0.001
+    assert out.channels[0u64][51u64] == 0.0
+}
+
+test "webaudio stereo panner applies equal-power panning law" {
+    let sr: u32 = 1000u32
+    // Hard left (-1.0) -> L=1.0, R=0.0
+    let ctx_l = OfflineAudioContext.new(128u64, sr)
+    let s_l = ctx_l.graph.add_buffer_source(BufferSourceNode.new(AudioBuffer.from_mono(Vec.filled<f32>(128u64, 1.0).view_of(), sr)))
+    let p_l = ctx_l.graph.add_stereo_panner(StereoPannerNode.new(-1.0))
+    ctx_l.graph.connect(s_l, p_l); ctx_l.graph.connect_to_destination(p_l)
+    let b_l = ctx_l.start_rendering()
+    assert std.f32.abs(b_l.channels[0u64][10u64] - 1.0) < 0.001
+    assert std.f32.abs(b_l.channels[1u64][10u64]) < 0.001
+
+    // Center (0.0) -> L=cos(pi/4)=0.7071, R=sin(pi/4)=0.7071 (L^2 + R^2 == 1.0)
+    let ctx_c = OfflineAudioContext.new(128u64, sr)
+    let s_c = ctx_c.graph.add_buffer_source(BufferSourceNode.new(AudioBuffer.from_mono(Vec.filled<f32>(128u64, 1.0).view_of(), sr)))
+    let p_c = ctx_c.graph.add_stereo_panner(StereoPannerNode.new(0.0))
+    ctx_c.graph.connect(s_c, p_c); ctx_c.graph.connect_to_destination(p_c)
+    let b_c = ctx_c.start_rendering()
+    let l = b_c.channels[0u64][10u64]
+    let r = b_c.channels[1u64][10u64]
+    assert std.f32.abs(l - r) < 0.001
+    assert std.f32.abs(l * l + r * r - 1.0) < 0.002
+
+    // Hard right (+1.0) -> L=0.0, R=1.0
+    let ctx_r = OfflineAudioContext.new(128u64, sr)
+    let s_r = ctx_r.graph.add_buffer_source(BufferSourceNode.new(AudioBuffer.from_mono(Vec.filled<f32>(128u64, 1.0).view_of(), sr)))
+    let p_r = ctx_r.graph.add_stereo_panner(StereoPannerNode.new(1.0))
+    ctx_r.graph.connect(s_r, p_r); ctx_r.graph.connect_to_destination(p_r)
+    let b_r = ctx_r.start_rendering()
+    assert std.f32.abs(b_r.channels[0u64][10u64]) < 0.001
+    assert std.f32.abs(b_r.channels[1u64][10u64] - 1.0) < 0.001
+}
+
+test "webaudio buffer source node handles looping and fractional playback rate" {
+    let sr: u32 = 1000u32
+    let src_buf = AudioBuffer.from_mono([0.0, 0.5, 1.0, 0.5], sr)
+    let node = BufferSourceNode.new(move src_buf)
+    node.loop_mode = .Loop
+    node.playback_rate = 0.5
+    let ctx = OfflineAudioContext.new(16u64, sr)
+    let sid = ctx.graph.add_buffer_source(move node)
+    ctx.graph.connect_to_destination(sid)
+    let out = ctx.start_rendering()
+    // Rate 0.5 interpolates halfway between indices 0 (0.0) and 1 (0.5) at sample 1 -> 0.25
+    assert std.f32.abs(out.channels[0u64][0u64] - 0.0) < 0.001
+    assert std.f32.abs(out.channels[0u64][1u64] - 0.25) < 0.001
+    assert std.f32.abs(out.channels[0u64][2u64] - 0.5) < 0.001
+    // Looped wrap back to start at sample 8 (read_pos 4.0 -> 0.0)
+    assert std.f32.abs(out.channels[0u64][8u64] - 0.0) < 0.001
+}
+
+test "webaudio standalone radix-2 FFT computes exact impulse and cosine spectrum" {
+    // Impulse [1, 0, 0, 0, 0, 0, 0, 0] -> all bins = (1.0, 0.0)
+    let re: Vec<f64> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let im: Vec<f64> = Vec.filled<f64>(8u64, 0.0)
+    fft_radix2(mut re, mut im)
+    for k in 0..8u64 {
+        assert std.f64.abs(re[k] - 1.0) < 0.000001
+        assert std.f64.abs(im[k]) < 0.000001
+    }
+
+    // Cosine at bin 2 of length 8: cos(2*pi*2*n/8) -> peaks of 4.0 at bins 2 and 6
+    let cre: Vec<f64> = []
+    let cim: Vec<f64> = Vec.filled<f64>(8u64, 0.0)
+    for n in 0..8u64 {
+        cre.push(std.f64.cos(std.f64.TAU * 2.0 * n.to_f64() / 8.0))
+    }
+    fft_radix2(mut cre, mut cim)
+    assert std.f64.abs(cre[2u64] - 4.0) < 0.000001
+    assert std.f64.abs(cre[6u64] - 4.0) < 0.000001
+    assert std.f64.abs(cre[0u64]) < 0.000001
+}
+
+// ============================================================================
+// Pure-Blood Audio Codec Tests (WAV, FLAC, QOA, IMA-ADPCM)
+// ============================================================================
+
+test "encode_wav and decode_wav roundtrip PCM8, PCM16, PCM24, and Float32 stereo" {
+    let orig = AudioBuffer.from_interleaved([0.0, -0.5, 0.25, 0.75, -0.25, 0.5, 0.125, -0.75], 2u32, 44100u32)
+
+    // PCM16 roundtrip
+    let w16 = encode_wav(orig, .Pcm16)
+    let .Ok(d16) = decode_wav(w16.view_of()) else { assert false; return }
+    assert d16.sample_rate == 44100u32 && d16.channel_count() == 2u32 && d16.frame_count() == 4u64
+    assert std.f32.abs(d16.channels[0u64][1u64] - 0.25) < 0.001
+    assert std.f32.abs(d16.channels[1u64][1u64] - 0.75) < 0.001
+
+    // PCM24 roundtrip (higher precision)
+    let w24 = encode_wav(orig, .Pcm24)
+    let .Ok(d24) = decode_wav(w24.view_of()) else { assert false; return }
+    assert std.f32.abs(d24.channels[0u64][3u64] - 0.125) < 0.00005
+    assert std.f32.abs(d24.channels[1u64][3u64] + 0.75) < 0.00005
+
+    // Float32 exact roundtrip
+    let wf32 = encode_wav(orig, .Float32)
+    let .Ok(df32) = decode_wav(wf32.view_of()) else { assert false; return }
+    assert df32.channels[0u64][2u64] == -0.25
+    assert df32.channels[1u64][0u64] == -0.5
+
+    // PCM8 roundtrip (8-bit tolerance)
+    let w8 = encode_wav(orig, .Pcm8)
+    let .Ok(d8) = decode_wav(w8.view_of()) else { assert false; return }
+    assert std.f32.abs(d8.channels[1u64][1u64] - 0.75) < 0.02
+}
+
+test "decode_flac decodes bit-exact CONSTANT and VERBATIM subframes with CRC verification" {
+    let stream = t_build_flac_header(44100u32, 2u8, 16u8, 4u64, 4u16)
+    let fw = TestBitWriter {}
+    // Frame header: sync 0x3FFE (14b), res 0 (1b), fixed 0 (1b) -> 0xFFF8
+    tbw_write_bits(mut fw, 0xFFF8u64, 16u32)
+    // block_size code=6 (8-bit follows), sample_rate code=9 (44100)
+    tbw_write_bits(mut fw, 0x69u64, 8u32)
+    // ch_assign=1 (2 independent ch), ss_code=4 (16-bit), res=0 -> 0b0001_100_0 = 0x18
+    tbw_write_bits(mut fw, 0x18u64, 8u32)
+    // UTF-8 frame number = 0
+    tbw_write_bits(mut fw, 0u64, 8u32)
+    // Uncommon 8-bit block size - 1 = 3 (block_size = 4)
+    tbw_write_bits(mut fw, 3u64, 8u32)
+    let crc8 = flac_crc8(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc8.to_u64(), 8u32)
+
+    // Subframe 0: CONSTANT (type=0), no wasted -> 0b0_000000_0, sample = 12345
+    tbw_write_bits(mut fw, 0u64, 8u32)
+    tbw_write_signed(mut fw, 12345i32, 16u32)
+    // Subframe 1: VERBATIM (type=1), no wasted -> 0b0_000001_0, 4 samples: [-100, 200, -300, 400]
+    tbw_write_bits(mut fw, 0x02u64, 8u32)
+    tbw_write_signed(mut fw, -100i32, 16u32)
+    tbw_write_signed(mut fw, 200i32, 16u32)
+    tbw_write_signed(mut fw, -300i32, 16u32)
+    tbw_write_signed(mut fw, 400i32, 16u32)
+
+    tbw_align_zero(mut fw)
+    let crc16 = flac_crc16(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc16.to_u64(), 16u32)
+    t_push_slice(mut stream, fw.bytes.view_of())
+
+    let .Ok(dec) = decode_flac(stream.view_of()) else { assert false; return }
+    assert dec.info.sample_rate == 44100u32 && dec.info.channels == 2u8 && dec.info.bits_per_sample == 16u8
+    assert dec.pcm[0u64].len() == 4u64
+    for i in 0..4u64 {
+        assert dec.pcm[0u64][i] == 12345i32
+    }
+    assert dec.pcm[1u64][0u64] == -100i32 && dec.pcm[1u64][1u64] == 200i32
+    assert dec.pcm[1u64][2u64] == -300i32 && dec.pcm[1u64][3u64] == 400i32
+
+    // Corrupting CRC-16 byte MUST fail decode
+    let bad = stream.clone()
+    let last = bad.len() - 1u64
+    bad[last] = bad[last] ^ 0xFFu8
+    assert decode_flac(bad.view_of()).is_err()
+}
+
+test "decode_flac decodes bit-exact FIXED order 2 linear predictor with Rice residuals" {
+    // Target signal (8 samples): [10, 20, 31, 40, 49, 60, 70, 82]
+    // FIXED order 2 pred: p[i] = 2*s[i-1] - s[i-2]
+    // Warmup: s[0]=10, s[1]=20
+    // i=2: pred=30, res=+1 -> 31
+    // i=3: pred=42, res=-2 -> 40
+    // i=4: pred=49, res=0  -> 49
+    // i=5: pred=58, res=+2 -> 60
+    // i=6: pred=71, res=-1 -> 70
+    // i=7: pred=80, res=+2 -> 82
+    let stream = t_build_flac_header(48000u32, 1u8, 16u8, 8u64, 8u16)
+    let fw = TestBitWriter {}
+    tbw_write_bits(mut fw, 0xFFF8u64, 16u32)
+    tbw_write_bits(mut fw, 0x6Au64, 8u32) // bs=6 (8-bit), sr=10 (48kHz)
+    tbw_write_bits(mut fw, 0x08u64, 8u32) // ch=0 (mono), ss=4 (16b), res=0
+    tbw_write_bits(mut fw, 0u64, 8u32)    // frame 0
+    tbw_write_bits(mut fw, 7u64, 8u32)    // block_size - 1 = 7 -> 8 samples
+    let crc8 = flac_crc8(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc8.to_u64(), 8u32)
+
+    // Subframe: FIXED order 2 -> type = 8 + 2 = 10 -> 0b0_001010_0 = 0x14
+    tbw_write_bits(mut fw, 0x14u64, 8u32)
+    tbw_write_signed(mut fw, 10i32, 16u32)
+    tbw_write_signed(mut fw, 20i32, 16u32)
+    // Residuals: RICE (method 00), partition order 0 (0000), rice_param = 2 (0010)
+    tbw_write_bits(mut fw, 0u64, 2u32)
+    tbw_write_bits(mut fw, 0u64, 4u32)
+    tbw_write_bits(mut fw, 2u64, 4u32)
+    let res_vals: [i32; 6] = [1, -2, 0, 2, -1, 2]
+    for i in 0..6u64 {
+        tbw_write_rice(mut fw, res_vals[i], 2u32)
+    }
+
+    tbw_align_zero(mut fw)
+    let crc16 = flac_crc16(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc16.to_u64(), 16u32)
+    t_push_slice(mut stream, fw.bytes.view_of())
+
+    let .Ok(dec) = decode_flac(stream.view_of()) else { assert false; return }
+    let expected: [i32; 8] = [10, 20, 31, 40, 49, 60, 70, 82]
+    for i in 0..8u64 {
+        assert dec.pcm[0u64][i] == expected[i]
+    }
+}
+
+test "decode_flac decodes bit-exact LPC predictor and Mid-Side stereo decorrelation" {
+    // 4 stereo samples:
+    // Left  = [100, 102, 106, 111]
+    // Right = [ 90,  94,  97, 100]
+    // Mid-Side encoding:
+    //   side = L - R = [10, 8, 9, 11]
+    //   mid  = (L + R) >> 1 = [95, 98, 101, 105]  (exact check: (101<<1)|1=203 -> (203+9)/2=106, (203-9)/2=97!)
+    // Encode Mid using LPC order 1 (coeff = 16, shift = 4 -> pred = 1*s[i-1]):
+    //   warmup = 95, residuals = [+3, +3, +4]
+    // Encode Side (17-bit!) using VERBATIM: [10, 8, 9, 11]
+    let stream = t_build_flac_header(44100u32, 2u8, 16u8, 4u64, 4u16)
+    let fw = TestBitWriter {}
+    tbw_write_bits(mut fw, 0xFFF8u64, 16u32)
+    tbw_write_bits(mut fw, 0x69u64, 8u32) // bs=6, sr=44100
+    // ch_assign=10 (Mid-Side = 0b1010), ss_code=4 (16-bit = 0b100), res=0 -> 0b1010_100_0 = 0xA8
+    tbw_write_bits(mut fw, 0xA8u64, 8u32)
+    tbw_write_bits(mut fw, 0u64, 8u32)
+    tbw_write_bits(mut fw, 3u64, 8u32) // block_size = 4
+    let crc8 = flac_crc8(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc8.to_u64(), 8u32)
+
+    // Subframe 0 (Mid, 16-bit): LPC order 1 -> type = 32 -> 0b0_100000_0 = 0x40
+    tbw_write_bits(mut fw, 0x40u64, 8u32)
+    tbw_write_signed(mut fw, 95i32, 16u32) // warmup
+    tbw_write_bits(mut fw, 7u64, 4u32)     // qlp_prec = 7+1 = 8 bits
+    tbw_write_signed(mut fw, 4i32, 5u32)   // qlp_shift = 4
+    tbw_write_signed(mut fw, 16i32, 8u32)  // coeff[0] = 16 (16 >> 4 == 1.0)
+    // Residuals: RICE, part_order 0, param 2 -> [+3, +3, +4]
+    tbw_write_bits(mut fw, 0u64, 2u32)
+    tbw_write_bits(mut fw, 0u64, 4u32)
+    tbw_write_bits(mut fw, 2u64, 4u32)
+    tbw_write_rice(mut fw, 3i32, 2u32)
+    tbw_write_rice(mut fw, 3i32, 2u32)
+    tbw_write_rice(mut fw, 4i32, 2u32)
+
+    // Subframe 1 (Side, 17-bit!): VERBATIM -> 0x02
+    tbw_write_bits(mut fw, 0x02u64, 8u32)
+    tbw_write_signed(mut fw, 10i32, 17u32)
+    tbw_write_signed(mut fw, 8i32, 17u32)
+    tbw_write_signed(mut fw, 9i32, 17u32)
+    tbw_write_signed(mut fw, 11i32, 17u32)
+
+    tbw_align_zero(mut fw)
+    let crc16 = flac_crc16(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc16.to_u64(), 16u32)
+    t_push_slice(mut stream, fw.bytes.view_of())
+
+    let .Ok(dec) = decode_flac(stream.view_of()) else { assert false; return }
+    assert dec.pcm[0u64][0u64] == 100i32 && dec.pcm[1u64][0u64] == 90i32
+    assert dec.pcm[0u64][1u64] == 102i32 && dec.pcm[1u64][1u64] == 94i32
+    assert dec.pcm[0u64][2u64] == 106i32 && dec.pcm[1u64][2u64] == 97i32
+    assert dec.pcm[0u64][3u64] == 111i32 && dec.pcm[1u64][3u64] == 100i32
+}
+
+test "decode_qoa decodes QOA compressed frame with LMS prediction" {
+    let qoa: Vec<u8> = []
+    t_push_str(mut qoa, "qoaf")
+    t_push_u32_be(mut qoa, 4u32) // 4 samples
+    // Frame header: 1 ch, 44100 Hz, 4 samples, frame size = 8 + 16 + 8 = 32
+    let hdr: u64 = (1u64 << 56u64) | (44100u64 << 32u64) | (4u64 << 16u64) | 32u64
+    t_push_u64_be(mut qoa, hdr)
+    // LMS history = [0, 0, 0, 1000], weights = [0, 0, 0, 8192] (8192 >> 13 == 1.0 -> pred = 1000!)
+    t_push_u16_be(mut qoa, 0u16)
+    t_push_u16_be(mut qoa, 0u16)
+    t_push_u16_be(mut qoa, 0u16)
+    t_push_u16_be(mut qoa, 1000u16)
+    t_push_u16_be(mut qoa, 0u16)
+    t_push_u16_be(mut qoa, 0u16)
+    t_push_u16_be(mut qoa, 0u16)
+    t_push_u16_be(mut qoa, 8192u16)
+    // Slice: sf_quant = 4 (sf=84), qr0=0 (+63), qr1=0 (+63), qr2=1 (-63), qr3=0 (+63)
+    let slice: u64 = (4u64 << 60u64)
+        | (0u64 << 57u64)
+        | (0u64 << 54u64)
+        | (1u64 << 51u64)
+        | (0u64 << 48u64)
+    t_push_u64_be(mut qoa, slice)
+
+    let .Ok(buf) = decode_qoa(qoa.view_of()) else { assert false; return }
+    assert buf.sample_rate == 44100u32 && buf.channel_count() == 1u32 && buf.frame_count() == 4u64
+    // Sample 0 = (1000 + 63) / 32768 = 1063 / 32768
+    assert std.f32.abs(buf.channels[0u64][0u64] - (1063.0 / 32768.0)) < 0.0001
+    // Sample 1 rises further from LMS prediction
+    assert buf.channels[0u64][1u64] > buf.channels[0u64][0u64]
+}
+
+test "decode_ima_adpcm decodes nibble stream and 4-byte header block" {
+    // Initial predictor=100, step_index=10 (step=19)
+    // Low nibble = 0x4 (+step + step/8 = +19 + 2 = +21 -> 121, idx += 2 -> 12 (step=23))
+    // High nibble = 0x8 (-step/8 = -2 -> 119, idx -= 1 -> 11)
+    let pcm = decode_ima_adpcm_i16([0x84u8], 100i16, 10u8)
+    assert pcm.len() == 2u64
+    assert pcm[0u64] == 121i16
+    assert pcm[1u64] == 119i16
+
+    // Full block with 4-byte header
+    let blk: Vec<u8> = []
+    t_push_u16_le(mut blk, 100u16)
+    blk.push(10u8)
+    blk.push(0u8)
+    blk.push(0x84u8)
+    let .Ok(audio) = decode_ima_adpcm_block(blk.view_of(), 22050u32) else { assert false; return }
+    assert audio.sample_rate == 22050u32 && audio.frame_count() == 3u64
+    assert std.f32.abs(audio.channels[0u64][0u64] - (100.0 / 32768.0)) < 0.0001
+    assert std.f32.abs(audio.channels[0u64][1u64] - (121.0 / 32768.0)) < 0.0001
+}
+
+// ============================================================================
+// Pure-Blood Video Bitstream Parsers & YUV420->RGBA8 Tests
+// ============================================================================
+
+test "H.264 RBSP unescaping, Annex-B, AVCC NAL parsing, and Exp-Golomb decoding" {
+    // Emulation prevention: 00 00 03 01 -> 00 00 01, and 00 00 03 03 -> 00 00 03
+    let raw: [u8; 9] = [0x00u8, 0x00u8, 0x03u8, 0x01u8, 0xAAu8, 0x00u8, 0x00u8, 0x03u8, 0x03u8]
+    let rbsp = unescape_h264_rbsp(raw)
+    assert rbsp.len() == 7u64
+    assert rbsp[0u64] == 0x00u8 && rbsp[1u64] == 0x00u8 && rbsp[2u64] == 0x01u8 && rbsp[3u64] == 0xAAu8
+    assert rbsp[4u64] == 0x00u8 && rbsp[5u64] == 0x00u8 && rbsp[6u64] == 0x03u8
+
+    // Annex-B stream with 4-byte and 3-byte start codes
+    let annexb: [u8; 13] = [
+        0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x67u8, 0x42u8, 0xE0u8,
+        0x00u8, 0x00u8, 0x01u8, 0x68u8, 0xCEu8, 0x3Cu8
+    ]
+    let nals = parse_h264_annexb_nals(annexb)
+    assert nals.len() == 2u64
+    assert nals[0u64].nal_type == .Sps && nals[0u64].nal_ref_idc == 3u8
+    assert nals[1u64].nal_type == .Pps && nals[1u64].rbsp.len() == 2u64
+
+    // AVCC 4-byte length-prefixed NALs
+    let avcc: Vec<u8> = []
+    t_push_u32_be(mut avcc, 3u32)
+    t_push_slice(mut avcc, [0x65u8, 0x88u8, 0x84u8])
+    let .Ok(avcc_nals) = parse_h264_avcc_nals(avcc.view_of(), 4u8) else { assert false; return }
+    assert avcc_nals.len() == 1u64 && avcc_nals[0u64].nal_type == .IdrSlice
+
+    // Exp-Golomb ue(v) & se(v) standard vectors
+    let egw = TestBitWriter {}
+    tbw_write_ue(mut egw, 0u32)
+    tbw_write_ue(mut egw, 1u32)
+    tbw_write_ue(mut egw, 42u32)
+    tbw_write_se(mut egw, -7i32)
+    tbw_write_se(mut egw, 13i32)
+    tbw_align_zero(mut egw)
+    let b = egw.bytes.view_of()
+    let .Ok((u0, p1)) = read_exp_golomb_ue(b, 0u64) else { assert false; return }
+    let .Ok((u1, p2)) = read_exp_golomb_ue(b, p1) else { assert false; return }
+    let .Ok((u2, p3)) = read_exp_golomb_ue(b, p2) else { assert false; return }
+    let .Ok((s1, p4)) = read_exp_golomb_se(b, p3) else { assert false; return }
+    let .Ok((s2, _)) = read_exp_golomb_se(b, p4) else { assert false; return }
+    assert u0 == 0u32 && u1 == 1u32 && u2 == 42u32 && s1 == -7i32 && s2 == 13i32
+}
+
+test "H.264 SPS, PPS, and IDR Slice Header decode 1920x1080 High Profile accurately" {
+    // Build real 1920x1080 High Profile (100) Level 4.0 (40) SPS:
+    // pic_width_in_mbs_minus1 = 119 (120*16 = 1920)
+    // pic_height_in_map_units_minus1 = 67 (68*16 = 1088), crop_bottom = 4 (4*2 = 8 -> 1080!)
+    let sw = TestBitWriter {}
+    tbw_write_bits(mut sw, 100u64, 8u32) // profile_idc = 100 (High)
+    tbw_write_bits(mut sw, 0x00u64, 8u32) // constraints
+    tbw_write_bits(mut sw, 40u64, 8u32)  // level_idc = 40 (4.0)
+    tbw_write_ue(mut sw, 0u32)           // sps_id = 0
+    tbw_write_ue(mut sw, 1u32)           // chroma_format_idc = 1 (4:2:0)
+    tbw_write_ue(mut sw, 2u32)           // bit_depth_luma_minus8 = 2 -> 10-bit!
+    tbw_write_ue(mut sw, 2u32)           // bit_depth_chroma_minus8 = 2 -> 10-bit!
+    tbw_write_bits(mut sw, 0u64, 1u32)   // qpprime_y_zero_transform_bypass
+    tbw_write_bits(mut sw, 0u64, 1u32)   // seq_scaling_matrix_present = 0
+    tbw_write_ue(mut sw, 4u32)           // log2_max_frame_num_minus4 = 4 -> 8 bits
+    tbw_write_ue(mut sw, 0u32)           // pic_order_cnt_type = 0
+    tbw_write_ue(mut sw, 4u32)           // log2_max_poc_lsb_minus4
+    tbw_write_ue(mut sw, 4u32)           // max_num_ref_frames = 4
+    tbw_write_bits(mut sw, 0u64, 1u32)   // gaps_in_frame_num_allowed
+    tbw_write_ue(mut sw, 119u32)         // pic_width_in_mbs_minus1 -> 120
+    tbw_write_ue(mut sw, 67u32)          // pic_height_in_map_units_minus1 -> 68
+    tbw_write_bits(mut sw, 1u64, 1u32)   // frame_mbs_only = 1
+    tbw_write_bits(mut sw, 1u64, 1u32)   // direct_8x8_inference = 1
+    tbw_write_bits(mut sw, 1u64, 1u32)   // frame_cropping = 1
+    tbw_write_ue(mut sw, 0u32)           // crop_left
+    tbw_write_ue(mut sw, 0u32)           // crop_right
+    tbw_write_ue(mut sw, 0u32)           // crop_top
+    tbw_write_ue(mut sw, 4u32)           // crop_bottom (4 * 2 = 8 -> 1088 - 8 = 1080)
+    tbw_write_bits(mut sw, 0u64, 1u32)   // vui_present = 0
+    tbw_align_zero(mut sw)
+
+    let .Ok(sps) = parse_h264_sps(sw.bytes.view_of()) else { assert false; return }
+    assert sps.profile_idc == 100u8 && sps.level_idc == 40u8
+    assert sps.chroma_format_idc == 1u32 && sps.bit_depth_luma == 10u8 && sps.bit_depth_chroma == 10u8
+    assert sps.max_num_ref_frames == 4u32 && sps.frame_mbs_only
+    assert sps.width == 1920u32 && sps.height == 1080u32
+
+    // Build real PPS: pps_id=0, sps_id=0, CABAC=1, QP=23 (-3), chroma_qp_off=-2
+    let pw = TestBitWriter {}
+    tbw_write_ue(mut pw, 0u32)          // pps_id
+    tbw_write_ue(mut pw, 0u32)          // sps_id
+    tbw_write_bits(mut pw, 1u64, 1u32)  // CABAC = true
+    tbw_write_bits(mut pw, 0u64, 1u32)  // bottom_field_pic_order
+    tbw_write_ue(mut pw, 0u32)          // num_slice_groups_minus1 = 0
+    tbw_write_ue(mut pw, 2u32)          // num_ref_idx_l0 = 3
+    tbw_write_ue(mut pw, 0u32)          // num_ref_idx_l1 = 1
+    tbw_write_bits(mut pw, 1u64, 1u32)  // weighted_pred = true
+    tbw_write_bits(mut pw, 2u64, 2u32)  // weighted_bipred_idc = 2
+    tbw_write_se(mut pw, -3i32)         // pic_init_qp_minus26 -> QP = 23
+    tbw_write_se(mut pw, 0i32)          // pic_init_qs_minus26 -> QS = 26
+    tbw_write_se(mut pw, -2i32)         // chroma_qp_index_offset = -2
+    tbw_write_bits(mut pw, 1u64, 1u32)  // deblocking_filter_control_present
+    tbw_write_bits(mut pw, 0u64, 1u32)  // constrained_intra_pred
+    tbw_write_bits(mut pw, 0u64, 1u32)  // redundant_pic_cnt_present
+    tbw_align_zero(mut pw)
+
+    let .Ok(pps) = parse_h264_pps(pw.bytes.view_of()) else { assert false; return }
+    assert pps.entropy_coding_cabac && pps.pic_init_qp == 23i32 && pps.chroma_qp_index_offset == -2i32
+    assert pps.num_ref_idx_l0_default_active == 3u32 && pps.weighted_pred && pps.deblocking_filter_control_present
+
+    // Build IDR Slice Header: first_mb=0, slice_type=7 (I-all), pps_id=0, frame_num=0 (8 bits), idr_pic_id=5
+    let slw = TestBitWriter {}
+    tbw_write_ue(mut slw, 0u32)
+    tbw_write_ue(mut slw, 7u32)
+    tbw_write_ue(mut slw, 0u32)
+    tbw_write_bits(mut slw, 0u64, 8u32) // log2_max_frame_num = 8
+    tbw_write_ue(mut slw, 5u32)         // idr_pic_id = 5
+    tbw_align_zero(mut slw)
+    let idr_nal = H264NalUnit {
+        forbidden_zero_bit: false
+        nal_ref_idc: 3u8
+        nal_type: .IdrSlice
+        raw_type: 5u8
+        rbsp: move slw.bytes
+    }
+    let .Ok(sh) = parse_h264_slice_header(idr_nal, sps) else { assert false; return }
+    assert sh.is_idr && sh.slice_type == .I && sh.idr_pic_id == .Some(5u32) && sh.frame_num == 0u32
+}
+
+test "VP9 uncompressed frame header decodes 1280x720 keyframe and 10-bit Profile 2 lossless frame" {
+    // 1. Profile 0, Keyframe, BT.709 Studio, 1280x720 (render 1920x1080), lf_level=24, base_q=42
+    let vw = TestBitWriter {}
+    tbw_write_bits(mut vw, 2u64, 2u32)        // frame_marker = 0b10
+    tbw_write_bits(mut vw, 0u64, 2u32)        // profile = 0
+    tbw_write_bits(mut vw, 0u64, 1u32)        // show_existing_frame = 0
+    tbw_write_bits(mut vw, 0u64, 1u32)        // frame_type = 0 (KEY_FRAME)
+    tbw_write_bits(mut vw, 1u64, 1u32)        // show_frame = 1
+    tbw_write_bits(mut vw, 0u64, 1u32)        // error_resilient = 0
+    tbw_write_bits(mut vw, 0x498342u64, 24u32) // sync code
+    tbw_write_bits(mut vw, 2u64, 3u32)        // color_space = BT.709 (2)
+    tbw_write_bits(mut vw, 0u64, 1u32)        // color_range = Studio (0)
+    tbw_write_bits(mut vw, 1279u64, 16u32)    // width - 1 = 1279 -> 1280
+    tbw_write_bits(mut vw, 719u64, 16u32)     // height - 1 = 719 -> 720
+    tbw_write_bits(mut vw, 1u64, 1u32)        // render_and_frame_size_different = 1
+    tbw_write_bits(mut vw, 1919u64, 16u32)    // render_width = 1920
+    tbw_write_bits(mut vw, 1079u64, 16u32)    // render_height = 1080
+    tbw_write_bits(mut vw, 1u64, 1u32)        // refresh_frame_context
+    tbw_write_bits(mut vw, 1u64, 1u32)        // frame_parallel_decoding
+    tbw_write_bits(mut vw, 0u64, 2u32)        // frame_context_idx
+    tbw_write_bits(mut vw, 24u64, 6u32)       // loop_filter_level = 24
+    tbw_write_bits(mut vw, 3u64, 3u32)        // loop_filter_sharpness = 3
+    tbw_write_bits(mut vw, 0u64, 1u32)        // loop_filter_delta_enabled = 0
+    tbw_write_bits(mut vw, 42u64, 8u32)       // base_q_idx = 42
+    tbw_write_bits(mut vw, 1u64, 1u32)        // delta_q_y_dc coded=1
+    tbw_write_bits(mut vw, 3u64, 4u32)        // mag=3
+    tbw_write_bits(mut vw, 1u64, 1u32)        // sign=-1 -> -3
+    tbw_write_bits(mut vw, 0u64, 1u32)        // delta_q_uv_dc = 0
+    tbw_write_bits(mut vw, 0u64, 1u32)        // delta_q_uv_ac = 0
+    tbw_align_zero(mut vw)
+
+    let .Ok(vp9) = parse_vp9_frame_header(vw.bytes.view_of()) else { assert false; return }
+    assert vp9.profile == 0u8 && vp9.is_keyframe && vp9.bit_depth == 8u8
+    assert vp9.color_space == .Bt709 && vp9.color_range == .Studio
+    assert vp9.width == 1280u32 && vp9.height == 720u32
+    assert vp9.render_width == 1920u32 && vp9.render_height == 1080u32
+    assert vp9.loop_filter_level == 24u8 && vp9.loop_filter_sharpness == 3u8
+    assert vp9.base_q_idx == 42u8 && vp9.delta_q_y_dc == -3i8 && !vp9.is_lossless
+
+    // 2. Profile 2 (low=0, high=1), 10-bit BT.2020 lossless keyframe
+    let vw2 = TestBitWriter {}
+    tbw_write_bits(mut vw2, 2u64, 2u32)
+    tbw_write_bits(mut vw2, 0u64, 1u32)        // profile_low = 0
+    tbw_write_bits(mut vw2, 1u64, 1u32)        // profile_high = 1 -> profile 2
+    tbw_write_bits(mut vw2, 0u64, 1u32)        // show_existing = 0
+    tbw_write_bits(mut vw2, 0u64, 1u32)        // keyframe
+    tbw_write_bits(mut vw2, 1u64, 1u32)        // show_frame
+    tbw_write_bits(mut vw2, 1u64, 1u32)        // error_resilient = 1
+    tbw_write_bits(mut vw2, 0x498342u64, 24u32)
+    tbw_write_bits(mut vw2, 0u64, 1u32)        // ten_or_twelve = 0 -> 10-bit
+    tbw_write_bits(mut vw2, 5u64, 3u32)        // BT.2020 (5)
+    tbw_write_bits(mut vw2, 1u64, 1u32)        // Full range
+    tbw_write_bits(mut vw2, 639u64, 16u32)     // 640
+    tbw_write_bits(mut vw2, 479u64, 16u32)     // 480
+    tbw_write_bits(mut vw2, 0u64, 1u32)        // same render size
+    tbw_write_bits(mut vw2, 0u64, 2u32)        // frame_context_idx
+    tbw_write_bits(mut vw2, 0u64, 10u32)       // loop filter all 0
+    tbw_write_bits(mut vw2, 0u64, 11u32)       // base_q=0, deltas=0 -> lossless!
+    tbw_align_zero(mut vw2)
+
+    let .Ok(vp9_2) = parse_vp9_frame_header(vw2.bytes.view_of()) else { assert false; return }
+    assert vp9_2.profile == 2u8 && vp9_2.bit_depth == 10u8 && vp9_2.color_space == .Bt2020
+    assert vp9_2.color_range == .Full && vp9_2.width == 640u32 && vp9_2.height == 480u32
+    assert vp9_2.is_lossless
+}
+
+test "AV1 OBU parser and Sequence Header decode 3840x2160 10-bit Main profile" {
+    // Build AV1 Sequence Header payload (reduced_still_picture_header = 1 for compact clarity)
+    let shw = TestBitWriter {}
+    tbw_write_bits(mut shw, 0u64, 3u32)    // seq_profile = 0 (Main)
+    tbw_write_bits(mut shw, 1u64, 1u32)    // still_picture = 1
+    tbw_write_bits(mut shw, 1u64, 1u32)    // reduced_still_picture_header = 1
+    tbw_write_bits(mut shw, 13u64, 5u32)   // seq_level_idx[0] = 13 (Level 5.1)
+    tbw_write_bits(mut shw, 11u64, 4u32)   // frame_width_bits_minus_1 = 11 (12 bits, max 4096)
+    tbw_write_bits(mut shw, 11u64, 4u32)   // frame_height_bits_minus_1 = 11 (12 bits)
+    tbw_write_bits(mut shw, 3839u64, 12u32) // max_frame_width = 3840
+    tbw_write_bits(mut shw, 2159u64, 12u32) // max_frame_height = 2160
+    tbw_write_bits(mut shw, 1u64, 1u32)    // use_128x128_superblock
+    tbw_write_bits(mut shw, 1u64, 1u32)    // enable_filter_intra
+    tbw_write_bits(mut shw, 1u64, 1u32)    // enable_intra_edge_filter
+    tbw_write_bits(mut shw, 0u64, 1u32)    // enable_superres
+    tbw_write_bits(mut shw, 1u64, 1u32)    // enable_cdef
+    tbw_write_bits(mut shw, 1u64, 1u32)    // enable_restoration
+    // color_config():
+    tbw_write_bits(mut shw, 1u64, 1u32)    // high_bitdepth = 1 -> 10-bit
+    tbw_write_bits(mut shw, 0u64, 1u32)    // mono_chrome = 0
+    tbw_write_bits(mut shw, 0u64, 1u32)    // color_description_present = 0
+    tbw_write_bits(mut shw, 1u64, 1u32)    // color_range = Full (1)
+    tbw_align_zero(mut shw)
+
+    // Wrap into multi-OBU bitstream: TemporalDelimiter (size=0) + SequenceHeader + TileGroup (with extension)
+    let stream: Vec<u8> = []
+    // OBU 0: TemporalDelimiter (type=2 << 3 = 0x10, has_size=0x02 -> 0x12), size=0
+    stream.push(0x12u8); stream.push(0x00u8)
+    // OBU 1: SequenceHeader (type=1 << 3 = 0x08, has_size=0x02 -> 0x0A)
+    stream.push(0x0Au8); stream.push(shw.bytes.len().to_u8())
+    t_push_slice(mut stream, shw.bytes.view_of())
+    // OBU 2: TileGroup (type=4 << 3 = 0x20, has_ext=0x04, has_size=0x02 -> 0x26), ext(tid=2, sid=1 -> 0x48), size=3
+    stream.push(0x26u8); stream.push(0x48u8); stream.push(3u8)
+    t_push_slice(mut stream, [0xAAu8, 0xBBu8, 0xCCu8])
+
+    let .Ok(obus) = parse_av1_obus(stream.view_of()) else { assert false; return }
+    assert obus.len() == 3u64
+    assert obus[0u64].obu_type == .TemporalDelimiter && obus[0u64].payload.is_empty()
+    assert obus[1u64].obu_type == .SequenceHeader
+    assert obus[2u64].obu_type == .TileGroup && obus[2u64].has_extension
+    assert obus[2u64].temporal_id == 2u8 && obus[2u64].spatial_id == 1u8 && obus[2u64].payload.len() == 3u64
+
+    let .Ok(seq) = parse_av1_sequence_header(obus[1u64].payload.view_of()) else { assert false; return }
+    assert seq.seq_profile == 0u8 && seq.still_picture && seq.reduced_still_picture_header
+    assert seq.seq_level_idx_0 == 13u8
+    assert seq.max_frame_width == 3840u32 && seq.max_frame_height == 2160u32
+    assert seq.bit_depth == 10u8 && !seq.mono_chrome && seq.subsampling_x == 1u8 && seq.subsampling_y == 1u8
+    assert seq.color_range_full
+}
+
+test "yuv420_to_rgba8 and yuv444_to_rgba8 convert BT.601 and BT.709 colors accurately" {
+    // 2x2 YUV420 frame: neutral gray (Y=128, U=128, V=128) in Full range -> RGBA(128, 128, 128, 255)
+    let y_gray: [u8; 4] = [128u8, 128u8, 128u8, 128u8]
+    let u_mid: [u8; 1] = [128u8]
+    let v_mid: [u8; 1] = [128u8]
+    let .Ok(img_g) = yuv420_to_rgba8(y_gray, u_mid, v_mid, 2u32, 2u32, .Bt709, .Full) else { assert false; return }
+    assert img_g.width == 2u32 && img_g.height == 2u32 && img_g.rgba.len() == 16u64
+    assert img_g.rgba[0u64] == 128u8 && img_g.rgba[1u64] == 128u8 && img_g.rgba[2u64] == 128u8 && img_g.rgba[3u64] == 255u8
+
+    // Pure white in BT.709 Studio range: Y=235, U=128, V=128 -> RGBA(255, 255, 255, 255)
+    let .Ok(img_w) = yuv420_to_rgba8([235u8, 235u8, 235u8, 235u8], [128u8], [128u8], 2u32, 2u32, .Bt709, .Studio) else { assert false; return }
+    assert img_w.rgba[0u64] == 255u8 && img_w.rgba[1u64] == 255u8 && img_w.rgba[2u64] == 255u8
+
+    // Pure black in BT.709 Studio range: Y=16, U=128, V=128 -> RGBA(0, 0, 0, 255)
+    let .Ok(img_b) = yuv420_to_rgba8([16u8, 16u8, 16u8, 16u8], [128u8], [128u8], 2u32, 2u32, .Bt709, .Studio) else { assert false; return }
+    assert img_b.rgba[0u64] == 0u8 && img_b.rgba[1u64] == 0u8 && img_b.rgba[2u64] == 0u8
+
+    // Pure red in BT.709 Full range: Y = 0.2126*255 = 54, U = 128 - 0.1146*255 = 99, V = 128 + 0.5*255 = 255
+    let .Ok(img_r709) = yuv444_to_rgba8([54u8], [99u8], [255u8], 1u32, 1u32, .Bt709, .Full) else { assert false; return }
+    assert img_r709.rgba[0u64] >= 250u8 && img_r709.rgba[1u64] <= 5u8 && img_r709.rgba[2u64] <= 5u8
+
+    // Pure red in BT.601 Full range: Y = 0.299*255 = 76, U = 128 - 0.1687*255 = 85, V = 128 + 0.5*255 = 255
+    let .Ok(img_r601) = yuv444_to_rgba8([76u8], [85u8], [255u8], 1u32, 1u32, .Bt601, .Full) else { assert false; return }
+    assert img_r601.rgba[0u64] >= 250u8 && img_r601.rgba[1u64] <= 5u8 && img_r601.rgba[2u64] <= 5u8
+}
+
+test "decode_flac decodes Left-Side, Right-Side stereo decorrelation, and wasted bits" {
+    // Left-Side (ch_assign = 8): Left = [40, 80], Side = L - R = [12, 20] -> Right = [28, 60]
+    // Encode Left with wasted_bits = 2 (stored values [10, 20] << 2 == [40, 80])!
+    let stream = t_build_flac_header(44100u32, 2u8, 16u8, 2u64, 2u16)
+    let fw = TestBitWriter {}
+    tbw_write_bits(mut fw, 0xFFF8u64, 16u32)
+    tbw_write_bits(mut fw, 0x69u64, 8u32) // bs=6, sr=44100
+    // ch_assign=8 (Left-Side = 0b1000), ss=4 (16b), res=0 -> 0x88
+    tbw_write_bits(mut fw, 0x88u64, 8u32)
+    tbw_write_bits(mut fw, 0u64, 8u32)
+    tbw_write_bits(mut fw, 1u64, 8u32) // block_size = 2
+    let crc8 = flac_crc8(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc8.to_u64(), 8u32)
+
+    // Subframe 0 (Left, 16-bit): VERBATIM (type=1), has_wasted=1 -> 0b0_000001_1 = 0x03
+    // wasted unary: 1 zero + 1 one -> wasted = 1 + 1 = 2 bits -> eff_bps = 14 bits!
+    tbw_write_bits(mut fw, 0x03u64, 8u32)
+    tbw_write_bits(mut fw, 0b01u64, 2u32) // unary 1 zero + 1 -> 2 wasted bits
+    tbw_write_signed(mut fw, 10i32, 14u32)
+    tbw_write_signed(mut fw, 20i32, 14u32)
+
+    // Subframe 1 (Side, 17-bit!): VERBATIM, no wasted -> 0x02
+    tbw_write_bits(mut fw, 0x02u64, 8u32)
+    tbw_write_signed(mut fw, 12i32, 17u32)
+    tbw_write_signed(mut fw, 20i32, 17u32)
+
+    tbw_align_zero(mut fw)
+    let crc16 = flac_crc16(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc16.to_u64(), 16u32)
+    t_push_slice(mut stream, fw.bytes.view_of())
+
+    let .Ok(dec) = decode_flac(stream.view_of()) else { assert false; return }
+    assert dec.pcm[0u64][0u64] == 40i32 && dec.pcm[1u64][0u64] == 28i32
+    assert dec.pcm[0u64][1u64] == 80i32 && dec.pcm[1u64][1u64] == 60i32
+
+    // Right-Side (ch_assign = 9): Side = [10, -5], Right = [50, 100] -> Left = [60, 95]
+    let stream2 = t_build_flac_header(44100u32, 2u8, 16u8, 2u64, 2u16)
+    let fw2 = TestBitWriter {}
+    tbw_write_bits(mut fw2, 0xFFF8u64, 16u32)
+    tbw_write_bits(mut fw2, 0x69u64, 8u32)
+    tbw_write_bits(mut fw2, 0x98u64, 8u32) // ch_assign=9 (Right-Side)
+    tbw_write_bits(mut fw2, 0u64, 8u32)
+    tbw_write_bits(mut fw2, 1u64, 8u32)
+    let crc8_2 = flac_crc8(fw2.bytes.view_of())
+    tbw_write_bits(mut fw2, crc8_2.to_u64(), 8u32)
+    tbw_write_bits(mut fw2, 0x02u64, 8u32) // Side (17-bit)
+    tbw_write_signed(mut fw2, 10i32, 17u32)
+    tbw_write_signed(mut fw2, -5i32, 17u32)
+    tbw_write_bits(mut fw2, 0x02u64, 8u32) // Right (16-bit)
+    tbw_write_signed(mut fw2, 50i32, 16u32)
+    tbw_write_signed(mut fw2, 100i32, 16u32)
+    tbw_align_zero(mut fw2)
+    let crc16_2 = flac_crc16(fw2.bytes.view_of())
+    tbw_write_bits(mut fw2, crc16_2.to_u64(), 16u32)
+    t_push_slice(mut stream2, fw2.bytes.view_of())
+
+    let .Ok(dec2) = decode_flac(stream2.view_of()) else { assert false; return }
+    assert dec2.pcm[0u64][0u64] == 60i32 && dec2.pcm[1u64][0u64] == 50i32
+    assert dec2.pcm[0u64][1u64] == 95i32 && dec2.pcm[1u64][1u64] == 100i32
+}
+
+test "decode_flac decodes RICE2 5-bit parameter and escaped raw residual partitions" {
+    // FIXED order 1: warmup=500, residuals=[-10, 20, -30] via RICE2 escape (param=31, raw_bits=8)
+    // Output: [500, 490, 510, 480]
+    let stream = t_build_flac_header(48000u32, 1u8, 16u8, 4u64, 4u16)
+    let fw = TestBitWriter {}
+    tbw_write_bits(mut fw, 0xFFF8u64, 16u32)
+    tbw_write_bits(mut fw, 0x6Au64, 8u32)
+    tbw_write_bits(mut fw, 0x08u64, 8u32)
+    tbw_write_bits(mut fw, 0u64, 8u32)
+    tbw_write_bits(mut fw, 3u64, 8u32)
+    let crc8 = flac_crc8(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc8.to_u64(), 8u32)
+
+    // FIXED order 1 -> type = 9 -> 0b0_001001_0 = 0x12
+    tbw_write_bits(mut fw, 0x12u64, 8u32)
+    tbw_write_signed(mut fw, 500i32, 16u32)
+    // Method 1 (RICE2, 5-bit param), partition order 0, param = 31 (escape), raw_bits = 8
+    tbw_write_bits(mut fw, 1u64, 2u32)
+    tbw_write_bits(mut fw, 0u64, 4u32)
+    tbw_write_bits(mut fw, 31u64, 5u32)
+    tbw_write_bits(mut fw, 8u64, 5u32)
+    tbw_write_signed(mut fw, -10i32, 8u32)
+    tbw_write_signed(mut fw, 20i32, 8u32)
+    tbw_write_signed(mut fw, -30i32, 8u32)
+
+    tbw_align_zero(mut fw)
+    let crc16 = flac_crc16(fw.bytes.view_of())
+    tbw_write_bits(mut fw, crc16.to_u64(), 16u32)
+    t_push_slice(mut stream, fw.bytes.view_of())
+
+    let .Ok(dec) = decode_flac(stream.view_of()) else { assert false; return }
+    assert dec.pcm[0u64][0u64] == 500i32 && dec.pcm[0u64][1u64] == 490i32
+    assert dec.pcm[0u64][2u64] == 510i32 && dec.pcm[0u64][3u64] == 480i32
+}
+
+test "decode_wav handles WAVE_FORMAT_EXTENSIBLE, JUNK padding, and rejects corrupt files" {
+    let wav: Vec<u8> = []
+    t_push_str(mut wav, "RIFF")
+    t_push_u32_le(mut wav, 78u32)
+    t_push_str(mut wav, "WAVE")
+    // Odd-length JUNK chunk (3 bytes + 1 pad byte)
+    t_push_str(mut wav, "JUNK")
+    t_push_u32_le(mut wav, 3u32)
+    t_push_slice(mut wav, [1u8, 2u8, 3u8, 0u8])
+    // WAVE_FORMAT_EXTENSIBLE (0xFFFE) with sub_format = 1 (PCM), 16-bit mono 16000 Hz
+    t_push_str(mut wav, "fmt ")
+    t_push_u32_le(mut wav, 40u32)
+    t_push_u16_le(mut wav, 0xFFFEu16)
+    t_push_u16_le(mut wav, 1u16)
+    t_push_u32_le(mut wav, 16000u32)
+    t_push_u32_le(mut wav, 32000u32)
+    t_push_u16_le(mut wav, 2u16)
+    t_push_u16_le(mut wav, 16u16)
+    t_push_u16_le(mut wav, 22u16) // cbSize
+    t_push_u16_le(mut wav, 16u16) // validBitsPerSample
+    t_push_u32_le(mut wav, 4u32)  // channelMask
+    t_push_u16_le(mut wav, 1u16)  // subFormat tag = PCM
+    for _ in 0..14u64 { wav.push(0u8) }
+    t_push_str(mut wav, "data")
+    t_push_u32_le(mut wav, 4u32)
+    t_push_u16_le(mut wav, 16384u16) // +0.5
+    t_push_u16_le(mut wav, 0xC000u16) // -0.5
+
+    let .Ok(buf) = decode_wav(wav.view_of()) else { assert false; return }
+    assert buf.sample_rate == 16000u32 && buf.frame_count() == 2u64
+    assert std.f32.abs(buf.channels[0u64][0u64] - 0.5) < 0.001
+    assert std.f32.abs(buf.channels[0u64][1u64] + 0.5) < 0.001
+
+    assert decode_wav([0u8, 1u8, 2u8]).is_err()
+    assert decode_wav([0x52u8, 0x49u8, 0x46u8, 0x46u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]).is_err()
+}
+
+test "decode_qoa rejects invalid magic and decodes stereo QOA frame" {
+    assert decode_qoa([0u8, 0u8, 0u8, 0u8]).is_err()
+    let qoa: Vec<u8> = []
+    t_push_str(mut qoa, "qoaf")
+    t_push_u32_be(mut qoa, 2u32)
+    // 2 channels, 48000 Hz, 2 samples, fsize = 8 + 32 + 16 = 56
+    let hdr: u64 = (2u64 << 56u64) | (48000u64 << 32u64) | (2u64 << 16u64) | 56u64
+    t_push_u64_be(mut qoa, hdr)
+    // Ch0 LMS zero, Ch1 LMS zero
+    for _ in 0..32u64 { qoa.push(0u8) }
+    // Ch0 slice: sf_quant=6 (sf=211), qr0=6 (+1477), qr1=0
+    t_push_u64_be(mut qoa, (6u64 << 60u64) | (6u64 << 57u64))
+    // Ch1 slice: sf_quant=6 (sf=211), qr0=7 (-1477), qr1=0
+    t_push_u64_be(mut qoa, (6u64 << 60u64) | (7u64 << 57u64))
+
+    let .Ok(buf) = decode_qoa(qoa.view_of()) else { assert false; return }
+    assert buf.channel_count() == 2u32 && buf.sample_rate == 48000u32 && buf.frame_count() == 2u64
+    assert buf.channels[0u64][0u64] > 0.04 && buf.channels[1u64][0u64] < -0.04
+}
+
+test "H.264 Baseline Profile SPS (66) and non-IDR P-slice header decode cleanly" {
+    let sw = TestBitWriter {}
+    tbw_write_bits(mut sw, 66u64, 8u32)  // Baseline profile
+    tbw_write_bits(mut sw, 0xC0u64, 8u32)
+    tbw_write_bits(mut sw, 31u64, 8u32)  // Level 3.1
+    tbw_write_ue(mut sw, 1u32)           // sps_id = 1
+    tbw_write_ue(mut sw, 0u32)           // log2_max_frame_num = 4
+    tbw_write_ue(mut sw, 2u32)           // pic_order_cnt_type = 2
+    tbw_write_ue(mut sw, 2u32)           // max_num_ref_frames = 2
+    tbw_write_bits(mut sw, 0u64, 1u32)   // gaps
+    tbw_write_ue(mut sw, 39u32)          // 40 MBs -> 640
+    tbw_write_ue(mut sw, 22u32)          // 23 MBs -> 368
+    tbw_write_bits(mut sw, 1u64, 1u32)   // frame_mbs_only = 1
+    tbw_write_bits(mut sw, 1u64, 1u32)   // direct_8x8
+    tbw_write_bits(mut sw, 1u64, 1u32)   // crop = 1
+    tbw_write_ue(mut sw, 0u32)
+    tbw_write_ue(mut sw, 0u32)
+    tbw_write_ue(mut sw, 0u32)
+    tbw_write_ue(mut sw, 4u32)           // crop_bottom = 4*2 = 8 -> 360!
+    tbw_align_zero(mut sw)
+
+    let .Ok(sps) = parse_h264_sps(sw.bytes.view_of()) else { assert false; return }
+    assert sps.profile_idc == 66u8 && sps.bit_depth_luma == 8u8
+    assert sps.width == 640u32 && sps.height == 360u32
+
+    // Non-IDR P-slice: first_mb=4, slice_type=0 (P), pps_id=1, frame_num=7 (4 bits)
+    let slw = TestBitWriter {}
+    tbw_write_ue(mut slw, 4u32)
+    tbw_write_ue(mut slw, 0u32)
+    tbw_write_ue(mut slw, 1u32)
+    tbw_write_bits(mut slw, 7u64, 4u32)
+    tbw_align_zero(mut slw)
+    let nal = H264NalUnit {
+        forbidden_zero_bit: false
+        nal_ref_idc: 2u8
+        nal_type: .NonIdrSlice
+        raw_type: 1u8
+        rbsp: move slw.bytes
+    }
+    let .Ok(sh) = parse_h264_slice_header(nal, sps) else { assert false; return }
+    assert !sh.is_idr && sh.slice_type == .P && sh.first_mb_in_slice == 4u32 && sh.frame_num == 7u32 && sh.idr_pic_id.is_none()
+}
+
+test "VP9 show_existing_frame, interframe header, and bad sync code rejection" {
+    // 1. show_existing_frame = 1, frame_to_show_idx = 5
+    let vw = TestBitWriter {}
+    tbw_write_bits(mut vw, 2u64, 2u32) // marker
+    tbw_write_bits(mut vw, 0u64, 2u32) // profile 0
+    tbw_write_bits(mut vw, 1u64, 1u32) // show_existing = 1
+    tbw_write_bits(mut vw, 5u64, 3u32) // idx = 5
+    tbw_write_bits(mut vw, 0u64, 8u32)
+    let .Ok(h1) = parse_vp9_frame_header(vw.bytes.view_of()) else { assert false; return }
+    assert h1.show_existing_frame && h1.frame_to_show_idx == 5u8
+
+    // 2. Interframe using reference frame size (found_ref=1 on first ref)
+    let iw = TestBitWriter {}
+    tbw_write_bits(mut iw, 2u64, 2u32) // marker
+    tbw_write_bits(mut iw, 0u64, 2u32) // profile 0
+    tbw_write_bits(mut iw, 0u64, 1u32) // show_existing = 0
+    tbw_write_bits(mut iw, 1u64, 1u32) // frame_type = 1 (interframe)
+    tbw_write_bits(mut iw, 1u64, 1u32) // show_frame = 1
+    tbw_write_bits(mut iw, 1u64, 1u32) // error_resilient = 1
+    tbw_write_bits(mut iw, 0u64, 8u32) // refresh_frame_flags
+    tbw_write_bits(mut iw, 0u64, 12u32) // 3 x (3b ref_idx + 1b sign_bias)
+    tbw_write_bits(mut iw, 1u64, 1u32) // found_ref = 1
+    tbw_write_bits(mut iw, 0u64, 1u32) // render_diff = 0
+    tbw_write_bits(mut iw, 1u64, 1u32) // allow_high_precision_mv
+    tbw_write_bits(mut iw, 1u64, 1u32) // is_filter_switchable = 1
+    tbw_write_bits(mut iw, 1u64, 2u32) // frame_context_idx
+    tbw_write_bits(mut iw, 16u64, 6u32) // lf_level = 16
+    tbw_write_bits(mut iw, 0u64, 4u32) // sharpness=0, delta_enabled=0
+    tbw_write_bits(mut iw, 80u64, 8u32) // base_q_idx = 80
+    tbw_write_bits(mut iw, 0u64, 3u32) // 3 zero delta_q flags
+    tbw_align_zero(mut iw)
+    let .Ok(h2) = parse_vp9_frame_header(iw.bytes.view_of()) else { assert false; return }
+    assert !h2.is_keyframe && h2.loop_filter_level == 16u8 && h2.base_q_idx == 80u8
+
+    // 3. Invalid marker (0b00) rejected
+    assert parse_vp9_frame_header([0x00u8, 0x00u8, 0x00u8]).is_err()
+}
+
+test "AV1 full non-reduced Sequence Header decodes 12-bit Professional 4:4:4 profile" {
+    let shw = TestBitWriter {}
+    tbw_write_bits(mut shw, 2u64, 3u32)     // seq_profile = 2 (Professional)
+    tbw_write_bits(mut shw, 0u64, 1u32)     // still_picture = 0
+    tbw_write_bits(mut shw, 0u64, 1u32)     // reduced_still_picture_header = 0
+    tbw_write_bits(mut shw, 0u64, 1u32)     // timing_info_present = 0
+    tbw_write_bits(mut shw, 0u64, 1u32)     // initial_display_delay_present = 0
+    tbw_write_bits(mut shw, 0u64, 5u32)     // operating_points_cnt_minus_1 = 0 (1 op point)
+    tbw_write_bits(mut shw, 0u64, 12u32)    // operating_point_idc[0]
+    tbw_write_bits(mut shw, 8u64, 5u32)     // seq_level_idx[0] = 8 (>7 -> tier bit follows)
+    tbw_write_bits(mut shw, 0u64, 1u32)     // seq_tier[0]
+    tbw_write_bits(mut shw, 10u64, 4u32)    // frame_width_bits_minus_1 = 10 (11 bits)
+    tbw_write_bits(mut shw, 10u64, 4u32)    // frame_height_bits_minus_1 = 10 (11 bits)
+    tbw_write_bits(mut shw, 1919u64, 11u32) // 1920
+    tbw_write_bits(mut shw, 1079u64, 11u32) // 1080
+    tbw_write_bits(mut shw, 0u64, 1u32)     // frame_id_numbers_present = 0
+    tbw_write_bits(mut shw, 0u64, 3u32)     // sb128, filter_intra, intra_edge
+    tbw_write_bits(mut shw, 0u64, 5u32)     // interintra, masked, warped, dual_filter, order_hint=0
+    tbw_write_bits(mut shw, 1u64, 1u32)     // seq_choose_screen_content_tools = 1 (force_screen=2)
+    tbw_write_bits(mut shw, 1u64, 1u32)     // seq_choose_integer_mv = 1
+    tbw_write_bits(mut shw, 0u64, 3u32)     // superres, cdef, restoration
+    // color_config():
+    tbw_write_bits(mut shw, 1u64, 1u32)     // high_bitdepth = 1
+    tbw_write_bits(mut shw, 1u64, 1u32)     // twelve_bit = 1 -> 12-bit!
+    tbw_write_bits(mut shw, 0u64, 1u32)     // mono_chrome = 0
+    tbw_write_bits(mut shw, 0u64, 1u32)     // color_description_present = 0
+    tbw_write_bits(mut shw, 0u64, 1u32)     // color_range = Studio (0)
+    tbw_write_bits(mut shw, 0u64, 1u32)     // subsampling_x = 0 -> 4:4:4 (sub_y=0 implied)
+    tbw_align_zero(mut shw)
+
+    let .Ok(seq) = parse_av1_sequence_header(shw.bytes.view_of()) else { assert false; return }
+    assert seq.seq_profile == 2u8 && !seq.reduced_still_picture_header && seq.seq_level_idx_0 == 8u8
+    assert seq.max_frame_width == 1920u32 && seq.max_frame_height == 1080u32
+    assert seq.bit_depth == 12u8 && seq.subsampling_x == 0u8 && seq.subsampling_y == 0u8 && !seq.color_range_full
+}
+
+test "webaudio multi-source DAG mixes two tones and AnalyserNode FFT detects both peaks" {
+    let sr: u32 = 48000u32
+    let ctx = OfflineAudioContext.new(2048u64, sr)
+    let o1 = ctx.graph.add_oscillator(OscillatorNode.new(.Sine, 750.0))
+    let o2 = ctx.graph.add_oscillator(OscillatorNode.new(.Sine, 3000.0))
+    let mix_gain = ctx.graph.add_gain(GainNode.new(0.5))
+    let an = ctx.graph.add_analyser(AnalyserNode.new(1024u32))
+    ctx.graph.connect(o1, mix_gain)
+    ctx.graph.connect(o2, mix_gain)
+    ctx.graph.connect(mix_gain, an)
+    ctx.graph.connect_to_destination(an)
+    let _ = ctx.start_rendering()
+
+    let mags = ctx.graph.get_analyser_magnitudes(an)
+    // 750 Hz -> bin 750 * 1024 / 48000 = 16; 3000 Hz -> bin 3000 * 1024 / 48000 = 64
+    assert mags[16u64] > 0.2
+    assert mags[64u64] > 0.2
+    // Midpoint bin 40 (1875 Hz) should be near zero
+    assert mags[40u64] < 0.01
+}
+
+test "webaudio AnalyserNode get_frequency_db produces finite decibel bins" {
+    let ctx = OfflineAudioContext.new(1024u64, 48000u32)
+    let osc = ctx.graph.add_oscillator(OscillatorNode.new(.Sine, 1500.0))
+    let an = ctx.graph.add_analyser(AnalyserNode.new(512u32))
+    ctx.graph.connect(osc, an)
+    ctx.graph.connect_to_destination(an)
+    let _ = ctx.start_rendering()
+    if ctx.graph.nodes[an.index.to_u64()] is .Analyser { node } {
+        let dbs = node.get_frequency_db()
+        assert dbs.len() == 256u64
+        // Bin 16 = 1500 Hz -> strong signal (> -10 dB), bin 100 -> noise floor (< -50 dB)
+        assert dbs[16u64] > -10.0
+        assert dbs[100u64] < -50.0
+    } else {
+        assert false
+    }
+}
+
+test "yuv420_to_rgba8 handles odd 3x3 dimensions and rejects undersized planes" {
+    // 3x3 Y plane = 9 bytes, chroma = ceil(3/2)*ceil(3/2) = 2x2 = 4 bytes
+    let y: Vec<u8> = Vec.filled<u8>(9u64, 200u8)
+    let u: Vec<u8> = Vec.filled<u8>(4u64, 128u8)
+    let v: Vec<u8> = Vec.filled<u8>(4u64, 128u8)
+    let .Ok(img) = yuv420_to_rgba8(y.view_of(), u.view_of(), v.view_of(), 3u32, 3u32, .Bt709, .Full) else { assert false; return }
+    assert img.width == 3u32 && img.height == 3u32 && img.rgba.len() == 36u64
+    assert img.rgba[32u64] == 200u8 && img.rgba[35u64] == 255u8
+
+    // Undersized planes rejected
+    assert yuv420_to_rgba8([128u8, 128u8], u.view_of(), v.view_of(), 3u32, 3u32, .Bt709, .Full).is_err()
+    assert yuv420_to_rgba8(y.view_of(), [128u8], v.view_of(), 3u32, 3u32, .Bt709, .Full).is_err()
+}

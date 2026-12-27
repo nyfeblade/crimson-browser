@@ -1,0 +1,558 @@
+/// WHATWG Fetch CORS Evaluator: Origin tuple parsing, `same_origin`/`same_site`,
+/// CORS-safelisted method & header classification, `needs_cors_preflight`,
+/// `check_cors_response`, and `check_cors_preflight`. Strictly `caps: []`, zero `unsafe`.
+namespace crimson.webapi
+
+// =========================================================================
+// Origin Tuple & Same-Origin / Same-Site Evaluation
+// =========================================================================
+
+@derive(Eq, Show)
+pub enum Origin {
+    Opaque { nonce: u64 }
+    Tuple { scheme: str, host: str, port: u16 }
+}
+
+priv fn cors_default_port(scheme: str) -> u16 {
+    if scheme == "https" || scheme == "wss" { 443u16 }
+    else if scheme == "http" || scheme == "ws" { 80u16 }
+    else if scheme == "ftp" { 21u16 }
+    else { 0u16 }
+}
+
+priv fn cors_is_tuple_scheme(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+}
+
+/// Create a unique opaque origin with a caller-assigned non-zero nonce.
+pub fn Origin.opaque(nonce: u64) -> Origin {
+    .Opaque { nonce }
+}
+
+/// Parse an origin string or URL into a normalized WHATWG `Origin` (tuple or opaque).
+pub fn Origin.parse(raw: str) -> Origin {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "null" {
+        return .Opaque { nonce: 0u64 }
+    }
+    // Must contain a scheme separator "://" for tuple origins; bare domains without scheme are opaque.
+    let has_scheme_sep = trimmed.contains("://")
+    if !has_scheme_sep {
+        return .Opaque { nonce: 0u64 }
+    }
+    let .Some(u) = crimson.core.Url.parse(trimmed) else {
+        return .Opaque { nonce: 0u64 }
+    }
+    let scheme = crimson.core.ascii_lower(u.scheme)
+    if !cors_is_tuple_scheme(scheme) || u.host.is_empty() {
+        return .Opaque { nonce: 0u64 }
+    }
+    let host = crimson.core.ascii_lower(u.host)
+    let port = if u.port != 0u16 { u.port } else { cors_default_port(scheme) }
+    .Tuple { scheme, host, port }
+}
+
+pub fn Origin.is_opaque(o: Origin) -> bool {
+    o is .Opaque { .. }
+}
+
+/// Serialize `Origin` per HTML Standard §7.5 ("serialization of an origin"): `"null"` for opaque,
+/// `"scheme://host"` when using the default port, otherwise `"scheme://host:port"`.
+pub fn Origin.serialize(o: Origin) -> str {
+    match o {
+        .Opaque { .. } => "null"
+        .Tuple { scheme, host, port } => {
+            let def_p = cors_default_port(scheme)
+            if port == 0u16 || port == def_p {
+                "$scheme://$host"
+            } else {
+                "$scheme://$host:$port"
+            }
+        }
+    }
+}
+
+/// HTML Standard §7.5 `same_origin`: two tuple origins match iff `(scheme, host, port)` are equal;
+/// opaque origins are same-origin only with themselves (identical non-zero nonce).
+pub fn same_origin(a: Origin, b: Origin) -> bool {
+    match a {
+        .Opaque { nonce: na } => match b {
+            .Opaque { nonce: nb } => na != 0u64 && na == nb
+            .Tuple { .. } => false
+        }
+        .Tuple { scheme: sa, host: ha, port: pa } => match b {
+            .Opaque { .. } => false
+            .Tuple { scheme: sb, host: hb, port: pb } => {
+                let eff_a = if pa != 0u16 { pa } else { cors_default_port(sa) }
+                let eff_b = if pb != 0u16 { pb } else { cors_default_port(sb) }
+                sa == sb && ha == hb && eff_a == eff_b
+            }
+        }
+    }
+}
+
+priv fn cors_is_ip_literal(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.starts_with("[") && host.ends_with("]") { return true }
+    let dots: u64 = 0u64
+    let all_digits_or_dots = for i in 0..host.len() {
+        let b = host.byte(i)
+        if b == 46u8 {
+            dots += 1u64
+        } else if !crimson.core.is_ascii_digit(b) {
+            break false
+        }
+    } else {
+        true
+    }
+    all_digits_or_dots && dots == 3u64
+}
+
+priv fn cors_is_two_part_public_suffix(s2: str, s1: str) -> bool {
+    if s1 == "uk" {
+        return s2 == "co" || s2 == "org" || s2 == "gov" || s2 == "ac" || s2 == "me" || s2 == "net"
+    }
+    if s1 == "au" {
+        return s2 == "com" || s2 == "net" || s2 == "org" || s2 == "edu" || s2 == "gov"
+    }
+    if s1 == "jp" {
+        return s2 == "co" || s2 == "ne" || s2 == "or" || s2 == "go" || s2 == "ac"
+    }
+    if s1 == "br" {
+        return s2 == "com" || s2 == "net" || s2 == "org" || s2 == "gov"
+    }
+    if s1 == "nz" {
+        return s2 == "co" || s2 == "net" || s2 == "org" || s2 == "govt"
+    }
+    if s1 == "cn" || s1 == "in" || s1 == "mx" || s1 == "hk" || s1 == "tw" || s1 == "sg" {
+        return s2 == "com" || s2 == "net" || s2 == "org" || s2 == "edu" || s2 == "gov"
+    }
+    if s1 == "kr" || s1 == "za" {
+        return s2 == "co" || s2 == "or" || s2 == "go" || s2 == "ac"
+    }
+    false
+}
+
+/// Extract the registrable domain (eTLD+1) of a host for `same_site` comparisons.
+pub fn registrable_domain(host: str) -> str {
+    let lower = crimson.core.ascii_lower(host.trim())
+    // Strip trailing dot if present
+    let clean = if lower.ends_with(".") && lower.len() > 1u64 {
+        let end_idx = lower.len() - 1u64
+        if lower.is_char_boundary(end_idx) { lower[0..end_idx].clone() } else { lower }
+    } else {
+        lower
+    }
+    if clean.is_empty() || clean == "localhost" || cors_is_ip_literal(clean) {
+        return clean
+    }
+    let parts = clean.split(".")
+    let n = parts.len()
+    if n <= 2u64 {
+        return clean
+    }
+    let tld = parts[n - 1u64]
+    let sld = parts[n - 2u64]
+    if cors_is_two_part_public_suffix(sld, tld) {
+        if n >= 3u64 {
+            return "${parts[n - 3u64]}.$sld.$tld"
+        }
+        return clean
+    }
+    "$sld.$tld"
+}
+
+/// HTML Standard `schemelessly_same_site`: matches registrable domains ignoring scheme/port.
+pub fn schemelessly_same_site(a: Origin, b: Origin) -> bool {
+    match a {
+        .Opaque { nonce: na } => match b {
+            .Opaque { nonce: nb } => na != 0u64 && na == nb
+            .Tuple { .. } => false
+        }
+        .Tuple { host: ha, .. } => match b {
+            .Opaque { .. } => false
+            .Tuple { host: hb, .. } => {
+                if ha == hb { return true }
+                if cors_is_ip_literal(ha) || cors_is_ip_literal(hb) { return false }
+                registrable_domain(ha) == registrable_domain(hb)
+            }
+        }
+    }
+}
+
+/// HTML Standard `same_site`: identical scheme + identical registrable domain (eTLD+1).
+pub fn same_site(a: Origin, b: Origin) -> bool {
+    match a {
+        .Opaque { nonce: na } => match b {
+            .Opaque { nonce: nb } => na != 0u64 && na == nb
+            .Tuple { .. } => false
+        }
+        .Tuple { scheme: sa, host: ha, .. } => match b {
+            .Opaque { .. } => false
+            .Tuple { scheme: sb, host: hb, .. } => {
+                if sa != sb { return false }
+                if ha == hb { return true }
+                if cors_is_ip_literal(ha) || cors_is_ip_literal(hb) { return false }
+                registrable_domain(ha) == registrable_domain(hb)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// CORS-Safelisted Method & Request Header Classification (WHATWG Fetch §2.2)
+// =========================================================================
+
+/// Check whether `method` is a WHATWG Fetch CORS-safelisted method (`GET`, `HEAD`, `POST`).
+pub fn is_cors_safelisted_method(method: str) -> bool {
+    let m = method.trim()
+    m == "GET" || m == "HEAD" || m == "POST"
+}
+
+priv fn cors_is_unsafe_request_header_byte(b: u8) -> bool {
+    if b < 0x20u8 && b != 0x09u8 { return true }
+    if b == 0x7Fu8 { return true }
+    // " ( ) : < > ? @ [ \ ] { }
+    b == 0x22u8 || b == 0x28u8 || b == 0x29u8 || b == 0x3Au8
+        || b == 0x3Cu8 || b == 0x3Eu8 || b == 0x3Fu8 || b == 0x40u8
+        || b == 0x5Bu8 || b == 0x5Cu8 || b == 0x5Du8 || b == 0x7Bu8 || b == 0x7Du8
+}
+
+priv fn cors_has_unsafe_byte(val: str) -> bool {
+    for i in 0..val.len() {
+        if cors_is_unsafe_request_header_byte(val.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cors_is_lang_header_byte(b: u8) -> bool {
+    crimson.core.is_ascii_alnum(b)
+        || b == 0x20u8 || b == 0x2Au8 || b == 0x2Cu8
+        || b == 0x2Du8 || b == 0x2Eu8 || b == 0x3Bu8 || b == 0x3Du8
+}
+
+priv fn cors_mime_essence(raw: str) -> str {
+    let cut = raw.len()
+    for i in 0..raw.len() {
+        if raw.byte(i) == 59u8 {
+            cut = i
+            break
+        }
+    }
+    let head = if raw.is_char_boundary(cut) { raw[0..cut].clone() } else { raw.clone() }
+    crimson.core.ascii_lower(head.trim())
+}
+
+/// Check whether `(name, value)` is a WHATWG Fetch CORS-safelisted request header.
+pub fn is_cors_safelisted_request_header(name: str, value: str) -> bool {
+    if value.len() > 128u64 { return false }
+    let lower = crimson.core.ascii_lower(name.trim())
+    if lower == "accept" {
+        return !cors_has_unsafe_byte(value)
+    }
+    if lower == "accept-language" || lower == "content-language" {
+        for i in 0..value.len() {
+            if !cors_is_lang_header_byte(value.byte(i)) { return false }
+        }
+        return true
+    }
+    if lower == "content-type" {
+        if cors_has_unsafe_byte(value) { return false }
+        let essence = cors_mime_essence(value)
+        return essence == "application/x-www-form-urlencoded"
+            || essence == "multipart/form-data"
+            || essence == "text/plain"
+    }
+    false
+}
+
+/// Return sorted unique lowercase names of headers in `headers` that are NOT CORS-safelisted.
+pub fn cors_unsafe_request_header_names(headers: Headers) -> Vec<str> {
+    let combined = headers.entries()
+    let out: Vec<str> = []
+    for kv in combined {
+        if !is_cors_safelisted_request_header(kv.key, kv.value) {
+            let exists = for nm in out {
+                if nm == kv.key { break true }
+            } else {
+                false
+            }
+            if !exists {
+                out.push(kv.key.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Determine whether a cross-origin request with `method` and `headers` requires a CORS preflight
+/// (`OPTIONS`) check per WHATWG Fetch §4.9.
+pub fn needs_cors_preflight(method: str, headers: Headers) -> bool {
+    if !is_cors_safelisted_method(method) {
+        return true
+    }
+    let combined = headers.entries()
+    let safelisted_value_sum: u64 = 0u64
+    for kv in combined {
+        if !is_cors_safelisted_request_header(kv.key, kv.value) {
+            return true
+        }
+        safelisted_value_sum += kv.value.len()
+        if safelisted_value_sum > 1024u64 {
+            return true
+        }
+    }
+    false
+}
+
+// =========================================================================
+// CORS Response & Preflight Evaluator (WHATWG Fetch §4.9)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CredentialsMode {
+    Omit
+    SameOrigin
+    Include
+}
+
+@derive(Copy, Eq, Show)
+pub enum CorsError {
+    MissingAllowOrigin
+    OriginMismatch
+    WildcardWithCredentials
+    InvalidAllowCredentials
+    PreflightBadStatus
+    MethodNotAllowed
+    HeaderNotAllowed
+}
+
+@derive(Eq, Show)
+pub struct CorsResponseOutcome {
+    pub allowed_origin: str
+    pub credentials_included: bool
+    pub expose_wildcard: bool
+    pub exposed_headers: Vec<str>
+}
+
+priv fn cors_is_safelisted_response_header(lower: str) -> bool {
+    lower == "cache-control"
+        || lower == "content-language"
+        || lower == "content-length"
+        || lower == "content-type"
+        || lower == "expires"
+        || lower == "last-modified"
+        || lower == "pragma"
+}
+
+/// Check whether response header `header_name` is exposed to JavaScript under this CORS outcome.
+pub fn CorsResponseOutcome.is_header_exposed(outcome: CorsResponseOutcome, header_name: str) -> bool {
+    let lower = crimson.core.ascii_lower(header_name.trim())
+    if lower == "set-cookie" || lower == "set-cookie2" { return false }
+    if cors_is_safelisted_response_header(lower) { return true }
+    if outcome.expose_wildcard { return true }
+    for h in outcome.exposed_headers {
+        if h == lower { return true }
+    }
+    false
+}
+
+priv fn cors_split_header_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Evaluate a CORS response per WHATWG Fetch §4.9 ("CORS check"):
+/// - Rejects missing `Access-Control-Allow-Origin`.
+/// - Forbids `*` wildcard when `credentials_mode` is `.Include` (`WildcardWithCredentials`).
+/// - Requires exact case-sensitive `Access-Control-Allow-Credentials: true` when `credentials_mode` is `.Include`.
+/// - Enforces exact serialized origin match when not wildcarded.
+/// - Computes `Access-Control-Expose-Headers` (ignoring `*` wildcard semantics when credentials are included).
+pub fn check_cors_response(
+    req_origin: Origin
+    credentials_mode: CredentialsMode
+    allow_origin: Option<str>
+    allow_credentials: Option<str>
+    expose_headers: Option<str>
+) -> Result<CorsResponseOutcome, CorsError> {
+    let .Some(raw_ao) = allow_origin else {
+        return .Err(.MissingAllowOrigin)
+    }
+    let ao = raw_ao.trim()
+    if ao.is_empty() {
+        return .Err(.MissingAllowOrigin)
+    }
+
+    let serialized_req = req_origin.serialize()
+    let include_creds = credentials_mode is .Include
+
+    if include_creds {
+        if ao == "*" {
+            return .Err(.WildcardWithCredentials)
+        }
+        if ao != serialized_req {
+            return .Err(.OriginMismatch)
+        }
+        let .Some(raw_ac) = allow_credentials else {
+            return .Err(.InvalidAllowCredentials)
+        }
+        if raw_ac.trim() != "true" {
+            return .Err(.InvalidAllowCredentials)
+        }
+    } else {
+        if ao != "*" && ao != serialized_req {
+            return .Err(.OriginMismatch)
+        }
+    }
+
+    let exposed: Vec<str> = []
+    let wildcard_expose = false
+    if expose_headers is .Some(raw_exp) {
+        let tokens = cors_split_header_list(raw_exp)
+        for tok in tokens {
+            let lower_tok = crimson.core.ascii_lower(tok)
+            if lower_tok == "*" && !include_creds {
+                wildcard_expose = true
+            } else {
+                let exists = for ex in exposed {
+                    if ex == lower_tok { break true }
+                } else {
+                    false
+                }
+                if !exists {
+                    exposed.push(lower_tok)
+                }
+            }
+        }
+    }
+
+    .Ok(CorsResponseOutcome {
+        allowed_origin: ao
+        credentials_included: include_creds
+        expose_wildcard: wildcard_expose
+        exposed_headers: move exposed
+    })
+}
+
+@derive(Eq, Show)
+pub struct CorsPreflightOutcome {
+    pub max_age_secs: u64
+    pub allowed_methods: Vec<str>
+    pub allowed_headers: Vec<str>
+}
+
+/// Evaluate a CORS preflight response (`OPTIONS`) per WHATWG Fetch §4.9:
+/// - Runs full `check_cors_response` (including wildcard+credentials rejection).
+/// - Validates `req_method` against `Access-Control-Allow-Methods` (with `*` forbidden under `Include`).
+/// - Validates all non-safelisted `req_headers` against `Access-Control-Allow-Headers`
+///   (with `*` forbidden under `Include`, and `authorization` never matched by `*`).
+/// - Parses optional `Access-Control-Max-Age`.
+pub fn check_cors_preflight(
+    req_origin: Origin
+    req_method: str
+    req_headers: Headers
+    credentials_mode: CredentialsMode
+    resp_headers: Headers
+) -> Result<CorsPreflightOutcome, CorsError> {
+    let _ = match check_cors_response(
+        req_origin
+        credentials_mode
+        resp_headers.get("access-control-allow-origin")
+        resp_headers.get("access-control-allow-credentials")
+        .None
+    ) {
+        .Ok(ok) => ok
+        .Err(e) => return .Err(e)
+    }
+
+    let include_creds = credentials_mode is .Include
+    let method_trimmed = req_method.trim()
+
+    let allowed_methods: Vec<str> = []
+    let methods_wildcard = false
+    if resp_headers.get("access-control-allow-methods") is .Some(raw_m) {
+        let parts = cors_split_header_list(raw_m)
+        for p in parts {
+            if p == "*" && !include_creds {
+                methods_wildcard = true
+            }
+            allowed_methods.push(p.clone())
+        }
+    }
+
+    let method_ok = is_cors_safelisted_method(method_trimmed)
+        || methods_wildcard
+        || (for am in allowed_methods {
+            if am == method_trimmed { break true }
+        } else {
+            false
+        })
+    if !method_ok {
+        return .Err(.MethodNotAllowed)
+    }
+
+    let allowed_headers: Vec<str> = []
+    let headers_wildcard = false
+    if resp_headers.get("access-control-allow-headers") is .Some(raw_h) {
+        let parts = cors_split_header_list(raw_h)
+        for p in parts {
+            let lp = crimson.core.ascii_lower(p)
+            if lp == "*" && !include_creds {
+                headers_wildcard = true
+            }
+            allowed_headers.push(lp)
+        }
+    }
+
+    let unsafe_headers = cors_unsafe_request_header_names(req_headers)
+    for req_h in unsafe_headers {
+        let explicitly_listed = for ah in allowed_headers {
+            if ah == req_h { break true }
+        } else {
+            false
+        }
+        // Per WHATWG Fetch, `*` in Access-Control-Allow-Headers NEVER covers `authorization`
+        let wildcard_match = headers_wildcard && req_h != "authorization"
+        if !explicitly_listed && !wildcard_match {
+            return .Err(.HeaderNotAllowed)
+        }
+    }
+
+    let max_age: u64 = 0u64
+    if resp_headers.get("access-control-max-age") is .Some(raw_age) {
+        let trimmed_age = raw_age.trim()
+        if !trimmed_age.is_empty() {
+            let parsed = std.num.parse_u64(trimmed_age) ?? 0u64
+            max_age = if parsed > 86400u64 { 86400u64 } else { parsed }
+        }
+    }
+
+    .Ok(CorsPreflightOutcome {
+        max_age_secs: max_age
+        allowed_methods: move allowed_methods
+        allowed_headers: move allowed_headers
+    })
+}
+
+/// Evaluate a CORS preflight response including HTTP `status` check (must be 2xx ok status).
+pub fn check_cors_preflight_with_status(
+    status: u16
+    req_origin: Origin
+    req_method: str
+    req_headers: Headers
+    credentials_mode: CredentialsMode
+    resp_headers: Headers
+) -> Result<CorsPreflightOutcome, CorsError> {
+    if status < 200u16 || status > 299u16 {
+        return .Err(.PreflightBadStatus)
+    }
+    check_cors_preflight(req_origin, req_method, req_headers, credentials_mode, resp_headers)
+}

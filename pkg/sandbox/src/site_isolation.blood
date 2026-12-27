@@ -1,0 +1,1215 @@
+/// Per-Origin Site Isolation Coordinator, Cross-Origin Isolation Headers (COOP/COEP/CORP/OAC),
+/// and Multi-Process `ProcessPool` Lifecycle Manager (`crimson.sandbox`).
+/// Implements:
+/// - `SiteKey` derivation (scheme + eTLD+1 registrable site, or exact origin for COOP / Origin-Agent-Cluster)
+/// - Full COOP, COEP, CORP, OAC parsing & `crossOriginIsolated` boolean derivation (SharedArrayBuffer gate)
+/// - `ProcessPool` managing `RendererWorker` lifecycles (`Starting`, `Running`, `Unresponsive`, `Crashed`, `Terminated`)
+///   with process-per-site assignment, automatic cross-site process swap, idle eviction, memory budgets,
+///   and exponential-backoff crash recovery.
+namespace crimson.sandbox
+
+priv const INITIAL_WORKER_ID: u32 = 2000u32
+
+@derive(Copy, Eq, Show)
+pub enum IsolationGranularity {
+    RegistrableSite
+    ExactOrigin
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoopPolicy {
+    UnsafeNone
+    SameOriginAllowPopups
+    SameOrigin
+}
+
+@derive(Copy, Eq, Show)
+pub enum CoepPolicy {
+    UnsafeNone
+    RequireCorp
+    Credentialless
+}
+
+@derive(Copy, Eq, Show)
+pub enum CorpPolicy {
+    Unspecified
+    SameOrigin
+    SameSite
+    CrossOrigin
+}
+
+@derive(Copy, Eq, Show)
+pub enum OriginAgentCluster {
+    DefaultSiteKeyed
+    OriginKeyed
+}
+
+@derive(Copy, Eq, Show)
+pub enum OriginRelation {
+    SameOrigin
+    SameSite
+    CrossSite
+}
+
+@derive(Eq, Show)
+pub struct CrossOriginHeaderValues {
+    pub coop: str = ""
+    pub coep: str = ""
+    pub corp: str = ""
+    pub origin_agent_cluster: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct CrossOriginPolicy {
+    pub coop: CoopPolicy = .UnsafeNone
+    pub coep: CoepPolicy = .UnsafeNone
+    pub corp: CorpPolicy = .Unspecified
+    pub oac: OriginAgentCluster = .DefaultSiteKeyed
+}
+
+@derive(Eq, Show)
+pub struct CorpCheckRequest {
+    pub document_url: str
+    pub resource_url: str
+    pub document_coep: CoepPolicy
+    pub resource_corp: CorpPolicy
+}
+
+@derive(Eq, Show)
+pub enum CorpDecision {
+    Allow
+    Block(str)
+}
+
+@derive(Eq, Show)
+pub struct SiteKey {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub origin_keyed: bool
+    pub opaque: bool
+    pub canonical: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorkerState {
+    Starting
+    Running
+    Unresponsive
+    Crashed
+    Terminated
+}
+
+@derive(Copy, Eq, Show)
+pub enum HealthCheckAction {
+    Healthy
+    MemoryWarning
+    KillOom
+    WorkerNotFound
+}
+
+@derive(Eq, Show)
+pub struct RendererWorker {
+    pub worker_id: u32
+    pub site_key: SiteKey
+    pub policy: CrossOriginPolicy
+    pub cross_origin_isolated: bool
+    pub state: WorkerState
+    pub tab_ids: Vec<u32>
+    pub rss_kb: u64
+    pub memory_budget_kb: u64
+    pub last_active_ms: u64
+    pub crash_count: u32
+    pub backoff_ms: u64
+    pub next_restart_allowed_ms: u64
+    pub last_crash_reason: str
+}
+
+@derive(Eq, Show)
+pub struct NavigationSwapResult {
+    pub worker_id: u32
+    pub prev_worker_id: Option<u32>
+    pub swapped_process: bool
+    pub spawned_new: bool
+    pub cross_origin_isolated: bool
+    pub site_key: SiteKey
+    pub evicted_worker_id: Option<u32>
+}
+
+@derive(Eq, Show)
+pub struct WorkerCrashOutcome {
+    pub crashed_worker_id: u32
+    pub crash_count: u32
+    pub backoff_ms: u64
+    pub next_restart_ms: u64
+    pub respawned_worker_id: Option<u32>
+    pub affected_tabs: Vec<u32>
+    pub crash_loop_tripped: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProcessPoolConfig {
+    pub max_workers: u32 = 16u32
+    pub default_memory_budget_kb: u64 = 262144u64
+    pub total_memory_cap_kb: u64 = 2097152u64
+    pub idle_eviction_ms: u64 = 30000u64
+    pub base_backoff_ms: u64 = 250u64
+    pub max_backoff_ms: u64 = 30000u64
+    pub max_consecutive_crashes: u32 = 5u32
+}
+
+priv struct SiteCrashRecord {
+    canonical_site: str
+    crash_count: u32
+    backoff_ms: u64
+    next_restart_allowed_ms: u64
+}
+
+pub struct ProcessPool {
+    pub config: ProcessPoolConfig
+    pub workers: Vec<RendererWorker>
+    priv crash_records: Vec<SiteCrashRecord>
+    priv next_worker_id: u32
+    pub total_spawns: u64
+    pub total_swaps: u64
+    pub total_crashes: u64
+    pub total_evictions: u64
+}
+
+// ============================================================================
+// 1. Registrable Domain (eTLD+1) & SiteKey Derivation
+// ============================================================================
+
+priv fn is_multi_part_etld(suffix: str) -> bool {
+    suffix == "co.uk"
+        || suffix == "org.uk"
+        || suffix == "gov.uk"
+        || suffix == "ac.uk"
+        || suffix == "com.au"
+        || suffix == "net.au"
+        || suffix == "org.au"
+        || suffix == "co.jp"
+        || suffix == "ne.jp"
+        || suffix == "or.jp"
+        || suffix == "co.nz"
+        || suffix == "com.br"
+        || suffix == "co.in"
+        || suffix == "co.kr"
+        || suffix == "com.cn"
+        || suffix == "github.io"
+        || suffix == "pages.dev"
+        || suffix == "appspot.com"
+        || suffix == "herokuapp.com"
+}
+
+priv fn is_ipv4_host(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 { return false }
+    let dots: u32 = 0u32
+    let seg_digits: u32 = 0u32
+    for i in 0..n {
+        let b = host.byte(i)
+        if b == 46u8 {
+            if seg_digits == 0u32 { return false }
+            dots += 1u32
+            seg_digits = 0u32
+        } else if crimson.core.is_ascii_digit(b) {
+            seg_digits += 1u32
+        } else {
+            return false
+        }
+    }
+    dots == 3u32 && seg_digits > 0u32
+}
+
+priv fn strip_trailing_dots(host: str) -> str {
+    let n = host.len()
+    let end = n
+    while end > 0u64 && host.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    if end == n {
+        host.clone()
+    } else {
+        // Safe char boundary: stripped bytes are strictly ASCII '.' (0x2E).
+        host[0..end].clone()
+    }
+}
+
+priv fn has_scheme_prefix(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || !crimson.core.is_ascii_alpha(s.byte(0u64)) {
+        return false
+    }
+    for i in 1..n {
+        let b = s.byte(i)
+        if b == 58u8 {
+            return true
+        }
+        if !(crimson.core.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+    }
+    false
+}
+
+/// Derive the registrable domain (eTLD+1) for `raw_host`, handling multi-label public suffixes,
+/// IPv4/IPv6 literals, and `localhost`.
+pub fn registrable_domain(raw_host: str) -> str {
+    let lowered = strip_trailing_dots(crimson.core.ascii_lower(raw_host.trim()))
+    if lowered.is_empty() || lowered == "localhost" || is_ipv4_host(lowered) || lowered.starts_with("[") {
+        return lowered
+    }
+    let parts = lowered.split(".")
+    let labels: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            labels.push(p.clone())
+        }
+    }
+    let n = labels.len()
+    if n <= 2u64 {
+        return lowered
+    }
+    let last_two = "${labels[n - 2u64]}.${labels[n - 1u64]}"
+    if is_multi_part_etld(last_two) && n >= 3u64 {
+        "${labels[n - 3u64]}.${last_two}"
+    } else {
+        last_two
+    }
+}
+
+priv fn clone_site_key(k: SiteKey) -> SiteKey {
+    SiteKey {
+        scheme: k.scheme.clone()
+        host: k.host.clone()
+        port: k.port
+        origin_keyed: k.origin_keyed
+        opaque: k.opaque
+        canonical: k.canonical.clone()
+    }
+}
+
+/// Derive a `SiteKey` from `raw_url` under either schemeful eTLD+1 site isolation
+/// or exact-origin isolation (used for COOP / Origin-Agent-Cluster).
+pub fn SiteKey.from_url(raw_url: str, granularity: IsolationGranularity) -> SiteKey {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        return SiteKey {
+            scheme: "opaque"
+            host: ""
+            port: 0u16
+            origin_keyed: true
+            opaque: true
+            canonical: "opaque://invalid"
+        }
+    }
+    let lowered = crimson.core.ascii_lower(trimmed)
+    if lowered == "null" || !has_scheme_prefix(trimmed) {
+        return SiteKey {
+            scheme: "opaque"
+            host: ""
+            port: 0u16
+            origin_keyed: true
+            opaque: true
+            canonical: "opaque://invalid"
+        }
+    }
+    if lowered.starts_with("about:") {
+        return SiteKey {
+            scheme: "about"
+            host: ""
+            port: 0u16
+            origin_keyed: true
+            opaque: true
+            canonical: lowered
+        }
+    }
+    if crimson.core.Url.parse(trimmed) is .Some(u) {
+        if u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" {
+            let clean_host = strip_trailing_dots(crimson.core.ascii_lower(u.host))
+            if clean_host.is_empty() {
+                return SiteKey {
+                    scheme: "opaque"
+                    host: ""
+                    port: 0u16
+                    origin_keyed: true
+                    opaque: true
+                    canonical: "opaque://invalid"
+                }
+            }
+            match granularity {
+                .ExactOrigin => {
+                    let eff_port = u.effective_port()
+                    SiteKey {
+                        scheme: u.scheme.clone()
+                        host: clean_host.clone()
+                        port: eff_port
+                        origin_keyed: true
+                        opaque: false
+                        canonical: "origin:${u.scheme}://${clean_host}:${eff_port}"
+                    }
+                }
+                .RegistrableSite => {
+                    let reg = registrable_domain(clean_host)
+                    SiteKey {
+                        scheme: u.scheme.clone()
+                        host: reg.clone()
+                        port: 0u16
+                        origin_keyed: false
+                        opaque: false
+                        canonical: "site:${u.scheme}://${reg}"
+                    }
+                }
+            }
+        } else if u.scheme == "file" {
+            let fkey = if u.path.is_empty() { "opaque://file" } else { "file://${u.path}" }
+            SiteKey {
+                scheme: "file"
+                host: ""
+                port: 0u16
+                origin_keyed: true
+                opaque: true
+                canonical: fkey
+            }
+        } else {
+            SiteKey {
+                scheme: u.scheme.clone()
+                host: ""
+                port: 0u16
+                origin_keyed: true
+                opaque: true
+                canonical: "opaque://${u.scheme}"
+            }
+        }
+    } else {
+        SiteKey {
+            scheme: "opaque"
+            host: ""
+            port: 0u16
+            origin_keyed: true
+            opaque: true
+            canonical: "opaque://invalid"
+        }
+    }
+}
+
+/// Derive a `SiteKey` automatically escalating to exact-origin granularity when
+/// `Origin-Agent-Cluster: ?1`, COOP, or `crossOriginIsolated` applies.
+pub fn SiteKey.from_response(raw_url: str, policy: CrossOriginPolicy) -> SiteKey {
+    let gran = if policy.requires_origin_keyed_process() {
+        IsolationGranularity.ExactOrigin
+    } else {
+        IsolationGranularity.RegistrableSite
+    }
+    SiteKey.from_url(raw_url, gran)
+}
+
+/// Return true if two `SiteKey`s represent the same schemeful registrable site.
+pub fn SiteKey.is_same_site(a: SiteKey, b: SiteKey) -> bool {
+    if a.opaque || b.opaque {
+        return false
+    }
+    a.scheme == b.scheme && registrable_domain(a.host) == registrable_domain(b.host)
+}
+
+/// Return true if two `SiteKey`s represent the exact same web origin (scheme + host + port).
+pub fn SiteKey.is_same_origin(a: SiteKey, b: SiteKey) -> bool {
+    if a.opaque || b.opaque {
+        return false
+    }
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+/// Return true only for non-opaque HTTP(S) site keys eligible for process sharing.
+pub fn SiteKey.is_shareable(k: SiteKey) -> bool {
+    !k.opaque && (k.scheme == "http" || k.scheme == "https")
+}
+
+// ============================================================================
+// 2. COOP / COEP / CORP / OAC Parsing & crossOriginIsolated Derivation
+// ============================================================================
+
+/// Extract the leading token before `;` (stripping structured-header parameters like `; report-to=...`).
+priv fn leading_header_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    let cut = n
+    for i in 0..n {
+        if trimmed.byte(i) == 59u8 {
+            cut = i
+            break
+        }
+    }
+    // Safe char boundary: byte 59u8 is ASCII ';'.
+    crimson.core.ascii_lower(trimmed[0..cut].trim())
+}
+
+/// Parse `Cross-Origin-Opener-Policy` header value.
+pub fn parse_coop_header(raw: str) -> CoopPolicy {
+    let tok = leading_header_token(raw)
+    if tok == "same-origin" {
+        .SameOrigin
+    } else if tok == "same-origin-allow-popups" {
+        .SameOriginAllowPopups
+    } else {
+        .UnsafeNone
+    }
+}
+
+/// Parse `Cross-Origin-Embedder-Policy` header value.
+pub fn parse_coep_header(raw: str) -> CoepPolicy {
+    let tok = leading_header_token(raw)
+    if tok == "require-corp" {
+        .RequireCorp
+    } else if tok == "credentialless" {
+        .Credentialless
+    } else {
+        .UnsafeNone
+    }
+}
+
+/// Parse `Cross-Origin-Resource-Policy` header value.
+pub fn parse_corp_header(raw: str) -> CorpPolicy {
+    let tok = leading_header_token(raw)
+    if tok == "same-origin" {
+        .SameOrigin
+    } else if tok == "same-site" {
+        .SameSite
+    } else if tok == "cross-origin" {
+        .CrossOrigin
+    } else {
+        .Unspecified
+    }
+}
+
+/// Parse `Origin-Agent-Cluster` RFC 8941 structured boolean header (`?1` -> OriginKeyed).
+pub fn parse_oac_header(raw: str) -> OriginAgentCluster {
+    let tok = leading_header_token(raw)
+    if tok == "?1" {
+        .OriginKeyed
+    } else {
+        .DefaultSiteKeyed
+    }
+}
+
+pub fn CrossOriginPolicy.default() -> CrossOriginPolicy {
+    CrossOriginPolicy {}
+}
+
+/// Parse COOP, COEP, CORP, and Origin-Agent-Cluster response headers into a unified policy.
+pub fn CrossOriginPolicy.from_headers(hdrs: CrossOriginHeaderValues) -> CrossOriginPolicy {
+    CrossOriginPolicy {
+        coop: parse_coop_header(hdrs.coop)
+        coep: parse_coep_header(hdrs.coep)
+        corp: parse_corp_header(hdrs.corp)
+        oac: parse_oac_header(hdrs.origin_agent_cluster)
+    }
+}
+
+/// HTML Standard `crossOriginIsolated` derivation:
+/// true iff `COOP == same-origin` AND `COEP in { require-corp, credentialless }`.
+pub fn CrossOriginPolicy.is_cross_origin_isolated(pol: CrossOriginPolicy) -> bool {
+    pol.coop == .SameOrigin && (pol.coep == .RequireCorp || pol.coep == .Credentialless)
+}
+
+/// Gate `SharedArrayBuffer` and high-resolution `performance.now()` strictly on `crossOriginIsolated`.
+pub fn CrossOriginPolicy.allows_shared_array_buffer(pol: CrossOriginPolicy) -> bool {
+    pol.is_cross_origin_isolated()
+}
+
+/// Return true if this document requires exact-origin process isolation (OAC `?1` or COOP isolation).
+pub fn CrossOriginPolicy.requires_origin_keyed_process(pol: CrossOriginPolicy) -> bool {
+    pol.oac == .OriginKeyed || pol.coop != .UnsafeNone || pol.is_cross_origin_isolated()
+}
+
+/// Determine whether a navigation from `from_pol` to `to_pol` must force a Browsing Context Group
+/// (and therefore a dedicated renderer process swap) under COOP rules.
+pub fn CrossOriginPolicy.requires_bcg_swap(
+    from_pol: CrossOriginPolicy,
+    to_pol: CrossOriginPolicy,
+    relation: OriginRelation
+) -> bool {
+    if from_pol.is_cross_origin_isolated() != to_pol.is_cross_origin_isolated() {
+        return true
+    }
+    if from_pol.coop != to_pol.coop {
+        return true
+    }
+    match relation {
+        .SameOrigin => false
+        .SameSite => from_pol.coop == .SameOrigin || to_pol.coop == .SameOrigin
+        .CrossSite => true
+    }
+}
+
+/// Evaluate Fetch Standard Cross-Origin-Resource-Policy (CORP) combined with document COEP.
+pub fn evaluate_corp(req: CorpCheckRequest) -> CorpDecision {
+    let doc_origin = SiteKey.from_url(req.document_url, .ExactOrigin)
+    let res_origin = SiteKey.from_url(req.resource_url, .ExactOrigin)
+
+    if !doc_origin.opaque && !res_origin.opaque && SiteKey.is_same_origin(doc_origin, res_origin) {
+        return .Allow
+    }
+
+    let effective_corp = match req.resource_corp {
+        .Unspecified => {
+            match req.document_coep {
+                .RequireCorp => CorpPolicy.SameOrigin
+                .Credentialless => CorpPolicy.CrossOrigin
+                .UnsafeNone => CorpPolicy.CrossOrigin
+            }
+        }
+        other => other
+    }
+
+    match effective_corp {
+        .CrossOrigin => .Allow
+        .SameSite => {
+            if SiteKey.is_same_site(doc_origin, res_origin) {
+                .Allow
+            } else {
+                .Block("CORP same-site violation: cross-site subresource blocked")
+            }
+        }
+        .SameOrigin => .Block("CORP same-origin violation: cross-origin subresource blocked")
+        .Unspecified => .Allow
+    }
+}
+
+// ============================================================================
+// 3. ProcessPool & RendererWorker Lifecycle Manager
+// ============================================================================
+
+pub fn ProcessPoolConfig.default() -> ProcessPoolConfig {
+    ProcessPoolConfig {}
+}
+
+pub fn ProcessPool.new(config: ProcessPoolConfig) -> ProcessPool {
+    let clamped = ProcessPoolConfig {
+        max_workers: if config.max_workers == 0u32 { 1u32 } else { config.max_workers }
+        default_memory_budget_kb: if config.default_memory_budget_kb == 0u64 { 262144u64 } else { config.default_memory_budget_kb }
+        total_memory_cap_kb: if config.total_memory_cap_kb == 0u64 { 2097152u64 } else { config.total_memory_cap_kb }
+        idle_eviction_ms: config.idle_eviction_ms
+        base_backoff_ms: if config.base_backoff_ms == 0u64 { 250u64 } else { config.base_backoff_ms }
+        max_backoff_ms: if config.max_backoff_ms == 0u64 { 30000u64 } else { config.max_backoff_ms }
+        max_consecutive_crashes: if config.max_consecutive_crashes == 0u32 { 5u32 } else { config.max_consecutive_crashes }
+    }
+    ProcessPool {
+        config: clamped
+        workers: []
+        crash_records: []
+        next_worker_id: INITIAL_WORKER_ID
+        total_spawns: 0u64
+        total_swaps: 0u64
+        total_crashes: 0u64
+        total_evictions: 0u64
+    }
+}
+
+pub fn ProcessPool.default() -> ProcessPool {
+    ProcessPool.new(ProcessPoolConfig.default())
+}
+
+priv fn is_worker_live(state: WorkerState) -> bool {
+    state == .Starting || state == .Running || state == .Unresponsive
+}
+
+priv fn clone_worker(w: RendererWorker) -> RendererWorker {
+    RendererWorker {
+        worker_id: w.worker_id
+        site_key: clone_site_key(w.site_key)
+        policy: w.policy
+        cross_origin_isolated: w.cross_origin_isolated
+        state: w.state
+        tab_ids: w.tab_ids.clone()
+        rss_kb: w.rss_kb
+        memory_budget_kb: w.memory_budget_kb
+        last_active_ms: w.last_active_ms
+        crash_count: w.crash_count
+        backoff_ms: w.backoff_ms
+        next_restart_allowed_ms: w.next_restart_allowed_ms
+        last_crash_reason: w.last_crash_reason.clone()
+    }
+}
+
+priv fn find_pool_worker_idx(pool: ProcessPool, worker_id: u32) -> Option<u64> {
+    let n = pool.workers.len()
+    for i in 0..n {
+        if pool.workers[i].worker_id == worker_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_live_worker_idx_for_tab(pool: ProcessPool, tab_id: u32) -> Option<u64> {
+    let n = pool.workers.len()
+    for i in 0..n {
+        if is_worker_live(pool.workers[i].state)
+            && contains_u32(pool.workers[i].tab_ids.view_of(), tab_id)
+        {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn worker_compatible_with(
+    w: RendererWorker,
+    target_key: SiteKey,
+    target_policy: CrossOriginPolicy
+) -> bool {
+    if !(w.state == .Starting || w.state == .Running) {
+        return false
+    }
+    if !SiteKey.is_shareable(w.site_key) || !SiteKey.is_shareable(target_key) {
+        return false
+    }
+    if w.site_key.canonical != target_key.canonical {
+        return false
+    }
+    let want_coi = target_policy.is_cross_origin_isolated()
+    if w.cross_origin_isolated != want_coi {
+        return false
+    }
+    if w.policy.coop != target_policy.coop || w.policy.oac != target_policy.oac {
+        return false
+    }
+    true
+}
+
+priv fn find_compatible_worker_idx(
+    pool: ProcessPool,
+    target_key: SiteKey,
+    target_policy: CrossOriginPolicy
+) -> Option<u64> {
+    let n = pool.workers.len()
+    for i in 0..n {
+        if worker_compatible_with(pool.workers[i], target_key, target_policy) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_crash_record_idx(pool: ProcessPool, canonical_site: str) -> Option<u64> {
+    let n = pool.crash_records.len()
+    for i in 0..n {
+        if pool.crash_records[i].canonical_site == canonical_site {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn compute_exp_backoff(base_ms: u64, max_ms: u64, crash_count: u32) -> u64 {
+    if crash_count == 0u32 { return 0u64 }
+    let delay = base_ms
+    let steps = if crash_count > 1u32 { crash_count - 1u32 } else { 0u32 }
+    let capped_steps = if steps > 20u32 { 20u32 } else { steps }
+    for _ in 0..capped_steps.to_u64() {
+        if delay >= max_ms / 2u64 {
+            return max_ms
+        }
+        delay = delay * 2u64
+    }
+    if delay > max_ms { max_ms } else { delay }
+}
+
+/// Number of currently live (`Starting`, `Running`, or `Unresponsive`) renderer workers.
+pub fn ProcessPool.active_worker_count(pool: ProcessPool) -> u32 {
+    let count: u32 = 0u32
+    let n = pool.workers.len()
+    for i in 0..n {
+        if is_worker_live(pool.workers[i].state) {
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Total reported RSS (KiB) across all currently live renderer workers.
+pub fn ProcessPool.total_rss_kb(pool: ProcessPool) -> u64 {
+    let total: u64 = 0u64
+    let n = pool.workers.len()
+    for i in 0..n {
+        if is_worker_live(pool.workers[i].state) {
+            total += pool.workers[i].rss_kb
+        }
+    }
+    total
+}
+
+/// Look up the live renderer worker ID currently hosting `tab_id`.
+pub fn ProcessPool.find_tab_worker(pool: ProcessPool, tab_id: u32) -> Option<u32> {
+    if find_live_worker_idx_for_tab(pool, tab_id) is .Some(idx) {
+        .Some(pool.workers[idx].worker_id)
+    } else {
+        .None
+    }
+}
+
+/// Return a snapshot copy of `RendererWorker` for `worker_id`.
+pub fn ProcessPool.get_worker(pool: ProcessPool, worker_id: u32) -> Option<RendererWorker> {
+    if find_pool_worker_idx(pool, worker_id) is .Some(idx) {
+        .Some(clone_worker(pool.workers[idx]))
+    } else {
+        .None
+    }
+}
+
+priv fn evict_lru_idle_worker(mut pool: ProcessPool) -> Option<u32> {
+    let best: Option<u64> = .None
+    let best_ts: u64 = 0u64
+    let n = pool.workers.len()
+    for i in 0..n {
+        if is_worker_live(pool.workers[i].state) && pool.workers[i].tab_ids.is_empty() {
+            if best is .None || pool.workers[i].last_active_ms < best_ts {
+                best = .Some(i)
+                best_ts = pool.workers[i].last_active_ms
+            }
+        }
+    }
+    if best is .Some(idx) {
+        let wid = pool.workers[idx].worker_id
+        pool.workers[idx].state = .Terminated
+        pool.workers[idx].rss_kb = 0u64
+        pool.total_evictions += 1u64
+        return .Some(wid)
+    }
+    .None
+}
+
+priv fn evict_lru_any_worker(mut pool: ProcessPool) -> Option<u32> {
+    let best: Option<u64> = .None
+    let best_ts: u64 = 0u64
+    let n = pool.workers.len()
+    for i in 0..n {
+        if is_worker_live(pool.workers[i].state) {
+            if best is .None || pool.workers[i].last_active_ms < best_ts {
+                best = .Some(i)
+                best_ts = pool.workers[i].last_active_ms
+            }
+        }
+    }
+    if best is .Some(idx) {
+        let wid = pool.workers[idx].worker_id
+        pool.workers[idx].tab_ids.clear()
+        pool.workers[idx].state = .Terminated
+        pool.workers[idx].rss_kb = 0u64
+        pool.total_evictions += 1u64
+        return .Some(wid)
+    }
+    .None
+}
+
+/// Navigate `tab_id` to `url` with response `policy` at timestamp `now_ms`.
+/// Enforces process-per-site isolation, exact-origin split for COOP / Origin-Agent-Cluster,
+/// `crossOriginIsolated` separation, automatic process swap, and worker/memory caps.
+pub fn ProcessPool.navigate_tab(
+    mut pool: ProcessPool,
+    tab_id: u32,
+    url: str,
+    policy: CrossOriginPolicy,
+    now_ms: u64
+) -> NavigationSwapResult {
+    let target_key = SiteKey.from_response(url, policy)
+    let want_coi = policy.is_cross_origin_isolated()
+    let cur_idx = find_live_worker_idx_for_tab(pool, tab_id)
+    let prev_worker_id: Option<u32> = if cur_idx is .Some(ci) {
+        .Some(pool.workers[ci].worker_id)
+    } else {
+        .None
+    }
+
+    // Stay in current worker only if compatible (same SiteKey, same COOP/OAC/COI, non-opaque).
+    if cur_idx is .Some(ci) {
+        if worker_compatible_with(pool.workers[ci], target_key, policy) {
+            pool.workers[ci].last_active_ms = now_ms
+            return NavigationSwapResult {
+                worker_id: pool.workers[ci].worker_id
+                prev_worker_id
+                swapped_process: false
+                spawned_new: false
+                cross_origin_isolated: want_coi
+                site_key: target_key
+                evicted_worker_id: .None
+            }
+        }
+        // Detach tab before swapping to target worker.
+        pool.workers[ci].tab_ids = remove_u32(pool.workers[ci].tab_ids.view_of(), tab_id)
+        pool.workers[ci].last_active_ms = now_ms
+    }
+
+    // Reuse an existing compatible live worker when shareable.
+    if find_compatible_worker_idx(pool, target_key, policy) is .Some(ti) {
+        if !contains_u32(pool.workers[ti].tab_ids.view_of(), tab_id) {
+            pool.workers[ti].tab_ids.push(tab_id)
+        }
+        pool.workers[ti].last_active_ms = now_ms
+        let wid = pool.workers[ti].worker_id
+        let swapped = if prev_worker_id is .Some(old) { old != wid } else { false }
+        if swapped {
+            pool.total_swaps += 1u64
+        }
+        return NavigationSwapResult {
+            worker_id: wid
+            prev_worker_id
+            swapped_process: swapped
+            spawned_new: false
+            cross_origin_isolated: want_coi
+            site_key: target_key
+            evicted_worker_id: .None
+        }
+    }
+
+    // Enforce max_workers and total_memory_cap_kb before spawning a new isolated worker.
+    let evicted: Option<u32> = .None
+    if pool.active_worker_count() >= pool.config.max_workers
+        || pool.total_rss_kb() >= pool.config.total_memory_cap_kb
+    {
+        if evict_lru_idle_worker(mut pool) is .Some(eid) {
+            evicted = .Some(eid)
+        } else if evict_lru_any_worker(mut pool) is .Some(eid) {
+            evicted = .Some(eid)
+        }
+    }
+
+    let wid = pool.next_worker_id
+    pool.next_worker_id += 1u32
+    let tabs: Vec<u32> = [tab_id]
+    pool.workers.push(RendererWorker {
+        worker_id: wid
+        site_key: clone_site_key(target_key)
+        policy
+        cross_origin_isolated: want_coi
+        state: .Starting
+        tab_ids: move tabs
+        rss_kb: 0u64
+        memory_budget_kb: pool.config.default_memory_budget_kb
+        last_active_ms: now_ms
+        crash_count: 0u32
+        backoff_ms: 0u64
+        next_restart_allowed_ms: 0u64
+        last_crash_reason: ""
+    })
+    pool.total_spawns += 1u64
+    let swapped = prev_worker_id is .Some(_)
+    if swapped {
+        pool.total_swaps += 1u64
+    }
+
+    NavigationSwapResult {
+        worker_id: wid
+        prev_worker_id
+        swapped_process: swapped
+        spawned_new: true
+        cross_origin_isolated: want_coi
+        site_key: target_key
+        evicted_worker_id: evicted
+    }
+}
+
+/// Transition a `Starting` or `Unresponsive` worker to `Running`.
+pub fn ProcessPool.mark_running(mut pool: ProcessPool, worker_id: u32, now_ms: u64) -> bool {
+    let .Some(idx) = find_pool_worker_idx(pool, worker_id) else {
+        return false
+    }
+    if pool.workers[idx].state == .Starting || pool.workers[idx].state == .Unresponsive {
+        pool.workers[idx].state = .Running
+        pool.workers[idx].last_active_ms = now_ms
+        return true
+    }
+    pool.workers[idx].state == .Running
+}
+
+/// Mark a `Running` or `Starting` worker as `Unresponsive` (missed watchdog heartbeat).
+pub fn ProcessPool.mark_unresponsive(mut pool: ProcessPool, worker_id: u32) -> bool {
+    let .Some(idx) = find_pool_worker_idx(pool, worker_id) else {
+        return false
+    }
+    if pool.workers[idx].state == .Starting || pool.workers[idx].state == .Running {
+        pool.workers[idx].state = .Unresponsive
+        return true
+    }
+    false
+}
+
+/// Record renderer health telemetry (`rss_kb`) and enforce per-worker memory budget caps.
+pub fn ProcessPool.report_health(
+    mut pool: ProcessPool,
+    worker_id: u32,
+    rss_kb: u64,
+    now_ms: u64
+) -> HealthCheckAction {
+    let .Some(idx) = find_pool_worker_idx(pool, worker_id) else {
+        return .WorkerNotFound
+    }
+    if !is_worker_live(pool.workers[idx].state) {
+        return .WorkerNotFound
+    }
+    pool.workers[idx].state = .Running
+    pool.workers[idx].rss_kb = rss_kb
+    pool.workers[idx].last_active_ms = now_ms
+    let budget = pool.workers[idx].memory_budget_kb
+    if rss_kb > budget {
+        return .KillOom
+    }
+    // Warn at >= 85% memory utilization.
+    if rss_kb * 100u64 >= budget * 85u64 {
+        return .MemoryWarning
+    }
+    .Healthy
+}
+
+/// Detach `tab_id` from its live worker (leaving the worker idle for eviction if zero tabs remain).
+pub fn ProcessPool.close_tab(mut pool: ProcessPool, tab_id: u32, now_ms: u64) -> Option<u32> {
+    let .Some(idx) = find_live_worker_idx_for_tab(pool, tab_id) else {
+        return .None
+    }
+    let wid = pool.workers[idx].worker_id
+    pool.workers[idx].tab_ids = remove_u32(pool.workers[idx].tab_ids.view_of(), tab_id)
+    pool.workers[idx].last_active_ms = now_ms
+    .Some(wid)
+}
+
+/// Evict all idle live workers whose idle duration (`now_ms - last_active_ms`) meets or exceeds `idle_eviction_ms`.
+pub fn ProcessPool.evict_idle_workers(mut pool: ProcessPool, now_ms: u64) -> Vec<u32> {
+    let evicted: Vec<u32> = []
+    let n = pool.workers.len()
+    for i in 0..n {
+        if is_worker_live(pool.workers[i].state) && pool.workers[i].tab_ids.is_empty() {
+            let idle_for = if now_ms >= pool.workers[i].last_active_ms {
+                now_ms - pool.workers[i].last_active_ms
+            } else {
+                0u64
+            }
+            if idle_for >= pool.config.idle_eviction_ms {
+                pool.workers[i].state = .Terminated
+                pool.workers[i].rss_kb = 0u64
+                pool.total_evictions += 1u64
+                evicted.push(pool.workers[i].worker_id)
+            }
+        }
+    }
+    evicted
+}
+
+/// Handle a renderer crash with per-site exponential backoff and crash-loop protection.
+/// - First crash immediately respawns a fresh replacement worker (`.Starting`) for active tabs.
+/// - Repeated crashes within the backoff window defer respawn until `next_restart_ms`.
+/// - Exceeding `max_consecutive_crashes` trips `crash_loop_tripped = true`.
+pub fn ProcessPool.handle_worker_crash(
+    mut pool: ProcessPool,
+    worker_id: u32,
+    reason: str,
+    now_ms: u64
+) -> Option<WorkerCrashOutcome> {
+    let .Some(idx) = find_pool_worker_idx(pool, worker_id) else {
+        return .None
+    }
+    if !is_worker_live(pool.workers[idx].state) {
+        return .None
+    }
+    let sk = clone_site_key(pool.workers[idx].site_key)
+    let pol = pool.workers[idx].policy
+    let coi = pool.workers[idx].cross_origin_isolated
+    let budget = pool.workers[idx].memory_budget_kb
+    let detached = pool.workers[idx].tab_ids.clone()
+
+    pool.workers[idx].state = .Crashed
+    pool.workers[idx].rss_kb = 0u64
+    pool.workers[idx].tab_ids.clear()
+    pool.workers[idx].last_crash_reason = reason.clone()
+    pool.total_crashes += 1u64
+
+    // Update per-site exponential backoff record.
+    let prev_allowed_ms: u64 = 0u64
+    let new_crash_count: u32 = 1u32
+    if find_crash_record_idx(pool, sk.canonical) is .Some(ci) {
+        prev_allowed_ms = pool.crash_records[ci].next_restart_allowed_ms
+        new_crash_count = pool.crash_records[ci].crash_count + 1u32
+        let bo = compute_exp_backoff(pool.config.base_backoff_ms, pool.config.max_backoff_ms, new_crash_count)
+        pool.crash_records[ci].crash_count = new_crash_count
+        pool.crash_records[ci].backoff_ms = bo
+        pool.crash_records[ci].next_restart_allowed_ms = now_ms + bo
+    } else {
+        let bo = compute_exp_backoff(pool.config.base_backoff_ms, pool.config.max_backoff_ms, 1u32)
+        pool.crash_records.push(SiteCrashRecord {
+            canonical_site: sk.canonical.clone()
+            crash_count: 1u32
+            backoff_ms: bo
+            next_restart_allowed_ms: now_ms + bo
+        })
+    }
+
+    let backoff_ms = compute_exp_backoff(pool.config.base_backoff_ms, pool.config.max_backoff_ms, new_crash_count)
+    let next_restart_ms = now_ms + backoff_ms
+    pool.workers[idx].crash_count = new_crash_count
+    pool.workers[idx].backoff_ms = backoff_ms
+    pool.workers[idx].next_restart_allowed_ms = next_restart_ms
+
+    let loop_tripped = new_crash_count > pool.config.max_consecutive_crashes
+    if detached.is_empty() || loop_tripped {
+        return .Some(WorkerCrashOutcome {
+            crashed_worker_id: worker_id
+            crash_count: new_crash_count
+            backoff_ms
+            next_restart_ms
+            respawned_worker_id: .None
+            affected_tabs: move detached
+            crash_loop_tripped: loop_tripped
+        })
+    }
+
+    // Immediate respawn allowed on first crash or once previous backoff window has elapsed.
+    let can_respawn_now = new_crash_count == 1u32 || now_ms >= prev_allowed_ms
+    if !can_respawn_now {
+        return .Some(WorkerCrashOutcome {
+            crashed_worker_id: worker_id
+            crash_count: new_crash_count
+            backoff_ms
+            next_restart_ms
+            respawned_worker_id: .None
+            affected_tabs: move detached
+            crash_loop_tripped: false
+        })
+    }
+
+    if pool.active_worker_count() >= pool.config.max_workers {
+        let _ = evict_lru_idle_worker(mut pool)
+    }
+    let fresh_id = pool.next_worker_id
+    pool.next_worker_id += 1u32
+    pool.workers.push(RendererWorker {
+        worker_id: fresh_id
+        site_key: sk
+        policy: pol
+        cross_origin_isolated: coi
+        state: .Starting
+        tab_ids: detached.clone()
+        rss_kb: 0u64
+        memory_budget_kb: budget
+        last_active_ms: now_ms
+        crash_count: new_crash_count
+        backoff_ms
+        next_restart_allowed_ms: next_restart_ms
+        last_crash_reason: ""
+    })
+    pool.total_spawns += 1u64
+
+    .Some(WorkerCrashOutcome {
+        crashed_worker_id: worker_id
+        crash_count: new_crash_count
+        backoff_ms
+        next_restart_ms
+        respawned_worker_id: .Some(fresh_id)
+        affected_tabs: move detached
+        crash_loop_tripped: false
+    })
+}
+
+/// Retry respawning a crashed site once its exponential backoff window (`now_ms >= next_restart_allowed_ms`) has elapsed.
+pub fn ProcessPool.retry_crashed_site(
+    mut pool: ProcessPool,
+    site_key: SiteKey,
+    tab_ids: Vec<u32>,
+    policy: CrossOriginPolicy,
+    now_ms: u64
+) -> Option<u32> {
+    let crash_count: u32 = 0u32
+    let backoff_ms: u64 = 0u64
+    let allowed_ms: u64 = 0u64
+    if find_crash_record_idx(pool, site_key.canonical) is .Some(ci) {
+        crash_count = pool.crash_records[ci].crash_count
+        backoff_ms = pool.crash_records[ci].backoff_ms
+        allowed_ms = pool.crash_records[ci].next_restart_allowed_ms
+        if crash_count > pool.config.max_consecutive_crashes || now_ms < allowed_ms {
+            return .None
+        }
+    }
+    if pool.active_worker_count() >= pool.config.max_workers {
+        if evict_lru_idle_worker(mut pool) is .None {
+            let _ = evict_lru_any_worker(mut pool)
+        }
+    }
+    let fresh_id = pool.next_worker_id
+    pool.next_worker_id += 1u32
+    pool.workers.push(RendererWorker {
+        worker_id: fresh_id
+        site_key: clone_site_key(site_key)
+        policy
+        cross_origin_isolated: policy.is_cross_origin_isolated()
+        state: .Starting
+        tab_ids: tab_ids.clone()
+        rss_kb: 0u64
+        memory_budget_kb: pool.config.default_memory_budget_kb
+        last_active_ms: now_ms
+        crash_count
+        backoff_ms
+        next_restart_allowed_ms: allowed_ms
+        last_crash_reason: ""
+    })
+    pool.total_spawns += 1u64
+    .Some(fresh_id)
+}
+
+/// Reset exponential crash backoff for a site after stable execution.
+pub fn ProcessPool.reset_site_crash_backoff(mut pool: ProcessPool, canonical_site: str) {
+    if find_crash_record_idx(pool, canonical_site) is .Some(ci) {
+        pool.crash_records[ci].crash_count = 0u32
+        pool.crash_records[ci].backoff_ms = 0u64
+        pool.crash_records[ci].next_restart_allowed_ms = 0u64
+    }
+}
+
+/// Gracefully terminate a live worker and detach its tabs.
+pub fn ProcessPool.terminate_worker(mut pool: ProcessPool, worker_id: u32) -> bool {
+    let .Some(idx) = find_pool_worker_idx(pool, worker_id) else {
+        return false
+    }
+    if !is_worker_live(pool.workers[idx].state) {
+        return false
+    }
+    pool.workers[idx].state = .Terminated
+    pool.workers[idx].rss_kb = 0u64
+    pool.workers[idx].tab_ids.clear()
+    true
+}
+
+/// Verify strict Site-Isolation invariants across the entire `ProcessPool`.
+pub fn ProcessPool.verify_isolation_invariants(pool: ProcessPool) -> Option<str> {
+    if pool.active_worker_count() > pool.config.max_workers {
+        return .Some("active worker count exceeds max_workers")
+    }
+    let seen_tabs: Vec<u32> = []
+    let n = pool.workers.len()
+    for i in 0..n {
+        let w = pool.workers[i]
+        if !is_worker_live(w.state) {
+            if !w.tab_ids.is_empty() {
+                return .Some("dead worker still owns tabs")
+            }
+        } else {
+            if w.site_key.canonical.is_empty() {
+                return .Some("live worker has empty site_key")
+            }
+            if !SiteKey.is_shareable(w.site_key) && w.tab_ids.len() > 1u64 {
+                return .Some("opaque/non-shareable worker shared across multiple tabs")
+            }
+            if w.cross_origin_isolated != w.policy.is_cross_origin_isolated() {
+                return .Some("worker crossOriginIsolated flag out of sync with COOP/COEP")
+            }
+            let tn = w.tab_ids.len()
+            for ti in 0..tn {
+                let tid = w.tab_ids[ti]
+                if contains_u32(seen_tabs.view_of(), tid) {
+                    return .Some("tab assigned to multiple live renderer workers")
+                }
+                seen_tabs.push(tid)
+            }
+        }
+    }
+    .None
+}

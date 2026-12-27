@@ -1,0 +1,911 @@
+/// Pure-Blood WebAssembly 1.0 binary decoder (`crimson.wasm`).
+/// Decodes `\0asm` header, LEB128 integers, all sections 0..=11, and pre-resolves structured
+/// control-flow jump targets (`block`/`loop`/`if`/`else`/`end`) in a single linear pass.
+/// Zero capabilities (`caps: []`), zero unsafe.
+namespace crimson.wasm
+
+priv const MAX_SECTION_COUNT: u64 = 4096u64
+priv const MAX_VEC_ITEMS: u32 = 1000000u32
+priv const MAX_BLOCK_DEPTH: u64 = 1024u64
+priv const MAX_INSTRS_PER_FUNC: u64 = 1000000u64
+
+@derive(Copy, Eq, Show)
+priv struct ByteCursor {
+    pos: u64
+    end: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum OpenBlockKind {
+    Block
+    Loop
+    If
+}
+
+@derive(Copy, Eq, Show)
+priv struct OpenBlock {
+    kind: OpenBlockKind
+    start_pc: u32
+    else_pc: u32
+    has_else: bool
+}
+
+/// Decode an unsigned 32-bit LEB128 integer at `pos`, returning `(value, next_pos)`.
+pub fn decode_uleb128_u32(bytes: [u8], pos: u64) -> Result<(u32, u64), str> {
+    let cur = ByteCursor { pos, end: bytes.len() }
+    let v = read_u32_leb(bytes, mut cur)?
+    .Ok((v, cur.pos))
+}
+
+/// Decode a signed 32-bit LEB128 integer at `pos`, returning `(value, next_pos)`.
+pub fn decode_sleb128_i32(bytes: [u8], pos: u64) -> Result<(i32, u64), str> {
+    let cur = ByteCursor { pos, end: bytes.len() }
+    let v = read_i32_leb(bytes, mut cur)?
+    .Ok((v, cur.pos))
+}
+
+/// Decode a signed 64-bit LEB128 integer at `pos`, returning `(value, next_pos)`.
+pub fn decode_sleb128_i64(bytes: [u8], pos: u64) -> Result<(i64, u64), str> {
+    let cur = ByteCursor { pos, end: bytes.len() }
+    let v = read_i64_leb(bytes, mut cur)?
+    .Ok((v, cur.pos))
+}
+
+/// Decode a WebAssembly 1.0 binary module from raw bytes.
+pub fn decode_module(bytes: [u8]) -> Result<WasmModule, str> {
+    let n = bytes.len()
+    if n < 8u64 {
+        return .Err("wasm binary too short for header")
+    }
+    if bytes[0u64] != 0x00u8 || bytes[1u64] != 0x61u8 || bytes[2u64] != 0x73u8 || bytes[3u64] != 0x6Du8 {
+        return .Err("invalid wasm magic header")
+    }
+    if bytes[4u64] != 0x01u8 || bytes[5u64] != 0x00u8 || bytes[6u64] != 0x00u8 || bytes[7u64] != 0x00u8 {
+        return .Err("unsupported wasm binary version")
+    }
+
+    let m = WasmModule.empty()
+    let cur = ByteCursor { pos: 8u64, end: n }
+    let last_known_id: u8 = 0u8
+    let sec_count: u64 = 0u64
+
+    while cur.pos < cur.end {
+        sec_count += 1u64
+        if sec_count > MAX_SECTION_COUNT {
+            return .Err("too many wasm sections")
+        }
+        let sec_id = read_u8(bytes, mut cur)?
+        let sec_len = read_u32_leb(bytes, mut cur)?.to_u64()
+        if sec_len > cur.end - cur.pos {
+            return .Err("wasm section extends past end of binary")
+        }
+        let sec_end = cur.pos + sec_len
+        let sec_cur = ByteCursor { pos: cur.pos, end: sec_end }
+
+        if sec_id == 0u8 {
+            decode_custom_section(bytes, mut sec_cur, mut m)?
+        } else {
+            if sec_id > 11u8 {
+                return .Err("unknown wasm section id")
+            }
+            if sec_id <= last_known_id {
+                m.section_order_valid = false
+                return .Err("wasm sections out of order or duplicated")
+            }
+            last_known_id = sec_id
+
+            match sec_id {
+                1u8 => decode_type_section(bytes, mut sec_cur, mut m)?
+                2u8 => decode_import_section(bytes, mut sec_cur, mut m)?
+                3u8 => decode_function_section(bytes, mut sec_cur, mut m)?
+                4u8 => decode_table_section(bytes, mut sec_cur, mut m)?
+                5u8 => decode_memory_section(bytes, mut sec_cur, mut m)?
+                6u8 => decode_global_section(bytes, mut sec_cur, mut m)?
+                7u8 => decode_export_section(bytes, mut sec_cur, mut m)?
+                8u8 => decode_start_section(bytes, mut sec_cur, mut m)?
+                9u8 => decode_element_section(bytes, mut sec_cur, mut m)?
+                10u8 => decode_code_section(bytes, mut sec_cur, mut m)?
+                11u8 => decode_data_section(bytes, mut sec_cur, mut m)?
+                _ => return .Err("unknown wasm section id")
+            }
+            if sec_cur.pos != sec_end {
+                return .Err("trailing bytes inside wasm section")
+            }
+        }
+        cur.pos = sec_end
+    }
+
+    .Ok(move m)
+}
+
+// ============================================================================
+// Primitive Readers
+// ============================================================================
+
+priv fn read_u8(bytes: [u8], mut cur: ByteCursor) -> Result<u8, str> {
+    if cur.pos >= cur.end {
+        return .Err("unexpected EOF reading byte")
+    }
+    let b = bytes[cur.pos]
+    cur.pos += 1u64
+    .Ok(b)
+}
+
+priv fn read_bytes_vec(bytes: [u8], mut cur: ByteCursor, count: u64) -> Result<Vec<u8>, str> {
+    if count > cur.end - cur.pos {
+        return .Err("unexpected EOF reading byte vector")
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    for i in 0..count {
+        out.push(bytes[cur.pos + i])
+    }
+    cur.pos += count
+    .Ok(move out)
+}
+
+priv fn read_u32_le(bytes: [u8], mut cur: ByteCursor) -> Result<u32, str> {
+    if cur.end - cur.pos < 4u64 {
+        return .Err("unexpected EOF reading u32")
+    }
+    let p = cur.pos
+    let v = bytes[p].to_u32()
+        | (bytes[p + 1u64].to_u32() << 8u32)
+        | (bytes[p + 2u64].to_u32() << 16u32)
+        | (bytes[p + 3u64].to_u32() << 24u32)
+    cur.pos = p + 4u64
+    .Ok(v)
+}
+
+priv fn read_u64_le(bytes: [u8], mut cur: ByteCursor) -> Result<u64, str> {
+    if cur.end - cur.pos < 8u64 {
+        return .Err("unexpected EOF reading u64")
+    }
+    let p = cur.pos
+    let lo = bytes[p].to_u64()
+        | (bytes[p + 1u64].to_u64() << 8u64)
+        | (bytes[p + 2u64].to_u64() << 16u64)
+        | (bytes[p + 3u64].to_u64() << 24u64)
+    let hi = (bytes[p + 4u64].to_u64() << 32u64)
+        | (bytes[p + 5u64].to_u64() << 40u64)
+        | (bytes[p + 6u64].to_u64() << 48u64)
+        | (bytes[p + 7u64].to_u64() << 56u64)
+    cur.pos = p + 8u64
+    .Ok(lo | hi)
+}
+
+priv fn read_u32_leb(bytes: [u8], mut cur: ByteCursor) -> Result<u32, str> {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    for step in 0..5u64 {
+        let b = read_u8(bytes, mut cur)?
+        if step == 4u64 {
+            if (b & 0xF0u8) != 0u8 {
+                return .Err("u32 LEB128 integer representation overflow")
+            }
+        }
+        result = result | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(result)
+        }
+        shift += 7u32
+    }
+    .Err("u32 LEB128 integer too long")
+}
+
+priv fn read_i32_leb(bytes: [u8], mut cur: ByteCursor) -> Result<i32, str> {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    for step in 0..5u64 {
+        let b = read_u8(bytes, mut cur)?
+        if step == 4u64 {
+            if (b & 0x80u8) != 0u8 {
+                return .Err("i32 LEB128 integer too long")
+            }
+            let sign_neg = (b & 0x08u8) != 0u8
+            let hi_bits = b & 0x70u8
+            if (!sign_neg && hi_bits != 0u8) || (sign_neg && hi_bits != 0x70u8) {
+                return .Err("i32 LEB128 integer representation overflow")
+            }
+            result = result | ((b & 0x0Fu8).to_u32() << 28u32)
+            return .Ok(result.to_i32())
+        }
+        result = result | ((b & 0x7Fu8).to_u32() << shift)
+        shift += 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                result = result | (0xFFFFFFFFu32 << shift)
+            }
+            return .Ok(result.to_i32())
+        }
+    }
+    .Err("i32 LEB128 integer too long")
+}
+
+priv fn read_i64_leb(bytes: [u8], mut cur: ByteCursor) -> Result<i64, str> {
+    let result: u64 = 0u64
+    let shift: u32 = 0u32
+    for step in 0..10u64 {
+        let b = read_u8(bytes, mut cur)?
+        if step == 9u64 {
+            if (b & 0x80u8) != 0u8 {
+                return .Err("i64 LEB128 integer too long")
+            }
+            if b != 0x00u8 && b != 0x7Fu8 {
+                return .Err("i64 LEB128 integer representation overflow")
+            }
+            result = result | ((b & 0x01u8).to_u64() << 63u64)
+            return .Ok(result.to_i64())
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift.to_u64())
+        shift += 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                result = result | (0xFFFFFFFFFFFFFFFFu64 << shift.to_u64())
+            }
+            return .Ok(result.to_i64())
+        }
+    }
+    .Err("i64 LEB128 integer too long")
+}
+
+priv fn read_s33_leb(bytes: [u8], mut cur: ByteCursor) -> Result<i64, str> {
+    let result: u64 = 0u64
+    let shift: u32 = 0u32
+    for step in 0..5u64 {
+        let b = read_u8(bytes, mut cur)?
+        if step == 4u64 {
+            if (b & 0x80u8) != 0u8 {
+                return .Err("s33 LEB128 integer too long")
+            }
+            let sign_neg = (b & 0x10u8) != 0u8
+            let hi_bits = b & 0x60u8
+            if (!sign_neg && hi_bits != 0u8) || (sign_neg && hi_bits != 0x60u8) {
+                return .Err("s33 LEB128 integer overflow")
+            }
+            result = result | ((b & 0x1Fu8).to_u64() << 28u64)
+            if sign_neg {
+                result = result | (0xFFFFFFFFFFFFFFFFu64 << 33u64)
+            }
+            return .Ok(result.to_i64())
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift.to_u64())
+        shift += 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                result = result | (0xFFFFFFFFFFFFFFFFu64 << shift.to_u64())
+            }
+            return .Ok(result.to_i64())
+        }
+    }
+    .Err("s33 LEB128 integer too long")
+}
+
+priv fn read_name(bytes: [u8], mut cur: ByteCursor) -> Result<str, str> {
+    let len = read_u32_leb(bytes, mut cur)?.to_u64()
+    if len > cur.end - cur.pos {
+        return .Err("unexpected EOF reading UTF-8 name")
+    }
+    let start = cur.pos
+    let end = start + len
+    cur.pos = end
+    let slice = bytes[start..end]
+    let decoded = try { std.text.from_utf8_slice(slice)? } catch { _ => return .Err("invalid UTF-8 in wasm name") }
+    .Ok(decoded)
+}
+
+priv fn read_val_type(bytes: [u8], mut cur: ByteCursor) -> Result<ValType, str> {
+    let b = read_u8(bytes, mut cur)?
+    match b {
+        0x7Fu8 => .Ok(.I32)
+        0x7Eu8 => .Ok(.I64)
+        0x7Du8 => .Ok(.F32)
+        0x7Cu8 => .Ok(.F64)
+        _ => .Err("invalid wasm value type byte")
+    }
+}
+
+priv fn read_block_type(bytes: [u8], mut cur: ByteCursor) -> Result<BlockType, str> {
+    if cur.pos >= cur.end {
+        return .Err("unexpected EOF reading block type")
+    }
+    let first = bytes[cur.pos]
+    if first == 0x40u8 {
+        cur.pos += 1u64
+        return .Ok(.Empty)
+    }
+    if first == 0x7Fu8 {
+        cur.pos += 1u64
+        return .Ok(.Value { val_type: .I32 })
+    }
+    if first == 0x7Eu8 {
+        cur.pos += 1u64
+        return .Ok(.Value { val_type: .I64 })
+    }
+    if first == 0x7Du8 {
+        cur.pos += 1u64
+        return .Ok(.Value { val_type: .F32 })
+    }
+    if first == 0x7Cu8 {
+        cur.pos += 1u64
+        return .Ok(.Value { val_type: .F64 })
+    }
+    let idx = read_s33_leb(bytes, mut cur)?
+    if idx < 0i64 || idx > 0xFFFFFFFFi64 {
+        return .Err("invalid negative or out-of-range block type index")
+    }
+    .Ok(.TypeIndex { idx: idx.to_u32() })
+}
+
+priv fn read_limits(bytes: [u8], mut cur: ByteCursor) -> Result<Limits, str> {
+    let flags = read_u8(bytes, mut cur)?
+    if flags == 0x00u8 {
+        let min = read_u32_leb(bytes, mut cur)?
+        return .Ok(Limits { min, max: .None })
+    }
+    if flags == 0x01u8 {
+        let min = read_u32_leb(bytes, mut cur)?
+        let max = read_u32_leb(bytes, mut cur)?
+        return .Ok(Limits { min, max: .Some(max) })
+    }
+    .Err("invalid wasm limits flag byte")
+}
+
+priv fn read_table_type(bytes: [u8], mut cur: ByteCursor) -> Result<TableType, str> {
+    let elem_type = read_u8(bytes, mut cur)?
+    if elem_type != 0x70u8 {
+        return .Err("unsupported wasm table element type (expected funcref 0x70)")
+    }
+    let limits = read_limits(bytes, mut cur)?
+    .Ok(TableType { elem_type, limits })
+}
+
+priv fn read_memory_type(bytes: [u8], mut cur: ByteCursor) -> Result<MemoryType, str> {
+    let limits = read_limits(bytes, mut cur)?
+    .Ok(MemoryType { limits })
+}
+
+priv fn read_global_type(bytes: [u8], mut cur: ByteCursor) -> Result<GlobalType, str> {
+    let val_type = read_val_type(bytes, mut cur)?
+    let mut_byte = read_u8(bytes, mut cur)?
+    let mutability: Mutability = if mut_byte == 0x00u8 {
+        .Const
+    } else if mut_byte == 0x01u8 {
+        .Var
+    } else {
+        return .Err("invalid wasm global mutability byte")
+    }
+    .Ok(GlobalType { val_type, mutability })
+}
+
+priv fn read_memarg(bytes: [u8], mut cur: ByteCursor) -> Result<MemArg, str> {
+    let align = read_u32_leb(bytes, mut cur)?
+    let offset = read_u32_leb(bytes, mut cur)?
+    .Ok(MemArg { align, offset })
+}
+
+// ============================================================================
+// Section Decoders (Sections 0..=11)
+// ============================================================================
+
+priv fn decode_custom_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let name = read_name(bytes, mut cur)?
+    let rem = cur.end - cur.pos
+    let data = read_bytes_vec(bytes, mut cur, rem)?
+    m.custom_sections.push(CustomSection { name, data: move data })
+    .Ok(())
+}
+
+priv fn decode_type_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("type section too large") }
+    for _ in 0..count.to_u64() {
+        let tag = read_u8(bytes, mut cur)?
+        if tag != 0x60u8 {
+            return .Err("expected 0x60 functype tag in type section")
+        }
+        let param_count = read_u32_leb(bytes, mut cur)?
+        if param_count > MAX_VEC_ITEMS { return .Err("too many function params") }
+        let params: Vec<ValType> = Vec.with_capacity<ValType>(param_count.to_u64())
+        for _ in 0..param_count.to_u64() {
+            params.push(read_val_type(bytes, mut cur)?)
+        }
+        let res_count = read_u32_leb(bytes, mut cur)?
+        if res_count > MAX_VEC_ITEMS { return .Err("too many function results") }
+        let results: Vec<ValType> = Vec.with_capacity<ValType>(res_count.to_u64())
+        for _ in 0..res_count.to_u64() {
+            results.push(read_val_type(bytes, mut cur)?)
+        }
+        m.types.push(FuncType { params: move params, results: move results })
+    }
+    .Ok(())
+}
+
+priv fn decode_import_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("import section too large") }
+    for _ in 0..count.to_u64() {
+        let module = read_name(bytes, mut cur)?
+        let name = read_name(bytes, mut cur)?
+        let kind = read_u8(bytes, mut cur)?
+        let desc: ImportDesc = match kind {
+            0x00u8 => {
+                let type_idx = read_u32_leb(bytes, mut cur)?
+                ImportDesc.Func { type_idx }
+            }
+            0x01u8 => {
+                let table_type = read_table_type(bytes, mut cur)?
+                ImportDesc.Table { table_type }
+            }
+            0x02u8 => {
+                let mem_type = read_memory_type(bytes, mut cur)?
+                ImportDesc.Memory { mem_type }
+            }
+            0x03u8 => {
+                let global_type = read_global_type(bytes, mut cur)?
+                ImportDesc.Global { global_type }
+            }
+            _ => return .Err("invalid wasm import descriptor kind")
+        }
+        m.imports.push(ImportEntry { module, name, desc })
+    }
+    .Ok(())
+}
+
+priv fn decode_function_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("function section too large") }
+    for _ in 0..count.to_u64() {
+        m.func_type_indices.push(read_u32_leb(bytes, mut cur)?)
+    }
+    .Ok(())
+}
+
+priv fn decode_table_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("table section too large") }
+    for _ in 0..count.to_u64() {
+        m.tables.push(read_table_type(bytes, mut cur)?)
+    }
+    .Ok(())
+}
+
+priv fn decode_memory_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("memory section too large") }
+    for _ in 0..count.to_u64() {
+        m.memories.push(read_memory_type(bytes, mut cur)?)
+    }
+    .Ok(())
+}
+
+priv fn decode_global_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("global section too large") }
+    for _ in 0..count.to_u64() {
+        let global_type = read_global_type(bytes, mut cur)?
+        let br_tables: Vec<BrTableData> = []
+        let init_expr = decode_expr(bytes, mut cur, mut br_tables)?
+        m.globals.push(GlobalDef { global_type, init_expr: move init_expr })
+    }
+    .Ok(())
+}
+
+priv fn decode_export_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("export section too large") }
+    for _ in 0..count.to_u64() {
+        let name = read_name(bytes, mut cur)?
+        let kind_byte = read_u8(bytes, mut cur)?
+        let kind: ExportKind = match kind_byte {
+            0x00u8 => .Func
+            0x01u8 => .Table
+            0x02u8 => .Memory
+            0x03u8 => .Global
+            _ => return .Err("invalid wasm export kind byte")
+        }
+        let index = read_u32_leb(bytes, mut cur)?
+        m.exports.push(ExportEntry { name, kind, index })
+    }
+    .Ok(())
+}
+
+priv fn decode_start_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let idx = read_u32_leb(bytes, mut cur)?
+    m.start_func = .Some(idx)
+    .Ok(())
+}
+
+priv fn decode_element_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("element section too large") }
+    for _ in 0..count.to_u64() {
+        let table_idx = read_u32_leb(bytes, mut cur)?
+        let br_tables: Vec<BrTableData> = []
+        let offset_expr = decode_expr(bytes, mut cur, mut br_tables)?
+        let fn_count = read_u32_leb(bytes, mut cur)?
+        if fn_count > MAX_VEC_ITEMS { return .Err("element segment too large") }
+        let func_indices: Vec<u32> = Vec.with_capacity<u32>(fn_count.to_u64())
+        for _ in 0..fn_count.to_u64() {
+            func_indices.push(read_u32_leb(bytes, mut cur)?)
+        }
+        m.elements.push(ElementSegment {
+            table_idx
+            offset_expr: move offset_expr
+            func_indices: move func_indices
+        })
+    }
+    .Ok(())
+}
+
+priv fn decode_code_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("code section too large") }
+    for _ in 0..count.to_u64() {
+        let body_size = read_u32_leb(bytes, mut cur)?.to_u64()
+        if body_size > cur.end - cur.pos {
+            return .Err("function body extends past code section")
+        }
+        let body_end = cur.pos + body_size
+        let body_cur = ByteCursor { pos: cur.pos, end: body_end }
+
+        let local_decl_count = read_u32_leb(bytes, mut body_cur)?
+        if local_decl_count > MAX_VEC_ITEMS { return .Err("too many local declarations") }
+        let locals: Vec<LocalDecl> = Vec.with_capacity<LocalDecl>(local_decl_count.to_u64())
+        let total_locals: u64 = 0u64
+        for _ in 0..local_decl_count.to_u64() {
+            let lcount = read_u32_leb(bytes, mut body_cur)?
+            let ltype = read_val_type(bytes, mut body_cur)?
+            total_locals += lcount.to_u64()
+            if total_locals > 65536u64 {
+                return .Err("too many locals in function")
+            }
+            locals.push(LocalDecl { count: lcount, val_type: ltype })
+        }
+
+        let br_tables: Vec<BrTableData> = []
+        let code = decode_expr(bytes, mut body_cur, mut br_tables)?
+        if body_cur.pos != body_end {
+            return .Err("trailing bytes after function body end opcode")
+        }
+        cur.pos = body_end
+        m.bodies.push(FuncBody { locals: move locals, code: move code, br_tables: move br_tables })
+    }
+    .Ok(())
+}
+
+priv fn decode_data_section(bytes: [u8], mut cur: ByteCursor, mut m: WasmModule) -> Result<(), str> {
+    let count = read_u32_leb(bytes, mut cur)?
+    if count > MAX_VEC_ITEMS { return .Err("data section too large") }
+    for _ in 0..count.to_u64() {
+        let mem_idx = read_u32_leb(bytes, mut cur)?
+        let br_tables: Vec<BrTableData> = []
+        let offset_expr = decode_expr(bytes, mut cur, mut br_tables)?
+        let data_len = read_u32_leb(bytes, mut cur)?.to_u64()
+        let data = read_bytes_vec(bytes, mut cur, data_len)?
+        m.data_segments.push(DataSegment {
+            mem_idx
+            offset_expr: move offset_expr
+            data: move data
+        })
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Bytecode Expression Decoder with O(1) Structured Control-Flow Resolution
+// ============================================================================
+
+priv fn decode_expr(bytes: [u8], mut cur: ByteCursor, mut br_tables: Vec<BrTableData>) -> Result<Vec<Instr>, str> {
+    let code: Vec<Instr> = []
+    let open_stack: Vec<OpenBlock> = []
+
+    while cur.pos < cur.end {
+        if code.len() >= MAX_INSTRS_PER_FUNC {
+            return .Err("function exceeds maximum instruction limit")
+        }
+        let op = read_u8(bytes, mut cur)?
+        let pc = code.len().to_u32()
+
+        if op == 0x02u8 {
+            if open_stack.len() >= MAX_BLOCK_DEPTH { return .Err("block nesting too deep") }
+            let bt = read_block_type(bytes, mut cur)?
+            code.push(Instr.Block { block_type: bt, end_pc: 0u32 })
+            open_stack.push(OpenBlock { kind: .Block, start_pc: pc, else_pc: 0u32, has_else: false })
+            continue
+        }
+        if op == 0x03u8 {
+            if open_stack.len() >= MAX_BLOCK_DEPTH { return .Err("loop nesting too deep") }
+            let bt = read_block_type(bytes, mut cur)?
+            code.push(Instr.Loop { block_type: bt, end_pc: 0u32 })
+            open_stack.push(OpenBlock { kind: .Loop, start_pc: pc, else_pc: 0u32, has_else: false })
+            continue
+        }
+        if op == 0x04u8 {
+            if open_stack.len() >= MAX_BLOCK_DEPTH { return .Err("if nesting too deep") }
+            let bt = read_block_type(bytes, mut cur)?
+            code.push(Instr.If { block_type: bt, else_pc: 0u32, end_pc: 0u32 })
+            open_stack.push(OpenBlock { kind: .If, start_pc: pc, else_pc: 0u32, has_else: false })
+            continue
+        }
+        if op == 0x05u8 {
+            if open_stack.is_empty() {
+                return .Err("unexpected else without matching if")
+            }
+            let top_idx = open_stack.len() - 1u64
+            if open_stack[top_idx].kind != .If || open_stack[top_idx].has_else {
+                return .Err("unexpected else for non-if block or duplicate else")
+            }
+            open_stack[top_idx].has_else = true
+            open_stack[top_idx].else_pc = pc
+            code.push(Instr.Else { end_pc: 0u32 })
+            continue
+        }
+        if op == 0x0Bu8 {
+            code.push(Instr.End)
+            if open_stack.is_empty() {
+                return .Ok(move code)
+            }
+            let top_idx = open_stack.len() - 1u64
+            let ob = open_stack[top_idx]
+            open_stack.truncate(top_idx)
+            patch_control_block(mut code, ob, pc)
+            continue
+        }
+
+        let instr = decode_single_instr(op, bytes, mut cur, mut br_tables)?
+        code.push(instr)
+    }
+
+    .Err("unexpected EOF before terminating end opcode")
+}
+
+priv fn patch_control_block(mut code: Vec<Instr>, ob: OpenBlock, end_pc: u32) {
+    let sp = ob.start_pc.to_u64()
+    match ob.kind {
+        .Block => {
+            if code[sp] is .Block { block_type, .. } {
+                code[sp] = Instr.Block { block_type, end_pc }
+            }
+        }
+        .Loop => {
+            if code[sp] is .Loop { block_type, .. } {
+                code[sp] = Instr.Loop { block_type, end_pc }
+            }
+        }
+        .If => {
+            let resolved_else = if ob.has_else { ob.else_pc } else { end_pc }
+            if code[sp] is .If { block_type, .. } {
+                code[sp] = Instr.If { block_type, else_pc: resolved_else, end_pc }
+            }
+            if ob.has_else {
+                code[ob.else_pc.to_u64()] = Instr.Else { end_pc }
+            }
+        }
+    }
+}
+
+priv fn decode_single_instr(op: u8, bytes: [u8], mut cur: ByteCursor, mut br_tables: Vec<BrTableData>) -> Result<Instr, str> {
+    match op {
+        0x00u8 => .Ok(.Unreachable)
+        0x01u8 => .Ok(.Nop)
+        0x0Cu8 => .Ok(.Br { depth: read_u32_leb(bytes, mut cur)? })
+        0x0Du8 => .Ok(.BrIf { depth: read_u32_leb(bytes, mut cur)? })
+        0x0Eu8 => {
+            let count = read_u32_leb(bytes, mut cur)?
+            if count > MAX_VEC_ITEMS { return .Err("br_table target list too large") }
+            let targets: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+            for _ in 0..count.to_u64() {
+                targets.push(read_u32_leb(bytes, mut cur)?)
+            }
+            let default_target = read_u32_leb(bytes, mut cur)?
+            let table_idx = br_tables.len().to_u32()
+            br_tables.push(BrTableData { targets: move targets, default_target })
+            .Ok(.BrTable { table_idx })
+        }
+        0x0Fu8 => .Ok(.Return)
+        0x10u8 => .Ok(.Call { func_idx: read_u32_leb(bytes, mut cur)? })
+        0x11u8 => {
+            let type_idx = read_u32_leb(bytes, mut cur)?
+            let table_byte = read_u8(bytes, mut cur)?
+            if table_byte != 0x00u8 {
+                return .Err("call_indirect table index must be 0 in wasm 1.0")
+            }
+            .Ok(.CallIndirect { type_idx, table_idx: 0u32 })
+        }
+        0x1Au8 => .Ok(.Drop)
+        0x1Bu8 => .Ok(.Select)
+        0x20u8 => .Ok(.LocalGet { idx: read_u32_leb(bytes, mut cur)? })
+        0x21u8 => .Ok(.LocalSet { idx: read_u32_leb(bytes, mut cur)? })
+        0x22u8 => .Ok(.LocalTee { idx: read_u32_leb(bytes, mut cur)? })
+        0x23u8 => .Ok(.GlobalGet { idx: read_u32_leb(bytes, mut cur)? })
+        0x24u8 => .Ok(.GlobalSet { idx: read_u32_leb(bytes, mut cur)? })
+
+        // Memory loads/stores
+        0x28u8 => .Ok(.I32Load { mem: read_memarg(bytes, mut cur)? })
+        0x29u8 => .Ok(.I64Load { mem: read_memarg(bytes, mut cur)? })
+        0x2Au8 => .Ok(.F32Load { mem: read_memarg(bytes, mut cur)? })
+        0x2Bu8 => .Ok(.F64Load { mem: read_memarg(bytes, mut cur)? })
+        0x2Cu8 => .Ok(.I32Load8S { mem: read_memarg(bytes, mut cur)? })
+        0x2Du8 => .Ok(.I32Load8U { mem: read_memarg(bytes, mut cur)? })
+        0x2Eu8 => .Ok(.I32Load16S { mem: read_memarg(bytes, mut cur)? })
+        0x2Fu8 => .Ok(.I32Load16U { mem: read_memarg(bytes, mut cur)? })
+        0x30u8 => .Ok(.I64Load8S { mem: read_memarg(bytes, mut cur)? })
+        0x31u8 => .Ok(.I64Load8U { mem: read_memarg(bytes, mut cur)? })
+        0x32u8 => .Ok(.I64Load16S { mem: read_memarg(bytes, mut cur)? })
+        0x33u8 => .Ok(.I64Load16U { mem: read_memarg(bytes, mut cur)? })
+        0x34u8 => .Ok(.I64Load32S { mem: read_memarg(bytes, mut cur)? })
+        0x35u8 => .Ok(.I64Load32U { mem: read_memarg(bytes, mut cur)? })
+        0x36u8 => .Ok(.I32Store { mem: read_memarg(bytes, mut cur)? })
+        0x37u8 => .Ok(.I64Store { mem: read_memarg(bytes, mut cur)? })
+        0x38u8 => .Ok(.F32Store { mem: read_memarg(bytes, mut cur)? })
+        0x39u8 => .Ok(.F64Store { mem: read_memarg(bytes, mut cur)? })
+        0x3Au8 => .Ok(.I32Store8 { mem: read_memarg(bytes, mut cur)? })
+        0x3Bu8 => .Ok(.I32Store16 { mem: read_memarg(bytes, mut cur)? })
+        0x3Cu8 => .Ok(.I64Store8 { mem: read_memarg(bytes, mut cur)? })
+        0x3Du8 => .Ok(.I64Store16 { mem: read_memarg(bytes, mut cur)? })
+        0x3Eu8 => .Ok(.I64Store32 { mem: read_memarg(bytes, mut cur)? })
+        0x3Fu8 => {
+            let mem_idx = read_u8(bytes, mut cur)?
+            if mem_idx != 0x00u8 { return .Err("memory.size reserved byte must be 0") }
+            .Ok(.MemorySize { mem_idx })
+        }
+        0x40u8 => {
+            let mem_idx = read_u8(bytes, mut cur)?
+            if mem_idx != 0x00u8 { return .Err("memory.grow reserved byte must be 0") }
+            .Ok(.MemoryGrow { mem_idx })
+        }
+
+        // Constants
+        0x41u8 => .Ok(.I32Const { v: read_i32_leb(bytes, mut cur)? })
+        0x42u8 => .Ok(.I64Const { v: read_i64_leb(bytes, mut cur)? })
+        0x43u8 => .Ok(.F32Const { v: std.f32.from_bits(read_u32_le(bytes, mut cur)?) })
+        0x44u8 => .Ok(.F64Const { v: std.f64.from_bits(read_u64_le(bytes, mut cur)?) })
+
+        // Comparisons
+        0x45u8 => .Ok(.I32Eqz)
+        0x46u8 => .Ok(.I32Eq)
+        0x47u8 => .Ok(.I32Ne)
+        0x48u8 => .Ok(.I32LtS)
+        0x49u8 => .Ok(.I32LtU)
+        0x4Au8 => .Ok(.I32GtS)
+        0x4Bu8 => .Ok(.I32GtU)
+        0x4Cu8 => .Ok(.I32LeS)
+        0x4Du8 => .Ok(.I32LeU)
+        0x4Eu8 => .Ok(.I32GeS)
+        0x4Fu8 => .Ok(.I32GeU)
+
+        0x50u8 => .Ok(.I64Eqz)
+        0x51u8 => .Ok(.I64Eq)
+        0x52u8 => .Ok(.I64Ne)
+        0x53u8 => .Ok(.I64LtS)
+        0x54u8 => .Ok(.I64LtU)
+        0x55u8 => .Ok(.I64GtS)
+        0x56u8 => .Ok(.I64GtU)
+        0x57u8 => .Ok(.I64LeS)
+        0x58u8 => .Ok(.I64LeU)
+        0x59u8 => .Ok(.I64GeS)
+        0x5Au8 => .Ok(.I64GeU)
+
+        0x5Bu8 => .Ok(.F32Eq)
+        0x5Cu8 => .Ok(.F32Ne)
+        0x5Du8 => .Ok(.F32Lt)
+        0x5Eu8 => .Ok(.F32Gt)
+        0x5Fu8 => .Ok(.F32Le)
+        0x60u8 => .Ok(.F32Ge)
+
+        0x61u8 => .Ok(.F64Eq)
+        0x62u8 => .Ok(.F64Ne)
+        0x63u8 => .Ok(.F64Lt)
+        0x64u8 => .Ok(.F64Gt)
+        0x65u8 => .Ok(.F64Le)
+        0x66u8 => .Ok(.F64Ge)
+
+        // i32 numeric
+        0x67u8 => .Ok(.I32Clz)
+        0x68u8 => .Ok(.I32Ctz)
+        0x69u8 => .Ok(.I32Popcnt)
+        0x6Au8 => .Ok(.I32Add)
+        0x6Bu8 => .Ok(.I32Sub)
+        0x6Cu8 => .Ok(.I32Mul)
+        0x6Du8 => .Ok(.I32DivS)
+        0x6Eu8 => .Ok(.I32DivU)
+        0x6Fu8 => .Ok(.I32RemS)
+        0x70u8 => .Ok(.I32RemU)
+        0x71u8 => .Ok(.I32And)
+        0x72u8 => .Ok(.I32Or)
+        0x73u8 => .Ok(.I32Xor)
+        0x74u8 => .Ok(.I32Shl)
+        0x75u8 => .Ok(.I32ShrS)
+        0x76u8 => .Ok(.I32ShrU)
+        0x77u8 => .Ok(.I32Rotl)
+        0x78u8 => .Ok(.I32Rotr)
+
+        // i64 numeric
+        0x79u8 => .Ok(.I64Clz)
+        0x7Au8 => .Ok(.I64Ctz)
+        0x7Bu8 => .Ok(.I64Popcnt)
+        0x7Cu8 => .Ok(.I64Add)
+        0x7Du8 => .Ok(.I64Sub)
+        0x7Eu8 => .Ok(.I64Mul)
+        0x7Fu8 => .Ok(.I64DivS)
+        0x80u8 => .Ok(.I64DivU)
+        0x81u8 => .Ok(.I64RemS)
+        0x82u8 => .Ok(.I64RemU)
+        0x83u8 => .Ok(.I64And)
+        0x84u8 => .Ok(.I64Or)
+        0x85u8 => .Ok(.I64Xor)
+        0x86u8 => .Ok(.I64Shl)
+        0x87u8 => .Ok(.I64ShrS)
+        0x88u8 => .Ok(.I64ShrU)
+        0x89u8 => .Ok(.I64Rotl)
+        0x8Au8 => .Ok(.I64Rotr)
+
+        // f32 numeric
+        0x8Bu8 => .Ok(.F32Abs)
+        0x8Cu8 => .Ok(.F32Neg)
+        0x8Du8 => .Ok(.F32Ceil)
+        0x8Eu8 => .Ok(.F32Floor)
+        0x8Fu8 => .Ok(.F32Trunc)
+        0x90u8 => .Ok(.F32Nearest)
+        0x91u8 => .Ok(.F32Sqrt)
+        0x92u8 => .Ok(.F32Add)
+        0x93u8 => .Ok(.F32Sub)
+        0x94u8 => .Ok(.F32Mul)
+        0x95u8 => .Ok(.F32Div)
+        0x96u8 => .Ok(.F32Min)
+        0x97u8 => .Ok(.F32Max)
+        0x98u8 => .Ok(.F32Copysign)
+
+        // f64 numeric
+        0x99u8 => .Ok(.F64Abs)
+        0x9Au8 => .Ok(.F64Neg)
+        0x9Bu8 => .Ok(.F64Ceil)
+        0x9Cu8 => .Ok(.F64Floor)
+        0x9Du8 => .Ok(.F64Trunc)
+        0x9Eu8 => .Ok(.F64Nearest)
+        0x9Fu8 => .Ok(.F64Sqrt)
+        0xA0u8 => .Ok(.F64Add)
+        0xA1u8 => .Ok(.F64Sub)
+        0xA2u8 => .Ok(.F64Mul)
+        0xA3u8 => .Ok(.F64Div)
+        0xA4u8 => .Ok(.F64Min)
+        0xA5u8 => .Ok(.F64Max)
+        0xA6u8 => .Ok(.F64Copysign)
+
+        // Conversions & reinterpretations
+        0xA7u8 => .Ok(.I32WrapI64)
+        0xA8u8 => .Ok(.I32TruncF32S)
+        0xA9u8 => .Ok(.I32TruncF32U)
+        0xAAu8 => .Ok(.I32TruncF64S)
+        0xABu8 => .Ok(.I32TruncF64U)
+        0xACu8 => .Ok(.I64ExtendI32S)
+        0xADu8 => .Ok(.I64ExtendI32U)
+        0xAEu8 => .Ok(.I64TruncF32S)
+        0xAFu8 => .Ok(.I64TruncF32U)
+        0xB0u8 => .Ok(.I64TruncF64S)
+        0xB1u8 => .Ok(.I64TruncF64U)
+        0xB2u8 => .Ok(.F32ConvertI32S)
+        0xB3u8 => .Ok(.F32ConvertI32U)
+        0xB4u8 => .Ok(.F32ConvertI64S)
+        0xB5u8 => .Ok(.F32ConvertI64U)
+        0xB6u8 => .Ok(.F32DemoteF64)
+        0xB7u8 => .Ok(.F64ConvertI32S)
+        0xB8u8 => .Ok(.F64ConvertI32U)
+        0xB9u8 => .Ok(.F64ConvertI64S)
+        0xBAu8 => .Ok(.F64ConvertI64U)
+        0xBBu8 => .Ok(.F64PromoteF32)
+        0xBCu8 => .Ok(.I32ReinterpretF32)
+        0xBDu8 => .Ok(.I64ReinterpretF64)
+        0xBEu8 => .Ok(.F32ReinterpretI32)
+        0xBFu8 => .Ok(.F64ReinterpretI64)
+
+        // Sign-extension ops
+        0xC0u8 => .Ok(.I32Extend8S)
+        0xC1u8 => .Ok(.I32Extend16S)
+        0xC2u8 => .Ok(.I64Extend8S)
+        0xC3u8 => .Ok(.I64Extend16S)
+        0xC4u8 => .Ok(.I64Extend32S)
+
+        _ => .Err("unsupported or illegal wasm opcode")
+    }
+}

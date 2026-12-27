@@ -1,0 +1,834 @@
+/// Capability-Enforced Multi-Process IPC Message Router (`crimson.ipc`).
+/// Verifies EVERY incoming binary frame and typed message from unprivileged child processes
+/// against its assigned `ProcessRole`, one-way `OriginLock`, tab ownership, CRC32 checksum,
+/// frame size ceiling, and sequence monotonicity. Security violations trigger immediate
+/// `ViolationAction.KillWorker` to contain compromised renderers.
+namespace crimson.ipc
+
+priv const MAX_ROUTER_AUDIT_LOG: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum ProcessRole {
+    Browser
+    Renderer
+    Network
+    Gpu
+    ImageDecoder
+}
+
+@derive(Copy, Eq, Show)
+pub enum MessagePrivilege {
+    BrowserOnly
+    RendererToBrowser
+    NetworkToBrowser
+}
+
+@derive(Copy, Eq, Show)
+pub enum OriginLockMode {
+    SiteLocked
+    StrictOriginLocked
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViolationAction {
+    Allow
+    DropMessage
+    KillWorker
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViolationKind {
+    MalformedFrame
+    OversizedFrame
+    BadChecksum
+    SequenceReplay
+    UnauthorizedPrivilege
+    ForbiddenScheme
+    CrossSiteOriginSpoof
+    CrossTabSpoof
+    CrossSiteStorageAccess
+    InvalidFramebufferHeader
+    UnregisteredWorker
+    WorkerAlreadyKilled
+}
+
+@derive(Eq, Show)
+pub struct OriginLock {
+    pub site_key: str
+    pub exact_origin: str
+    pub strict_origin_isolated: bool
+    pub locked: bool
+}
+
+@derive(Eq, Show)
+pub struct RouteDecision {
+    pub action: ViolationAction
+    pub violation: Option<ViolationKind>
+    pub target_role: Option<ProcessRole>
+    pub reason: str
+    pub packet: Option<FramedIpcPacket>
+}
+
+@derive(Eq, Show)
+pub struct WorkerRouteEntry {
+    pub worker_id: u32
+    pub role: ProcessRole
+    pub origin_lock: OriginLock
+    pub owned_tabs: Vec<u32>
+    pub last_seq_id: u64
+    pub max_frame_bytes: u64
+    pub killed: bool
+    pub kill_reason: str
+    pub accepted_msgs: u64
+    pub violation_count: u64
+}
+
+pub struct IpcMessageRouter {
+    pub workers: Vec<WorkerRouteEntry>
+    pub default_max_frame_bytes: u64
+    pub total_routed: u64
+    pub total_dropped: u64
+    pub total_kills: u64
+    pub audit_log: Vec<str>
+}
+
+priv fn is_two_part_public_suffix(s: str) -> bool {
+    s == "co.uk"
+        || s == "org.uk"
+        || s == "gov.uk"
+        || s == "ac.uk"
+        || s == "com.au"
+        || s == "net.au"
+        || s == "org.au"
+        || s == "co.jp"
+        || s == "ne.jp"
+        || s == "or.jp"
+        || s == "co.nz"
+        || s == "com.br"
+        || s == "co.in"
+        || s == "co.kr"
+        || s == "com.cn"
+        || s == "github.io"
+        || s == "pages.dev"
+        || s == "appspot.com"
+        || s == "herokuapp.com"
+}
+
+priv fn is_ipv4_literal(host: str) -> bool {
+    let n = host.len()
+    if n == 0u64 { return false }
+    let dots: u32 = 0u32
+    for i in 0..n {
+        let b = host.byte(i)
+        if b == 46u8 {
+            dots += 1u32
+        } else if !crimson.core.is_ascii_digit(b) {
+            return false
+        }
+    }
+    dots == 3u32
+}
+
+priv fn derive_etld_plus_one(raw_host: str) -> str {
+    let host = crimson.core.ascii_lower(raw_host.trim())
+    if host.is_empty() || host == "localhost" || is_ipv4_literal(host) || host.starts_with("[") {
+        return host
+    }
+    let parts = host.split(".")
+    let labels: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            labels.push(p.clone())
+        }
+    }
+    let n = labels.len()
+    if n <= 2u64 {
+        return host
+    }
+    let last_two = "${labels[n - 2u64]}.${labels[n - 1u64]}"
+    if is_two_part_public_suffix(last_two) && n >= 3u64 {
+        "${labels[n - 3u64]}.${last_two}"
+    } else {
+        last_two
+    }
+}
+
+priv fn has_explicit_scheme(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 || !crimson.core.is_ascii_alpha(s.byte(0u64)) {
+        return false
+    }
+    for i in 1..n {
+        let b = s.byte(i)
+        if b == 58u8 {
+            return true
+        }
+        if !(crimson.core.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+    }
+    false
+}
+
+priv fn parse_canonical_origin_parts(raw_url: str) -> (str, str, str) {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() {
+        return ("opaque", "opaque://invalid", "opaque://invalid")
+    }
+    let lowered = crimson.core.ascii_lower(trimmed)
+    if lowered == "null" || !has_explicit_scheme(trimmed) {
+        return ("opaque", "opaque://invalid", "opaque://invalid")
+    }
+    if lowered.starts_with("about:") {
+        return ("about", lowered.clone(), lowered)
+    }
+    if crimson.core.Url.parse(trimmed) is .Some(u) {
+        if u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" {
+            let host = crimson.core.ascii_lower(u.host)
+            if host.is_empty() {
+                return ("opaque", "opaque://invalid", "opaque://invalid")
+            }
+            let eff_port = u.effective_port()
+            let exact = "${u.scheme}://${host}:${eff_port}"
+            let site = "${u.scheme}://${derive_etld_plus_one(host)}"
+            return (u.scheme.clone(), site, exact)
+        }
+        if u.scheme == "file" {
+            let fkey = if u.path.is_empty() { "opaque://file" } else { "file://${u.path}" }
+            return ("file", fkey.clone(), fkey)
+        }
+        let okey = "opaque://${u.scheme}"
+        return (u.scheme.clone(), okey.clone(), okey)
+    }
+    ("opaque", "opaque://invalid", "opaque://invalid")
+}
+
+/// Construct an unbound `OriginLock` for a freshly warmed spare renderer before first navigation.
+pub fn OriginLock.unbound() -> OriginLock {
+    OriginLock {
+        site_key: ""
+        exact_origin: ""
+        strict_origin_isolated: false
+        locked: false
+    }
+}
+
+/// Derive an `OriginLock` from `raw_url` under either site-level or strict origin-keyed isolation.
+pub fn OriginLock.from_url(raw_url: str, mode: OriginLockMode) -> OriginLock {
+    let (_, site, exact) = parse_canonical_origin_parts(raw_url)
+    let is_strict = match mode {
+        .SiteLocked => false
+        .StrictOriginLocked => true
+    }
+    OriginLock {
+        site_key: site
+        exact_origin: exact
+        strict_origin_isolated: is_strict
+        locked: true
+    }
+}
+
+/// Return true if `raw_url` is permitted to commit or access credentials/storage under `lock`.
+pub fn OriginLock.matches_url(lock: OriginLock, raw_url: str) -> bool {
+    if !lock.locked {
+        return false
+    }
+    if lock.exact_origin.starts_with("opaque://") || lock.exact_origin.starts_with("file://") || lock.exact_origin.starts_with("about:") {
+        return false
+    }
+    let (scheme, site, exact) = parse_canonical_origin_parts(raw_url)
+    if scheme != "http" && scheme != "https" {
+        return false
+    }
+    if lock.strict_origin_isolated {
+        exact == lock.exact_origin
+    } else {
+        site == lock.site_key
+    }
+}
+
+/// Classify the privilege class required to originate `msg`.
+pub fn classify_message_privilege(msg: IpcMessage) -> MessagePrivilege {
+    match msg {
+        .Navigate { .. } => .BrowserOnly
+        .InputEvent { .. } => .BrowserOnly
+        .JsEvalRequest { .. } => .BrowserOnly
+        .CommitNavigation { .. } => .RendererToBrowser
+        .RenderFrameReady { .. } => .RendererToBrowser
+        .JsEvalReply { .. } => .RendererToBrowser
+        .NetworkFetchRequest { .. } => .RendererToBrowser
+        .RendererHealth { .. } => .RendererToBrowser
+        .RendererCrashed { .. } => .RendererToBrowser
+        .NetworkFetchReply { .. } => .NetworkToBrowser
+    }
+}
+
+priv fn clone_origin_lock(l: OriginLock) -> OriginLock {
+    OriginLock {
+        site_key: l.site_key.clone()
+        exact_origin: l.exact_origin.clone()
+        strict_origin_isolated: l.strict_origin_isolated
+        locked: l.locked
+    }
+}
+
+priv fn clone_worker_entry(e: WorkerRouteEntry) -> WorkerRouteEntry {
+    WorkerRouteEntry {
+        worker_id: e.worker_id
+        role: e.role
+        origin_lock: clone_origin_lock(e.origin_lock)
+        owned_tabs: e.owned_tabs.clone()
+        last_seq_id: e.last_seq_id
+        max_frame_bytes: e.max_frame_bytes
+        killed: e.killed
+        kill_reason: e.kill_reason.clone()
+        accepted_msgs: e.accepted_msgs
+        violation_count: e.violation_count
+    }
+}
+
+priv fn find_worker_index(router: IpcMessageRouter, worker_id: u32) -> Option<u64> {
+    let n = router.workers.len()
+    for i in 0..n {
+        if router.workers[i].worker_id == worker_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn remove_u32_item(items: [u32], target: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = items.len()
+    for i in 0..n {
+        if items[i] != target {
+            out.push(items[i])
+        }
+    }
+    out
+}
+
+priv fn push_audit(mut router: IpcMessageRouter, line: str) {
+    if router.audit_log.len() >= MAX_ROUTER_AUDIT_LOG {
+        let fresh: Vec<str> = Vec.with_capacity<str>(MAX_ROUTER_AUDIT_LOG)
+        for i in 1..router.audit_log.len() {
+            fresh.push(router.audit_log[i].clone())
+        }
+        router.audit_log = move fresh
+    }
+    router.audit_log.push(line.clone())
+}
+
+priv fn kill_worker_decision(
+    mut router: IpcMessageRouter,
+    worker_idx: Option<u64>,
+    worker_id: u32,
+    kind: ViolationKind,
+    reason: str
+) -> RouteDecision {
+    if worker_idx is .Some(idx) {
+        if !router.workers[idx].killed {
+            router.workers[idx].killed = true
+            router.workers[idx].kill_reason = reason.clone()
+            router.total_kills += 1u64
+        }
+        router.workers[idx].violation_count += 1u64
+    } else {
+        router.total_kills += 1u64
+    }
+    push_audit(mut router, "KILL worker=${worker_id}: ${reason}")
+    RouteDecision {
+        action: .KillWorker
+        violation: .Some(kind)
+        target_role: .None
+        reason: reason.clone()
+        packet: .None
+    }
+}
+
+/// Construct a new capability-enforced IPC message router.
+pub fn IpcMessageRouter.new() -> IpcMessageRouter {
+    IpcMessageRouter {
+        workers: []
+        default_max_frame_bytes: IPC_V2_MAX_MESSAGE_BYTES
+        total_routed: 0u64
+        total_dropped: 0u64
+        total_kills: 0u64
+        audit_log: []
+    }
+}
+
+/// Construct a router with a tighter default max-frame-size ceiling.
+pub fn IpcMessageRouter.with_max_frame_bytes(max_frame_bytes: u64) -> IpcMessageRouter {
+    let cap = if max_frame_bytes == 0u64 {
+        1u64
+    } else if max_frame_bytes > IPC_V2_MAX_MESSAGE_BYTES {
+        IPC_V2_MAX_MESSAGE_BYTES
+    } else {
+        max_frame_bytes
+    }
+    IpcMessageRouter {
+        workers: []
+        default_max_frame_bytes: cap
+        total_routed: 0u64
+        total_dropped: 0u64
+        total_kills: 0u64
+        audit_log: []
+    }
+}
+
+/// Register a child process endpoint with its capability role, origin lock, and owned tabs.
+pub fn IpcMessageRouter.register_worker(
+    mut router: IpcMessageRouter,
+    worker_id: u32,
+    role: ProcessRole,
+    origin_lock: OriginLock,
+    owned_tabs: Vec<u32>
+) -> bool {
+    router.register_worker_with_limit(worker_id, role, origin_lock, owned_tabs, router.default_max_frame_bytes)
+}
+
+/// Register a child process endpoint with an explicit per-worker frame size cap.
+pub fn IpcMessageRouter.register_worker_with_limit(
+    mut router: IpcMessageRouter,
+    worker_id: u32,
+    role: ProcessRole,
+    origin_lock: OriginLock,
+    owned_tabs: Vec<u32>,
+    max_frame_bytes: u64
+) -> bool {
+    if find_worker_index(router, worker_id) is .Some(_) {
+        return false
+    }
+    let cap = if max_frame_bytes == 0u64 {
+        1u64
+    } else if max_frame_bytes > IPC_V2_MAX_MESSAGE_BYTES {
+        IPC_V2_MAX_MESSAGE_BYTES
+    } else {
+        max_frame_bytes
+    }
+    router.workers.push(WorkerRouteEntry {
+        worker_id
+        role
+        origin_lock: clone_origin_lock(origin_lock)
+        owned_tabs: owned_tabs.clone()
+        last_seq_id: 0u64
+        max_frame_bytes: cap
+        killed: false
+        kill_reason: ""
+        accepted_msgs: 0u64
+        violation_count: 0u64
+    })
+    true
+}
+
+/// Apply a one-way `OriginLock` to an unbound spare renderer. Once locked, a renderer
+/// can NEVER be unlocked or rebound to a different site/origin.
+pub fn IpcMessageRouter.lock_worker_origin(
+    mut router: IpcMessageRouter,
+    worker_id: u32,
+    new_lock: OriginLock
+) -> bool {
+    let .Some(idx) = find_worker_index(router, worker_id) else {
+        return false
+    }
+    if router.workers[idx].killed || !new_lock.locked {
+        return false
+    }
+    if router.workers[idx].origin_lock.locked {
+        // Idempotent only if identical lock; never allow re-locking to another origin.
+        return router.workers[idx].origin_lock == new_lock
+    }
+    router.workers[idx].origin_lock = clone_origin_lock(new_lock)
+    true
+}
+
+/// Grant tab ownership to a live registered worker.
+pub fn IpcMessageRouter.attach_tab(mut router: IpcMessageRouter, worker_id: u32, tab_id: u32) -> bool {
+    let .Some(idx) = find_worker_index(router, worker_id) else {
+        return false
+    }
+    if router.workers[idx].killed {
+        return false
+    }
+    if !contains_tab(router.workers[idx].owned_tabs.view_of(), tab_id) {
+        router.workers[idx].owned_tabs.push(tab_id)
+    }
+    true
+}
+
+/// Revoke tab ownership from a worker (e.g., on cross-site navigation swap).
+pub fn IpcMessageRouter.detach_tab(mut router: IpcMessageRouter, worker_id: u32, tab_id: u32) -> bool {
+    let .Some(idx) = find_worker_index(router, worker_id) else {
+        return false
+    }
+    router.workers[idx].owned_tabs = remove_u32_item(router.workers[idx].owned_tabs.view_of(), tab_id)
+    true
+}
+
+/// Check whether `worker_id` has been terminated due to a security or protocol violation.
+pub fn IpcMessageRouter.is_worker_killed(router: IpcMessageRouter, worker_id: u32) -> bool {
+    if find_worker_index(router, worker_id) is .Some(idx) {
+        router.workers[idx].killed
+    } else {
+        false
+    }
+}
+
+/// Return a snapshot copy of the worker's routing table entry.
+pub fn IpcMessageRouter.get_worker_entry(router: IpcMessageRouter, worker_id: u32) -> Option<WorkerRouteEntry> {
+    if find_worker_index(router, worker_id) is .Some(idx) {
+        .Some(clone_worker_entry(router.workers[idx]))
+    } else {
+        .None
+    }
+}
+
+priv fn is_forbidden_renderer_fetch_scheme(raw_url: str) -> bool {
+    let trimmed = raw_url.trim()
+    let lowered = crimson.core.ascii_lower(trimmed)
+    if !(lowered.starts_with("http://") || lowered.starts_with("https://")) {
+        return true
+    }
+    if crimson.core.Url.parse(trimmed) is .Some(u) {
+        !((u.scheme == "http" || u.scheme == "https") && !u.host.is_empty())
+    } else {
+        true
+    }
+}
+
+priv fn validate_and_route_packet(
+    mut router: IpcMessageRouter,
+    idx: u64,
+    worker_id: u32,
+    move pkt: FramedIpcPacket
+) -> RouteDecision {
+    // 1. Sequence monotonicity check (prevents replay and stream desync).
+    if pkt.seq_id == 0u64 || pkt.seq_id <= router.workers[idx].last_seq_id {
+        return kill_worker_decision(
+            mut router,
+            .Some(idx),
+            worker_id,
+            .SequenceReplay,
+            "non-monotonic IPC sequence id ${pkt.seq_id} (last=${router.workers[idx].last_seq_id})"
+        )
+    }
+
+    let role = router.workers[idx].role
+    let priv_class = classify_message_privilege(pkt.message)
+
+    // 2. Role privilege check: renderers/network/gpu/decoders can NEVER originate BrowserOnly control messages.
+    match role {
+        .Renderer => {
+            if priv_class != .RendererToBrowser {
+                return kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .UnauthorizedPrivilege,
+                    "Renderer attempted privileged message ${IpcMessage.variant_name(pkt.message)}"
+                )
+            }
+        }
+        .Network => {
+            if priv_class != .NetworkToBrowser {
+                return kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .UnauthorizedPrivilege,
+                    "Network process attempted unauthorized message ${IpcMessage.variant_name(pkt.message)}"
+                )
+            }
+        }
+        .Gpu => {
+            if !(pkt.message is .RendererHealth { .. }) {
+                return kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .UnauthorizedPrivilege,
+                    "GPU process attempted unauthorized message ${IpcMessage.variant_name(pkt.message)}"
+                )
+            }
+        }
+        .ImageDecoder => {
+            return kill_worker_decision(
+                mut router,
+                .Some(idx),
+                worker_id,
+                .UnauthorizedPrivilege,
+                "ImageDecoder attempted unauthorized message ${IpcMessage.variant_name(pkt.message)}"
+            )
+        }
+        .Browser => {
+            // Browser broker is trusted to emit control messages; route target is inferred below.
+        }
+    }
+
+    // 3. Renderer-specific confinement: tab ownership, OriginLock, scheme checks, and framebuffer validation.
+    if role == .Renderer {
+        if IpcMessage.tab_id(pkt.message) is .Some(tid) {
+            if !contains_tab(router.workers[idx].owned_tabs.view_of(), tid) {
+                return kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .CrossTabSpoof,
+                    "Renderer does not own tab ${tid}"
+                )
+            }
+        }
+
+        match pkt.message {
+            .CommitNavigation { final_url, .. } => {
+                if router.workers[idx].origin_lock.locked {
+                    if !router.workers[idx].origin_lock.matches_url(final_url) {
+                        return kill_worker_decision(
+                            mut router,
+                            .Some(idx),
+                            worker_id,
+                            .CrossSiteOriginSpoof,
+                            "CommitNavigation URL violates renderer OriginLock"
+                        )
+                    }
+                } else if is_forbidden_renderer_fetch_scheme(final_url) {
+                    return kill_worker_decision(
+                        mut router,
+                        .Some(idx),
+                        worker_id,
+                        .ForbiddenScheme,
+                        "Unbound renderer attempted to commit forbidden URL scheme"
+                    )
+                }
+            }
+            .NetworkFetchRequest { url, origin, .. } => {
+                if is_forbidden_renderer_fetch_scheme(url) {
+                    return kill_worker_decision(
+                        mut router,
+                        .Some(idx),
+                        worker_id,
+                        .ForbiddenScheme,
+                        "Renderer requested forbidden URL scheme"
+                    )
+                }
+                if router.workers[idx].origin_lock.locked {
+                    if !router.workers[idx].origin_lock.matches_url(origin) {
+                        return kill_worker_decision(
+                            mut router,
+                            .Some(idx),
+                            worker_id,
+                            .CrossSiteOriginSpoof,
+                            "NetworkFetchRequest origin header violates renderer OriginLock"
+                        )
+                    }
+                }
+            }
+            .RenderFrameReady { slot_idx, width, height, dirty_rects, .. } => {
+                if slot_idx >= FRAME_RING_SLOTS {
+                    return kill_worker_decision(
+                        mut router,
+                        .Some(idx),
+                        worker_id,
+                        .InvalidFramebufferHeader,
+                        "RenderFrameReady invalid slot index ${slot_idx}"
+                    )
+                }
+                match checked_framebuffer_bytes(width, height, 0u32, DEFAULT_SLOT_PIXEL_BUDGET_BYTES) {
+                    .Invalid(_) => {
+                        return kill_worker_decision(
+                            mut router,
+                            .Some(idx),
+                            worker_id,
+                            .InvalidFramebufferHeader,
+                            "RenderFrameReady framebuffer header failed bounds/overflow check"
+                        )
+                    }
+                    .Valid { .. } => {
+                        if validate_dirty_rects(width, height, dirty_rects.view_of()) is .Some(_) {
+                            return kill_worker_decision(
+                                mut router,
+                                .Some(idx),
+                                worker_id,
+                                .InvalidFramebufferHeader,
+                                "RenderFrameReady dirty rect out of framebuffer bounds"
+                            )
+                        }
+                    }
+                }
+            }
+            .RendererHealth { worker_id: claimed_id, .. } => {
+                if claimed_id != worker_id {
+                    return kill_worker_decision(
+                        mut router,
+                        .Some(idx),
+                        worker_id,
+                        .UnauthorizedPrivilege,
+                        "RendererHealth worker_id spoofed (${claimed_id} != ${worker_id})"
+                    )
+                }
+            }
+            .RendererCrashed { worker_id: claimed_id, .. } => {
+                if claimed_id != worker_id {
+                    return kill_worker_decision(
+                        mut router,
+                        .Some(idx),
+                        worker_id,
+                        .UnauthorizedPrivilege,
+                        "RendererCrashed worker_id spoofed (${claimed_id} != ${worker_id})"
+                    )
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let target = match pkt.message {
+        .NetworkFetchRequest { .. } => ProcessRole.Network
+        .NetworkFetchReply { .. } => ProcessRole.Browser
+        .Navigate { .. } => ProcessRole.Renderer
+        .InputEvent { .. } => ProcessRole.Renderer
+        .JsEvalRequest { .. } => ProcessRole.Renderer
+        _ => ProcessRole.Browser
+    }
+
+    router.workers[idx].last_seq_id = pkt.seq_id
+    router.workers[idx].accepted_msgs += 1u64
+    router.total_routed += 1u64
+
+    RouteDecision {
+        action: .Allow
+        violation: .None
+        target_role: .Some(target)
+        reason: "ok"
+        packet: .Some(move pkt)
+    }
+}
+
+/// Decode, verify CRC32/size cap, authorize, and route a raw incoming binary IPC frame from `worker_id`.
+/// Oversized, malformed, or bad-checksum frames trigger immediate `ViolationAction.KillWorker`.
+pub fn IpcMessageRouter.route_raw_frame(
+    mut router: IpcMessageRouter,
+    worker_id: u32,
+    raw_frame: [u8]
+) -> RouteDecision {
+    let .Some(idx) = find_worker_index(router, worker_id) else {
+        return kill_worker_decision(mut router, .None, worker_id, .UnregisteredWorker, "unregistered worker")
+    }
+    if router.workers[idx].killed {
+        return RouteDecision {
+            action: .KillWorker
+            violation: .Some(.WorkerAlreadyKilled)
+            target_role: .None
+            reason: "worker already terminated: ${router.workers[idx].kill_reason}"
+            packet: .None
+        }
+    }
+    let limit = router.workers[idx].max_frame_bytes
+    match decode_framed_message_with_limit(raw_frame, limit) {
+        .Ok(pkt) => validate_and_route_packet(mut router, idx, worker_id, move pkt)
+        .Err(err) => {
+            match err {
+                .OversizedFrame { declared_len, max_len } => kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .OversizedFrame,
+                    "oversized IPC frame (${declared_len} > ${max_len})"
+                )
+                .ChecksumMismatch { .. } => kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .BadChecksum,
+                    "IPC frame CRC32 checksum mismatch"
+                )
+                _ => kill_worker_decision(
+                    mut router,
+                    .Some(idx),
+                    worker_id,
+                    .MalformedFrame,
+                    "malformed binary IPC frame"
+                )
+            }
+        }
+    }
+}
+
+/// Authorize and route a pre-decoded message with sequence ID `seq_id` from `worker_id`.
+pub fn IpcMessageRouter.route_message(
+    mut router: IpcMessageRouter,
+    worker_id: u32,
+    seq_id: u64,
+    move msg: IpcMessage
+) -> RouteDecision {
+    let .Some(idx) = find_worker_index(router, worker_id) else {
+        return kill_worker_decision(mut router, .None, worker_id, .UnregisteredWorker, "unregistered worker")
+    }
+    if router.workers[idx].killed {
+        return RouteDecision {
+            action: .KillWorker
+            violation: .Some(.WorkerAlreadyKilled)
+            target_role: .None
+            reason: "worker already terminated: ${router.workers[idx].kill_reason}"
+            packet: .None
+        }
+    }
+    let pkt = FramedIpcPacket { seq_id, crc32: 0u32, message: move msg }
+    validate_and_route_packet(mut router, idx, worker_id, move pkt)
+}
+
+/// Enforce OriginLock confinement on cookie, localStorage, or IndexedDB access requests from a renderer.
+/// Any attempt to read/write cross-site or `file://` storage immediately kills the compromised worker.
+pub fn IpcMessageRouter.check_storage_access(
+    mut router: IpcMessageRouter,
+    worker_id: u32,
+    target_origin_url: str
+) -> RouteDecision {
+    let .Some(idx) = find_worker_index(router, worker_id) else {
+        return kill_worker_decision(mut router, .None, worker_id, .UnregisteredWorker, "unregistered worker")
+    }
+    if router.workers[idx].killed {
+        return RouteDecision {
+            action: .KillWorker
+            violation: .Some(.WorkerAlreadyKilled)
+            target_role: .None
+            reason: "worker already terminated"
+            packet: .None
+        }
+    }
+    if router.workers[idx].role != .Renderer {
+        return kill_worker_decision(
+            mut router,
+            .Some(idx),
+            worker_id,
+            .UnauthorizedPrivilege,
+            "non-renderer process cannot request web storage"
+        )
+    }
+    if is_forbidden_renderer_fetch_scheme(target_origin_url) {
+        return kill_worker_decision(
+            mut router,
+            .Some(idx),
+            worker_id,
+            .ForbiddenScheme,
+            "storage access denied for forbidden scheme"
+        )
+    }
+    if !router.workers[idx].origin_lock.matches_url(target_origin_url) {
+        return kill_worker_decision(
+            mut router,
+            .Some(idx),
+            worker_id,
+            .CrossSiteStorageAccess,
+            "cross-site cookie/storage access violates renderer OriginLock"
+        )
+    }
+    RouteDecision {
+        action: .Allow
+        violation: .None
+        target_role: .Some(.Browser)
+        reason: "ok"
+        packet: .None
+    }
+}

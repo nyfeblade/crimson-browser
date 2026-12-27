@@ -1,0 +1,1866 @@
+/// Pure-Blood W3C IndexedDB 3.0 Engine:
+/// - Origin-scoped `IdbFactory` -> `IdbDatabase` (versioned schema upgrades `UpgradeNeeded`)
+/// - `IdbObjectStore` (`keyPath`, `autoIncrement`, sorted key-value storage, secondary `IdbIndex` with `unique`/`multi_entry`)
+/// - Full `IdbKeyRange` (`only`, `lower_bound`, `upper_bound`, `bound`) & ordered `IdbCursor` (`Next`, `Prev`, `NextUnique`, `PrevUnique`)
+/// - `IdbTransaction` (`ReadOnly`, `ReadWrite`, `VersionChange`) with atomic `commit()` and full rollback `abort()`.
+/// Strictly `caps: []` with zero `unsafe` and zero `std.SecureMap`.
+namespace crimson.webapi
+
+// =========================================================================
+// IndexedDB Errors & Total-Ordered Key Model (W3C IndexedDB §2.4)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum IdbError {
+    ConstraintError
+    DataError
+    NotFoundError
+    ReadOnlyError
+    TransactionInactiveError
+    InvalidStateError
+    VersionError
+    AbortError
+}
+
+@derive(Eq, Show)
+pub enum IdbKey {
+    Num { v: f64 }
+    DateMs { ms: i64 }
+    Str { v: str }
+    Binary { bytes: Vec<u8> }
+    Array { items: Vec<IdbKey> }
+}
+
+pub fn IdbKey.num(v: f64) -> IdbKey {
+    .Num { v }
+}
+
+pub fn IdbKey.int(v: i64) -> IdbKey {
+    .Num { v: v.to_f64() }
+}
+
+pub fn IdbKey.date(ms: i64) -> IdbKey {
+    .DateMs { ms }
+}
+
+pub fn IdbKey.str_key(v: str) -> IdbKey {
+    .Str { v: v.clone() }
+}
+
+pub fn IdbKey.binary(bytes: [u8]) -> IdbKey {
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() { out.push(bytes[i]) }
+    .Binary { bytes: move out }
+}
+
+pub fn IdbKey.array(items: Vec<IdbKey>) -> IdbKey {
+    let cloned: Vec<IdbKey> = []
+    for it in items { cloned.push(it.clone_key()) }
+    .Array { items: move cloned }
+}
+
+pub fn IdbKey.clone_key(k: IdbKey) -> IdbKey {
+    match k {
+        .Num { v } => .Num { v }
+        .DateMs { ms } => .DateMs { ms }
+        .Str { v } => .Str { v: v.clone() }
+        .Binary { bytes } => {
+            let out: Vec<u8> = []
+            for b in bytes { out.push(b) }
+            .Binary { bytes: move out }
+        }
+        .Array { items } => {
+            let out: Vec<IdbKey> = []
+            for it in items { out.push(it.clone_key()) }
+            .Array { items: move out }
+        }
+    }
+}
+
+/// Validate an IndexedDB key (rejects NaN numbers and arrays containing invalid keys).
+pub fn IdbKey.is_valid(k: IdbKey) -> bool {
+    match k {
+        .Num { v } => v == v
+        .DateMs { .. } => true
+        .Str { .. } => true
+        .Binary { .. } => true
+        .Array { items } => {
+            for it in items {
+                if !it.is_valid() { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn idb_key_type_rank(k: IdbKey) -> i32 {
+    match k {
+        .Num { .. } => 0
+        .DateMs { .. } => 1
+        .Str { .. } => 2
+        .Binary { .. } => 3
+        .Array { .. } => 4
+    }
+}
+
+priv fn idb_str_to_utf16_units(s: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for cp in s.chars() {
+        if cp < 0x10000u32 {
+            units.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000u32
+            let hi = (0xD800u32 + (adj >> 10u32)).to_u16()
+            let lo = (0xDC00u32 + (adj & 0x3FFu32)).to_u16()
+            units.push(hi)
+            units.push(lo)
+        }
+    }
+    units
+}
+
+priv fn idb_cmp_utf16_str(a: str, b: str) -> i32 {
+    let ua = idb_str_to_utf16_units(a)
+    let ub = idb_str_to_utf16_units(b)
+    let la = ua.len()
+    let lb = ub.len()
+    let m = if la < lb { la } else { lb }
+    for i in 0..m {
+        if ua[i] < ub[i] { return -1 }
+        if ua[i] > ub[i] { return 1 }
+    }
+    if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+/// Compare two `IdbKey` values according to W3C IndexedDB total order:
+/// `Number < Date < String (UTF-16 code units) < Binary < Array`.
+pub fn IdbKey.cmp(a: IdbKey, b: IdbKey) -> i32 {
+    let ra = idb_key_type_rank(a)
+    let rb = idb_key_type_rank(b)
+    if ra < rb { return -1 }
+    if ra > rb { return 1 }
+    match a {
+        .Num { v: va } => {
+            if b is .Num { v: vb } {
+                if va < vb { -1 } else if va > vb { 1 } else { 0 }
+            } else {
+                0
+            }
+        }
+        .DateMs { ms: ma } => {
+            if b is .DateMs { ms: mb } {
+                if ma < mb { -1 } else if ma > mb { 1 } else { 0 }
+            } else {
+                0
+            }
+        }
+        .Str { v: sa } => {
+            if b is .Str { v: sb } {
+                idb_cmp_utf16_str(sa, sb)
+            } else {
+                0
+            }
+        }
+        .Binary { bytes: ba } => {
+            if b is .Binary { bytes: bb } {
+                let la = ba.len()
+                let lb = bb.len()
+                let m = if la < lb { la } else { lb }
+                for i in 0..m {
+                    if ba[i] < bb[i] { return -1 }
+                    if ba[i] > bb[i] { return 1 }
+                }
+                if la < lb { -1 } else if la > lb { 1 } else { 0 }
+            } else {
+                0
+            }
+        }
+        .Array { items: ia } => {
+            if b is .Array { items: ib } {
+                let la = ia.len()
+                let lb = ib.len()
+                let m = if la < lb { la } else { lb }
+                for i in 0..m {
+                    let c = IdbKey.cmp(ia[i], ib[i])
+                    if c != 0 { return c }
+                }
+                if la < lb { -1 } else if la > lb { 1 } else { 0 }
+            } else {
+                0
+            }
+        }
+    }
+}
+
+pub fn IdbKey.equals(a: IdbKey, b: IdbKey) -> bool {
+    IdbKey.cmp(a, b) == 0
+}
+
+// =========================================================================
+// IdbKeyRange
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum KeyBound {
+    Closed
+    Open
+}
+
+@derive(Eq, Show)
+pub struct IdbKeyRange {
+    pub lower: Option<IdbKey> = .None
+    pub upper: Option<IdbKey> = .None
+    pub lower_open: bool = false
+    pub upper_open: bool = false
+}
+
+pub fn IdbKeyRange.only(key: IdbKey) -> Option<IdbKeyRange> {
+    if !key.is_valid() { return .None }
+    .Some(IdbKeyRange {
+        lower: .Some(key.clone_key())
+        upper: .Some(key.clone_key())
+        lower_open: false
+        upper_open: false
+    })
+}
+
+pub fn IdbKeyRange.lower_bound(lower: IdbKey, bound: KeyBound) -> Option<IdbKeyRange> {
+    if !lower.is_valid() { return .None }
+    .Some(IdbKeyRange {
+        lower: .Some(lower.clone_key())
+        upper: .None
+        lower_open: bound is .Open
+        upper_open: false
+    })
+}
+
+pub fn IdbKeyRange.upper_bound(upper: IdbKey, bound: KeyBound) -> Option<IdbKeyRange> {
+    if !upper.is_valid() { return .None }
+    .Some(IdbKeyRange {
+        lower: .None
+        upper: .Some(upper.clone_key())
+        lower_open: false
+        upper_open: bound is .Open
+    })
+}
+
+pub fn IdbKeyRange.bound(
+    lower: IdbKey
+    upper: IdbKey
+    lower_bound: KeyBound
+    upper_bound: KeyBound
+) -> Option<IdbKeyRange> {
+    if !lower.is_valid() || !upper.is_valid() { return .None }
+    let c = IdbKey.cmp(lower, upper)
+    let lo_open = lower_bound is .Open
+    let hi_open = upper_bound is .Open
+    if c > 0 { return .None }
+    if c == 0 && (lo_open || hi_open) { return .None }
+    .Some(IdbKeyRange {
+        lower: .Some(lower.clone_key())
+        upper: .Some(upper.clone_key())
+        lower_open: lo_open
+        upper_open: hi_open
+    })
+}
+
+pub fn IdbKeyRange.includes(range: IdbKeyRange, key: IdbKey) -> bool {
+    if !key.is_valid() { return false }
+    if range.lower is .Some(lo) {
+        let c = IdbKey.cmp(key, lo)
+        if c < 0 { return false }
+        if c == 0 && range.lower_open { return false }
+    }
+    if range.upper is .Some(hi) {
+        let c = IdbKey.cmp(key, hi)
+        if c > 0 { return false }
+        if c == 0 && range.upper_open { return false }
+    }
+    true
+}
+
+priv fn idb_key_matches_opt_range(range: Option<IdbKeyRange>, key: IdbKey) -> bool {
+    match range {
+        .None => true
+        .Some(r) => r.includes(key)
+    }
+}
+
+// =========================================================================
+// Lightweight JSON keyPath Extractor & Auto-Increment Injector
+// =========================================================================
+
+priv fn idb_json_skip_ws(s: str, start: u64) -> u64 {
+    let i = start
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn idb_json_hex4(s: str, start: u64) -> Option<u32> {
+    if start + 4u64 > s.len() { return .None }
+    let acc: u32 = 0u32
+    for i in 0..4u64 {
+        let b = s.byte(start + i)
+        if !crimson.core.is_ascii_hex(b) { return .None }
+        acc = (acc << 4u32) | crimson.core.hex_val(b).to_u32()
+    }
+    .Some(acc)
+}
+
+priv fn idb_json_push_utf8(cp: u32, mut buf: std.bytes.Bytes) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn idb_json_parse_string(s: str, start: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if start >= n || s.byte(start) != 34u8 { return .None }
+    let i = start + 1u64
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            return .Some((out.to_str() ?? "", i + 1u64))
+        }
+        if b == 92u8 {
+            i += 1u64
+            if i >= n { return .None }
+            let esc = s.byte(i)
+            if esc == 34u8 { out.push_byte(34u8); i += 1u64 }
+            else if esc == 92u8 { out.push_byte(92u8); i += 1u64 }
+            else if esc == 47u8 { out.push_byte(47u8); i += 1u64 }
+            else if esc == 98u8 { out.push_byte(8u8); i += 1u64 }
+            else if esc == 102u8 { out.push_byte(12u8); i += 1u64 }
+            else if esc == 110u8 { out.push_byte(10u8); i += 1u64 }
+            else if esc == 114u8 { out.push_byte(13u8); i += 1u64 }
+            else if esc == 116u8 { out.push_byte(9u8); i += 1u64 }
+            else if esc == 117u8 {
+                let .Some(cp) = idb_json_hex4(s, i + 1u64) else { return .None }
+                idb_json_push_utf8(cp, mut out)
+                i += 5u64
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn idb_json_skip_value(s: str, start: u64, depth: u64) -> Option<u64> {
+    if depth > 64u64 { return .None }
+    let i = idb_json_skip_ws(s, start)
+    let n = s.len()
+    if i >= n { return .None }
+    let b = s.byte(i)
+    if b == 34u8 {
+        let .Some((_, next_i)) = idb_json_parse_string(s, i) else { return .None }
+        return .Some(next_i)
+    }
+    if b == 123u8 {
+        // Object
+        let cur = idb_json_skip_ws(s, i + 1u64)
+        if cur < n && s.byte(cur) == 125u8 { return .Some(cur + 1u64) }
+        while cur < n {
+            let .Some((_, after_k)) = idb_json_parse_string(s, cur) else { return .None }
+            let colon = idb_json_skip_ws(s, after_k)
+            if colon >= n || s.byte(colon) != 58u8 { return .None }
+            let .Some(after_v) = idb_json_skip_value(s, colon + 1u64, depth + 1u64) else { return .None }
+            let sep = idb_json_skip_ws(s, after_v)
+            if sep >= n { return .None }
+            if s.byte(sep) == 125u8 { return .Some(sep + 1u64) }
+            if s.byte(sep) != 44u8 { return .None }
+            cur = idb_json_skip_ws(s, sep + 1u64)
+        }
+        return .None
+    }
+    if b == 91u8 {
+        // Array
+        let cur = idb_json_skip_ws(s, i + 1u64)
+        if cur < n && s.byte(cur) == 93u8 { return .Some(cur + 1u64) }
+        while cur < n {
+            let .Some(after_v) = idb_json_skip_value(s, cur, depth + 1u64) else { return .None }
+            let sep = idb_json_skip_ws(s, after_v)
+            if sep >= n { return .None }
+            if s.byte(sep) == 93u8 { return .Some(sep + 1u64) }
+            if s.byte(sep) != 44u8 { return .None }
+            cur = idb_json_skip_ws(s, sep + 1u64)
+        }
+        return .None
+    }
+    // Primitive token (number, true, false, null)
+    let end = i
+    while end < n {
+        let c = s.byte(end)
+        if c == 44u8 || c == 125u8 || c == 93u8 || c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            break
+        }
+        end += 1u64
+    }
+    if end == i { .None } else { .Some(end) }
+}
+
+priv fn idb_json_parse_key_at(s: str, start: u64, depth: u64) -> Option<(IdbKey, u64)> {
+    if depth > 32u64 { return .None }
+    let i = idb_json_skip_ws(s, start)
+    let n = s.len()
+    if i >= n { return .None }
+    let b = s.byte(i)
+    if b == 34u8 {
+        let .Some((text, next_i)) = idb_json_parse_string(s, i) else { return .None }
+        return .Some((.Str { v: text }, next_i))
+    }
+    if b == 91u8 {
+        let items: Vec<IdbKey> = []
+        let cur = idb_json_skip_ws(s, i + 1u64)
+        if cur < n && s.byte(cur) == 93u8 {
+            return .Some((.Array { items: move items }, cur + 1u64))
+        }
+        while cur < n {
+            let .Some((elem, after_e)) = idb_json_parse_key_at(s, cur, depth + 1u64) else { return .None }
+            items.push(elem)
+            let sep = idb_json_skip_ws(s, after_e)
+            if sep >= n { return .None }
+            if s.byte(sep) == 93u8 {
+                return .Some((.Array { items: move items }, sep + 1u64))
+            }
+            if s.byte(sep) != 44u8 { return .None }
+            cur = idb_json_skip_ws(s, sep + 1u64)
+        }
+        return .None
+    }
+    if b == 45u8 || crimson.core.is_ascii_digit(b) {
+        let end = i
+        while end < n {
+            let c = s.byte(end)
+            if crimson.core.is_ascii_digit(c) || c == 45u8 || c == 43u8 || c == 46u8 || c == 101u8 || c == 69u8 {
+                end += 1u64
+            } else {
+                break
+            }
+        }
+        if !s.is_char_boundary(i) || !s.is_char_boundary(end) { return .None }
+        let num_str = s[i..end].clone()
+        let parsed = try { std.num.parse_f64(num_str)? }
+        if parsed is .Ok(v) {
+            if v == v {
+                return .Some((.Num { v }, end))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn idb_json_find_field_start(s: str, obj_start: u64, field_name: str) -> Option<u64> {
+    let i = idb_json_skip_ws(s, obj_start)
+    let n = s.len()
+    if i >= n || s.byte(i) != 123u8 { return .None }
+    let cur = idb_json_skip_ws(s, i + 1u64)
+    if cur < n && s.byte(cur) == 125u8 { return .None }
+    while cur < n {
+        let .Some((k, after_k)) = idb_json_parse_string(s, cur) else { return .None }
+        let colon = idb_json_skip_ws(s, after_k)
+        if colon >= n || s.byte(colon) != 58u8 { return .None }
+        let val_start = idb_json_skip_ws(s, colon + 1u64)
+        if k == field_name {
+            return .Some(val_start)
+        }
+        let .Some(after_v) = idb_json_skip_value(s, val_start, 0u64) else { return .None }
+        let sep = idb_json_skip_ws(s, after_v)
+        if sep >= n || s.byte(sep) == 125u8 { return .None }
+        if s.byte(sep) != 44u8 { return .None }
+        cur = idb_json_skip_ws(s, sep + 1u64)
+    }
+    .None
+}
+
+/// Extract an `IdbKey` from a JSON object string along a dotted `key_path` (e.g. `"id"` or `"user.email"`).
+pub fn idb_extract_key_path(json_text: str, key_path: str) -> Option<IdbKey> {
+    let trimmed_path = key_path.trim()
+    if trimmed_path.is_empty() { return .None }
+    let segs = trimmed_path.split(".")
+    let pos: u64 = 0u64
+    for seg in segs {
+        if seg.is_empty() { return .None }
+        let .Some(val_pos) = idb_json_find_field_start(json_text, pos, seg) else { return .None }
+        pos = val_pos
+    }
+    let .Some((k, _)) = idb_json_parse_key_at(json_text, pos, 0u64) else { return .None }
+    if k.is_valid() { .Some(k) } else { .None }
+}
+
+priv fn idb_extract_index_keys(json_text: str, key_path: str, multi_entry: bool) -> Vec<IdbKey> {
+    let out: Vec<IdbKey> = []
+    let .Some(extracted) = idb_extract_key_path(json_text, key_path) else { return out }
+    if multi_entry {
+        if extracted is .Array { items } {
+            for item in items {
+                if item.is_valid() {
+                    let dup = for existing in out {
+                        if IdbKey.equals(existing, item) { break true }
+                    } else {
+                        false
+                    }
+                    if !dup {
+                        out.push(item.clone_key())
+                    }
+                }
+            }
+            return out
+        }
+    }
+    out.push(extracted)
+    out
+}
+
+/// Inject a generated auto-increment integer key into a top-level JSON object when absent.
+priv fn idb_inject_auto_key(json_text: str, key_path: str, gen_id: u64) -> str {
+    if key_path.contains(".") { return json_text.clone() }
+    let trimmed = json_text.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") {
+        return json_text.clone()
+    }
+    let after_brace = idb_json_skip_ws(trimmed, 1u64)
+    if after_brace < trimmed.len() && trimmed.byte(after_brace) == 125u8 {
+        return "{\"$key_path\":$gen_id}"
+    }
+    if trimmed.is_char_boundary(1u64) {
+        let rest = trimmed[1..trimmed.len()].clone()
+        "{\"$key_path\":$gen_id,$rest"
+    } else {
+        json_text.clone()
+    }
+}
+
+// =========================================================================
+// IdbCursor & Direction (W3C IndexedDB §4.7)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum IdbCursorDirection {
+    Next
+    Prev
+    NextUnique
+    PrevUnique
+}
+
+@derive(Eq, Show)
+pub struct IdbCursorEntry {
+    pub key: IdbKey
+    pub primary_key: IdbKey
+    pub value: str
+}
+
+priv fn idb_clone_cursor_entry(e: IdbCursorEntry) -> IdbCursorEntry {
+    IdbCursorEntry {
+        key: e.key.clone_key()
+        primary_key: e.primary_key.clone_key()
+        value: e.value.clone()
+    }
+}
+
+pub struct IdbCursor {
+    pub direction: IdbCursorDirection
+    pub entries: Vec<IdbCursorEntry>
+    pub pos: u64 = 0u64
+}
+
+pub fn IdbCursor.is_done(c: IdbCursor) -> bool {
+    c.pos >= c.entries.len()
+}
+
+pub fn IdbCursor.remaining(c: IdbCursor) -> u64 {
+    if c.pos >= c.entries.len() { 0u64 } else { c.entries.len() - c.pos }
+}
+
+pub fn IdbCursor.current(c: IdbCursor) -> Option<IdbCursorEntry> {
+    if c.pos < c.entries.len() {
+        .Some(idb_clone_cursor_entry(c.entries[c.pos]))
+    } else {
+        .None
+    }
+}
+
+pub fn IdbCursor.key(c: IdbCursor) -> Option<IdbKey> {
+    if c.pos < c.entries.len() { .Some(c.entries[c.pos].key.clone_key()) } else { .None }
+}
+
+pub fn IdbCursor.primary_key(c: IdbCursor) -> Option<IdbKey> {
+    if c.pos < c.entries.len() { .Some(c.entries[c.pos].primary_key.clone_key()) } else { .None }
+}
+
+pub fn IdbCursor.value(c: IdbCursor) -> Option<str> {
+    if c.pos < c.entries.len() { .Some(c.entries[c.pos].value.clone()) } else { .None }
+}
+
+pub fn IdbCursor.continue_next(mut c: IdbCursor) -> bool {
+    if c.pos < c.entries.len() {
+        c.pos += 1u64
+    }
+    c.pos < c.entries.len()
+}
+
+pub fn IdbCursor.advance(mut c: IdbCursor, count: u64) -> bool {
+    if count == 0u64 { return c.pos < c.entries.len() }
+    let rem = c.remaining()
+    if count >= rem {
+        c.pos = c.entries.len()
+        return false
+    }
+    c.pos += count
+    true
+}
+
+/// Advance cursor to the next entry whose key reaches or passes `target` in cursor direction.
+pub fn IdbCursor.continue_to_key(mut c: IdbCursor, target: IdbKey) -> bool {
+    if c.pos < c.entries.len() {
+        c.pos += 1u64
+    }
+    let descending = c.direction is .Prev || c.direction is .PrevUnique
+    while c.pos < c.entries.len() {
+        let cmp = IdbKey.cmp(c.entries[c.pos].key, target)
+        if (!descending && cmp >= 0) || (descending && cmp <= 0) {
+            return true
+        }
+        c.pos += 1u64
+    }
+    false
+}
+
+pub fn IdbCursor.collect_remaining(c: IdbCursor) -> Vec<IdbCursorEntry> {
+    let out: Vec<IdbCursorEntry> = []
+    let i = c.pos
+    while i < c.entries.len() {
+        out.push(idb_clone_cursor_entry(c.entries[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn idb_build_cursor(
+    sorted_asc: Vec<IdbCursorEntry>
+    direction: IdbCursorDirection
+) -> IdbCursor {
+    let entries: Vec<IdbCursorEntry> = []
+    match direction {
+        .Next => {
+            for e in sorted_asc {
+                entries.push(idb_clone_cursor_entry(e))
+            }
+        }
+        .NextUnique => {
+            let i: u64 = 0u64
+            while i < sorted_asc.len() {
+                let take = if entries.is_empty() {
+                    true
+                } else {
+                    !IdbKey.equals(entries[entries.len() - 1u64].key, sorted_asc[i].key)
+                }
+                if take {
+                    entries.push(idb_clone_cursor_entry(sorted_asc[i]))
+                }
+                i += 1u64
+            }
+        }
+        .Prev => {
+            let i = sorted_asc.len()
+            while i > 0u64 {
+                i -= 1u64
+                entries.push(idb_clone_cursor_entry(sorted_asc[i]))
+            }
+        }
+        .PrevUnique => {
+            // W3C IndexedDB §4.7: descending by index key, keeping the entry with the LOWEST primary key per distinct key.
+            let distinct_first: Vec<IdbCursorEntry> = []
+            for e in sorted_asc {
+                let keep = if distinct_first.is_empty() {
+                    true
+                } else {
+                    !IdbKey.equals(distinct_first[distinct_first.len() - 1u64].key, e.key)
+                }
+                if keep {
+                    distinct_first.push(idb_clone_cursor_entry(e))
+                }
+            }
+            let i = distinct_first.len()
+            while i > 0u64 {
+                i -= 1u64
+                entries.push(idb_clone_cursor_entry(distinct_first[i]))
+            }
+        }
+    }
+    IdbCursor {
+        direction
+        entries: move entries
+        pos: 0u64
+    }
+}
+
+// =========================================================================
+// Secondary IdbIndex & IdbObjectStore
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct IdbIndexOptions {
+    pub unique: bool = false
+    pub multi_entry: bool = false
+}
+
+pub fn IdbIndexOptions.default() -> IdbIndexOptions {
+    IdbIndexOptions { unique: false, multi_entry: false }
+}
+
+pub fn IdbIndexOptions.unique_only() -> IdbIndexOptions {
+    IdbIndexOptions { unique: true, multi_entry: false }
+}
+
+@derive(Eq, Show)
+pub struct IdbIndexEntry {
+    pub index_key: IdbKey
+    pub primary_key: IdbKey
+}
+
+pub struct IdbIndex {
+    pub name: str
+    pub key_path: str
+    pub unique: bool = false
+    pub multi_entry: bool = false
+    pub entries: Vec<IdbIndexEntry> = []
+}
+
+priv fn idb_clone_index(idx: IdbIndex) -> IdbIndex {
+    let entries: Vec<IdbIndexEntry> = []
+    for e in idx.entries {
+        entries.push(IdbIndexEntry {
+            index_key: e.index_key.clone_key()
+            primary_key: e.primary_key.clone_key()
+        })
+    }
+    IdbIndex {
+        name: idx.name.clone()
+        key_path: idx.key_path.clone()
+        unique: idx.unique
+        multi_entry: idx.multi_entry
+        entries: move entries
+    }
+}
+
+priv fn idb_cmp_index_entry(a: IdbIndexEntry, b: IdbIndexEntry) -> i32 {
+    let c = IdbKey.cmp(a.index_key, b.index_key)
+    if c != 0 { return c }
+    IdbKey.cmp(a.primary_key, b.primary_key)
+}
+
+priv fn idb_index_insert_sorted(mut idx: IdbIndex, index_key: IdbKey, primary_key: IdbKey) {
+    let entry = IdbIndexEntry {
+        index_key: index_key.clone_key()
+        primary_key: primary_key.clone_key()
+    }
+    let next: Vec<IdbIndexEntry> = []
+    let inserted = false
+    for e in idx.entries {
+        let c = idb_cmp_index_entry(entry, e)
+        if !inserted && c <= 0 {
+            next.push(IdbIndexEntry {
+                index_key: entry.index_key.clone_key()
+                primary_key: entry.primary_key.clone_key()
+            })
+            inserted = true
+            if c == 0 {
+                continue
+            }
+        }
+        next.push(IdbIndexEntry {
+            index_key: e.index_key.clone_key()
+            primary_key: e.primary_key.clone_key()
+        })
+    }
+    if !inserted {
+        next.push(entry)
+    }
+    idx.entries = move next
+}
+
+priv fn idb_index_remove_primary(mut idx: IdbIndex, primary_key: IdbKey) {
+    let kept: Vec<IdbIndexEntry> = []
+    for e in idx.entries {
+        if !IdbKey.equals(e.primary_key, primary_key) {
+            kept.push(IdbIndexEntry {
+                index_key: e.index_key.clone_key()
+                primary_key: e.primary_key.clone_key()
+            })
+        }
+    }
+    idx.entries = move kept
+}
+
+@derive(Eq, Show)
+pub struct IdbStoreOptions {
+    pub key_path: Option<str> = .None
+    pub auto_increment: bool = false
+}
+
+pub fn IdbStoreOptions.default() -> IdbStoreOptions {
+    IdbStoreOptions { key_path: .None, auto_increment: false }
+}
+
+pub fn IdbStoreOptions.with_key_path(key_path: str) -> IdbStoreOptions {
+    IdbStoreOptions { key_path: .Some(key_path.clone()), auto_increment: false }
+}
+
+pub fn IdbStoreOptions.auto_inc() -> IdbStoreOptions {
+    IdbStoreOptions { key_path: .None, auto_increment: true }
+}
+
+@derive(Eq, Show)
+pub struct IdbRecord {
+    pub key: IdbKey
+    pub value: str
+}
+
+pub struct IdbObjectStore {
+    pub name: str
+    pub key_path: Option<str> = .None
+    pub auto_increment: bool = false
+    pub next_key: u64 = 1u64
+    pub records: Vec<IdbRecord> = []
+    pub indexes: Vec<IdbIndex> = []
+}
+
+pub fn IdbObjectStore.new(name: str, options: IdbStoreOptions) -> IdbObjectStore {
+    IdbObjectStore {
+        name: name.clone()
+        key_path: match options.key_path { .Some(kp) => .Some(kp.clone()), .None => .None }
+        auto_increment: options.auto_increment
+        next_key: 1u64
+        records: []
+        indexes: []
+    }
+}
+
+priv fn idb_clone_store(store: IdbObjectStore) -> IdbObjectStore {
+    let recs: Vec<IdbRecord> = []
+    for r in store.records {
+        recs.push(IdbRecord { key: r.key.clone_key(), value: r.value.clone() })
+    }
+    let idxs: Vec<IdbIndex> = []
+    for idx in store.indexes {
+        idxs.push(idb_clone_index(idx))
+    }
+    IdbObjectStore {
+        name: store.name.clone()
+        key_path: match store.key_path { .Some(kp) => .Some(kp.clone()), .None => .None }
+        auto_increment: store.auto_increment
+        next_key: store.next_key
+        records: move recs
+        indexes: move idxs
+    }
+}
+
+priv fn idb_find_record_pos(store: IdbObjectStore, key: IdbKey) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = store.records.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        let c = IdbKey.cmp(store.records[mid].key, key)
+        if c == 0 { return .Some(mid) }
+        if c < 0 { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn idb_find_index_pos(store: IdbObjectStore, index_name: str) -> Option<u64> {
+    for i in 0..store.indexes.len() {
+        if store.indexes[i].name == index_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Create a secondary index on `store` and populate it from existing records.
+/// Fails with `ConstraintError` if an index with `name` already exists or existing records violate `unique`.
+pub fn IdbObjectStore.create_index(
+    mut store: IdbObjectStore
+    name: str
+    key_path: str
+    options: IdbIndexOptions
+) -> Result<(), IdbError> {
+    if name.is_empty() || key_path.trim().is_empty() {
+        return .Err(.DataError)
+    }
+    if idb_find_index_pos(store, name).is_some() {
+        return .Err(.ConstraintError)
+    }
+    let idx = IdbIndex {
+        name: name.clone()
+        key_path: key_path.trim()
+        unique: options.unique
+        multi_entry: options.multi_entry
+        entries: []
+    }
+    for rec in store.records {
+        let keys = idb_extract_index_keys(rec.value, idx.key_path, idx.multi_entry)
+        for ik in keys {
+            if idx.unique {
+                let conflict = for existing in idx.entries {
+                    if IdbKey.equals(existing.index_key, ik) { break true }
+                } else {
+                    false
+                }
+                if conflict {
+                    return .Err(.ConstraintError)
+                }
+            }
+            idb_index_insert_sorted(mut idx, ik, rec.key)
+        }
+    }
+    store.indexes.push(move idx)
+    .Ok(())
+}
+
+pub fn IdbObjectStore.delete_index(mut store: IdbObjectStore, name: str) -> Result<(), IdbError> {
+    let .Some(pos) = idb_find_index_pos(store, name) else {
+        return .Err(.NotFoundError)
+    }
+    let next: Vec<IdbIndex> = []
+    for i in 0..store.indexes.len() {
+        if i != pos {
+            next.push(idb_clone_index(store.indexes[i]))
+        }
+    }
+    store.indexes = move next
+    .Ok(())
+}
+
+@derive(Copy, Eq)
+priv enum WriteKind {
+    Put
+    Add
+}
+
+priv fn idb_store_write(
+    mut store: IdbObjectStore
+    explicit_key: Option<IdbKey>
+    value_json: str
+    kind: WriteKind
+) -> Result<IdbKey, IdbError> {
+    let final_value = value_json.clone()
+    let next_gen = store.next_key
+    let used_gen = false
+
+    let resolved_key: IdbKey = match store.key_path {
+        .Some(kp) => {
+            // In-line key store: explicit out-of-line key is forbidden per W3C IndexedDB spec
+            if explicit_key.is_some() {
+                return .Err(.DataError)
+            }
+            if idb_extract_key_path(final_value, kp) is .Some(extracted) {
+                extracted
+            } else if store.auto_increment {
+                let gen = next_gen
+                next_gen += 1u64
+                used_gen = true
+                final_value = idb_inject_auto_key(final_value, kp, gen)
+                IdbKey.int(gen.to_i64())
+            } else {
+                return .Err(.DataError)
+            }
+        }
+        .None => {
+            if explicit_key is .Some(ek) {
+                if !ek.is_valid() {
+                    return .Err(.DataError)
+                }
+                ek.clone_key()
+            } else if store.auto_increment {
+                let gen = next_gen
+                next_gen += 1u64
+                used_gen = true
+                IdbKey.int(gen.to_i64())
+            } else {
+                return .Err(.DataError)
+            }
+        }
+    }
+
+    if !resolved_key.is_valid() {
+        return .Err(.DataError)
+    }
+
+    // Duplicate primary key check for add()
+    let existing_pos = idb_find_record_pos(store, resolved_key)
+    if kind is .Add && existing_pos.is_some() {
+        return .Err(.ConstraintError)
+    }
+
+    // Pre-validate ALL unique secondary indexes BEFORE mutating store state
+    let extracted_per_index: Vec<Vec<IdbKey>> = []
+    for idx in store.indexes {
+        let ikeys = idb_extract_index_keys(final_value, idx.key_path, idx.multi_entry)
+        if idx.unique {
+            for ik in ikeys {
+                let conflict = for existing in idx.entries {
+                    if IdbKey.equals(existing.index_key, ik) && !IdbKey.equals(existing.primary_key, resolved_key) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if conflict {
+                    return .Err(.ConstraintError)
+                }
+            }
+        }
+        extracted_per_index.push(move ikeys)
+    }
+
+    // Update auto_increment generator if explicit numeric key >= next_key
+    if store.auto_increment {
+        if used_gen {
+            store.next_key = next_gen
+        } else if resolved_key is .Num { v } {
+            if v >= 1.0 {
+                let floor_u = v.to_u64()
+                if floor_u >= store.next_key {
+                    store.next_key = floor_u + 1u64
+                }
+            }
+        }
+    }
+
+    // Commit record into sorted vector
+    if existing_pos is .Some(pos) {
+        store.records[pos] = IdbRecord {
+            key: resolved_key.clone_key()
+            value: final_value
+        }
+    } else {
+        let next_recs: Vec<IdbRecord> = []
+        let inserted = false
+        for r in store.records {
+            if !inserted && IdbKey.cmp(resolved_key, r.key) < 0 {
+                next_recs.push(IdbRecord {
+                    key: resolved_key.clone_key()
+                    value: final_value.clone()
+                })
+                inserted = true
+            }
+            next_recs.push(IdbRecord { key: r.key.clone_key(), value: r.value.clone() })
+        }
+        if !inserted {
+            next_recs.push(IdbRecord {
+                key: resolved_key.clone_key()
+                value: final_value
+            })
+        }
+        store.records = move next_recs
+    }
+
+    // Update all secondary indexes
+    for i in 0..store.indexes.len() {
+        idb_index_remove_primary(mut store.indexes[i], resolved_key)
+        for ik in extracted_per_index[i] {
+            idb_index_insert_sorted(mut store.indexes[i], ik, resolved_key)
+        }
+    }
+
+    .Ok(resolved_key)
+}
+
+pub fn IdbObjectStore.put(
+    mut store: IdbObjectStore
+    key: Option<IdbKey>
+    value_json: str
+) -> Result<IdbKey, IdbError> {
+    idb_store_write(mut store, key, value_json, .Put)
+}
+
+pub fn IdbObjectStore.add(
+    mut store: IdbObjectStore
+    key: Option<IdbKey>
+    value_json: str
+) -> Result<IdbKey, IdbError> {
+    idb_store_write(mut store, key, value_json, .Add)
+}
+
+pub fn IdbObjectStore.get(store: IdbObjectStore, key: IdbKey) -> Option<str> {
+    let .Some(pos) = idb_find_record_pos(store, key) else { return .None }
+    .Some(store.records[pos].value.clone())
+}
+
+pub fn IdbObjectStore.get_all(store: IdbObjectStore, range: Option<IdbKeyRange>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in store.records {
+        if idb_key_matches_opt_range(range, r.key) {
+            out.push(r.value.clone())
+        }
+    }
+    out
+}
+
+pub fn IdbObjectStore.get_all_keys(store: IdbObjectStore, range: Option<IdbKeyRange>) -> Vec<IdbKey> {
+    let out: Vec<IdbKey> = []
+    for r in store.records {
+        if idb_key_matches_opt_range(range, r.key) {
+            out.push(r.key.clone_key())
+        }
+    }
+    out
+}
+
+pub fn IdbObjectStore.delete(mut store: IdbObjectStore, key: IdbKey) -> bool {
+    let .Some(pos) = idb_find_record_pos(store, key) else { return false }
+    let next_recs: Vec<IdbRecord> = []
+    for i in 0..store.records.len() {
+        if i != pos {
+            next_recs.push(IdbRecord {
+                key: store.records[i].key.clone_key()
+                value: store.records[i].value.clone()
+            })
+        }
+    }
+    store.records = move next_recs
+    for i in 0..store.indexes.len() {
+        idb_index_remove_primary(mut store.indexes[i], key)
+    }
+    true
+}
+
+pub fn IdbObjectStore.delete_range(mut store: IdbObjectStore, range: IdbKeyRange) -> u64 {
+    let kept: Vec<IdbRecord> = []
+    let removed_keys: Vec<IdbKey> = []
+    for r in store.records {
+        if range.includes(r.key) {
+            removed_keys.push(r.key.clone_key())
+        } else {
+            kept.push(IdbRecord { key: r.key.clone_key(), value: r.value.clone() })
+        }
+    }
+    store.records = move kept
+    for rk in removed_keys {
+        for i in 0..store.indexes.len() {
+            idb_index_remove_primary(mut store.indexes[i], rk)
+        }
+    }
+    removed_keys.len()
+}
+
+pub fn IdbObjectStore.clear(mut store: IdbObjectStore) {
+    store.records = []
+    for i in 0..store.indexes.len() {
+        store.indexes[i].entries = []
+    }
+}
+
+pub fn IdbObjectStore.count(store: IdbObjectStore, range: Option<IdbKeyRange>) -> u64 {
+    let total: u64 = 0u64
+    for r in store.records {
+        if idb_key_matches_opt_range(range, r.key) {
+            total += 1u64
+        }
+    }
+    total
+}
+
+pub fn IdbObjectStore.open_cursor(
+    store: IdbObjectStore
+    range: Option<IdbKeyRange>
+    direction: IdbCursorDirection
+) -> IdbCursor {
+    let asc: Vec<IdbCursorEntry> = []
+    for r in store.records {
+        if idb_key_matches_opt_range(range, r.key) {
+            asc.push(IdbCursorEntry {
+                key: r.key.clone_key()
+                primary_key: r.key.clone_key()
+                value: r.value.clone()
+            })
+        }
+    }
+    idb_build_cursor(asc, direction)
+}
+
+pub fn IdbObjectStore.index_get(
+    store: IdbObjectStore
+    index_name: str
+    key: IdbKey
+) -> Result<Option<str>, IdbError> {
+    let .Some(ipos) = idb_find_index_pos(store, index_name) else { return .Err(.NotFoundError) }
+    for e in store.indexes[ipos].entries {
+        if IdbKey.equals(e.index_key, key) {
+            return .Ok(store.get(e.primary_key))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn IdbObjectStore.index_get_key(
+    store: IdbObjectStore
+    index_name: str
+    key: IdbKey
+) -> Result<Option<IdbKey>, IdbError> {
+    let .Some(ipos) = idb_find_index_pos(store, index_name) else { return .Err(.NotFoundError) }
+    for e in store.indexes[ipos].entries {
+        if IdbKey.equals(e.index_key, key) {
+            return .Ok(.Some(e.primary_key.clone_key()))
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn IdbObjectStore.index_get_all(
+    store: IdbObjectStore
+    index_name: str
+    range: Option<IdbKeyRange>
+) -> Result<Vec<str>, IdbError> {
+    let .Some(ipos) = idb_find_index_pos(store, index_name) else { return .Err(.NotFoundError) }
+    let out: Vec<str> = []
+    for e in store.indexes[ipos].entries {
+        if idb_key_matches_opt_range(range, e.index_key) {
+            if store.get(e.primary_key) is .Some(v) {
+                out.push(v)
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn IdbObjectStore.index_get_all_keys(
+    store: IdbObjectStore
+    index_name: str
+    range: Option<IdbKeyRange>
+) -> Result<Vec<IdbKey>, IdbError> {
+    let .Some(ipos) = idb_find_index_pos(store, index_name) else { return .Err(.NotFoundError) }
+    let out: Vec<IdbKey> = []
+    for e in store.indexes[ipos].entries {
+        if idb_key_matches_opt_range(range, e.index_key) {
+            out.push(e.primary_key.clone_key())
+        }
+    }
+    .Ok(out)
+}
+
+pub fn IdbObjectStore.index_count(
+    store: IdbObjectStore
+    index_name: str
+    range: Option<IdbKeyRange>
+) -> Result<u64, IdbError> {
+    let .Some(ipos) = idb_find_index_pos(store, index_name) else { return .Err(.NotFoundError) }
+    let total: u64 = 0u64
+    for e in store.indexes[ipos].entries {
+        if idb_key_matches_opt_range(range, e.index_key) {
+            total += 1u64
+        }
+    }
+    .Ok(total)
+}
+
+pub fn IdbObjectStore.index_open_cursor(
+    store: IdbObjectStore
+    index_name: str
+    range: Option<IdbKeyRange>
+    direction: IdbCursorDirection
+) -> Result<IdbCursor, IdbError> {
+    let .Some(ipos) = idb_find_index_pos(store, index_name) else { return .Err(.NotFoundError) }
+    let asc: Vec<IdbCursorEntry> = []
+    for e in store.indexes[ipos].entries {
+        if idb_key_matches_opt_range(range, e.index_key) {
+            if store.get(e.primary_key) is .Some(v) {
+                asc.push(IdbCursorEntry {
+                    key: e.index_key.clone_key()
+                    primary_key: e.primary_key.clone_key()
+                    value: v
+                })
+            }
+        }
+    }
+    .Ok(idb_build_cursor(asc, direction))
+}
+
+// =========================================================================
+// IdbDatabase, IdbTransaction (Atomic Commit & Snapshot Rollback), IdbFactory
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum IdbTransactionMode {
+    ReadOnly
+    ReadWrite
+    VersionChange
+}
+
+@derive(Copy, Eq, Show)
+pub enum IdbTransactionState {
+    Active
+    Committed
+    Aborted
+}
+
+pub struct IdbDatabase {
+    pub origin: str
+    pub name: str
+    pub version: u64 = 0u64
+    pub stores: Vec<IdbObjectStore> = []
+}
+
+priv fn idb_clone_database(db: IdbDatabase) -> IdbDatabase {
+    let stores: Vec<IdbObjectStore> = []
+    for s in db.stores {
+        stores.push(idb_clone_store(s))
+    }
+    IdbDatabase {
+        origin: db.origin.clone()
+        name: db.name.clone()
+        version: db.version
+        stores: move stores
+    }
+}
+
+pub fn IdbDatabase.store_names(db: IdbDatabase) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in db.stores { out.push(s.name.clone()) }
+    out
+}
+
+pub fn IdbDatabase.has_object_store(db: IdbDatabase, store_name: str) -> bool {
+    for s in db.stores {
+        if s.name == store_name { return true }
+    }
+    false
+}
+
+pub struct IdbTransaction {
+    pub db_origin: str
+    pub db_name: str
+    pub mode: IdbTransactionMode
+    pub state: IdbTransactionState = .Active
+    pub scope: Vec<str>
+    pub old_version: u64
+    pub target_version: u64
+    pub staged_stores: Vec<IdbObjectStore>
+}
+
+priv fn idb_tx_find_store_pos(tx: IdbTransaction, store_name: str) -> Option<u64> {
+    for i in 0..tx.staged_stores.len() {
+        if tx.staged_stores[i].name == store_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn idb_tx_in_scope(tx: IdbTransaction, store_name: str) -> bool {
+    if tx.mode is .VersionChange { return true }
+    for sc in tx.scope {
+        if sc == store_name { return true }
+    }
+    false
+}
+
+priv fn idb_tx_check_active_store(
+    tx: IdbTransaction
+    store_name: str
+    require_write: bool
+) -> Result<u64, IdbError> {
+    if !(tx.state is .Active) {
+        return .Err(.TransactionInactiveError)
+    }
+    if require_write && tx.mode is .ReadOnly {
+        return .Err(.ReadOnlyError)
+    }
+    if !idb_tx_in_scope(tx, store_name) {
+        return .Err(.NotFoundError)
+    }
+    let .Some(pos) = idb_tx_find_store_pos(tx, store_name) else {
+        return .Err(.NotFoundError)
+    }
+    .Ok(pos)
+}
+
+/// Begin an isolated snapshot transaction against `db`. All mutations are staged inside the
+/// returned `IdbTransaction` and become visible on `db` ONLY upon `tx.commit(mut db)`.
+/// Calling `tx.abort()` discards all staged writes and schema changes (full atomic rollback).
+pub fn IdbDatabase.transaction(
+    db: IdbDatabase
+    store_names: Vec<str>
+    mode: IdbTransactionMode
+) -> Result<IdbTransaction, IdbError> {
+    if mode is .VersionChange {
+        return .Err(.InvalidStateError)
+    }
+    if store_names.is_empty() {
+        return .Err(.InvalidStateError)
+    }
+    let scope: Vec<str> = []
+    for sn in store_names {
+        if !db.has_object_store(sn) {
+            return .Err(.NotFoundError)
+        }
+        scope.push(sn.clone())
+    }
+    let staged: Vec<IdbObjectStore> = []
+    for s in db.stores {
+        staged.push(idb_clone_store(s))
+    }
+    .Ok(IdbTransaction {
+        db_origin: db.origin.clone()
+        db_name: db.name.clone()
+        mode
+        state: .Active
+        scope: move scope
+        old_version: db.version
+        target_version: db.version
+        staged_stores: move staged
+    })
+}
+
+pub fn IdbTransaction.create_object_store(
+    mut tx: IdbTransaction
+    store_name: str
+    options: IdbStoreOptions
+) -> Result<(), IdbError> {
+    if !(tx.state is .Active) { return .Err(.TransactionInactiveError) }
+    if !(tx.mode is .VersionChange) { return .Err(.InvalidStateError) }
+    if store_name.is_empty() { return .Err(.DataError) }
+    if idb_tx_find_store_pos(tx, store_name).is_some() {
+        return .Err(.ConstraintError)
+    }
+    tx.staged_stores.push(IdbObjectStore.new(store_name, options))
+    .Ok(())
+}
+
+pub fn IdbTransaction.delete_object_store(
+    mut tx: IdbTransaction
+    store_name: str
+) -> Result<(), IdbError> {
+    if !(tx.state is .Active) { return .Err(.TransactionInactiveError) }
+    if !(tx.mode is .VersionChange) { return .Err(.InvalidStateError) }
+    let .Some(pos) = idb_tx_find_store_pos(tx, store_name) else {
+        return .Err(.NotFoundError)
+    }
+    let next: Vec<IdbObjectStore> = []
+    for i in 0..tx.staged_stores.len() {
+        if i != pos {
+            next.push(idb_clone_store(tx.staged_stores[i]))
+        }
+    }
+    tx.staged_stores = move next
+    .Ok(())
+}
+
+pub fn IdbTransaction.create_index(
+    mut tx: IdbTransaction
+    store_name: str
+    index_name: str
+    key_path: str
+    options: IdbIndexOptions
+) -> Result<(), IdbError> {
+    if !(tx.state is .Active) { return .Err(.TransactionInactiveError) }
+    if !(tx.mode is .VersionChange) { return .Err(.InvalidStateError) }
+    let .Some(pos) = idb_tx_find_store_pos(tx, store_name) else {
+        return .Err(.NotFoundError)
+    }
+    tx.staged_stores[pos].create_index(index_name, key_path, options)
+}
+
+pub fn IdbTransaction.delete_index(
+    mut tx: IdbTransaction
+    store_name: str
+    index_name: str
+) -> Result<(), IdbError> {
+    if !(tx.state is .Active) { return .Err(.TransactionInactiveError) }
+    if !(tx.mode is .VersionChange) { return .Err(.InvalidStateError) }
+    let .Some(pos) = idb_tx_find_store_pos(tx, store_name) else {
+        return .Err(.NotFoundError)
+    }
+    tx.staged_stores[pos].delete_index(index_name)
+}
+
+pub fn IdbTransaction.put(
+    mut tx: IdbTransaction
+    store_name: str
+    key: Option<IdbKey>
+    value_json: str
+) -> Result<IdbKey, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].put(key, value_json)
+}
+
+pub fn IdbTransaction.add(
+    mut tx: IdbTransaction
+    store_name: str
+    key: Option<IdbKey>
+    value_json: str
+) -> Result<IdbKey, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].add(key, value_json)
+}
+
+pub fn IdbTransaction.get(
+    tx: IdbTransaction
+    store_name: str
+    key: IdbKey
+) -> Result<Option<str>, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].get(key))
+}
+
+pub fn IdbTransaction.get_all(
+    tx: IdbTransaction
+    store_name: str
+    range: Option<IdbKeyRange>
+) -> Result<Vec<str>, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].get_all(range))
+}
+
+pub fn IdbTransaction.get_all_keys(
+    tx: IdbTransaction
+    store_name: str
+    range: Option<IdbKeyRange>
+) -> Result<Vec<IdbKey>, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].get_all_keys(range))
+}
+
+pub fn IdbTransaction.delete(
+    mut tx: IdbTransaction
+    store_name: str
+    key: IdbKey
+) -> Result<bool, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].delete(key))
+}
+
+pub fn IdbTransaction.delete_range(
+    mut tx: IdbTransaction
+    store_name: str
+    range: IdbKeyRange
+) -> Result<u64, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].delete_range(range))
+}
+
+pub fn IdbTransaction.clear(mut tx: IdbTransaction, store_name: str) -> Result<(), IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, true) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].clear()
+    .Ok(())
+}
+
+pub fn IdbTransaction.count(
+    tx: IdbTransaction
+    store_name: str
+    range: Option<IdbKeyRange>
+) -> Result<u64, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].count(range))
+}
+
+pub fn IdbTransaction.open_cursor(
+    tx: IdbTransaction
+    store_name: str
+    range: Option<IdbKeyRange>
+    direction: IdbCursorDirection
+) -> Result<IdbCursor, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    .Ok(tx.staged_stores[pos].open_cursor(range, direction))
+}
+
+pub fn IdbTransaction.index_get(
+    tx: IdbTransaction
+    store_name: str
+    index_name: str
+    key: IdbKey
+) -> Result<Option<str>, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].index_get(index_name, key)
+}
+
+pub fn IdbTransaction.index_get_key(
+    tx: IdbTransaction
+    store_name: str
+    index_name: str
+    key: IdbKey
+) -> Result<Option<IdbKey>, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].index_get_key(index_name, key)
+}
+
+pub fn IdbTransaction.index_get_all(
+    tx: IdbTransaction
+    store_name: str
+    index_name: str
+    range: Option<IdbKeyRange>
+) -> Result<Vec<str>, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].index_get_all(index_name, range)
+}
+
+pub fn IdbTransaction.index_count(
+    tx: IdbTransaction
+    store_name: str
+    index_name: str
+    range: Option<IdbKeyRange>
+) -> Result<u64, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].index_count(index_name, range)
+}
+
+pub fn IdbTransaction.index_open_cursor(
+    tx: IdbTransaction
+    store_name: str
+    index_name: str
+    range: Option<IdbKeyRange>
+    direction: IdbCursorDirection
+) -> Result<IdbCursor, IdbError> {
+    let pos = match idb_tx_check_active_store(tx, store_name, false) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    tx.staged_stores[pos].index_open_cursor(index_name, range, direction)
+}
+
+/// Atomically apply all staged writes & schema updates into `db`.
+pub fn IdbTransaction.commit(mut tx: IdbTransaction, mut db: IdbDatabase) -> Result<(), IdbError> {
+    if !(tx.state is .Active) {
+        return .Err(.TransactionInactiveError)
+    }
+    if db.origin != tx.db_origin || db.name != tx.db_name {
+        return .Err(.InvalidStateError)
+    }
+    let committed_stores: Vec<IdbObjectStore> = []
+    for s in tx.staged_stores {
+        committed_stores.push(idb_clone_store(s))
+    }
+    db.stores = move committed_stores
+    if tx.mode is .VersionChange {
+        db.version = tx.target_version
+    }
+    tx.state = .Committed
+    .Ok(())
+}
+
+/// Abort the transaction and discard all staged mutations (full rollback; target `IdbDatabase` stays unchanged).
+pub fn IdbTransaction.abort(mut tx: IdbTransaction) {
+    tx.staged_stores = []
+    tx.state = .Aborted
+}
+
+// =========================================================================
+// Origin-Scoped IdbFactory & Versioned Schema Upgrade Flow (`onupgradeneeded`)
+// =========================================================================
+
+pub struct IdbUpgradeContext {
+    pub db: IdbDatabase
+    pub old_version: u64
+    pub new_version: u64
+    pub transaction: IdbTransaction
+}
+
+pub enum IdbOpenOutcome {
+    Ready { db: IdbDatabase }
+    UpgradeNeeded { upgrade: IdbUpgradeContext }
+}
+
+pub struct IdbFactory {
+    pub databases: Vec<IdbDatabase> = []
+}
+
+pub fn IdbFactory.new() -> IdbFactory {
+    IdbFactory { databases: [] }
+}
+
+priv fn idb_factory_find(factory: IdbFactory, origin: str, name: str) -> Option<u64> {
+    for i in 0..factory.databases.len() {
+        if factory.databases[i].origin == origin && factory.databases[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Open (or trigger `UpgradeNeeded` on) an origin-scoped IndexedDB database at `version`.
+/// - `version == 0` is rejected with `DataError`.
+/// - Requesting a lower version than the persisted database returns `VersionError`.
+/// - New databases or higher versions return `.UpgradeNeeded` carrying an active `VersionChange` transaction.
+pub fn IdbFactory.open(
+    factory: IdbFactory
+    origin: str
+    name: str
+    version: u64
+) -> Result<IdbOpenOutcome, IdbError> {
+    if version == 0u64 || name.is_empty() {
+        return .Err(.DataError)
+    }
+    if idb_factory_find(factory, origin, name) is .Some(pos) {
+        let existing = factory.databases[pos]
+        if existing.version > version {
+            return .Err(.VersionError)
+        }
+        if existing.version == version {
+            return .Ok(.Ready { db: idb_clone_database(existing) })
+        }
+        let cloned_db = idb_clone_database(existing)
+        let staged: Vec<IdbObjectStore> = []
+        for s in existing.stores { staged.push(idb_clone_store(s)) }
+        let tx = IdbTransaction {
+            db_origin: origin.clone()
+            db_name: name.clone()
+            mode: .VersionChange
+            state: .Active
+            scope: []
+            old_version: existing.version
+            target_version: version
+            staged_stores: move staged
+        }
+        return .Ok(.UpgradeNeeded {
+            upgrade: IdbUpgradeContext {
+                db: move cloned_db
+                old_version: existing.version
+                new_version: version
+                transaction: move tx
+            }
+        })
+    }
+
+    let fresh_db = IdbDatabase {
+        origin: origin.clone()
+        name: name.clone()
+        version: 0u64
+        stores: []
+    }
+    let tx = IdbTransaction {
+        db_origin: origin.clone()
+        db_name: name.clone()
+        mode: .VersionChange
+        state: .Active
+        scope: []
+        old_version: 0u64
+        target_version: version
+        staged_stores: []
+    }
+    .Ok(.UpgradeNeeded {
+        upgrade: IdbUpgradeContext {
+            db: move fresh_db
+            old_version: 0u64
+            new_version: version
+            transaction: move tx
+        }
+    })
+}
+
+/// Commit a completed `onupgradeneeded` `VersionChange` transaction and persist the upgraded database into `factory`.
+pub fn IdbFactory.finish_upgrade(
+    mut factory: IdbFactory
+    mut upgrade: IdbUpgradeContext
+) -> Result<IdbDatabase, IdbError> {
+    let _ = match upgrade.transaction.commit(mut upgrade.db) {
+        .Ok(_) => ()
+        .Err(e) => return .Err(e)
+    }
+    factory.save_database(upgrade.db)
+    .Ok(idb_clone_database(upgrade.db))
+}
+
+/// Abort a `VersionChange` upgrade; rolls back all schema/data edits and leaves `factory` untouched.
+pub fn IdbFactory.abort_upgrade(factory: IdbFactory, mut upgrade: IdbUpgradeContext) {
+    let _ = factory.databases.len()
+    upgrade.transaction.abort()
+}
+
+/// Persist a database snapshot (e.g. after committing a `ReadWrite` transaction) back into `factory`.
+pub fn IdbFactory.save_database(mut factory: IdbFactory, db: IdbDatabase) {
+    if idb_factory_find(factory, db.origin, db.name) is .Some(pos) {
+        factory.databases[pos] = idb_clone_database(db)
+    } else {
+        factory.databases.push(idb_clone_database(db))
+    }
+}
+
+pub fn IdbFactory.delete_database(mut factory: IdbFactory, origin: str, name: str) -> bool {
+    let .Some(pos) = idb_factory_find(factory, origin, name) else { return false }
+    let next: Vec<IdbDatabase> = []
+    for i in 0..factory.databases.len() {
+        if i != pos {
+            next.push(idb_clone_database(factory.databases[i]))
+        }
+    }
+    factory.databases = move next
+    true
+}
+
+pub fn IdbFactory.databases_for_origin(factory: IdbFactory, origin: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for db in factory.databases {
+        if db.origin == origin {
+            out.push(db.name.clone())
+        }
+    }
+    out
+}
