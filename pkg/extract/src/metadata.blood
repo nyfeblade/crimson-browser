@@ -1,0 +1,527 @@
+/// Structured Page Metadata, Links, JSON-LD & Form Schema Extractor + Accessibility Tree JSON
+/// (`crimson.extract`). Zero capabilities, 100% pure Blood.
+namespace crimson.extract
+
+priv fn ascii_upper(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, prepend_comma: bool) {
+    if prepend_comma { out.push_byte(44u8) }
+    std.json.push_str(mut out, key)
+    out.push_byte(58u8)
+    std.json.push_str(mut out, val)
+}
+
+priv fn build_label_map(doc: crimson.dom.Document) -> Map<str, str> {
+    let map: Map<str, str> = Map.new<str, str>()
+    let labels = doc.find_all_tag("label")
+    for lid in labels {
+        if doc.get_attr(lid, "for") is .Some(target_id) {
+            let t = target_id.trim()
+            if !t.is_empty() {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(lid)).trim()
+                if !txt.is_empty() {
+                    map.insert(t, txt)
+                }
+            }
+        }
+    }
+    map
+}
+
+priv fn find_ancestor_label_text(doc: crimson.dom.Document, id: crimson.core.NodeId) -> str {
+    let cur = doc.nodes[id.index()].parent
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 16u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element && doc.nodes[idx].tag == "label" {
+            let txt = crimson.core.collapse_whitespace(doc.text_content(cur)).trim()
+            if !txt.is_empty() { return txt }
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    ""
+}
+
+priv fn control_label(doc: crimson.dom.Document, id: crimson.core.NodeId, label_map: Map<str, str>) -> str {
+    if doc.get_attr(id, "aria-label") is .Some(al) {
+        let t = crimson.core.collapse_whitespace(al).trim()
+        if !t.is_empty() { return t }
+    }
+    if doc.get_attr(id, "aria-labelledby") is .Some(lby) {
+        let ids = lby.split(" ")
+        let buf = std.bytes.Bytes.new()
+        for raw_id in ids {
+            let tid = raw_id.trim()
+            if !tid.is_empty() {
+                if doc.find_by_id(tid) is .Some(target_node) {
+                    let txt = crimson.core.collapse_whitespace(doc.text_content(target_node)).trim()
+                    if !txt.is_empty() {
+                        if !buf.is_empty() { buf.push_byte(32u8) }
+                        buf.push_str(txt)
+                    }
+                }
+            }
+        }
+        let joined = (buf.to_str() ?? "").trim()
+        if !joined.is_empty() { return joined }
+    }
+    if doc.get_attr(id, "id") is .Some(elem_id) {
+        if label_map.lookup(elem_id.trim()) is .Some(lbl) {
+            return lbl
+        }
+    }
+    let anc = find_ancestor_label_text(doc, id)
+    if !anc.is_empty() { return anc }
+    if doc.get_attr(id, "placeholder") is .Some(ph) {
+        let t = crimson.core.collapse_whitespace(ph).trim()
+        if !t.is_empty() { return t }
+    }
+    if doc.get_attr(id, "title") is .Some(ti) {
+        let t = crimson.core.collapse_whitespace(ti).trim()
+        if !t.is_empty() { return t }
+    }
+    ""
+}
+
+priv fn collect_form_controls(doc: crimson.dom.Document, id: crimson.core.NodeId, mut out: Vec<crimson.core.NodeId>, depth: u64) {
+    if !doc.is_valid(id) || depth > 64u64 { return }
+    let idx = id.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = doc.nodes[idx].tag
+        if tag == "input" || tag == "textarea" || tag == "select" {
+            out.push(id)
+            return
+        }
+    }
+    let kids = doc.children(id)
+    for k in kids {
+        collect_form_controls(doc, k, mut out, depth + 1u64)
+    }
+}
+
+priv fn is_valid_json_document(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    let first = trimmed.byte(0u64)
+    if first != 123u8 && first != 91u8 { return false }
+    let cursor = std.json.Cursor.new(trimmed)
+    let res = try { cursor.raw()? }
+    if res is .Ok(slice) {
+        return slice.len() == trimmed.len()
+    }
+    false
+}
+
+priv fn has_rel_token(rel_val: str, target: str) -> bool {
+    let toks = split_ident_tokens(rel_val)
+    for tok in toks {
+        if tok == target { return true }
+    }
+    false
+}
+
+/// Extract structured page metadata (`title`, `canonical`, `description`, `opengraph`, `twitter`,
+/// raw `<script type="application/ld+json">` blocks, deduplicated `links`, and `<form>` schemas)
+/// as a single valid RFC 8259 JSON object.
+pub fn extract_metadata_json(doc: crimson.dom.Document, base_url: str) -> str {
+    let eff_base = effective_base_url(doc, base_url)
+    let title = doc.title()
+
+    // Canonical URL
+    let canonical = ""
+    let link_els = doc.find_all_tag("link")
+    for lid in link_els {
+        if doc.get_attr(lid, "rel") is .Some(rel) {
+            if has_rel_token(rel, "canonical") {
+                if doc.get_attr(lid, "href") is .Some(href) {
+                    canonical = resolve_url_against(eff_base, href)
+                    break
+                }
+            }
+        }
+    }
+
+    // Meta tags: description, OpenGraph (og:*), Twitter (twitter:*)
+    let description = ""
+    let og_keys: Vec<str> = []
+    let og_vals: Map<str, str> = Map.new<str, str>()
+    let tw_keys: Vec<str> = []
+    let tw_vals: Map<str, str> = Map.new<str, str>()
+
+    let metas = doc.find_all_tag("meta")
+    for mid in metas {
+        let content = crimson.core.collapse_whitespace(doc.get_attr(mid, "content") ?? "").trim()
+        let name_l = crimson.core.ascii_lower((doc.get_attr(mid, "name") ?? "").trim())
+        let prop_l = crimson.core.ascii_lower((doc.get_attr(mid, "property") ?? "").trim())
+
+        if name_l == "description" && description.is_empty() && !content.is_empty() {
+            description = content.clone()
+        }
+        let og_key = if prop_l.starts_with("og:") { prop_l.clone() } else if name_l.starts_with("og:") { name_l.clone() } else { "" }
+        if !og_key.is_empty() {
+            if !og_vals.contains(og_key) { og_keys.push(og_key.clone()) }
+            og_vals.insert(og_key, content.clone())
+        }
+        let tw_key = if name_l.starts_with("twitter:") { name_l.clone() } else if prop_l.starts_with("twitter:") { prop_l.clone() } else { "" }
+        if !tw_key.is_empty() {
+            if !tw_vals.contains(tw_key) { tw_keys.push(tw_key.clone()) }
+            tw_vals.insert(tw_key, content.clone())
+        }
+    }
+    if description.is_empty() {
+        if og_vals.lookup("og:description") is .Some(og_desc) {
+            description = og_desc
+        }
+    }
+
+    // Raw JSON-LD blocks
+    let json_ld_blocks: Vec<str> = []
+    let scripts = doc.find_all_tag("script")
+    for sid in scripts {
+        if doc.get_attr(sid, "type") is .Some(st) {
+            let stl = crimson.core.ascii_lower(st.trim())
+            if stl.starts_with("application/ld+json") {
+                let raw = doc.text_content(sid).trim()
+                if !raw.is_empty() {
+                    json_ld_blocks.push(raw)
+                }
+            }
+        }
+    }
+
+    // Deduplicated links
+    let seen_hrefs: Map<str, bool> = Map.new<str, bool>()
+    let dedup_links: Vec<LinkInfo> = []
+    let anchors = doc.find_all_tag("a")
+    for aid in anchors {
+        if doc.get_attr(aid, "href") is .Some(raw_href) {
+            let href = resolve_url_against(eff_base, raw_href)
+            if !href.is_empty() && !seen_hrefs.contains(href) {
+                seen_hrefs.insert(href.clone(), true)
+                let text = crimson.core.collapse_whitespace(doc.text_content(aid)).trim()
+                dedup_links.push(LinkInfo { text, href })
+            }
+        }
+    }
+
+    // Form schemas with matched @eN ref_ids and <label> text
+    let label_map = build_label_map(doc)
+    let refs = snapshot_refs(doc)
+    let ref_by_node: Map<u64, str> = Map.new<u64, str>()
+    for r in refs {
+        ref_by_node.insert(r.node.index(), r.ref_id.clone())
+    }
+    let forms = doc.find_all_tag("form")
+
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8) // '{'
+    push_json_kv_str(mut out, "title", title, false)
+    push_json_kv_str(mut out, "canonical", canonical, true)
+    push_json_kv_str(mut out, "description", description, true)
+
+    // opengraph object
+    out.push_str(",\"opengraph\":{")
+    for i in 0..og_keys.len() {
+        let k = og_keys[i]
+        let v = og_vals.lookup(k) ?? ""
+        push_json_kv_str(mut out, k, v, i > 0u64)
+    }
+    out.push_byte(125u8)
+
+    // twitter object
+    out.push_str(",\"twitter\":{")
+    for i in 0..tw_keys.len() {
+        let k = tw_keys[i]
+        let v = tw_vals.lookup(k) ?? ""
+        push_json_kv_str(mut out, k, v, i > 0u64)
+    }
+    out.push_byte(125u8)
+
+    // json_ld array
+    out.push_str(",\"json_ld\":[")
+    for i in 0..json_ld_blocks.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let blk = json_ld_blocks[i]
+        if is_valid_json_document(blk) {
+            out.push_str(blk)
+        } else {
+            std.json.push_str(mut out, blk)
+        }
+    }
+    out.push_byte(93u8)
+
+    // links array
+    out.push_str(",\"links\":[")
+    for i in 0..dedup_links.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_byte(123u8)
+        push_json_kv_str(mut out, "text", dedup_links[i].text, false)
+        push_json_kv_str(mut out, "href", dedup_links[i].href, true)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+
+    // forms array
+    out.push_str(",\"forms\":[")
+    for fi in 0..forms.len() {
+        if fi > 0u64 { out.push_byte(44u8) }
+        let fid = forms[fi]
+        let raw_act = (doc.get_attr(fid, "action") ?? "").trim()
+        let raw_method = (doc.get_attr(fid, "method") ?? "").trim()
+        let method = if raw_method.is_empty() { "GET" } else { ascii_upper(raw_method) }
+
+        out.push_byte(123u8)
+        if !raw_act.is_empty() {
+            push_json_kv_str(mut out, "action", resolve_url_against(eff_base, raw_act), false)
+        } else {
+            push_json_kv_str(mut out, "action", eff_base, false)
+        }
+        push_json_kv_str(mut out, "method", method, true)
+        out.push_str(",\"fields\":[")
+
+        let controls: Vec<crimson.core.NodeId> = []
+        collect_form_controls(doc, fid, mut controls, 0u64)
+        for ci in 0..controls.len() {
+            if ci > 0u64 { out.push_byte(44u8) }
+            let cid = controls[ci]
+            let ctag = doc.nodes[cid.index()].tag
+            let fname = doc.get_attr(cid, "name") ?? (doc.get_attr(cid, "id") ?? "")
+            let ftype = if ctag == "input" {
+                crimson.core.ascii_lower((doc.get_attr(cid, "type") ?? "text").trim())
+            } else {
+                ctag.clone()
+            }
+            let flabel = control_label(doc, cid, label_map)
+            let ref_id = ref_by_node.lookup(cid.index()) ?? ""
+            out.push_byte(123u8)
+            push_json_kv_str(mut out, "name", fname, false)
+            push_json_kv_str(mut out, "type", ftype, true)
+            push_json_kv_str(mut out, "label", flabel, true)
+            push_json_kv_str(mut out, "ref_id", ref_id, true)
+            out.push_byte(125u8)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn heading_level_for(doc: crimson.dom.Document, id: crimson.core.NodeId, tag: str) -> u64 {
+    if doc.get_attr(id, "aria-level") is .Some(al) {
+        let parsed = std.num.parse_u64(al.trim()) ?? 0u64
+        if parsed >= 1u64 && parsed <= 6u64 { return parsed }
+    }
+    if tag == "h1" { 1u64 }
+    else if tag == "h2" { 2u64 }
+    else if tag == "h3" { 3u64 }
+    else if tag == "h4" { 4u64 }
+    else if tag == "h5" { 5u64 }
+    else if tag == "h6" { 6u64 }
+    else { 0u64 }
+}
+
+priv fn ax_role_for(doc: crimson.dom.Document, id: crimson.core.NodeId) -> str {
+    let tag = doc.nodes[id.index()].tag
+    if doc.get_attr(id, "role") is .Some(raw_role) {
+        let lr = crimson.core.ascii_lower(raw_role.trim())
+        if lr == "presentation" || lr == "none" { return "" }
+        if !lr.is_empty() { return lr }
+    }
+    if tag == "a" {
+        return if doc.get_attr(id, "href").is_some() { "link" } else { "" }
+    }
+    if tag == "button" { return "button" }
+    if tag == "input" {
+        let itype = crimson.core.ascii_lower((doc.get_attr(id, "type") ?? "text").trim())
+        if itype == "hidden" { return "" }
+        if itype == "checkbox" { return "checkbox" }
+        if itype == "radio" { return "radio" }
+        if itype == "submit" || itype == "button" || itype == "reset" || itype == "image" {
+            return "button"
+        }
+        return "textbox"
+    }
+    if tag == "textarea" { return "textbox" }
+    if tag == "select" { return "combobox" }
+    if tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" {
+        return "heading"
+    }
+    if tag == "nav" { return "navigation" }
+    if tag == "main" { return "main" }
+    if tag == "table" { return "table" }
+    if tag == "img" { return "img" }
+    if tag == "article" { return "article" }
+    if tag == "aside" { return "complementary" }
+    if tag == "footer" { return "contentinfo" }
+    if tag == "header" { return "banner" }
+    if tag == "form" { return "form" }
+    ""
+}
+
+priv fn ax_accessible_name(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    role: str
+    label_map: Map<str, str>
+) -> str {
+    let tag = doc.nodes[id.index()].tag
+    let lbl = control_label(doc, id, label_map)
+    if !lbl.is_empty() { return lbl }
+
+    if tag == "img" {
+        let alt = crimson.core.collapse_whitespace(doc.get_attr(id, "alt") ?? "").trim()
+        if !alt.is_empty() { return alt }
+        return ""
+    }
+    if tag == "input" {
+        if role == "button" {
+            let val = crimson.core.collapse_whitespace(doc.get_attr(id, "value") ?? "").trim()
+            if !val.is_empty() { return val }
+        }
+        return (doc.get_attr(id, "name") ?? "").trim()
+    }
+    if tag == "table" {
+        if find_first_tag_in_subtree(doc, id, "caption", 0u64) is .Some(cap) {
+            return crimson.core.collapse_whitespace(doc.text_content(cap)).trim()
+        }
+        return ""
+    }
+    if role == "link" || role == "button" || role == "heading" {
+        let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+        if !txt.is_empty() { return txt }
+        if find_first_tag_in_subtree(doc, id, "img", 0u64) is .Some(img) {
+            let alt = crimson.core.collapse_whitespace(doc.get_attr(img, "alt") ?? "").trim()
+            if !alt.is_empty() { return alt }
+        }
+    }
+    ""
+}
+
+priv fn ax_control_value(doc: crimson.dom.Document, id: crimson.core.NodeId) -> str {
+    let tag = doc.nodes[id.index()].tag
+    if tag == "input" {
+        return doc.get_attr(id, "value") ?? ""
+    }
+    if tag == "textarea" {
+        return doc.text_content(id)
+    }
+    if tag == "select" {
+        let kids = doc.children(id)
+        for k in kids {
+            if doc.is_valid(k) && doc.nodes[k.index()].kind is .Element && doc.nodes[k.index()].tag == "option" {
+                if doc.get_attr(k, "selected").is_some() {
+                    return doc.get_attr(k, "value") ?? crimson.core.collapse_whitespace(doc.text_content(k)).trim()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn walk_ax_nodes(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    base_url: str
+    label_map: Map<str, str>
+    mut counter: u64
+    mut out: std.bytes.Bytes
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Document => {
+            let kids = doc.children(id)
+            for k in kids {
+                walk_ax_nodes(doc, k, base_url, label_map, mut counter, mut out, depth + 1u64)
+            }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+            let role = ax_role_for(doc, id)
+            if !role.is_empty() {
+                counter += 1u64
+                if counter > 1u64 { out.push_byte(44u8) }
+                let name = ax_accessible_name(doc, id, role, label_map)
+                out.push_byte(123u8)
+                push_json_kv_str(mut out, "ref", "@e$counter", false)
+                push_json_kv_str(mut out, "role", role, true)
+                push_json_kv_str(mut out, "name", name, true)
+
+                if role == "link" {
+                    if doc.get_attr(id, "href") is .Some(raw_href) {
+                        let href = resolve_url_against(base_url, raw_href)
+                        if !href.is_empty() {
+                            push_json_kv_str(mut out, "href", href, true)
+                        }
+                    }
+                } else if role == "textbox" || role == "combobox" || role == "searchbox" {
+                    let val = ax_control_value(doc, id)
+                    if !val.is_empty() {
+                        push_json_kv_str(mut out, "value", val, true)
+                    }
+                } else if role == "checkbox" || role == "radio" {
+                    let is_checked = doc.get_attr(id, "checked").is_some()
+                        || crimson.core.ascii_lower((doc.get_attr(id, "aria-checked") ?? "").trim()) == "true"
+                    out.push_str(",\"checked\":")
+                    out.push_str(if is_checked { "true" } else { "false" })
+                    let val = ax_control_value(doc, id)
+                    if !val.is_empty() {
+                        push_json_kv_str(mut out, "value", val, true)
+                    }
+                } else if role == "heading" {
+                    let lvl = heading_level_for(doc, id, tag)
+                    if lvl > 0u64 {
+                        out.push_str(",\"level\":")
+                        out.push_u64(lvl)
+                    }
+                } else if role == "img" {
+                    if doc.get_attr(id, "src") is .Some(raw_src) {
+                        let src = resolve_url_against(base_url, raw_src)
+                        if !src.is_empty() {
+                            push_json_kv_str(mut out, "src", src, true)
+                        }
+                    }
+                }
+                out.push_byte(125u8)
+            }
+            if tag == "textarea" || tag == "select" { return }
+            let kids = doc.children(id)
+            for k in kids {
+                walk_ax_nodes(doc, k, base_url, label_map, mut counter, mut out, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Emit a compact Playwright/Agent Accessibility Tree as valid RFC 8259 JSON with `@eN` refs,
+/// ARIA/implicit roles, accessible names, resolved `href`/values, and heading levels.
+pub fn extract_ax_json(doc: crimson.dom.Document, base_url: str) -> str {
+    let eff_base = effective_base_url(doc, base_url)
+    let label_map = build_label_map(doc)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    push_json_kv_str(mut out, "title", doc.title(), false)
+    push_json_kv_str(mut out, "url", eff_base, true)
+    out.push_str(",\"nodes\":[")
+    let counter: u64 = 0u64
+    let start = doc.find_first_tag("body") ?? doc.root
+    walk_ax_nodes(doc, start, eff_base, label_map, mut counter, mut out, 0u64)
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

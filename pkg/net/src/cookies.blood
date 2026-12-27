@@ -1,0 +1,276 @@
+/// RFC 6265 bounded in-memory HTTP Cookie Jar (`crimson.net`).
+/// Supports Domain suffix matching, Path prefix matching, Secure (HTTPS-only),
+/// HttpOnly/SameSite parsing, Max-Age=0 deletion, and strict LRU cap (default 512 cookies).
+namespace crimson.net
+
+@derive(Eq, Show)
+pub struct Cookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub host_only: bool
+    pub secure: bool
+    pub http_only: bool
+    pub same_site: str
+    priv stamp: u64
+}
+
+pub struct CookieJar {
+    priv cookies: Vec<Cookie>
+    priv max_cookies: u64
+    priv clock: u64
+}
+
+pub fn CookieJar.new() -> CookieJar {
+    CookieJar.with_max(512u64)
+}
+
+pub fn CookieJar.with_max(max_cookies: u64) -> CookieJar {
+    CookieJar {
+        cookies: []
+        max_cookies: if max_cookies == 0u64 { 512u64 } else { max_cookies }
+        clock: 0u64
+    }
+}
+
+pub fn CookieJar.len(jar: CookieJar) -> u64 {
+    jar.cookies.len()
+}
+
+pub fn CookieJar.clear(mut jar: CookieJar) {
+    jar.cookies.clear()
+    jar.clock = 0u64
+}
+
+priv fn strip_trailing_dots(host: str) -> str {
+    let end = host.len()
+    while end > 0u64 && host.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    host[0..end].clone()
+}
+
+priv fn default_cookie_path(req_path: str) -> str {
+    if req_path.is_empty() || !req_path.starts_with("/") {
+        return "/"
+    }
+    let last_slash: u64 = 0u64
+    for i in 0..req_path.len() {
+        if req_path.byte(i) == 47u8 { last_slash = i }
+    }
+    if last_slash == 0u64 {
+        "/"
+    } else {
+        req_path[0..last_slash].clone()
+    }
+}
+
+priv fn domain_matches(req_host: str, cookie_domain: str, host_only: bool) -> bool {
+    if req_host == cookie_domain { return true }
+    if host_only { return false }
+    if req_host.len() <= cookie_domain.len() { return false }
+    let prefix_len = req_host.len() - cookie_domain.len()
+    req_host.byte(prefix_len - 1u64) == 46u8 && req_host.ends_with(cookie_domain)
+}
+
+priv fn path_matches(req_path: str, cookie_path: str) -> bool {
+    if req_path == cookie_path { return true }
+    if !req_path.starts_with(cookie_path) { return false }
+    if cookie_path.ends_with("/") { return true }
+    req_path.len() > cookie_path.len() && req_path.byte(cookie_path.len()) == 47u8
+}
+
+priv fn find_byte_in(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cookie_parse_url(raw_url: str) -> Option<(str, str, str)> {
+    let .Some(u) = crimson.core.Url.parse(raw_url) else { return .None }
+    if u.scheme != "http" && u.scheme != "https" { return .None }
+    let host = strip_trailing_dots(crimson.core.ascii_lower(u.host.trim()))
+    if host.is_empty() { return .None }
+    let path = if u.path.is_empty() { "/" } else { u.path }
+    .Some((u.scheme, host, path))
+}
+
+priv fn remove_cookie_slot(mut jar: CookieJar, idx: u64) {
+    let n = jar.cookies.len()
+    if idx >= n { return }
+    let last = n - 1u64
+    if idx != last {
+        jar.cookies[idx] = Cookie {
+            name: jar.cookies[last].name.clone()
+            value: jar.cookies[last].value.clone()
+            domain: jar.cookies[last].domain.clone()
+            path: jar.cookies[last].path.clone()
+            host_only: jar.cookies[last].host_only
+            secure: jar.cookies[last].secure
+            http_only: jar.cookies[last].http_only
+            same_site: jar.cookies[last].same_site.clone()
+            stamp: jar.cookies[last].stamp
+        }
+    }
+    let _ = try { jar.cookies.pop()? } catch { std.NotFound { .. } => return }
+}
+
+/// Parse a `Set-Cookie` response header for `url` and store/update/delete it in `jar`.
+pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str) {
+    let .Some((_, req_host, req_path)) = cookie_parse_url(url) else { return }
+    let parts = header_val.split(";")
+    if parts.is_empty() { return }
+
+    let pair = parts[0u64].trim()
+    let .Some(eq) = find_byte_in(pair, 61u8) else { return }
+    let name = pair[0..eq].trim()
+    let value = pair[eq + 1..pair.len()].trim()
+    if name.is_empty() { return }
+
+    let domain = req_host.clone()
+    let host_only = true
+    let path = default_cookie_path(req_path)
+    let secure = false
+    let http_only = false
+    let same_site = ""
+    let has_max_age = false
+    let expired_by_max_age = false
+    let expired_by_date = false
+
+    for i in 1..parts.len() {
+        let attr = parts[i].trim()
+        if attr.is_empty() { continue }
+        let (ak, av) = if find_byte_in(attr, 61u8) is .Some(aeq) {
+            (crimson.core.ascii_lower(attr[0..aeq].trim()), attr[aeq + 1..attr.len()].trim())
+        } else {
+            (crimson.core.ascii_lower(attr), "")
+        }
+
+        if ak == "domain" {
+            let raw_d = crimson.core.ascii_lower(av)
+            let stripped = if raw_d.starts_with(".") { raw_d[1..raw_d.len()].clone() } else { raw_d }
+            let clean_d = strip_trailing_dots(stripped)
+            if clean_d.is_empty() { continue }
+            // Reject single-label public suffix unless request host itself matches
+            if !clean_d.contains(".") && req_host != clean_d {
+                return
+            }
+            // RFC 6265: request host must domain-match the Domain attribute
+            if !domain_matches(req_host, clean_d, false) {
+                return
+            }
+            domain = clean_d
+            host_only = false
+        } else if ak == "path" {
+            if av.starts_with("/") {
+                path = av
+            }
+        } else if ak == "secure" {
+            secure = true
+        } else if ak == "httponly" {
+            http_only = true
+        } else if ak == "samesite" {
+            same_site = crimson.core.ascii_lower(av)
+        } else if ak == "max-age" {
+            let parsed: Option<i64> = try { std.num.parse_i64(av)? }
+            if parsed is .Some(secs) {
+                has_max_age = true
+                expired_by_max_age = secs <= 0
+            }
+        } else if ak == "expires" {
+            if av.contains("1970") {
+                expired_by_date = true
+            }
+        }
+    }
+
+    let should_delete = if has_max_age { expired_by_max_age } else { expired_by_date }
+
+    let existing_slot: Option<u64> = for i in 0..jar.cookies.len() {
+        if jar.cookies[i].name == name && jar.cookies[i].domain == domain && jar.cookies[i].path == path {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+
+    if should_delete {
+        if existing_slot is .Some(slot) {
+            remove_cookie_slot(mut jar, slot)
+        }
+        return
+    }
+
+    jar.clock += 1u64
+    let cookie = Cookie {
+        name
+        value
+        domain
+        path
+        host_only
+        secure
+        http_only
+        same_site
+        stamp: jar.clock
+    }
+
+    if existing_slot is .Some(slot) {
+        jar.cookies[slot] = move cookie
+        return
+    }
+
+    if jar.cookies.len() >= jar.max_cookies {
+        let victim: u64 = 0u64
+        let oldest = jar.cookies[0u64].stamp
+        for i in 1..jar.cookies.len() {
+            if jar.cookies[i].stamp < oldest {
+                oldest = jar.cookies[i].stamp
+                victim = i
+            }
+        }
+        jar.cookies[victim] = move cookie
+        return
+    }
+
+    jar.cookies.push(move cookie)
+}
+
+/// Build the `Cookie` HTTP request header value for `url` (or `""` if no cookies match).
+pub fn CookieJar.cookie_header_for(jar: CookieJar, url: str) -> str {
+    let .Some((scheme, req_host, req_path)) = cookie_parse_url(url) else { return "" }
+    let is_https = scheme == "https"
+
+    let matched: Vec<u64> = []
+    for i in 0..jar.cookies.len() {
+        if jar.cookies[i].secure && !is_https { continue }
+        if !domain_matches(req_host, jar.cookies[i].domain, jar.cookies[i].host_only) { continue }
+        if !path_matches(req_path, jar.cookies[i].path) { continue }
+        matched.push(i)
+    }
+    if matched.is_empty() { return "" }
+
+    // RFC 6265 §5.4: order longer Path matches first
+    let mn = matched.len()
+    for i in 1..mn {
+        let key_idx = matched[i]
+        let key_len = jar.cookies[key_idx].path.len()
+        let j = i
+        while j > 0u64 && jar.cookies[matched[j - 1u64]].path.len() < key_len {
+            matched[j] = matched[j - 1u64]
+            j -= 1u64
+        }
+        matched[j] = key_idx
+    }
+
+    let out = std.bytes.Bytes.new()
+    for mi in 0..mn {
+        if mi > 0u64 { out.push_str("; ") }
+        let idx = matched[mi]
+        out.push_str(jar.cookies[idx].name)
+        out.push_byte(61u8)
+        out.push_str(jar.cookies[idx].value)
+    }
+    out.to_str() ?? ""
+}

@@ -150,7 +150,9 @@ pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: Ra
     let shear: f32 = if fake_italic { 0.2 } else { 0.0 }
 
     let raw_x0 = outline.x_min.to_f32() * scale
-    let raw_x1 = outline.x_max.to_f32() * scale + (if fake_italic { outline.y_max.to_f32() * scale * shear } else { 0.0 })
+    let raw_x1 = outline.x_max.to_f32() * scale
+        + (if fake_italic { outline.y_max.to_f32() * scale * shear } else { 0.0 })
+        + (if fake_bold { 1.0 } else { 0.0 })
     let raw_y0 = -outline.y_max.to_f32() * scale
     let raw_y1 = -outline.y_min.to_f32() * scale
 
@@ -251,7 +253,8 @@ pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: Ra
     }
 }
 
-/// Collection of parsed TrueType faces (Regular, Bold, Italic, Monospace) plus an O(1) glyph bitmap cache.
+/// Collection of parsed TrueType faces (Regular, Bold, Italic, Monospace) plus a bounded
+/// O(1) LRU glyph bitmap cache (default 2,048 glyphs for low-RAM multi-tab browsing).
 pub struct FontSet {
     pub regular: Option<FontFace>
     pub bold: Option<FontFace>
@@ -260,6 +263,10 @@ pub struct FontSet {
     pub cache_keys: Vec<u64>
     pub cache_vals: Vec<GlyphBitmap>
     pub cache_index: Map<u64, u64>
+    pub cache_stamps: Vec<u64> = []
+    pub cache_clock: u64 = 0u64
+    pub cache_max_entries: u64 = 2048u64
+    pub cache_evictions: u64 = 0u64
 }
 
 pub fn FontSet.empty() -> FontSet {
@@ -271,6 +278,10 @@ pub fn FontSet.empty() -> FontSet {
         cache_keys: []
         cache_vals: []
         cache_index: Map.new<u64, u64>()
+        cache_stamps: []
+        cache_clock: 0u64
+        cache_max_entries: 2048u64
+        cache_evictions: 0u64
     }
 }
 
@@ -278,6 +289,8 @@ priv fn clear_glyph_cache(mut fs: FontSet) {
     fs.cache_keys.clear()
     fs.cache_vals.clear()
     fs.cache_index.clear()
+    fs.cache_stamps.clear()
+    fs.cache_clock = 0u64
 }
 
 pub fn FontSet.has_fonts(fs: FontSet) -> bool {
@@ -286,6 +299,19 @@ pub fn FontSet.has_fonts(fs: FontSet) -> bool {
 
 pub fn FontSet.cache_len(fs: FontSet) -> u64 {
     fs.cache_vals.len()
+}
+
+pub fn FontSet.cache_cap(fs: FontSet) -> u64 {
+    if fs.cache_max_entries == 0u64 { 2048u64 } else { fs.cache_max_entries }
+}
+
+/// Configure the maximum number of cached glyph bitmaps (defaults to 2,048 when `0` is passed).
+pub fn FontSet.set_cache_cap(mut fs: FontSet, max_entries: u64) {
+    let eff = if max_entries == 0u64 { 2048u64 } else { max_entries }
+    fs.cache_max_entries = eff
+    if fs.cache_vals.len() > eff {
+        clear_glyph_cache(mut fs)
+    }
 }
 
 pub fn FontSet.load_regular(mut fs: FontSet, bytes: [u8]) -> bool {
@@ -326,6 +352,24 @@ pub fn FontSet.load_mono(mut fs: FontSet, bytes: [u8]) -> bool {
     } else {
         false
     }
+}
+
+/// Return TrueType `kern` Format 0 pair kerning adjustment in CSS pixels between `prev_cp`
+/// and `cur_cp` for `spec` (e.g., tightening pairs like `AV`, `To`, `Wa`, `LT`).
+pub fn FontSet.kern_advance_px(fs: FontSet, prev_cp: u32, cur_cp: u32, spec: crimson.core.FontSpec) -> f32 {
+    if spec.monospace {
+        if fs.mono is .Some(f) { return f.kern_advance_px(prev_cp, cur_cp, spec.size_px) }
+    }
+    if spec.bold {
+        if fs.bold is .Some(f) { return f.kern_advance_px(prev_cp, cur_cp, spec.size_px) }
+    }
+    if spec.italic {
+        if fs.italic is .Some(f) { return f.kern_advance_px(prev_cp, cur_cp, spec.size_px) }
+    }
+    if fs.regular is .Some(f) {
+        return f.kern_advance_px(prev_cp, cur_cp, spec.size_px)
+    }
+    0.0
 }
 
 pub fn FontSet.glyph_advance_px(fs: FontSet, cp: u32, spec: crimson.core.FontSpec) -> f32 {
@@ -403,6 +447,10 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
     let key = (style_bits << 56u64) | ((sz_q & 0xFFFFu64) << 32u64) | cp.to_u64()
 
     if fs.cache_index.lookup(key) is .Some(slot) {
+        fs.cache_clock += 1u64
+        if slot < fs.cache_stamps.len() {
+            fs.cache_stamps[slot] = fs.cache_clock
+        }
         return .Some(slot)
     }
 
@@ -418,13 +466,37 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
         return .None
     }
 
-    // Cap cache size to 4096 glyphs to bound memory
-    if fs.cache_vals.len() >= 4096u64 {
-        clear_glyph_cache(mut fs)
+    let cap = fs.cache_cap()
+    fs.cache_clock += 1u64
+    let stamp = fs.cache_clock
+
+    // Bounded LRU eviction in-place when glyph cache reaches cap (default 2,048 glyphs)
+    if fs.cache_vals.len() >= cap {
+        let victim: u64 = 0u64
+        let oldest = if !fs.cache_stamps.is_empty() { fs.cache_stamps[0u64] } else { 0u64 }
+        let n = fs.cache_stamps.len()
+        for i in 1..n {
+            if fs.cache_stamps[i] < oldest {
+                oldest = fs.cache_stamps[i]
+                victim = i
+            }
+        }
+        let old_key = fs.cache_keys[victim]
+        let _ = fs.cache_index.remove(old_key)
+        fs.cache_keys[victim] = key
+        fs.cache_vals[victim] = move bmp
+        if victim < fs.cache_stamps.len() {
+            fs.cache_stamps[victim] = stamp
+        }
+        fs.cache_index.insert(key, victim)
+        fs.cache_evictions += 1u64
+        return .Some(victim)
     }
+
     let idx = fs.cache_vals.len()
     fs.cache_keys.push(key)
     fs.cache_vals.push(move bmp)
+    fs.cache_stamps.push(stamp)
     fs.cache_index.insert(key, idx)
     .Some(idx)
 }

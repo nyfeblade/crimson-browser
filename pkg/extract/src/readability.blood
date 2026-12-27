@@ -1,0 +1,655 @@
+/// Smart Readability / Main-Content Extractor (`crimson.extract`). Zero capabilities.
+/// Scores candidate DOM containers (`<article>`, `<main>`, `<div>`, `<section>`) by paragraph
+/// text density, punctuation richness, semantic tag boosts, and heavy penalties for high
+/// link-density and boilerplate (`<nav>`, `<aside>`, `<footer>`, `<header>`, ads, sidebars, comments).
+namespace crimson.extract
+
+@derive(Eq, Show)
+pub struct ArticleResult {
+    pub title: str
+    pub byline: str
+    pub markdown: str
+    pub excerpt: str
+    pub word_count: u64
+    pub reading_time_min: u64
+}
+
+@derive(Copy)
+priv struct ContainerMetrics {
+    total_chars: u64
+    link_chars: u64
+    p_count: u64
+    p_chars: u64
+    punct_count: u64
+    boilerplate_blocks: u64
+}
+
+priv fn effective_base_url(doc: crimson.dom.Document, base_url: str) -> str {
+    let trimmed = base_url.trim()
+    if !trimmed.is_empty() { trimmed } else { doc.base_url.clone() }
+}
+
+priv fn resolve_url_against(base_url: str, href: str) -> str {
+    let trimmed = href.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+        || trimmed.starts_with("about:") || trimmed.starts_with("data:")
+        || trimmed.starts_with("mailto:") || trimmed.starts_with("javascript:")
+    {
+        return trimmed
+    }
+    if crimson.core.Url.parse(base_url) is .Some(base) {
+        if crimson.core.Url.resolve(base, trimmed) is .Some(res) {
+            return crimson.core.Url.to_string(res)
+        }
+    }
+    trimmed
+}
+
+priv fn split_ident_tokens(raw: str) -> Vec<str> {
+    let lower = crimson.core.ascii_lower(raw)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if crimson.core.is_ascii_alnum(b) {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+priv fn is_hard_negative_token(tok: str) -> bool {
+    tok == "sidebar" || tok == "comment" || tok == "comments" || tok == "disqus"
+        || tok == "ad" || tok == "ads" || tok == "advert" || tok == "advertisement"
+        || tok == "adslot" || tok == "sponsor" || tok == "sponsored" || tok == "promo"
+        || tok == "banner" || tok == "cookie" || tok == "cookies" || tok == "consent"
+        || tok == "newsletter" || tok == "subscribe" || tok == "signup"
+        || tok == "share" || tok == "social" || tok == "related" || tok == "recommended"
+        || tok == "breadcrumb" || tok == "breadcrumbs" || tok == "navbar" || tok == "menu"
+        || tok == "footer" || tok == "popup" || tok == "modal" || tok == "outbrain"
+        || tok == "taboola" || tok == "topbar" || tok == "masthead"
+}
+
+priv fn is_soft_negative_token(tok: str) -> bool {
+    tok == "nav" || tok == "navigation" || tok == "aside" || tok == "header"
+        || tok == "widget" || tok == "pagination" || tok == "pager" || tok == "meta"
+        || tok == "toolbar" || tok == "login"
+}
+
+priv fn is_positive_token(tok: str) -> bool {
+    tok == "article" || tok == "content" || tok == "entry" || tok == "main"
+        || tok == "post" || tok == "story" || tok == "body" || tok == "prose"
+        || tok == "markdown" || tok == "blog" || tok == "text" || tok == "primary"
+        || tok == "essay" || tok == "chapter" || tok == "detail" || tok == "readable"
+}
+
+priv fn element_has_attr(doc: crimson.dom.Document, id: crimson.core.NodeId, name: str) -> bool {
+    doc.get_attr(id, name).is_some()
+}
+
+priv fn is_hidden_element(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    if element_has_attr(doc, id, "hidden") { return true }
+    if doc.get_attr(id, "aria-hidden") is .Some(v) {
+        if crimson.core.ascii_lower(v.trim()) == "true" { return true }
+    }
+    false
+}
+
+priv fn is_non_content_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "noscript" || tag == "template"
+        || tag == "head" || tag == "svg" || tag == "iframe"
+}
+
+priv fn is_boilerplate_tag(tag: str) -> bool {
+    tag == "nav" || tag == "aside" || tag == "footer" || tag == "header" || tag == "form"
+}
+
+priv fn class_id_weight(doc: crimson.dom.Document, id: crimson.core.NodeId) -> (i64, bool) {
+    let score: i64 = 0
+    let hard_neg = false
+    let attrs_to_check: Vec<str> = []
+    if doc.get_attr(id, "class") is .Some(c) { attrs_to_check.push(c) }
+    if doc.get_attr(id, "id") is .Some(i) { attrs_to_check.push(i) }
+    for raw in attrs_to_check {
+        let toks = split_ident_tokens(raw)
+        for tok in toks {
+            if is_hard_negative_token(tok) {
+                score -= 45
+                hard_neg = true
+            } else if is_soft_negative_token(tok) {
+                score -= 25
+            } else if is_positive_token(tok) {
+                score += 20
+            }
+        }
+    }
+    (score, hard_neg)
+}
+
+priv fn is_boilerplate_element(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(id) { return true }
+    let idx = id.index()
+    if !(doc.nodes[idx].kind is .Element) { return false }
+    let tag = doc.nodes[idx].tag
+    if is_non_content_tag(tag) || is_boilerplate_tag(tag) || is_hidden_element(doc, id) {
+        return true
+    }
+    if doc.get_attr(id, "role") is .Some(role) {
+        let lr = crimson.core.ascii_lower(role.trim())
+        if lr == "navigation" || lr == "banner" || lr == "contentinfo"
+            || lr == "complementary" || lr == "search" || lr == "dialog"
+        {
+            return true
+        }
+    }
+    let (w, hard_neg) = class_id_weight(doc, id)
+    if hard_neg { return true }
+    if tag != "article" && tag != "main" && w <= -25 { return true }
+    false
+}
+
+priv fn has_boilerplate_ancestor(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    let cur = doc.nodes[id.index()].parent
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 128u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element {
+            let tag = doc.nodes[idx].tag
+            if tag == "body" || tag == "html" { return false }
+            if is_boilerplate_element(doc, cur) { return true }
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn count_punctuation(s: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn collect_container_metrics(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    in_link: bool
+    mut m: ContainerMetrics
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Text => {
+            let collapsed = crimson.core.collapse_whitespace(doc.nodes[idx].text).trim()
+            let n = collapsed.len()
+            if n > 0u64 {
+                m.total_chars += n
+                if in_link {
+                    m.link_chars += n
+                } else {
+                    m.punct_count += count_punctuation(collapsed)
+                }
+            }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+            if depth > 0u64 && is_boilerplate_element(doc, id) {
+                m.boilerplate_blocks += 1u64
+            }
+            if tag == "p" || tag == "blockquote" {
+                let ptxt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if ptxt.len() >= 25u64 {
+                    m.p_count += 1u64
+                    m.p_chars += ptxt.len()
+                }
+            }
+            let next_in_link = in_link || tag == "a"
+            let kids = doc.children(id)
+            for k in kids {
+                collect_container_metrics(doc, k, next_in_link, mut m, depth + 1u64)
+            }
+        }
+        .Document => {
+            let kids = doc.children(id)
+            for k in kids {
+                collect_container_metrics(doc, k, in_link, mut m, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn score_candidate(doc: crimson.dom.Document, id: crimson.core.NodeId) -> f32 {
+    let idx = id.index()
+    let tag = doc.nodes[idx].tag
+    let m = ContainerMetrics {
+        total_chars: 0u64
+        link_chars: 0u64
+        p_count: 0u64
+        p_chars: 0u64
+        punct_count: 0u64
+        boilerplate_blocks: 0u64
+    }
+    collect_container_metrics(doc, id, false, mut m, 0u64)
+    if m.total_chars == 0u64 { return -1000.0 }
+
+    let non_link = if m.total_chars > m.link_chars { m.total_chars - m.link_chars } else { 0u64 }
+    let link_density = m.link_chars.to_f32() / m.total_chars.to_f32()
+
+    let score: f32 = 0.0
+    // Semantic tag boosts
+    if tag == "article" {
+        score += 38.0
+    } else if tag == "main" {
+        score += 32.0
+    } else if tag == "section" {
+        score += 8.0
+    } else if tag == "div" {
+        score += 2.0
+    }
+    if doc.get_attr(id, "role") is .Some(role) {
+        let lr = crimson.core.ascii_lower(role.trim())
+        if lr == "main" || lr == "article" { score += 28.0 }
+    }
+
+    // Class/id heuristics
+    let (cw, _) = class_id_weight(doc, id)
+    score += cw.to_f32()
+
+    // Paragraph density & punctuation richness
+    let p_bonus = m.p_count.to_f32() * 14.0 + crimson.core.min_f32(m.p_chars.to_f32() / 18.0, 220.0)
+    let text_bonus = crimson.core.min_f32(non_link.to_f32() / 24.0, 180.0)
+    let punct_bonus = crimson.core.min_f32(m.punct_count.to_f32() * 2.5, 90.0)
+    let content_score = (p_bonus + text_bonus + punct_bonus) * (1.0 - link_density)
+    score += content_score
+
+    // Heavy penalties for link-heavy blocks, tiny blocks, and wrappers enclosing boilerplate
+    if link_density > 0.45 {
+        score -= 60.0 * link_density
+    }
+    if non_link < 25u64 {
+        score -= 25.0
+    }
+    score -= m.boilerplate_blocks.to_f32() * 18.0
+    score
+}
+
+priv fn write_article_md(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    base_url: str
+    mut out: std.bytes.Bytes
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Text => {
+            let collapsed = crimson.core.collapse_whitespace(doc.nodes[idx].text)
+            if !collapsed.trim().is_empty() {
+                out.push_str(collapsed)
+            }
+        }
+        .Document => {
+            let kids = doc.children(id)
+            for k in kids { write_article_md(doc, k, base_url, mut out, depth + 1u64) }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+            if depth > 0u64 && is_boilerplate_element(doc, id) { return }
+
+            if tag == "h1" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("\n# $txt\n\n") }
+                return
+            }
+            if tag == "h2" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("\n## $txt\n\n") }
+                return
+            }
+            if tag == "h3" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("\n### $txt\n\n") }
+                return
+            }
+            if tag == "h4" || tag == "h5" || tag == "h6" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("\n#### $txt\n\n") }
+                return
+            }
+            if tag == "br" {
+                out.push_str("\n")
+                return
+            }
+            if tag == "hr" {
+                out.push_str("\n---\n\n")
+                return
+            }
+            if tag == "pre" {
+                let txt = doc.text_content(id)
+                out.push_str("\n```\n$txt\n```\n\n")
+                return
+            }
+            if tag == "code" {
+                let txt = doc.text_content(id)
+                out.push_str("`$txt`")
+                return
+            }
+            if tag == "a" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if doc.get_attr(id, "href") is .Some(raw_href) {
+                    let href = resolve_url_against(base_url, raw_href)
+                    if !txt.is_empty() && !href.is_empty() {
+                        out.push_str("[$txt]($href)")
+                    } else if !href.is_empty() {
+                        out.push_str("<$href>")
+                    } else if !txt.is_empty() {
+                        out.push_str(txt)
+                    }
+                    return
+                }
+            }
+            if tag == "img" {
+                let alt = crimson.core.collapse_whitespace(doc.get_attr(id, "alt") ?? "").trim()
+                if !alt.is_empty() {
+                    if doc.get_attr(id, "src") is .Some(raw_src) {
+                        let src = resolve_url_against(base_url, raw_src)
+                        if !src.is_empty() {
+                            out.push_str("![$alt]($src)")
+                            return
+                        }
+                    }
+                    out.push_str("[$alt]")
+                }
+                return
+            }
+            if tag == "li" {
+                out.push_str("- ")
+                let kids = doc.children(id)
+                for k in kids { write_article_md(doc, k, base_url, mut out, depth + 1u64) }
+                out.push_str("\n")
+                return
+            }
+            if tag == "blockquote" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("\n> $txt\n\n") }
+                return
+            }
+            if tag == "strong" || tag == "b" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("**$txt**") }
+                return
+            }
+            if tag == "em" || tag == "i" {
+                let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                if !txt.is_empty() { out.push_str("*$txt*") }
+                return
+            }
+            let is_block = tag == "p" || tag == "div" || tag == "section" || tag == "article"
+                || tag == "main" || tag == "ul" || tag == "ol" || tag == "tr" || tag == "figure"
+            if is_block { out.push_str("\n") }
+            let kids = doc.children(id)
+            for k in kids { write_article_md(doc, k, base_url, mut out, depth + 1u64) }
+            if is_block { out.push_str("\n") }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_article_plain_text(doc: crimson.dom.Document, id: crimson.core.NodeId, mut out: std.bytes.Bytes, depth: u64) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Text => {
+            let t = crimson.core.collapse_whitespace(doc.nodes[idx].text).trim()
+            if !t.is_empty() {
+                if !out.is_empty() { out.push_byte(32u8) }
+                out.push_str(t)
+            }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+            if depth > 0u64 && is_boilerplate_element(doc, id) { return }
+            let kids = doc.children(id)
+            for k in kids { collect_article_plain_text(doc, k, mut out, depth + 1u64) }
+        }
+        .Document => {
+            let kids = doc.children(id)
+            for k in kids { collect_article_plain_text(doc, k, mut out, depth + 1u64) }
+        }
+        _ => ()
+    }
+}
+
+priv fn count_words(s: str) -> u64 {
+    let words: u64 = 0u64
+    let in_word = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if crimson.core.is_ascii_whitespace(b) {
+            in_word = false
+        } else if !in_word {
+            words += 1u64
+            in_word = true
+        }
+    }
+    words
+}
+
+priv fn collapse_blank_lines(raw: str) -> str {
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    let nl_run: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 10u8 {
+            nl_run += 1u64
+            if nl_run <= 2u64 { clean.push_byte(10u8) }
+        } else {
+            nl_run = 0u64
+            clean.push_byte(b)
+        }
+    }
+    (clean.to_str() ?? raw).trim()
+}
+
+priv fn find_meta_content(doc: crimson.dom.Document, key_lower: str) -> str {
+    let metas = doc.find_all_tag("meta")
+    for mid in metas {
+        let matched = false
+        if doc.get_attr(mid, "name") is .Some(n) {
+            if crimson.core.ascii_lower(n.trim()) == key_lower { matched = true }
+        }
+        if !matched {
+            if doc.get_attr(mid, "property") is .Some(p) {
+                if crimson.core.ascii_lower(p.trim()) == key_lower { matched = true }
+            }
+        }
+        if matched {
+            if doc.get_attr(mid, "content") is .Some(c) {
+                let trimmed = crimson.core.collapse_whitespace(c).trim()
+                if !trimmed.is_empty() { return trimmed }
+            }
+        }
+    }
+    ""
+}
+
+priv fn find_first_tag_in_subtree(doc: crimson.dom.Document, root: crimson.core.NodeId, target_tag: str, depth: u64) -> Option<crimson.core.NodeId> {
+    if !doc.is_valid(root) || depth > 128u64 { return .None }
+    let idx = root.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = doc.nodes[idx].tag
+        if is_non_content_tag(tag) || is_hidden_element(doc, root) { return .None }
+        if depth > 0u64 && is_boilerplate_element(doc, root) { return .None }
+        if tag == target_tag { return .Some(root) }
+    }
+    let kids = doc.children(root)
+    for k in kids {
+        if find_first_tag_in_subtree(doc, k, target_tag, depth + 1u64) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn extract_article_title(doc: crimson.dom.Document, winner: crimson.core.NodeId) -> str {
+    if find_first_tag_in_subtree(doc, winner, "h1", 0u64) is .Some(h1) {
+        let txt = crimson.core.collapse_whitespace(doc.text_content(h1)).trim()
+        if !txt.is_empty() { return txt }
+    }
+    let og = find_meta_content(doc, "og:title")
+    if !og.is_empty() { return og }
+    let doc_title = doc.title()
+    if !doc_title.is_empty() { return doc_title }
+    if doc.find_first_tag("h1") is .Some(h1) {
+        return crimson.core.collapse_whitespace(doc.text_content(h1)).trim()
+    }
+    ""
+}
+
+priv fn extract_article_byline(doc: crimson.dom.Document) -> str {
+    let meta_author = find_meta_content(doc, "author")
+    if !meta_author.is_empty() { return meta_author }
+    let art_author = find_meta_content(doc, "article:author")
+    if !art_author.is_empty() { return art_author }
+
+    let n = doc.nodes.len()
+    for i in 0..n {
+        if !(doc.nodes[i].kind is .Element) { continue }
+        let id = doc.nodes[i].id
+        let is_byline = false
+        if doc.get_attr(id, "rel") is .Some(r) {
+            if crimson.core.ascii_lower(r.trim()) == "author" { is_byline = true }
+        }
+        if !is_byline {
+            if doc.get_attr(id, "itemprop") is .Some(ip) {
+                if crimson.core.ascii_lower(ip.trim()) == "author" { is_byline = true }
+            }
+        }
+        if !is_byline {
+            let raw = (doc.get_attr(id, "class") ?? "")
+            let id_attr = (doc.get_attr(id, "id") ?? "")
+            let toks = split_ident_tokens("$raw $id_attr")
+            for tok in toks {
+                if tok == "byline" || tok == "author" {
+                    is_byline = true
+                    break
+                }
+            }
+        }
+        if is_byline {
+            let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+            if !txt.is_empty() && txt.len() <= 120u64 {
+                return txt
+            }
+        }
+    }
+    ""
+}
+
+priv fn truncate_excerpt(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    let prefix = s[0..cut].trim()
+    "$prefix..."
+}
+
+priv fn find_first_paragraph_text(doc: crimson.dom.Document, id: crimson.core.NodeId, depth: u64) -> str {
+    if !doc.is_valid(id) || depth > 128u64 { return "" }
+    let idx = id.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = doc.nodes[idx].tag
+        if is_non_content_tag(tag) || is_hidden_element(doc, id) { return "" }
+        if depth > 0u64 && is_boilerplate_element(doc, id) { return "" }
+        if tag == "p" {
+            let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+            if txt.len() >= 25u64 { return txt }
+        }
+    }
+    let kids = doc.children(id)
+    for k in kids {
+        let found = find_first_paragraph_text(doc, k, depth + 1u64)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+/// Smart Readability / Main-Content Extractor.
+/// Scores candidate `<article>`, `<main>`, `<div>`, and `<section>` containers, strips
+/// navigation/sidebars/ads/comments, and returns clean Markdown, metadata, and reading time.
+pub fn extract_article(doc: crimson.dom.Document, base_url: str) -> ArticleResult {
+    let eff_base = effective_base_url(doc, base_url)
+    let best_id = doc.find_first_tag("body") ?? doc.root
+    let best_score: f32 = -1000000.0
+    let found_candidate = false
+
+    let n = doc.nodes.len()
+    for i in 0..n {
+        if !(doc.nodes[i].kind is .Element) { continue }
+        let tag = doc.nodes[i].tag
+        if tag != "article" && tag != "main" && tag != "div" && tag != "section" {
+            continue
+        }
+        let cid = doc.nodes[i].id
+        if is_boilerplate_element(doc, cid) || has_boilerplate_ancestor(doc, cid) {
+            continue
+        }
+        let sc = score_candidate(doc, cid)
+        if !found_candidate || sc > best_score {
+            best_score = sc
+            best_id = cid
+            found_candidate = true
+        }
+    }
+
+    let md_buf = std.bytes.Bytes.new()
+    write_article_md(doc, best_id, eff_base, mut md_buf, 0u64)
+    let markdown = collapse_blank_lines(md_buf.to_str() ?? "")
+
+    let plain_buf = std.bytes.Bytes.new()
+    collect_article_plain_text(doc, best_id, mut plain_buf, 0u64)
+    let plain_text = (plain_buf.to_str() ?? "").trim()
+    let word_count = count_words(plain_text)
+    let reading_time_min = if word_count == 0u64 { 0u64 } else { (word_count + 199u64) / 200u64 }
+
+    let title = extract_article_title(doc, best_id)
+    let byline = extract_article_byline(doc)
+
+    let raw_excerpt = find_first_paragraph_text(doc, best_id, 0u64)
+    let excerpt = if !raw_excerpt.is_empty() {
+        truncate_excerpt(raw_excerpt, 240u64)
+    } else {
+        let meta_desc = find_meta_content(doc, "description")
+        if !meta_desc.is_empty() {
+            truncate_excerpt(meta_desc, 240u64)
+        } else {
+            truncate_excerpt(plain_text, 240u64)
+        }
+    }
+
+    ArticleResult {
+        title
+        byline
+        markdown
+        excerpt
+        word_count
+        reading_time_min
+    }
+}
