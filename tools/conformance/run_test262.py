@@ -21,19 +21,141 @@ from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CLI = ROOT / "bin" / "crimson-cli"
+DEFAULT_CLI = ROOT / "bin" / "crimson-cli"
+
+
+def resolve_cli(explicit: str = "") -> Path:
+    if explicit:
+        return Path(explicit)
+    env_cli = os.environ.get("CRIMSON_CLI", "").strip()
+    if env_cli:
+        return Path(env_cli)
+    if DEFAULT_CLI.exists():
+        return DEFAULT_CLI
+    # Worktree fallback: locate main repo's bin/crimson-cli if running inside a git worktree
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if r.returncode == 0:
+            common = Path(r.stdout.strip())
+            if not common.is_absolute():
+                common = (ROOT / common).resolve()
+            cand = common.parent / "bin" / "crimson-cli"
+            if cand.exists():
+                return cand
+    except OSError:
+        pass
+    return DEFAULT_CLI
+
+
+CLI = DEFAULT_CLI
 
 SELF_CHECK_CASES = [
+    # --- Closures, Scope & Functions ---
+    ("closures_let_loop", "const fns = []; for (let i = 0; i < 20; i++) fns.push(() => i * i); fns[9]()", "81"),
+    ("closure_counter_state", "function make(n){ return () => ++n; } const c = make(10); c(); c(); c()", "13"),
+    ("default_params_expr", "function f(a, b = a * 3, c = b + 1) { return a + b + c; } f(4)", "29"),
+    ("arrow_lexical_this", "const obj = { v: 15, getFn() { return (x) => this.v + x; } }; obj.getFn()(27)", "42"),
+    ("higher_order_compose", "const comp = (f, g) => x => f(g(x)); const fn = comp(x => x * 2, x => x + 5); fn(16)", "42"),
+    ("iife_block_shadow", "let x = 1; const r = (() => { let x = 5; { let x = 9; } return x; })(); x * 10 + r", "15"),
+
+    # --- Classes & Inheritance ---
     ("class_extends_super", "class A{constructor(x){this.x=x} f(){return this.x}} class B extends A{constructor(x){super(x*2)} f(){return super.f()+1}} new B(10).f()", "21"),
-    ("async_await_promise", "(async () => { const a = await Promise.resolve(19); const b = await Promise.resolve(23); console.log(a + b); })();", "42"),
-    ("destructuring_spread", "const {a, b: [c, ...rest]} = {a: 1, b: [2, 3, 4]}; a + c + rest.length", "5"),
-    ("optional_nullish", "const o = {a: null}; (o?.a?.b ?? 'ok') + ':' + (o?.missing?.() ?? 7)", "ok:7"),
-    ("map_set_iter", "const m = new Map([['k', 10]]); m.set('k', m.get('k') + 5); const s = new Set([1,1,2,3]); m.get('k') + s.size", "18"),
-    ("regexp_capture_replace", "'foo-123-bar'.replace(/([a-z]+)-(\\d+)/g, '$2:$1')", "123:foo-bar"),
-    ("for_in_proto", "const p = {a: 1}; const c = Object.create(p); c.b = 2; const ks = []; for (let k in c) ks.push(k); ks.join(',')", "b,a"),
-    ("closures_gc", "const fns = []; for (let i = 0; i < 20; i++) fns.push(() => i * i); fns[9]()", "81"),
+    ("class_static_getter_setter", "class C { static factor = 3; constructor(v){ this._v = v; } get val(){ return this._v * C.factor; } set val(x){ this._v = x + 1; } } const c = new C(2); c.val = 6; c.val", "21"),
+    ("class_private_field", "class Box { #secret = 10; add(x) { this.#secret += x; return this.#secret; } } new Box().add(32)", "42"),
     ("error_subclass", "class HttpErr extends Error { constructor(code, m){ super(m); this.code = code; } } const e = new HttpErr(404, 'nope'); (e instanceof Error) && (e instanceof HttpErr) && e.code === 404", "true"),
+
+    # --- Destructuring, Rest & Spread ---
+    ("destructuring_nested_rest", "const {a, b: [c, ...rest]} = {a: 1, b: [2, 3, 4]}; a + c + rest.length", "5"),
+    ("destructuring_defaults_rename", "const { x: px = 10, y: py = 20 } = { x: 7 }; px + py", "27"),
+    ("destructuring_param", "function area({w, h = 5}) { return w * h; } area({w: 8})", "40"),
+    ("spread_array_concat", "const a = [1, 2]; const b = [0, ...a, 3, ...[4, 5]]; b.join('-')", "0-1-2-3-4-5"),
+    ("spread_object_override", "const base = {a: 1, b: 2}; const merged = {...base, b: 9, c: 3}; `${merged.a}:${merged.b}:${merged.c}`", "1:9:3"),
+    ("rest_args_sum", "function sum(first, ...nums) { return nums.reduce((acc, n) => acc + n, first); } sum(10, 5, 15, 12)", "42"),
+
+    # --- Optional Chaining, Nullish & Logical Assignment ---
+    ("optional_nullish", "const o = {a: null}; (o?.a?.b ?? 'ok') + ':' + (o?.missing?.() ?? 7)", "ok:7"),
+    ("optional_index_call", "const o = { arr: [10, 20], fn: (x) => x + 1 }; (o?.arr?.[1] ?? 0) + (o?.fn?.(21) ?? 0)", "42"),
+    ("nullish_keeps_falsy", "(0 ?? 99) + ':' + ('' ?? 'x') + ':' + (false ?? true) + ':' + (undefined ?? 7)", "0::false:7"),
+    ("logical_assignment", "let a = null, b = 0, c = 5; a ??= 10; b ||= 20; c &&= 30; a + b + c", "60"),
+
+    # --- Template Literals ---
+    ("template_literal_expr", "const name = 'Crimson'; const n = 6; `${name} v0.${n}.0 -> ${n * 7}`", "Crimson v0.6.0 -> 42"),
+    ("template_literal_nested", "const a = 3, b = 4; `outer:${`(${a}+${b}=${a + b})`}`", "outer:(3+4=7)"),
+
+    # --- Array ES2023/2025 ---
+    ("array_map_filter_reduce", "[1, 2, 3, 4, 5, 6].filter(x => x % 2 === 0).map(x => x * x).reduce((a, b) => a + b, 0)", "56"),
+    ("array_flat_flatmap", "[[1, [2, 3]], [4]].flat(2).flatMap(x => [x, x * 10]).join(',')", "1,10,2,20,3,30,4,40"),
+    ("array_find_last", "const xs = [{id:1,v:5},{id:2,v:9},{id:3,v:9}]; xs.findLast(x => x.v === 9).id + ':' + xs.findLastIndex(x => x.v === 9)", "3:2"),
+    ("array_to_sorted_immutable", "const a = [3, 1, 4, 2]; const b = a.toSorted((x, y) => x - y); a.join('') + '/' + b.join('')", "3142/1234"),
+    ("array_to_reversed_immutable", "const a = [1, 2, 3]; const b = a.toReversed(); a.join('') + '/' + b.join('')", "123/321"),
+    ("array_to_spliced_immutable", "const a = [1, 2, 3, 4]; const b = a.toSpliced(1, 2, 9, 8); a.join('') + '/' + b.join('')", "1234/1984"),
+    ("array_with_immutable", "const a = [10, 20, 30]; const b = a.with(-1, 99); a.join(',') + '/' + b.join(',')", "10,20,30/10,20,99"),
+    ("array_at_from", "Array.from({length: 5}, (_, i) => i * 2).at(-2)", "6"),
+
+    # --- Object & Prototypes ---
+    ("object_keys_values_entries", "const o = {a: 1, b: 2, c: 3}; Object.keys(o).join('') + ':' + Object.values(o).reduce((x,y)=>x+y,0) + ':' + Object.entries(o).length", "abc:6:3"),
+    ("object_assign_hasown", "const o = Object.assign({a: 1}, {b: 2}); Object.hasOwn(o, 'b') && !Object.hasOwn(o, 'toString')", "true"),
+    ("object_from_entries", "const o = Object.fromEntries([['k1', 10], ['k2', 32]]); o.k1 + o.k2", "42"),
+    ("object_group_by", "const g = Object.groupBy([1, 2, 3, 4, 5], n => n % 2 === 0 ? 'even' : 'odd'); g.even.join(',') + '|' + g.odd.join(',')", "2,4|1,3,5"),
+    ("for_in_proto", "const p = {a: 1}; const c = Object.create(p); c.b = 2; const ks = []; for (let k in c) ks.push(k); ks.join(',')", "b,a"),
+
+    # --- String ---
+    ("string_replace_all_pad", "'a-b-c'.replaceAll('-', '_').padStart(8, '0')", "000a_b_c"),
+    ("string_trim_split_slice", "'  alpha,beta,gamma  '.trim().split(',').map(s => s.slice(0, 2)).join(':')", "al:be:ga"),
+    ("string_match_all", "[...'a1b22c333'.matchAll(/([a-z])(\\d+)/g)].map(m => m[1] + '=' + m[2]).join(';')", "a=1;b=22;c=333"),
+    ("string_starts_ends_repeat", "'crimson'.startsWith('cri') && 'crimson'.endsWith('son') && 'ab'.repeat(3) === 'ababab'", "true"),
+
+    # --- RegExp ---
+    ("regexp_capture_replace", "'foo-123-bar'.replace(/([a-z]+)-(\\d+)/g, '$2:$1')", "123:foo-bar"),
+    ("regexp_named_groups", "const m = '2026-12-27'.match(/(?<y>\\d{4})-(?<m>\\d{2})-(?<d>\\d{2})/); `${m.groups.d}/${m.groups.m}/${m.groups.y}`", "27/12/2026"),
+    ("regexp_backreference", "/^([a-z]+)-\\1$/.test('echo-echo') && !/^([a-z]+)-\\1$/.test('echo-diff')", "true"),
+    ("regexp_lookahead", "'10px 20em 30px'.match(/\\d+(?=px)/g).join(',')", "10,30"),
+    ("regexp_neg_lookahead_flags", "/^crimson/i.test('CRIMSON') && 'a1 b2 c3'.match(/[a-z](?!2)/g).join('') === 'ac'", "true"),
+
+    # --- Map & Set ---
+    ("map_set_iter", "const m = new Map([['k', 10]]); m.set('k', m.get('k') + 5); const s = new Set([1,1,2,3]); m.get('k') + s.size", "18"),
+    ("map_entries_delete", "const m = new Map([['a', 1], ['b', 2], ['c', 3]]); m.delete('b'); [...m.entries()].map(([k, v]) => k + v).join(',')", "a1,c3"),
+    ("set_membership_spread", "const s = new Set(['x', 'y', 'x', 'z']); s.delete('y'); s.has('z') + ':' + [...s].join('')", "true:xz"),
+
+    # --- Promises & Async/Await ---
+    ("async_await_promise", "(async () => { const a = await Promise.resolve(19); const b = await Promise.resolve(23); console.log(a + b); })();", "42"),
     ("promise_all", "Promise.all([Promise.resolve(2), Promise.resolve(5)]).then(a => console.log(a.join('+')));", "2+5"),
+    ("promise_reject_catch_finally", "let fin = 0; Promise.reject('boom').catch(e => e + '!').finally(() => { fin = 1; }).then(v => console.log(v + ':' + fin));", "boom!:1"),
+    ("promise_race", "Promise.race([Promise.resolve('first'), Promise.resolve('second')]).then(v => console.log(v));", "first"),
+    ("promise_all_settled", "Promise.allSettled([Promise.resolve(1), Promise.reject('no')]).then(rs => console.log(rs.map(r => r.status).join(',')));", "fulfilled,rejected"),
+    ("promise_any", "Promise.any([Promise.reject('e1'), Promise.resolve('winner'), Promise.resolve('late')]).then(v => console.log(v));", "winner"),
+    ("promise_with_resolvers", "const {promise, resolve} = Promise.withResolvers(); resolve(42); promise.then(v => console.log('pwr:' + v));", "pwr:42"),
+
+    # --- JSON ---
+    ("json_stringify_replacer_indent", "JSON.stringify({a: 1, b: 2, c: 3}, ['a', 'c'], 2).replace(/\\n/g, '|')", "{|  \"a\": 1,|  \"c\": 3|}"),
+    ("json_stringify_replacer_fn", "JSON.stringify({a: 2, b: 3, skip: 9}, (k, v) => k === 'skip' ? undefined : (typeof v === 'number' ? v * 10 : v))", "{\"a\":20,\"b\":30}"),
+    ("json_parse_nested_roundtrip", "const o = JSON.parse('{\"x\":10,\"arr\":[true,null,\"hi\"],\"nested\":{\"y\":32}}'); `${o.x + o.nested.y}:${o.arr[0]}:${o.arr[1]}:${o.arr[2]}`", "42:true:null:hi"),
+
+    # --- URL, URLSearchParams & structuredClone ---
+    ("url_parse_components", "const u = new URL('https://example.com:8443/docs/api?lang=en&v=6#top'); `${u.protocol}|${u.hostname}|${u.port}|${u.pathname}|${u.hash}`", "https:|example.com|8443|/docs/api|#top"),
+    ("url_search_params", "const p = new URLSearchParams('a=1&b=2'); p.append('c', '3'); p.set('a', '9'); p.delete('b'); p.toString()", "a=9&c=3"),
+    ("structured_clone_deep", "const src = {a: 1, nested: [10, 20]}; const cp = structuredClone(src); cp.nested.push(30); src.nested.length + ':' + cp.nested.length", "2:3"),
+
+    # --- BigInt & Symbol ---
+    ("bigint_large_arith", "(100000000000000000000n * 2n + 42n).toString()", "200000000000000000042"),
+    ("symbol_unique_and_for", "const s1 = Symbol('id'); const s2 = Symbol('id'); const o = {[s1]: 42}; (s1 !== s2) && (Symbol.for('k') === Symbol.for('k')) && o[s1] === 42", "true"),
+
+    # --- Proxy & Reflect ---
+    ("proxy_get_set_reflect", "const target = {a: 10}; const p = new Proxy(target, { get(t, k) { return k in t ? Reflect.get(t, k) * 2 : -1; }, set(t, k, v) { return Reflect.set(t, k, v + 1); } }); p.b = 5; `${p.a}:${p.b}:${p.missing}`", "20:12:-1"),
+    ("proxy_has_and_reflect_apply", "const p = new Proxy({x: 1}, { has(t, k) { return k === 'magic' || Reflect.has(t, k); } }); ('magic' in p) && ('x' in p) && !('nope' in p) && Reflect.apply((a, b) => a + b, null, [20, 22]) === 42", "true"),
+
+    # --- Control Flow, Exceptions, Generators & Iterators ---
+    ("try_catch_finally_order", "const log = []; try { log.push('t'); throw new Error('x'); } catch (e) { log.push('c:' + e.message); } finally { log.push('f'); } log.join('>')", "t>c:x>f"),
+    ("switch_fallthrough_default", "function f(n){ let s=''; switch(n){ case 1: s+='a'; case 2: s+='b'; break; default: s+='z'; } return s; } f(1) + ':' + f(2) + ':' + f(9)", "ab:b:z"),
+    ("generator_yield_star", "function* sub(){ yield 2; yield 3; } function* gen(){ yield 1; yield* sub(); yield 4; } [...gen()].join(',')", "1,2,3,4"),
+    ("custom_iterator_for_of", "const range = { [Symbol.iterator]() { let i = 1; return { next() { return i <= 4 ? {value: i++, done: false} : {done: true}; } }; } }; let s = 0; for (const v of range) s += v; s", "10"),
+    ("array_some_every_includes", "const a = [2, 4, 6]; a.every(x => x % 2 === 0) && a.some(x => x > 5) && a.includes(4) && !a.includes(5)", "true"),
+    ("object_is_and_math_spread", "Object.is(NaN, NaN) && !Object.is(+0, -0) && Math.max(...[3, 9, 2]) + Math.min(...[7, 4, 8]) === 13", "true"),
 ]
 
 
@@ -55,12 +177,13 @@ def parse_frontmatter(src: str) -> dict:
     return meta
 
 
-def run_js_source(code: str, timeout_s: float = 5.0) -> tuple[int, str, str]:
+def run_js_source(code: str, timeout_s: float = 5.0, cli_path: Path | None = None) -> tuple[int, str, str]:
+    exe = cli_path or CLI
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
         tf.write(code)
         tf_path = tf.name
     try:
-        p = subprocess.run([str(CLI), "js", tf_path], capture_output=True, text=True, timeout=timeout_s)
+        p = subprocess.run([str(exe), "js", tf_path], capture_output=True, text=True, timeout=timeout_s)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except subprocess.TimeoutExpired:
         return 124, "", "TIMEOUT"
@@ -71,7 +194,7 @@ def run_js_source(code: str, timeout_s: float = 5.0) -> tuple[int, str, str]:
             pass
 
 
-def run_test262_file(path: Path, harness_dir: Path, timeout_s: float) -> tuple[str, str, str]:
+def run_test262_file(path: Path, harness_dir: Path, timeout_s: float, cli_path: Path) -> tuple[str, str, str]:
     rel = str(path)
     try:
         src = path.read_text(encoding="utf-8", errors="replace")
@@ -92,7 +215,7 @@ def run_test262_file(path: Path, harness_dir: Path, timeout_s: float) -> tuple[s
         prelude_parts.insert(0, '"use strict";')
     full_code = "\n".join(prelude_parts) + "\n" + src
 
-    rc, out, err = run_js_source(full_code, timeout_s=timeout_s)
+    rc, out, err = run_js_source(full_code, timeout_s=timeout_s, cli_path=cli_path)
     failed = (rc != 0) or ("JS Error:" in out) or ("Error:" in err)
     if meta["negative"]:
         return ("pass" if failed else "fail"), rel, (out or err)[:120]
@@ -101,30 +224,44 @@ def run_test262_file(path: Path, harness_dir: Path, timeout_s: float) -> tuple[s
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Crimson TC39 Test262 runner")
+    ap.add_argument("--cli", default="", help="Path to crimson-cli binary")
     ap.add_argument("--suite", default=str(ROOT / "vendor" / "test262"), help="Path to tc39/test262 checkout")
     ap.add_argument("--filter", default="", help="Substring filter on test paths (e.g. language/expressions)")
     ap.add_argument("--limit", type=int, default=0, help="Max tests to run (0 = all)")
     ap.add_argument("--jobs", type=int, default=max(2, (os.cpu_count() or 4)), help="Parallel workers")
     ap.add_argument("--timeout", type=float, default=4.0, help="Per-test timeout seconds")
-    ap.add_argument("--self-check", action="store_true", help="Run built-in ES2023 sanity vectors")
+    ap.add_argument("--self-check", action="store_true", help="Run built-in ES2025 self-check suite")
     ap.add_argument("--json-out", default="", help="Optional path to save JSON report")
     args = ap.parse_args()
 
-    if not CLI.exists():
-        print(f"Missing {CLI}. Build with: blood build apps/crimson-cli --release -o bin/crimson-cli", file=sys.stderr)
+    cli_path = resolve_cli(args.cli)
+    if not cli_path.exists():
+        print(f"Missing {cli_path}. Build with: blood build apps/crimson-cli --release -o bin/crimson-cli", file=sys.stderr)
         return 2
 
     if args.self_check:
         passed = 0
+        failures = []
         for name, code, expected in SELF_CHECK_CASES:
-            rc, out, err = run_js_source(code)
+            rc, out, err = run_js_source(code, timeout_s=args.timeout, cli_path=cli_path)
             lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
             ok = (rc == 0) and (out == expected or expected in lines)
             status = "PASS" if ok else "FAIL"
-            print(f"[{status}] {name:24s} -> {lines!r} (expected {expected!r})")
+            print(f"[{status}] {name:30s} -> {lines!r} (expected {expected!r})")
             if ok:
                 passed += 1
+            else:
+                failures.append({"name": name, "expected": expected, "got": lines, "rc": rc, "stderr": err})
         print(f"\nTest262 self-check: {passed}/{len(SELF_CHECK_CASES)} passed")
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps({
+                "suite": "test262-self-check",
+                "passed": passed,
+                "total": len(SELF_CHECK_CASES),
+                "failures": failures,
+            }, indent=2))
         return 0 if passed == len(SELF_CHECK_CASES) else 1
 
     suite_dir = Path(args.suite)
@@ -147,7 +284,7 @@ def main() -> int:
     samples = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        futs = [ex.submit(run_test262_file, p, harness_dir, args.timeout) for p in files]
+        futs = [ex.submit(run_test262_file, p, harness_dir, args.timeout, cli_path) for p in files]
         for fut in concurrent.futures.as_completed(futs):
             status, rel, detail = fut.result()
             counts[status] += 1
