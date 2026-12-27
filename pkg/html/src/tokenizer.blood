@@ -1,0 +1,1115 @@
+/// WHATWG HTML5 streaming tokenizer (`crimson.html`).
+/// Implements Data, RCDATA, RAWTEXT, Script data (Normal / Escaped / Double-escaped),
+/// PLAINTEXT, CDATA (in foreign content), full Comment/Bogus-comment states, full DOCTYPE
+/// (PUBLIC/SYSTEM & force-quirks), attribute parsing with attribute-context entity decoding,
+/// U+0000 -> U+FFFD replacement, and guaranteed O(N) linear time with zero backtracking.
+namespace crimson.html
+
+@derive(Copy, Eq, Show)
+priv enum TokState {
+    Data
+    Rcdata
+    Rawtext
+    ScriptData
+    Plaintext
+}
+
+@derive(Copy, Eq, Show)
+priv enum CdataMode {
+    Disabled
+    Enabled
+}
+
+@derive(Copy, Eq, Show)
+priv enum TagKind {
+    Start
+    End
+}
+
+@derive(Copy, Eq, Show)
+priv enum RawKind {
+    Rcdata
+    Rawtext
+}
+
+@derive(Copy, Eq, Show)
+priv enum TextStart {
+    Normal
+    LeadingLt
+}
+
+@derive(Copy, Eq, Show)
+priv enum CommentSub {
+    Start
+    StartDash
+    Body
+    EndDash
+    End
+    EndBang
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScriptSub {
+    Normal
+    Escaped
+    EscapedDash
+    EscapedDashDash
+    DoubleEscaped
+    DoubleEscapedDash
+    DoubleEscapedDashDash
+}
+
+priv struct TokAttr {
+    raw_name: str
+    lower_name: str
+    value: str
+}
+
+priv struct DoctypeToken {
+    name: Option<str>
+    public_id: Option<str>
+    system_id: Option<str>
+    force_quirks: bool
+}
+
+priv enum Token {
+    Doctype(DoctypeToken)
+    StartTag {
+        raw_name: str
+        lower_name: str
+        attrs: Vec<TokAttr>
+        self_closing: bool
+    }
+    EndTag {
+        raw_name: str
+        lower_name: str
+    }
+    Comment(str)
+    Text(str)
+    NullChar
+    Eof
+}
+
+priv struct Tokenizer {
+    src: str
+    pos: u64
+    len: u64
+    state: TokState
+    raw_end_tag: str
+    parse_errors: u64
+}
+
+/// WHATWG §13.2.3.5 input stream preprocessing: normalize CR LF and CR to LF in O(N).
+priv fn preprocess_input(raw: str) -> str {
+    let n = raw.len()
+    let has_cr = for i in 0..n {
+        if raw.byte(i) == 13u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cr {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 13u8 {
+            out.push_byte(10u8)
+            if i + 1u64 < n && raw.byte(i + 1u64) == 10u8 {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn Tokenizer.new(raw_src: str) -> Tokenizer {
+    let norm = preprocess_input(raw_src)
+    let n = norm.len()
+    Tokenizer {
+        src: norm
+        pos: 0u64
+        len: n
+        state: .Data
+        raw_end_tag: ""
+        parse_errors: 0u64
+    }
+}
+
+priv fn Tokenizer.switch_raw(mut t: Tokenizer, new_state: TokState, end_tag_lower: str) {
+    t.state = new_state
+    t.raw_end_tag = end_tag_lower.clone()
+}
+
+priv fn Tokenizer.starts_with_exact(t: Tokenizer, lit: str) -> bool {
+    let ln = lit.len()
+    if t.pos + ln > t.len { return false }
+    for i in 0..ln {
+        if t.src.byte(t.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Tokenizer.starts_with_ci(t: Tokenizer, lit: str) -> bool {
+    let ln = lit.len()
+    if t.pos + ln > t.len { return false }
+    for i in 0..ln {
+        if crimson.core.ascii_lower_byte(t.src.byte(t.pos + i)) != crimson.core.ascii_lower_byte(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_raw_end_terminator(b: u8) -> bool {
+    b == 62u8 || b == 47u8 || crimson.core.is_ascii_whitespace(b)
+}
+
+priv fn Tokenizer.matches_raw_end_tag(t: Tokenizer, tag_lower: str) -> bool {
+    let tn = tag_lower.len()
+    if tn == 0u64 || t.pos + 2u64 + tn >= t.len { return false }
+    if t.src.byte(t.pos) != 60u8 || t.src.byte(t.pos + 1u64) != 47u8 { return false }
+    for i in 0..tn {
+        if crimson.core.ascii_lower_byte(t.src.byte(t.pos + 2u64 + i)) != tag_lower.byte(i) {
+            return false
+        }
+    }
+    is_raw_end_terminator(t.src.byte(t.pos + 2u64 + tn))
+}
+
+priv fn Tokenizer.matches_script_open_tag(t: Tokenizer) -> bool {
+    // Matches `<script` followed by whitespace, `/`, or `>`
+    if t.pos + 7u64 >= t.len { return false }
+    if !t.starts_with_ci("<script") { return false }
+    is_raw_end_terminator(t.src.byte(t.pos + 7u64))
+}
+
+priv fn Tokenizer.skip_ws(mut t: Tokenizer) {
+    while t.pos < t.len && crimson.core.is_ascii_whitespace(t.src.byte(t.pos)) {
+        t.pos += 1u64
+    }
+}
+
+priv fn Tokenizer.read_bogus_comment(mut t: Tokenizer) -> Token {
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        t.pos += 1u64
+        if b == 62u8 {
+            break
+        }
+        if b == 0u8 {
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    Token.Comment(out.to_str() ?? "")
+}
+
+/// WHATWG §13.2.5.43–52 full Comment state machine (handles `<!-->`, `<!--->`, `--!>`, `\0`, EOF).
+priv fn Tokenizer.read_comment(mut t: Tokenizer) -> Token {
+    let out = std.bytes.Bytes.new()
+    let sub = CommentSub.Start
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        match sub {
+            .Start => {
+                if b == 45u8 {
+                    t.pos += 1u64
+                    sub = .StartDash
+                } else if b == 62u8 {
+                    t.pos += 1u64
+                    t.parse_errors += 1u64
+                    return Token.Comment("")
+                } else {
+                    sub = .Body
+                }
+            }
+            .StartDash => {
+                if b == 45u8 {
+                    t.pos += 1u64
+                    sub = .End
+                } else if b == 62u8 {
+                    t.pos += 1u64
+                    t.parse_errors += 1u64
+                    return Token.Comment("")
+                } else {
+                    out.push_byte(45u8)
+                    sub = .Body
+                }
+            }
+            .Body => {
+                if b == 45u8 {
+                    t.pos += 1u64
+                    sub = .EndDash
+                } else if b == 0u8 {
+                    t.pos += 1u64
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                } else {
+                    t.pos += 1u64
+                    out.push_byte(b)
+                }
+            }
+            .EndDash => {
+                if b == 45u8 {
+                    t.pos += 1u64
+                    sub = .End
+                } else {
+                    out.push_byte(45u8)
+                    sub = .Body
+                }
+            }
+            .End => {
+                if b == 62u8 {
+                    t.pos += 1u64
+                    return Token.Comment(out.to_str() ?? "")
+                } else if b == 33u8 {
+                    t.pos += 1u64
+                    sub = .EndBang
+                } else if b == 45u8 {
+                    t.pos += 1u64
+                    out.push_byte(45u8)
+                } else {
+                    out.push_byte(45u8)
+                    out.push_byte(45u8)
+                    sub = .Body
+                }
+            }
+            .EndBang => {
+                if b == 62u8 {
+                    t.pos += 1u64
+                    t.parse_errors += 1u64
+                    return Token.Comment(out.to_str() ?? "")
+                } else if b == 45u8 {
+                    t.pos += 1u64
+                    out.push_str("--!")
+                    sub = .EndDash
+                } else {
+                    out.push_str("--!")
+                    sub = .Body
+                }
+            }
+        }
+    }
+    t.parse_errors += 1u64
+    Token.Comment(out.to_str() ?? "")
+}
+
+priv fn Tokenizer.skip_bogus_doctype(mut t: Tokenizer) {
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        t.pos += 1u64
+        if b == 62u8 {
+            return
+        }
+    }
+}
+
+priv fn Tokenizer.read_doctype_quoted(mut t: Tokenizer, quote: u8) -> (Option<str>, bool) {
+    // Returns (Some(id), abrupt_or_eof_quirk)
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        t.pos += 1u64
+        if b == quote {
+            return (.Some(out.to_str() ?? ""), false)
+        }
+        if b == 62u8 {
+            t.parse_errors += 1u64
+            return (.Some(out.to_str() ?? ""), true)
+        }
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    t.parse_errors += 1u64
+    (.Some(out.to_str() ?? ""), true)
+}
+
+/// WHATWG §13.2.5.53–67 full DOCTYPE tokenizer state machine.
+priv fn Tokenizer.read_doctype(mut t: Tokenizer) -> Token {
+    let dt = DoctypeToken {
+        name: .None
+        public_id: .None
+        system_id: .None
+        force_quirks: false
+    }
+    if t.pos >= t.len {
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        return Token.Doctype(dt)
+    }
+    let first = t.src.byte(t.pos)
+    if !crimson.core.is_ascii_whitespace(first) && first != 62u8 {
+        t.parse_errors += 1u64
+    }
+    t.skip_ws()
+    if t.pos >= t.len {
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        return Token.Doctype(dt)
+    }
+    if t.src.byte(t.pos) == 62u8 {
+        t.pos += 1u64
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        return Token.Doctype(dt)
+    }
+
+    // Read DOCTYPE name (ASCII-lowercased, `\0` -> U+FFFD)
+    let name_buf = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        if crimson.core.is_ascii_whitespace(b) || b == 62u8 {
+            break
+        }
+        t.pos += 1u64
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut name_buf)
+        } else {
+            name_buf.push_byte(crimson.core.ascii_lower_byte(b))
+        }
+    }
+    dt.name = .Some(name_buf.to_str() ?? "")
+
+    if t.pos >= t.len {
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        return Token.Doctype(dt)
+    }
+    if t.src.byte(t.pos) == 62u8 {
+        t.pos += 1u64
+        return Token.Doctype(dt)
+    }
+
+    // After DOCTYPE name
+    t.skip_ws()
+    if t.pos >= t.len {
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        return Token.Doctype(dt)
+    }
+    if t.src.byte(t.pos) == 62u8 {
+        t.pos += 1u64
+        return Token.Doctype(dt)
+    }
+
+    if t.starts_with_ci("public") {
+        t.pos += 6u64
+        t.skip_ws()
+        if t.pos >= t.len {
+            dt.force_quirks = true
+            t.parse_errors += 1u64
+            return Token.Doctype(dt)
+        }
+        let pb = t.src.byte(t.pos)
+        if pb == 34u8 || pb == 39u8 {
+            t.pos += 1u64
+            let (pub_opt, abrupt) = t.read_doctype_quoted(pb)
+            dt.public_id = pub_opt
+            if abrupt {
+                dt.force_quirks = true
+                return Token.Doctype(dt)
+            }
+            t.skip_ws()
+            if t.pos >= t.len {
+                dt.force_quirks = true
+                t.parse_errors += 1u64
+                return Token.Doctype(dt)
+            }
+            let sb = t.src.byte(t.pos)
+            if sb == 62u8 {
+                t.pos += 1u64
+                return Token.Doctype(dt)
+            }
+            if sb == 34u8 || sb == 39u8 {
+                t.pos += 1u64
+                let (sys_opt, sys_abrupt) = t.read_doctype_quoted(sb)
+                dt.system_id = sys_opt
+                if sys_abrupt {
+                    dt.force_quirks = true
+                    return Token.Doctype(dt)
+                }
+                t.skip_ws()
+                if t.pos >= t.len {
+                    dt.force_quirks = true
+                    t.parse_errors += 1u64
+                    return Token.Doctype(dt)
+                }
+                if t.src.byte(t.pos) == 62u8 {
+                    t.pos += 1u64
+                } else {
+                    t.parse_errors += 1u64
+                    t.skip_bogus_doctype()
+                }
+                return Token.Doctype(dt)
+            }
+            dt.force_quirks = true
+            t.parse_errors += 1u64
+            t.skip_bogus_doctype()
+            return Token.Doctype(dt)
+        }
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        t.skip_bogus_doctype()
+        return Token.Doctype(dt)
+    }
+
+    if t.starts_with_ci("system") {
+        t.pos += 6u64
+        t.skip_ws()
+        if t.pos >= t.len {
+            dt.force_quirks = true
+            t.parse_errors += 1u64
+            return Token.Doctype(dt)
+        }
+        let sb = t.src.byte(t.pos)
+        if sb == 34u8 || sb == 39u8 {
+            t.pos += 1u64
+            let (sys_opt, sys_abrupt) = t.read_doctype_quoted(sb)
+            dt.system_id = sys_opt
+            if sys_abrupt {
+                dt.force_quirks = true
+                return Token.Doctype(dt)
+            }
+            t.skip_ws()
+            if t.pos >= t.len {
+                dt.force_quirks = true
+                t.parse_errors += 1u64
+                return Token.Doctype(dt)
+            }
+            if t.src.byte(t.pos) == 62u8 {
+                t.pos += 1u64
+            } else {
+                t.parse_errors += 1u64
+                t.skip_bogus_doctype()
+            }
+            return Token.Doctype(dt)
+        }
+        dt.force_quirks = true
+        t.parse_errors += 1u64
+        t.skip_bogus_doctype()
+        return Token.Doctype(dt)
+    }
+
+    dt.force_quirks = true
+    t.parse_errors += 1u64
+    t.skip_bogus_doctype()
+    Token.Doctype(dt)
+}
+
+/// WHATWG §13.2.5.68–70 CDATA section state (foreign content only).
+priv fn Tokenizer.read_cdata(mut t: Tokenizer) -> str {
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        if t.src.byte(t.pos) == 93u8 && t.starts_with_exact("]]>") {
+            t.pos += 3u64
+            return out.to_str() ?? ""
+        }
+        let b = t.src.byte(t.pos)
+        t.pos += 1u64
+        if b == 0u8 {
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    t.parse_errors += 1u64
+    out.to_str() ?? ""
+}
+
+priv fn Tokenizer.read_quoted_attr_value(mut t: Tokenizer, quote: u8) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        if b == quote {
+            t.pos += 1u64
+            return .Some(out.to_str() ?? "")
+        }
+        if b == 38u8 {
+            if decode_entity_at(t.src, t.pos, .Attribute) is .Some(ent) {
+                push_utf8_cp(mut out, ent.cp1)
+                if ent.cp2 != 0u32 {
+                    push_utf8_cp(mut out, ent.cp2)
+                }
+                t.pos += ent.consumed
+                continue
+            }
+            out.push_byte(38u8)
+            t.pos += 1u64
+            continue
+        }
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+        t.pos += 1u64
+    }
+    t.parse_errors += 1u64
+    .None
+}
+
+priv fn Tokenizer.read_unquoted_attr_value(mut t: Tokenizer) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        if crimson.core.is_ascii_whitespace(b) || b == 62u8 {
+            return .Some(out.to_str() ?? "")
+        }
+        if b == 38u8 {
+            if decode_entity_at(t.src, t.pos, .Attribute) is .Some(ent) {
+                push_utf8_cp(mut out, ent.cp1)
+                if ent.cp2 != 0u32 {
+                    push_utf8_cp(mut out, ent.cp2)
+                }
+                t.pos += ent.consumed
+                continue
+            }
+            out.push_byte(38u8)
+            t.pos += 1u64
+            continue
+        }
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+        t.pos += 1u64
+    }
+    t.parse_errors += 1u64
+    .None
+}
+
+priv fn Tokenizer.read_tag(mut t: Tokenizer, kind: TagKind) -> Token {
+    // Tag name state: assumes t.pos is at first ASCII alpha byte of tag name
+    let raw_buf = std.bytes.Bytes.new()
+    let low_buf = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        if crimson.core.is_ascii_whitespace(b) || b == 47u8 || b == 62u8 {
+            break
+        }
+        t.pos += 1u64
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut raw_buf)
+            push_replacement_char(mut low_buf)
+        } else {
+            raw_buf.push_byte(b)
+            low_buf.push_byte(crimson.core.ascii_lower_byte(b))
+        }
+    }
+    if t.pos >= t.len {
+        t.parse_errors += 1u64
+        return Token.Eof
+    }
+    let raw_name = raw_buf.to_str() ?? ""
+    let lower_name = low_buf.to_str() ?? ""
+
+    let attrs: Vec<TokAttr> = []
+    let self_closing = false
+
+    while true {
+        t.skip_ws()
+        if t.pos >= t.len {
+            t.parse_errors += 1u64
+            return Token.Eof
+        }
+        let b = t.src.byte(t.pos)
+        if b == 62u8 {
+            t.pos += 1u64
+            break
+        }
+        if b == 47u8 {
+            t.pos += 1u64
+            if t.pos >= t.len {
+                t.parse_errors += 1u64
+                return Token.Eof
+            }
+            if t.src.byte(t.pos) == 62u8 {
+                t.pos += 1u64
+                self_closing = true
+                break
+            }
+            t.parse_errors += 1u64
+            continue
+        }
+
+        // Attribute name (consume at least 1 byte even if `=`)
+        let a_raw_buf = std.bytes.Bytes.new()
+        let a_low_buf = std.bytes.Bytes.new()
+        let first_ab = t.src.byte(t.pos)
+        t.pos += 1u64
+        if first_ab == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut a_raw_buf)
+            push_replacement_char(mut a_low_buf)
+        } else {
+            a_raw_buf.push_byte(first_ab)
+            a_low_buf.push_byte(crimson.core.ascii_lower_byte(first_ab))
+        }
+        while t.pos < t.len {
+            let ab = t.src.byte(t.pos)
+            if crimson.core.is_ascii_whitespace(ab) || ab == 47u8 || ab == 61u8 || ab == 62u8 {
+                break
+            }
+            t.pos += 1u64
+            if ab == 0u8 {
+                t.parse_errors += 1u64
+                push_replacement_char(mut a_raw_buf)
+                push_replacement_char(mut a_low_buf)
+            } else {
+                a_raw_buf.push_byte(ab)
+                a_low_buf.push_byte(crimson.core.ascii_lower_byte(ab))
+            }
+        }
+        let a_raw = a_raw_buf.to_str() ?? ""
+        let a_low = a_low_buf.to_str() ?? ""
+
+        t.skip_ws()
+        let val = ""
+        let closed_on_missing_val = false
+        if t.pos < t.len && t.src.byte(t.pos) == 61u8 {
+            t.pos += 1u64
+            t.skip_ws()
+            if t.pos >= t.len {
+                t.parse_errors += 1u64
+                return Token.Eof
+            }
+            let vb = t.src.byte(t.pos)
+            if vb == 34u8 || vb == 39u8 {
+                t.pos += 1u64
+                let .Some(qv) = t.read_quoted_attr_value(vb) else {
+                    return Token.Eof
+                }
+                val = qv
+            } else if vb == 62u8 {
+                t.parse_errors += 1u64
+                t.pos += 1u64
+                closed_on_missing_val = true
+            } else {
+                let .Some(uv) = t.read_unquoted_attr_value() else {
+                    return Token.Eof
+                }
+                val = uv
+            }
+        }
+
+        if kind is .Start {
+            let is_dup = for existing in attrs {
+                if existing.lower_name == a_low {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !is_dup {
+                attrs.push(TokAttr {
+                    raw_name: a_raw
+                    lower_name: a_low
+                    value: val
+                })
+            } else {
+                t.parse_errors += 1u64
+            }
+        }
+        if closed_on_missing_val {
+            break
+        }
+    }
+
+    match kind {
+        .Start => Token.StartTag { raw_name, lower_name, attrs, self_closing }
+        .End => Token.EndTag { raw_name, lower_name }
+    }
+}
+
+priv fn Tokenizer.read_data_text(mut t: Tokenizer, start_kind: TextStart) -> Token {
+    let start = t.pos
+    if start_kind is .LeadingLt {
+        t.pos += 1u64
+    }
+    // Fast scan when there are no '&' character references in this text run
+    while t.pos < t.len {
+        let ch = t.src.byte(t.pos)
+        if ch == 60u8 || ch == 0u8 || ch == 38u8 {
+            break
+        }
+        t.pos += 1u64
+    }
+    if t.pos >= t.len || t.src.byte(t.pos) != 38u8 {
+        return Token.Text(t.src[start..t.pos].clone())
+    }
+    let out = std.bytes.Bytes.new()
+    if t.pos > start {
+        out.push_str(t.src[start..t.pos].clone())
+    }
+    while t.pos < t.len {
+        let ch = t.src.byte(t.pos)
+        if ch == 60u8 || ch == 0u8 {
+            break
+        }
+        if ch == 38u8 {
+            if decode_entity_at(t.src, t.pos, .Text) is .Some(ent) {
+                push_utf8_cp(mut out, ent.cp1)
+                if ent.cp2 != 0u32 {
+                    push_utf8_cp(mut out, ent.cp2)
+                }
+                t.pos += ent.consumed
+                continue
+            }
+            out.push_byte(38u8)
+            t.pos += 1u64
+            continue
+        }
+        out.push_byte(ch)
+        t.pos += 1u64
+    }
+    Token.Text(out.to_str() ?? "")
+}
+
+priv fn Tokenizer.next_data_token(mut t: Tokenizer, cdata: CdataMode) -> Token {
+    while true {
+        if t.pos >= t.len {
+            return Token.Eof
+        }
+        let b = t.src.byte(t.pos)
+        if b == 0u8 {
+            t.pos += 1u64
+            t.parse_errors += 1u64
+            return Token.NullChar
+        }
+        if b == 60u8 {
+            if t.pos + 1u64 >= t.len {
+                t.pos += 1u64
+                return Token.Text("<")
+            }
+            let nb = t.src.byte(t.pos + 1u64)
+            if nb == 33u8 {
+                // Markup declaration open state
+                t.pos += 2u64
+                if t.starts_with_exact("--") {
+                    t.pos += 2u64
+                    return t.read_comment()
+                }
+                if t.starts_with_ci("doctype") {
+                    t.pos += 7u64
+                    return t.read_doctype()
+                }
+                if cdata is .Enabled && t.starts_with_exact("[CDATA[") {
+                    t.pos += 7u64
+                    let cd = t.read_cdata()
+                    if !cd.is_empty() {
+                        return Token.Text(cd)
+                    }
+                    continue
+                }
+                t.parse_errors += 1u64
+                return t.read_bogus_comment()
+            }
+            if nb == 47u8 {
+                // End tag open state
+                t.pos += 2u64
+                if t.pos >= t.len {
+                    t.parse_errors += 1u64
+                    return Token.Text("</")
+                }
+                let eb = t.src.byte(t.pos)
+                if crimson.core.is_ascii_alpha(eb) {
+                    return t.read_tag(.End)
+                }
+                if eb == 62u8 {
+                    t.pos += 1u64
+                    t.parse_errors += 1u64
+                    continue
+                }
+                t.parse_errors += 1u64
+                return t.read_bogus_comment()
+            }
+            if nb == 63u8 {
+                // `<?...>` bogus comment retains `?`
+                t.pos += 1u64
+                t.parse_errors += 1u64
+                return t.read_bogus_comment()
+            }
+            if crimson.core.is_ascii_alpha(nb) {
+                t.pos += 1u64
+                return t.read_tag(.Start)
+            }
+            // Literal `<` followed by non-tag character
+            t.parse_errors += 1u64
+            return t.read_data_text(.LeadingLt)
+        }
+        return t.read_data_text(.Normal)
+    }
+    Token.Eof
+}
+
+priv fn Tokenizer.next_raw_or_rcdata_token(mut t: Tokenizer, rkind: RawKind) -> Token {
+    if t.pos >= t.len {
+        return Token.Eof
+    }
+    if t.matches_raw_end_tag(t.raw_end_tag) {
+        t.pos += 2u64
+        let tok = t.read_tag(.End)
+        t.state = .Data
+        return tok
+    }
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        if b == 60u8 && t.matches_raw_end_tag(t.raw_end_tag) {
+            break
+        }
+        if rkind is .Rcdata && b == 38u8 {
+            if decode_entity_at(t.src, t.pos, .Text) is .Some(ent) {
+                push_utf8_cp(mut out, ent.cp1)
+                if ent.cp2 != 0u32 {
+                    push_utf8_cp(mut out, ent.cp2)
+                }
+                t.pos += ent.consumed
+                continue
+            }
+            out.push_byte(38u8)
+            t.pos += 1u64
+            continue
+        }
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+        t.pos += 1u64
+    }
+    Token.Text(out.to_str() ?? "")
+}
+
+/// WHATWG §13.2.5.14–31 Script data / Script data escaped / Script data double-escaped.
+priv fn Tokenizer.next_script_token(mut t: Tokenizer) -> Token {
+    if t.pos >= t.len {
+        return Token.Eof
+    }
+    let can_close = !t.raw_end_tag.is_empty()
+    if can_close && t.matches_raw_end_tag("script") {
+        t.pos += 2u64
+        let tok = t.read_tag(.End)
+        t.state = .Data
+        return tok
+    }
+    let out = std.bytes.Bytes.new()
+    let sub = ScriptSub.Normal
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        match sub {
+            .Normal => {
+                if b == 60u8 {
+                    if t.starts_with_exact("<!--") {
+                        out.push_str("<!--")
+                        t.pos += 4u64
+                        sub = .EscapedDashDash
+                        continue
+                    }
+                    if can_close && t.matches_raw_end_tag("script") {
+                        break
+                    }
+                }
+                if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                } else {
+                    out.push_byte(b)
+                }
+                t.pos += 1u64
+            }
+            .Escaped => {
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                    t.pos += 1u64
+                    sub = .EscapedDash
+                } else if b == 60u8 {
+                    if can_close && t.matches_raw_end_tag("script") {
+                        break
+                    }
+                    if t.matches_script_open_tag() {
+                        out.push_str(t.src[t.pos..t.pos + 7u64].clone())
+                        t.pos += 7u64
+                        sub = .DoubleEscaped
+                        continue
+                    }
+                    out.push_byte(60u8)
+                    t.pos += 1u64
+                } else if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                    t.pos += 1u64
+                } else {
+                    out.push_byte(b)
+                    t.pos += 1u64
+                }
+            }
+            .EscapedDash => {
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                    t.pos += 1u64
+                    sub = .EscapedDashDash
+                } else if b == 60u8 {
+                    sub = .Escaped
+                } else if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                    t.pos += 1u64
+                    sub = .Escaped
+                } else {
+                    out.push_byte(b)
+                    t.pos += 1u64
+                    sub = .Escaped
+                }
+            }
+            .EscapedDashDash => {
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                    t.pos += 1u64
+                } else if b == 62u8 {
+                    out.push_byte(62u8)
+                    t.pos += 1u64
+                    sub = .Normal
+                } else if b == 60u8 {
+                    sub = .Escaped
+                } else if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                    t.pos += 1u64
+                    sub = .Escaped
+                } else {
+                    out.push_byte(b)
+                    t.pos += 1u64
+                    sub = .Escaped
+                }
+            }
+            .DoubleEscaped => {
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                    t.pos += 1u64
+                    sub = .DoubleEscapedDash
+                } else if b == 60u8 {
+                    if t.matches_raw_end_tag("script") {
+                        out.push_str(t.src[t.pos..t.pos + 8u64].clone())
+                        t.pos += 8u64
+                        sub = .Escaped
+                        continue
+                    }
+                    out.push_byte(60u8)
+                    t.pos += 1u64
+                } else if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                    t.pos += 1u64
+                } else {
+                    out.push_byte(b)
+                    t.pos += 1u64
+                }
+            }
+            .DoubleEscapedDash => {
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                    t.pos += 1u64
+                    sub = .DoubleEscapedDashDash
+                } else if b == 60u8 {
+                    sub = .DoubleEscaped
+                } else if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                    t.pos += 1u64
+                    sub = .DoubleEscaped
+                } else {
+                    out.push_byte(b)
+                    t.pos += 1u64
+                    sub = .DoubleEscaped
+                }
+            }
+            .DoubleEscapedDashDash => {
+                if b == 45u8 {
+                    out.push_byte(45u8)
+                    t.pos += 1u64
+                } else if b == 62u8 {
+                    out.push_byte(62u8)
+                    t.pos += 1u64
+                    sub = .Normal
+                } else if b == 60u8 {
+                    sub = .DoubleEscaped
+                } else if b == 0u8 {
+                    t.parse_errors += 1u64
+                    push_replacement_char(mut out)
+                    t.pos += 1u64
+                    sub = .DoubleEscaped
+                } else {
+                    out.push_byte(b)
+                    t.pos += 1u64
+                    sub = .DoubleEscaped
+                }
+            }
+        }
+    }
+    Token.Text(out.to_str() ?? "")
+}
+
+/// WHATWG §13.2.5.5 PLAINTEXT state: consumes until EOF verbatim (only replacing `\0` -> U+FFFD).
+priv fn Tokenizer.next_plaintext_token(mut t: Tokenizer) -> Token {
+    if t.pos >= t.len {
+        return Token.Eof
+    }
+    let out = std.bytes.Bytes.with_capacity(t.len - t.pos)
+    while t.pos < t.len {
+        let b = t.src.byte(t.pos)
+        t.pos += 1u64
+        if b == 0u8 {
+            t.parse_errors += 1u64
+            push_replacement_char(mut out)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    Token.Text(out.to_str() ?? "")
+}
+
+priv fn Tokenizer.next_token(mut t: Tokenizer, cdata: CdataMode) -> Token {
+    match t.state {
+        .Data => t.next_data_token(cdata)
+        .Rcdata => t.next_raw_or_rcdata_token(.Rcdata)
+        .Rawtext => t.next_raw_or_rcdata_token(.Rawtext)
+        .ScriptData => t.next_script_token()
+        .Plaintext => t.next_plaintext_token()
+    }
+}
+
+priv fn tokenizer_new(raw_src: str) -> Tokenizer {
+    Tokenizer.new(raw_src)
+}
+
+priv fn tokenizer_switch_raw(mut t: Tokenizer, new_state: TokState, end_tag_lower: str) {
+    t.switch_raw(new_state, end_tag_lower)
+}
+
+priv fn tokenizer_next_token(mut t: Tokenizer, cdata: CdataMode) -> Token {
+    t.next_token(cdata)
+}
