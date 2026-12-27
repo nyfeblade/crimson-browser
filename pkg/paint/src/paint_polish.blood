@@ -1,0 +1,628 @@
+/// High-craft pure-Blood paint polish (`crimson.paint`):
+/// - Smooth premultiplied bilinear & 4-tap supersampled downscale `draw_image_scaled`
+/// - Arbitrary-angle CSS `linear-gradient` & band-free CSS `conic-gradient` rasterizers
+/// - CSS Backgrounds & Borders Level 3 spread `box-shadow` (outset cutout & inset)
+/// - `TransformOrigin2D` helpers for `DisplayCommand.PushTransform2D`
+/// Strictly `caps: []`, zero `unsafe`, RGBA8 == BGRA8 parity.
+namespace crimson.paint
+
+/// Image resampling mode for `draw_image_scaled_filtered`.
+@derive(Copy, Eq, Show)
+pub enum ImageFilterMode {
+    /// Exact 1:1 / 1x1 fast nearest path, smooth 2x2 premultiplied bilinear for normal scaling,
+    /// and 2x2 supersampled bilinear for heavy downscaling (> 2.2x) to avoid Retina aliasing.
+    Auto
+    /// Always use smooth 2x2 premultiplied bilinear interpolation.
+    Bilinear
+    /// Crisp nearest-neighbor sampling (ideal for tiny pixel-art icons and `image-rendering: pixelated`).
+    Nearest
+}
+
+/// Sample one premultiplied bilinear tap `(p0, p1, p2, a)` in swizzled `(c0, g, c2)` order
+/// where `p*` are weighted premultiplied `[0..65025]` and `a` is `[0..255]`.
+@inline
+priv fn sample_bilinear_premul(
+    src_bytes: [u8]
+    iw: u64
+    ih: u64
+    src_stride: u64
+    s0_off: u64
+    s2_off: u64
+    raw_sx: f32
+    raw_sy: f32
+) -> (u64, u64, u64, u64) {
+    let max_sx = (iw - 1u64).to_f32()
+    let max_sy = (ih - 1u64).to_f32()
+    let csx = crimson.core.clamp_f32(raw_sx, 0.0, max_sx)
+    let csy = crimson.core.clamp_f32(raw_sy, 0.0, max_sy)
+    let ix0 = csx.to_u64()
+    let iy0 = csy.to_u64()
+    let ix1 = if ix0 + 1u64 < iw { ix0 + 1u64 } else { ix0 }
+    let iy1 = if iy0 + 1u64 < ih { iy0 + 1u64 } else { iy0 }
+    let fx_raw = ((csx - ix0.to_f32()) * 256.0 + 0.5).to_u64()
+    let fy_raw = ((csy - iy0.to_f32()) * 256.0 + 0.5).to_u64()
+    let fx = if fx_raw > 256u64 { 256u64 } else { fx_raw }
+    let fy = if fy_raw > 256u64 { 256u64 } else { fy_raw }
+    let ifx = 256u64 - fx
+    let ify = 256u64 - fy
+
+    let w00 = ifx * ify
+    let w10 = fx * ify
+    let w01 = ifx * fy
+    let w11 = fx * fy
+
+    let row0 = iy0 * src_stride
+    let row1 = iy1 * src_stride
+    let o00 = row0 + ix0 * 4u64
+    let o10 = row0 + ix1 * 4u64
+    let o01 = row1 + ix0 * 4u64
+    let o11 = row1 + ix1 * 4u64
+
+    let a00 = src_bytes[o00 + 3u64].to_u64()
+    let a10 = src_bytes[o10 + 3u64].to_u64()
+    let a01 = src_bytes[o01 + 3u64].to_u64()
+    let a11 = src_bytes[o11 + 3u64].to_u64()
+
+    let sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768u64) >> 16u64
+    if sa == 0u64 {
+        return (0u64, 0u64, 0u64, 0u64)
+    }
+    let p0 = (src_bytes[o00 + s0_off].to_u64() * a00 * w00 + src_bytes[o10 + s0_off].to_u64() * a10 * w10 + src_bytes[o01 + s0_off].to_u64() * a01 * w01 + src_bytes[o11 + s0_off].to_u64() * a11 * w11 + 32768u64) >> 16u64
+    let p1 = (src_bytes[o00 + 1u64].to_u64() * a00 * w00 + src_bytes[o10 + 1u64].to_u64() * a10 * w10 + src_bytes[o01 + 1u64].to_u64() * a01 * w01 + src_bytes[o11 + 1u64].to_u64() * a11 * w11 + 32768u64) >> 16u64
+    let p2 = (src_bytes[o00 + s2_off].to_u64() * a00 * w00 + src_bytes[o10 + s2_off].to_u64() * a10 * w10 + src_bytes[o01 + s2_off].to_u64() * a01 * w01 + src_bytes[o11 + s2_off].to_u64() * a11 * w11 + 32768u64) >> 16u64
+    (p0, p1, p2, sa)
+}
+
+/// Nearest-neighbor scaled image blitter preserving opacity, clip rect, and RGBA8/BGRA8 order.
+priv fn draw_image_nearest_impl(
+    mut fb: Framebuffer
+    sr: crimson.core.Rect
+    img: DecodedImage
+    clip: crimson.core.Rect
+    opacity: f32
+) {
+    if img.w == 0u32 || img.h == 0u32 || sr.is_empty() || opacity <= 0.001 { return }
+    let op_clamped = crimson.core.clamp_f32(opacity, 0.0, 1.0)
+    let op_u64 = (op_clamped * 255.0 + 0.5).to_u64()
+    if op_u64 == 0u64 { return }
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    if img.rgba.len() < iw * ih * 4u64 { return }
+
+    let vis = crimson.core.Rect.intersect(sr, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let s0_off: u64 = if fb.bgra_order { 2u64 } else { 0u64 }
+    let s2_off: u64 = if fb.bgra_order { 0u64 } else { 2u64 }
+    let src_stride = iw * 4u64
+    let dst_stride = fb.width.to_u64() * 4u64
+    let src_bytes = img.rgba.view_of()
+    let inv_sw = img.w.to_f32() / sr.w
+    let inv_sh = img.h.to_f32() / sr.h
+    let max_ix = iw - 1u64
+    let max_iy = ih - 1u64
+
+    let y = y0
+    while y < y1 {
+        let raw_sy = (y.to_f32() + 0.5 - sr.y) * inv_sh
+        let sy_c = crimson.core.clamp_f32(raw_sy, 0.0, max_iy.to_f32()).to_u64()
+        let iy = if sy_c > max_iy { max_iy } else { sy_c }
+        let s_row = iy * src_stride
+        let d_row = y.to_u64() * dst_stride
+        let x = x0
+        while x < x1 {
+            let raw_sx = (x.to_f32() + 0.5 - sr.x) * inv_sw
+            let sx_c = crimson.core.clamp_f32(raw_sx, 0.0, max_ix.to_f32()).to_u64()
+            let ix = if sx_c > max_ix { max_ix } else { sx_c }
+            let soff = s_row + ix * 4u64
+            let sa0 = src_bytes[soff + 3u64]
+            if sa0 > 0u8 {
+                let sa = if op_u64 < 255u64 { div255_round(sa0.to_u64() * op_u64) } else { sa0 }
+                if sa > 0u8 {
+                    blend_swizzled_at(
+                        mut fb
+                        d_row + x.to_u64() * 4u64
+                        src_bytes[soff + s0_off]
+                        src_bytes[soff + 1u64]
+                        src_bytes[soff + s2_off]
+                        sa
+                    )
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// 2x2 supersampled premultiplied bilinear downsampler for high downscale ratios (> 2.2x).
+/// Averages 4 bilinear taps per destination pixel so 4x Retina photos downsample smoothly without aliasing.
+priv fn draw_image_supersampled_downscale(
+    mut fb: Framebuffer
+    sr: crimson.core.Rect
+    img: DecodedImage
+    clip: crimson.core.Rect
+    opacity: f32
+) {
+    if img.w == 0u32 || img.h == 0u32 || sr.is_empty() || opacity <= 0.001 { return }
+    let op_clamped = crimson.core.clamp_f32(opacity, 0.0, 1.0)
+    let op_u64 = (op_clamped * 255.0 + 0.5).to_u64()
+    if op_u64 == 0u64 { return }
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    if img.rgba.len() < iw * ih * 4u64 { return }
+
+    let vis = crimson.core.Rect.intersect(sr, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let s0_off: u64 = if fb.bgra_order { 2u64 } else { 0u64 }
+    let s2_off: u64 = if fb.bgra_order { 0u64 } else { 2u64 }
+    let src_stride = iw * 4u64
+    let dst_stride = fb.width.to_u64() * 4u64
+    let src_bytes = img.rgba.view_of()
+    let inv_sw = img.w.to_f32() / sr.w
+    let inv_sh = img.h.to_f32() / sr.h
+
+    let y = y0
+    while y < y1 {
+        let sy_a = (y.to_f32() + 0.25 - sr.y) * inv_sh - 0.5
+        let sy_b = (y.to_f32() + 0.75 - sr.y) * inv_sh - 0.5
+        let d_row = y.to_u64() * dst_stride
+        let x = x0
+        while x < x1 {
+            let sx_a = (x.to_f32() + 0.25 - sr.x) * inv_sw - 0.5
+            let sx_b = (x.to_f32() + 0.75 - sr.x) * inv_sw - 0.5
+            let (p00, q00, r00, a00) = sample_bilinear_premul(src_bytes, iw, ih, src_stride, s0_off, s2_off, sx_a, sy_a)
+            let (p10, q10, r10, a10) = sample_bilinear_premul(src_bytes, iw, ih, src_stride, s0_off, s2_off, sx_b, sy_a)
+            let (p01, q01, r01, a01) = sample_bilinear_premul(src_bytes, iw, ih, src_stride, s0_off, s2_off, sx_a, sy_b)
+            let (p11, q11, r11, a11) = sample_bilinear_premul(src_bytes, iw, ih, src_stride, s0_off, s2_off, sx_b, sy_b)
+
+            let raw_sa = (a00 + a10 + a01 + a11 + 2u64) >> 2u64
+            let eff_sa = if op_u64 < 255u64 { div255_round(raw_sa * op_u64).to_u64() } else { raw_sa }
+            if eff_sa > 0u64 {
+                let sum_p0 = (p00 + p10 + p01 + p11 + 2u64) >> 2u64
+                let sum_p1 = (q00 + q10 + q01 + q11 + 2u64) >> 2u64
+                let sum_p2 = (r00 + r10 + r01 + r11 + 2u64) >> 2u64
+                let half_raw = raw_sa / 2u64
+                let u0 = if raw_sa > 0u64 { (sum_p0 + half_raw) / raw_sa } else { 0u64 }
+                let u1 = if raw_sa > 0u64 { (sum_p1 + half_raw) / raw_sa } else { 0u64 }
+                let u2 = if raw_sa > 0u64 { (sum_p2 + half_raw) / raw_sa } else { 0u64 }
+                let c0 = if u0 > 255u64 { 255u8 } else { u0.to_u8() }
+                let c1 = if u1 > 255u64 { 255u8 } else { u1.to_u8() }
+                let c2 = if u2 > 255u64 { 255u8 } else { u2.to_u8() }
+                let sa_u8 = if eff_sa > 255u64 { 255u8 } else { eff_sa.to_u8() }
+                blend_swizzled_at(mut fb, d_row + x.to_u64() * 4u64, c0, c1, c2, sa_u8)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Public scaled image rasterizer with explicit `ImageFilterMode` (`Auto`, `Bilinear`, `Nearest`),
+/// preserving premultiplied alpha, `opacity`, `clip`, and RGBA8/BGRA8 channel parity.
+pub fn draw_image_scaled_filtered(
+    mut fb: Framebuffer
+    sr: crimson.core.Rect
+    img: DecodedImage
+    clip: crimson.core.Rect
+    opacity: f32
+    filter: ImageFilterMode
+) {
+    if img.w == 0u32 || img.h == 0u32 || sr.is_empty() || opacity <= 0.001 { return }
+    match filter {
+        .Nearest => {
+            draw_image_nearest_impl(mut fb, sr, img, clip, opacity)
+        }
+        .Bilinear => {
+            draw_image_rect(mut fb, sr, img, clip, opacity)
+        }
+        .Auto => {
+            if img.w == 1u32 && img.h == 1u32 {
+                draw_image_nearest_impl(mut fb, sr, img, clip, opacity)
+                return
+            }
+            let ratio_x = img.w.to_f32() / sr.w
+            let ratio_y = img.h.to_f32() / sr.h
+            if ratio_x > 2.2 || ratio_y > 2.2 {
+                draw_image_supersampled_downscale(mut fb, sr, img, clip, opacity)
+            } else {
+                draw_image_rect(mut fb, sr, img, clip, opacity)
+            }
+        }
+    }
+}
+
+/// Public smooth scaled image rasterizer using `.Auto` filtering (fast 1:1 exact path,
+/// smooth 2x2 premultiplied bilinear interpolation, and 2x2 supersampled heavy downscaling).
+pub fn draw_image_scaled(
+    mut fb: Framebuffer
+    sr: crimson.core.Rect
+    img: DecodedImage
+    clip: crimson.core.Rect
+    opacity: f32
+) {
+    draw_image_scaled_filtered(mut fb, sr, img, clip, opacity, .Auto)
+}
+
+/// Public arbitrary-angle multi-stop CSS `linear-gradient(<angle_deg>, <stops...>)` rasterizer
+/// (CSS Images L3 angle convention: `0deg` = to top, `90deg` = to right, `135deg` = to bottom right,
+/// `180deg` = to bottom, `270deg` = to left) with AA rounded corners and RGBA8/BGRA8 parity.
+pub fn fill_linear_gradient(
+    mut fb: Framebuffer
+    rect: crimson.core.Rect
+    angle_deg: f32
+    stops: Vec<crimson.css.GradientStop>
+    radius: f32
+    clip: crimson.core.Rect
+) {
+    fill_multi_gradient(
+        mut fb
+        rect
+        .Linear
+        angle_deg
+        0.5
+        0.5
+        0.0
+        0.0
+        stops
+        radius
+        clip
+        rclip_empty()
+    )
+}
+
+/// Smoothly interpolate a pre-baked 256-entry swizzled gradient LUT at fractional `t` in `[0.0 .. 1.0]`.
+@inline
+priv fn sample_gradient_lut_smooth(
+    lut0: [u8; 256]
+    lut1: [u8; 256]
+    lut2: [u8; 256]
+    lut3: [u8; 256]
+    t: f32
+) -> (u8, u8, u8, u8) {
+    let tc = crimson.core.clamp_f32(t, 0.0, 1.0)
+    let pos = tc * 255.0
+    let i0 = pos.to_u64()
+    let idx0 = if i0 > 255u64 { 255u64 } else { i0 }
+    let idx1 = if idx0 < 255u64 { idx0 + 1u64 } else { 255u64 }
+    let f = pos - idx0.to_f32()
+    if f <= 0.001 || idx0 == idx1 {
+        return (lut0[idx0], lut1[idx0], lut2[idx0], lut3[idx0])
+    }
+    let inv = 1.0 - f
+    let c0 = (lut0[idx0].to_f32() * inv + lut0[idx1].to_f32() * f + 0.5).to_u8()
+    let c1 = (lut1[idx0].to_f32() * inv + lut1[idx1].to_f32() * f + 0.5).to_u8()
+    let c2 = (lut2[idx0].to_f32() * inv + lut2[idx1].to_f32() * f + 0.5).to_u8()
+    let c3 = (lut3[idx0].to_f32() * inv + lut3[idx1].to_f32() * f + 0.5).to_u8()
+    (c0, c1, c2, c3)
+}
+
+/// Render a smooth band-free CSS Images Level 4 `conic-gradient(from <from_angle_deg> at <cx_frac> <cy_frac>, <stops...>)`.
+/// CSS convention: `0deg` starts at 12 o'clock (`(0, -1)`) and sweeps clockwise (`90deg` = 3 o'clock,
+/// `180deg` = 6 o'clock, `270deg` = 9 o'clock). Honors AA rounded corners, `clip`, and RGBA8/BGRA8 parity.
+pub fn fill_conic_gradient(
+    mut fb: Framebuffer
+    rect: crimson.core.Rect
+    from_angle_deg: f32
+    cx_frac: f32
+    cy_frac: f32
+    stops: Vec<crimson.css.GradientStop>
+    radius: f32
+    clip: crimson.core.Rect
+) {
+    if rect.is_empty() || stops.is_empty() || fb.width == 0u32 || fb.height == 0u32 { return }
+    if stops.len() == 1u64 {
+        fill_rect(mut fb, rect, stops[0u64].color, radius, clip)
+        return
+    }
+    let vis = crimson.core.Rect.intersect(rect, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let lut0: [u8; 256] = [0u8; 256]
+    let lut1: [u8; 256] = [0u8; 256]
+    let lut2: [u8; 256] = [0u8; 256]
+    let lut3: [u8; 256] = [0u8; 256]
+    let _ = bake_gradient_lut(stops, fb.bgra_order, mut lut0, mut lut1, mut lut2, mut lut3)
+
+    let gcx = (rect.x + rect.w * cx_frac).to_f64()
+    let gcy = (rect.y + rect.h * cy_frac).to_f64()
+    let from_rad = from_angle_deg.to_f64() * (std.f64.PI / 180.0)
+    let tau = std.f64.PI * 2.0
+    let inv_tau = 1.0 / tau
+
+    let rad = crimson.core.min_f32(radius, crimson.core.min_f32(rect.w * 0.5, rect.h * 0.5))
+    let has_rad = rad > 0.5
+    let lx = rect.x + rad
+    let rx_c = rect.right() - rad
+    let ty = rect.y + rad
+    let by = rect.bottom() - rad
+    let stride = fb.width.to_u64() * 4u64
+
+    let y = y0
+    while y < y1 {
+        let fy = y.to_f32() + 0.5
+        let dy = fy.to_f64() - gcy
+        let row_base = y.to_u64() * stride
+        let in_corner = has_rad && (fy < ty || fy > by)
+        let cdy = if in_corner { if fy < ty { ty - fy } else { fy - by } } else { 0.0 }
+        let cdy2 = cdy * cdy
+
+        let x = x0
+        while x < x1 {
+            let fx = x.to_f32() + 0.5
+            let cov = if in_corner && fx < lx {
+                let cdx = lx - fx
+                crimson.core.clamp_f32(rad + 0.5 - std.f32.sqrt(cdx * cdx + cdy2), 0.0, 1.0)
+            } else if in_corner && fx > rx_c {
+                let cdx = fx - rx_c
+                crimson.core.clamp_f32(rad + 0.5 - std.f32.sqrt(cdx * cdx + cdy2), 0.0, 1.0)
+            } else {
+                1.0
+            }
+            if cov > 0.0 {
+                let dx = fx.to_f64() - gcx
+                // 0deg at 12 o'clock (0, -1), sweeping clockwise
+                let raw_ang = std.f64.atan2(dx, -dy) - from_rad
+                let wrapped = raw_ang - std.f64.floor(raw_ang * inv_tau) * tau
+                let t = (wrapped * inv_tau).to_f32()
+                let (c0, c1, c2, ca) = sample_gradient_lut_smooth(lut0, lut1, lut2, lut3, t)
+                let ea = mul_alpha_cov(ca, cov)
+                if ea > 0u8 {
+                    blend_swizzled_at(mut fb, row_base + x.to_u64() * 4u64, c0, c1, c2, ea)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// CSS Backgrounds & Borders Level 3 §7.1.1 spread corner-radius adjustment.
+@inline
+priv fn adjust_shadow_radius_for_spread(radius: f32, spread: f32) -> f32 {
+    if radius <= 0.001 {
+        return 0.0
+    }
+    if spread >= 0.0 {
+        if radius < spread {
+            let ratio = radius / spread
+            let d = ratio - 1.0
+            return crimson.core.max_f32(0.0, radius + spread * (1.0 + d * d * d))
+        }
+        return radius + spread
+    }
+    crimson.core.max_f32(0.0, radius + spread)
+}
+
+/// Render a CSS Backgrounds & Borders Level 3 outer `box-shadow: dx dy blur spread color`
+/// with accurate spread expansion/contraction, CSS §7.1.1 spread radius scaling, smooth Hermite blur,
+/// and optional strict AA interior cutout clipping (`clip_inside_box == true` prevents bleed under translucent boxes).
+pub fn draw_box_shadow_spread(
+    mut fb: Framebuffer
+    rect: crimson.core.Rect
+    dx: f32
+    dy: f32
+    blur: f32
+    spread: f32
+    color: crimson.core.Color
+    radius: f32
+    clip: crimson.core.Rect
+    clip_inside_box: bool
+) {
+    if color.a == 0u8 || rect.is_empty() || fb.width == 0u32 || fb.height == 0u32 { return }
+    let sw = rect.w + spread * 2.0
+    let sh = rect.h + spread * 2.0
+    if sw <= 0.0 || sh <= 0.0 { return }
+    let srect = crimson.core.Rect.new(rect.x + dx - spread, rect.y + dy - spread, sw, sh)
+    let eff_blur = if blur < 0.0 { 0.0 } else { blur }
+    let bounds = crimson.core.Rect.new(
+        srect.x - eff_blur - 1.0
+        srect.y - eff_blur - 1.0
+        srect.w + (eff_blur + 1.0) * 2.0
+        srect.h + (eff_blur + 1.0) * 2.0
+    )
+    let vis = crimson.core.Rect.intersect(bounds, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let c0 = if fb.bgra_order { color.b } else { color.r }
+    let c1 = color.g
+    let c2 = if fb.bgra_order { color.r } else { color.b }
+    let ca_f = color.a.to_f32()
+    let box_rad = crimson.core.min_f32(radius, crimson.core.min_f32(rect.w * 0.5, rect.h * 0.5))
+    let s_rad_raw = adjust_shadow_radius_for_spread(box_rad, spread)
+    let s_rad = crimson.core.min_f32(s_rad_raw, crimson.core.min_f32(srect.w * 0.5, srect.h * 0.5))
+
+    let scx = srect.x + srect.w * 0.5
+    let scy = srect.y + srect.h * 0.5
+    let shx = srect.w * 0.5
+    let shy = srect.h * 0.5
+    let rcx = rect.x + rect.w * 0.5
+    let rcy = rect.y + rect.h * 0.5
+    let rhx = rect.w * 0.5
+    let rhy = rect.h * 0.5
+
+    let use_blur = eff_blur > 0.5
+    let inv_2blur = if use_blur { 1.0 / (2.0 * eff_blur) } else { 1.0 }
+    let stride = fb.width.to_u64() * 4u64
+
+    let y = y0
+    while y < y1 {
+        let fy = y.to_f32() + 0.5
+        let row_base = y.to_u64() * stride
+        let x = x0
+        while x < x1 {
+            let fx = x.to_f32() + 0.5
+            let cut_cov: f32 = if clip_inside_box {
+                let d_box = sdf_rounded_rect(fx, fy, rcx, rcy, rhx, rhy, box_rad)
+                if d_box <= -0.5 { 0.0 } else { crimson.core.clamp_f32(d_box + 0.5, 0.0, 1.0) }
+            } else {
+                1.0
+            }
+            if cut_cov > 0.0 {
+                let d_sh = sdf_rounded_rect(fx, fy, scx, scy, shx, shy, s_rad)
+                let sh_cov: f32 = if !use_blur {
+                    crimson.core.clamp_f32(0.5 - d_sh, 0.0, 1.0)
+                } else if d_sh >= eff_blur {
+                    0.0
+                } else if d_sh <= -eff_blur {
+                    1.0
+                } else {
+                    let u = crimson.core.clamp_f32((eff_blur - d_sh) * inv_2blur, 0.0, 1.0)
+                    u * u * (3.0 - 2.0 * u)
+                }
+                let eff = sh_cov * cut_cov
+                if eff > 0.0 {
+                    let ea = (ca_f * eff + 0.5).to_u8()
+                    if ea > 0u8 {
+                        blend_swizzled_at(mut fb, row_base + x.to_u64() * 4u64, c0, c1, c2, ea)
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Render a CSS `box-shadow: inset dx dy blur spread color` strictly inside `rect`.
+/// Positive `spread` contracts the inner lit cutout (thickening the inset shadow); negative `spread` expands it.
+pub fn draw_inset_shadow_spread(
+    mut fb: Framebuffer
+    rect: crimson.core.Rect
+    dx: f32
+    dy: f32
+    blur: f32
+    spread: f32
+    color: crimson.core.Color
+    radius: f32
+    clip: crimson.core.Rect
+) {
+    if color.a == 0u8 || rect.is_empty() || fb.width == 0u32 || fb.height == 0u32 { return }
+    let vis = crimson.core.Rect.intersect(rect, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let c0 = if fb.bgra_order { color.b } else { color.r }
+    let c1 = color.g
+    let c2 = if fb.bgra_order { color.r } else { color.b }
+    let ca_f = color.a.to_f32()
+    let rad = crimson.core.min_f32(radius, crimson.core.min_f32(rect.w * 0.5, rect.h * 0.5))
+    let cx = rect.x + rect.w * 0.5
+    let cy = rect.y + rect.h * 0.5
+    let hx = rect.w * 0.5
+    let hy = rect.h * 0.5
+
+    let lit_w = crimson.core.max_f32(0.0, rect.w - spread * 2.0)
+    let lit_h = crimson.core.max_f32(0.0, rect.h - spread * 2.0)
+    let lit_empty = lit_w <= 0.001 || lit_h <= 0.001
+    let lit_cx = cx + dx
+    let lit_cy = cy + dy
+    let lit_hx = lit_w * 0.5
+    let lit_hy = lit_h * 0.5
+    let lit_rad = crimson.core.min_f32(
+        adjust_shadow_radius_for_spread(rad, -spread)
+        crimson.core.min_f32(lit_hx, lit_hy)
+    )
+
+    let eff_blur = if blur < 0.0 { 0.0 } else { blur }
+    let use_blur = eff_blur > 0.5
+    let inv_2blur = if use_blur { 1.0 / (2.0 * eff_blur) } else { 1.0 }
+    let stride = fb.width.to_u64() * 4u64
+
+    let y = y0
+    while y < y1 {
+        let fy = y.to_f32() + 0.5
+        let row_base = y.to_u64() * stride
+        let x = x0
+        while x < x1 {
+            let fx = x.to_f32() + 0.5
+            let d_box = sdf_rounded_rect(fx, fy, cx, cy, hx, hy, rad)
+            if d_box < 0.5 {
+                let box_cov = crimson.core.clamp_f32(0.5 - d_box, 0.0, 1.0)
+                let sh_factor: f32 = if lit_empty {
+                    1.0
+                } else {
+                    let d_lit = sdf_rounded_rect(fx, fy, lit_cx, lit_cy, lit_hx, lit_hy, lit_rad)
+                    if !use_blur {
+                        crimson.core.clamp_f32(d_lit + 0.5, 0.0, 1.0)
+                    } else if d_lit <= -eff_blur {
+                        0.0
+                    } else if d_lit >= eff_blur {
+                        1.0
+                    } else {
+                        let u = crimson.core.clamp_f32((d_lit + eff_blur) * inv_2blur, 0.0, 1.0)
+                        u * u * (3.0 - 2.0 * u)
+                    }
+                }
+                let eff = box_cov * sh_factor
+                if eff > 0.0 {
+                    let ea = (ca_f * eff + 0.5).to_u8()
+                    if ea > 0u8 {
+                        blend_swizzled_at(mut fb, row_base + x.to_u64() * 4u64, c0, c1, c2, ea)
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// CSS `transform-origin` descriptor supporting fractional (`0.0..1.0`) + pixel offsets
+/// resolved against an element's border box without breaking `DisplayCommand.PushTransform2D` fields.
+@derive(Copy, Eq, Show)
+pub struct TransformOrigin2D {
+    pub x_frac: f32 = 0.5
+    pub y_frac: f32 = 0.5
+    pub x_offset_px: f32 = 0.0
+    pub y_offset_px: f32 = 0.0
+}
+
+pub fn TransformOrigin2D.center() -> TransformOrigin2D {
+    TransformOrigin2D {}
+}
+
+pub fn TransformOrigin2D.top_left() -> TransformOrigin2D {
+    TransformOrigin2D { x_frac: 0.0, y_frac: 0.0 }
+}
+
+pub fn TransformOrigin2D.bottom_right() -> TransformOrigin2D {
+    TransformOrigin2D { x_frac: 1.0, y_frac: 1.0 }
+}
+
+pub fn TransformOrigin2D.from_fractions(x_frac: f32, y_frac: f32) -> TransformOrigin2D {
+    TransformOrigin2D { x_frac, y_frac }
+}
+
+pub fn TransformOrigin2D.from_pixels(x_px: f32, y_px: f32) -> TransformOrigin2D {
+    TransformOrigin2D { x_frac: 0.0, y_frac: 0.0, x_offset_px: x_px, y_offset_px: y_px }
+}
+
+/// Resolve `origin` against `rect` into logical pivot coordinates `(cx, cy)`.
+pub fn TransformOrigin2D.resolve(origin: TransformOrigin2D, rect: crimson.core.Rect) -> (f32, f32) {
+    let cx = rect.x + rect.w * origin.x_frac + origin.x_offset_px
+    let cy = rect.y + rect.h * origin.y_frac + origin.y_offset_px
+    (cx, cy)
+}
+
+/// Construct a `DisplayCommand.PushTransform2D` pivoted at `origin` resolved against `rect`.
+pub fn push_transform_2d_with_origin(
+    rect: crimson.core.Rect
+    origin: TransformOrigin2D
+    scale_x: f32
+    scale_y: f32
+    rotate_deg: f32
+) -> DisplayCommand {
+    let (cx, cy) = origin.resolve(rect)
+    DisplayCommand.PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg }
+}

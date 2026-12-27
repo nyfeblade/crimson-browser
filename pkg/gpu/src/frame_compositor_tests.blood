@@ -1,0 +1,308 @@
+/// Phase 9C unit tests for `FrameCompositor`, dirty-tile telemetry, `AnimationTimeline.sample_layer_transforms`,
+/// `CompositorScene.apply_scroll_offset`, and WebGPU uniform buffer / pipeline descriptor validation (`crimson.gpu`).
+namespace crimson.gpu
+
+priv fn fc_approx(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    (if d < 0.0 { -d } else { d }) <= eps
+}
+
+test "Phase 9C: FrameCompositor first frame full repaint, unchanged second frame 0-ms no-op" {
+    let fc = FrameCompositor.new()
+    let fb = crimson.paint.Framebuffer.empty()
+    let fonts = crimson.font.FontSet.empty()
+    let images = crimson.paint.ImageBank.new()
+
+    let dl = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(20.0, 20.0, 60.0, 60.0), color: crimson.core.Color.rgb(220u8, 38u8, 38u8), radius: 0.0 }
+        ]
+    }
+
+    let s1 = fc.composite_frame(dl, mut fb, mut fonts, images, 512u32, 512u32, 1.0)
+    assert s1.full_repaint
+    assert !s1.dirty_rect_empty
+    assert s1.dirty_px_x == 0u32 && s1.dirty_px_y == 0u32
+    assert s1.dirty_px_w == 512u32 && s1.dirty_px_h == 512u32
+    assert s1.total_tiles == 4u32
+    assert s1.dirty_tiles == 4u32
+    assert fc_approx(s1.percent_repainted, 100.0, 0.01)
+    assert fb.get_pixel(40u32, 40u32) == crimson.core.Color.rgb(220u8, 38u8, 38u8)
+
+    // Inject a sentinel pixel to prove unchanged second frame does NOT touch framebuffer!
+    let sent_off = (400u64 * 512u64 + 400u64) * 4u64
+    fb.rgba[sent_off] = 12u8
+    fb.rgba[sent_off + 1u64] = 34u8
+    fb.rgba[sent_off + 2u64] = 56u8
+    fb.rgba[sent_off + 3u64] = 255u8
+
+    let s2 = fc.composite_frame(dl, mut fb, mut fonts, images, 512u32, 512u32, 1.0)
+    assert !s2.full_repaint
+    assert s2.dirty_rect_empty
+    assert s2.dirty_tiles == 0u32
+    assert s2.total_tiles == 4u32
+    assert fc_approx(s2.percent_repainted, 0.0, 0.001)
+    assert fb.get_pixel(400u32, 400u32) == crimson.core.Color.rgb(12u8, 34u8, 56u8)
+}
+
+test "Phase 9C: FrameCompositor incremental dirty-tile count, percentage accuracy, and pixel-exact parity" {
+    let fc = FrameCompositor.new()
+    let fb = crimson.paint.Framebuffer.empty()
+    let fonts = crimson.font.FontSet.empty()
+    let images = crimson.paint.ImageBank.new()
+
+    // 512x512 viewport = 2x2 grid of 256x256 tiles (4 total tiles).
+    // Box at (32, 32, 64, 64) sits strictly inside tile (0, 0), area = 4096 / 262144 = 1.5625%.
+    let dl1 = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(32.0, 32.0, 64.0, 64.0), color: crimson.core.Color.rgb(37u8, 99u8, 235u8), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(320.0, 320.0, 80.0, 80.0), color: crimson.core.Color.rgb(22u8, 163u8, 74u8), radius: 0.0 }
+        ]
+    }
+    let _ = fc.composite_frame(dl1, mut fb, mut fonts, images, 512u32, 512u32, 1.0)
+
+    // Mutate only the 64x64 box in tile (0, 0)
+    let dl2 = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0), color: crimson.core.Color.white(), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(32.0, 32.0, 64.0, 64.0), color: crimson.core.Color.rgb(220u8, 38u8, 38u8), radius: 0.0 }
+            .FillRect { rect: crimson.core.Rect.new(320.0, 320.0, 80.0, 80.0), color: crimson.core.Color.rgb(22u8, 163u8, 74u8), radius: 0.0 }
+        ]
+    }
+    let s2 = fc.composite_frame(dl2, mut fb, mut fonts, images, 512u32, 512u32, 1.0)
+    assert !s2.full_repaint
+    assert !s2.dirty_rect_empty
+    assert s2.dirty_px_x == 32u32 && s2.dirty_px_y == 32u32
+    assert s2.dirty_px_w == 64u32 && s2.dirty_px_h == 64u32
+    assert s2.dirty_tiles == 1u32
+    assert s2.total_tiles == 4u32
+    assert fc_approx(s2.percent_repainted, 1.5625, 0.01)
+    assert fc.last_dirty_tile_coords.len() == 1u64
+    assert fc.last_dirty_tile_coords[0u64] == TileKey { layer_id: 1u32, tx: 0u32, ty: 0u32 }
+
+    // Verify 100% byte-for-byte parity against a fresh full repaint
+    let ref_fb = crimson.paint.Framebuffer.empty()
+    crimson.paint.rasterize_into_with_images(dl2, 512u32, 512u32, 1.0, crimson.core.Color.white(), false, mut fonts, images, mut ref_fb)
+    assert fb.rgba.len() == ref_fb.rgba.len()
+    for i in 0..fb.rgba.len() {
+        assert fb.rgba[i] == ref_fb.rgba[i]
+    }
+}
+
+test "Phase 9C: FrameCompositor tile seam crossing, 2x HiDPI scaling, invalidate, and BGRA parity" {
+    let fc = FrameCompositor.new()
+    let fb = crimson.paint.Framebuffer.empty()
+    let fonts = crimson.font.FontSet.empty()
+    let images = crimson.paint.ImageBank.new()
+
+    // 300x300 logical at 2x HiDPI -> 600x600 physical -> 3x3 = 9 tiles of 256x256
+    let dl1 = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(120.0, 120.0, 20.0, 20.0), color: crimson.core.Color.black(), radius: 0.0 }
+        ]
+    }
+    let s1 = fc.composite_frame_with_bg(dl1, mut fb, mut fonts, images, 300u32, 300u32, 2.0, crimson.core.Color.white(), true)
+    assert s1.full_repaint
+    assert s1.total_tiles == 9u32
+    assert fb.width == 600u32 && fb.height == 600u32 && fb.bgra_order
+
+    // Physical box [240..280, 240..280] crosses both x=256 and y=256 seams -> 4 dirty tiles!
+    let dl2 = crimson.paint.DisplayList {
+        commands: [
+            .FillRect { rect: crimson.core.Rect.new(120.0, 120.0, 20.0, 20.0), color: crimson.core.Color.rgb(16u8, 185u8, 129u8), radius: 0.0 }
+        ]
+    }
+    let s2 = fc.composite_frame_with_bg(dl2, mut fb, mut fonts, images, 300u32, 300u32, 2.0, crimson.core.Color.white(), true)
+    assert !s2.full_repaint
+    assert s2.dirty_px_x == 240u32 && s2.dirty_px_y == 240u32
+    assert s2.dirty_px_w == 40u32 && s2.dirty_px_h == 40u32
+    assert s2.dirty_tiles == 4u32
+    assert s2.total_tiles == 9u32
+    assert fb.get_pixel(260u32, 260u32) == crimson.core.Color.rgb(16u8, 185u8, 129u8)
+
+    // External queued damage repaints without display-list changes
+    fc.mark_damage(crimson.core.Rect.new(10.0, 10.0, 20.0, 20.0))
+    let s3 = fc.composite_frame_with_bg(dl2, mut fb, mut fonts, images, 300u32, 300u32, 2.0, crimson.core.Color.white(), true)
+    assert !s3.dirty_rect_empty && !s3.full_repaint && s3.dirty_tiles == 1u32
+
+    // Invalidate forces full repaint on next frame
+    fc.invalidate()
+    let s4 = fc.composite_frame_with_bg(dl2, mut fb, mut fonts, images, 300u32, 300u32, 2.0, crimson.core.Color.white(), true)
+    assert s4.full_repaint && s4.dirty_tiles == 9u32
+}
+
+test "Phase 9C: AnimationTimeline.sample_layer_transforms and CompositorScene.apply_layer_transforms" {
+    let tl = AnimationTimeline.new()
+    let _ = tl.add_animation(KeyframeAnimation {
+        target_layer_id: 7u32
+        name: "slide-and-spin"
+        start_ms: 0.0
+        duration_ms: 1000.0
+        timing: .Linear
+        fill_mode: .Forwards
+        stops: [
+            KeyframeStop { offset: 0.0, opacity: .Some(0.2), tx: .Some(0.0), ty: .Some(0.0), scale_x: .Some(1.0), scale_y: .Some(1.0), rotate_deg: .Some(0.0) }
+            KeyframeStop { offset: 1.0, opacity: .Some(1.0), tx: .Some(100.0), ty: .Some(40.0), scale_x: .Some(2.0), scale_y: .Some(2.0), rotate_deg: .Some(90.0) }
+        ]
+    })
+
+    let samples = tl.sample_layer_transforms(500.0)
+    assert samples.len() == 1u64
+    let smp = samples[0u64]
+    assert smp.layer_id == 7u32 && smp.active && !smp.finished
+    assert fc_approx(smp.progress, 0.5, 0.01)
+    assert smp.opacity is .Some(op) && fc_approx(op, 0.6, 0.01)
+    // Origin (0,0) transforms to translation (tx=50, ty=20)
+    let (px, py) = Mat4.project_point2(smp.transform, 0.0, 0.0)
+    assert fc_approx(px, 50.0, 0.1) && fc_approx(py, 20.0, 0.1)
+
+    // Apply onto a CompositorScene
+    let sc = CompositorScene.new()
+    sc.add_layer(RenderLayer {
+        id: 7u32
+        bounds: crimson.core.Rect.new(0.0, 0.0, 64.0, 64.0)
+    })
+    let updated = sc.apply_layer_transforms(samples)
+    assert updated == 1u64
+    assert fc_approx(sc.layers[0u64].opacity, 0.6, 0.01)
+    let (sx, sy) = Mat4.project_point2(sc.layers[0u64].transform, 0.0, 0.0)
+    assert fc_approx(sx, 50.0, 0.1) && fc_approx(sy, 20.0, 0.1)
+}
+
+test "Phase 9C: CompositorScene.apply_scroll_offset shifts bounds idempotently and invalidates layer tiles" {
+    let sc = CompositorScene.new()
+    sc.add_layer(RenderLayer {
+        id: 10u32
+        bounds: crimson.core.Rect.new(0.0, 0.0, 400.0, 800.0)
+    })
+    let tk0 = TileKey { layer_id: 10u32, tx: 0u32, ty: 0u32 }
+    let _ = sc.tile_cache.touch_or_insert(tk0)
+    assert !sc.tile_cache.is_tile_dirty(tk0)
+
+    // Unknown layer returns false
+    assert !sc.apply_scroll_offset(999u32, 0.0, 50.0)
+
+    // Scroll down by 120px and right by 30px
+    assert sc.apply_scroll_offset(10u32, 30.0, 120.0)
+    assert sc.tile_cache.is_tile_dirty(tk0)
+    let (x1, y1) = Mat4.project_point2(sc.layers[0u64].transform, 100.0, 200.0)
+    assert fc_approx(x1, 70.0, 0.01) && fc_approx(y1, 80.0, 0.01)
+
+    // Re-applying identical scroll offset is a no-op (keeps warm tiles clean!)
+    let _ = sc.tile_cache.touch_or_insert(tk0)
+    assert sc.apply_scroll_offset(10u32, 30.0, 120.0)
+    assert !sc.tile_cache.is_tile_dirty(tk0)
+
+    // Subsequent absolute scroll to (10, 250) replaces previous offset cleanly
+    assert sc.apply_scroll_offset(10u32, 10.0, 250.0)
+    let (x2, y2) = Mat4.project_point2(sc.layers[0u64].transform, 100.0, 300.0)
+    assert fc_approx(x2, 90.0, 0.01) && fc_approx(y2, 50.0, 0.01)
+}
+
+test "Phase 9C: WebGPU uniform buffer encoding, bind group validation, and render pipeline descriptor validation" {
+    // 1. Uniform buffer packing (column-major Mat4 = 64 bytes, frame uniforms = 80 bytes)
+    let m = Mat4.translate3d(12.5, -4.0, 0.0)
+    let mat_bytes = GpuCommandEncoder.encode_uniform_mat4_bytes(m)
+    assert mat_bytes.len() == 64u64
+    let frame_u = GpuCommandEncoder.encode_frame_uniforms(m, 0.75, 1280.0, 720.0, 1.5)
+    assert frame_u.len() == 80u64
+
+    // 2. Render pipeline descriptor validation
+    let good_rp = GpuRenderPipelineDesc {
+        id: 1u32
+        label: "quad_pipeline"
+        vertex_entry: "vs_main"
+        fragment_entry: "fs_main"
+        target_format: .Bgra8Unorm
+        vertex_stride: 16u32
+    }
+    assert validate_render_pipeline_desc(good_rp) is .Ok(_)
+
+    let bad_id = GpuRenderPipelineDesc { id: 0u32, vertex_entry: "vs", fragment_entry: "fs" }
+    assert validate_render_pipeline_desc(bad_id) is .Err(_)
+
+    let bad_entry = GpuRenderPipelineDesc { id: 2u32, vertex_entry: "", fragment_entry: "fs" }
+    assert validate_render_pipeline_desc(bad_entry) is .Err(_)
+
+    let bad_fmt = GpuRenderPipelineDesc { id: 3u32, target_format: .Depth24Plus }
+    assert validate_render_pipeline_desc(bad_fmt) is .Err(_)
+
+    let bad_stride = GpuRenderPipelineDesc { id: 4u32, vertex_stride: 18u32 }
+    assert validate_render_pipeline_desc(bad_stride) is .Err(_)
+
+    // 3. Uniform buffer binding validation (256-byte offset alignment, usage, bounds)
+    let ubuf = GpuBufferDesc {
+        id: 10u32
+        size_bytes: 1024u64
+        usage: GpuBufferUsage.uniform().with(GpuBufferUsage.copy_dst())
+    }
+    let vbuf = GpuBufferDesc {
+        id: 11u32
+        size_bytes: 256u64
+        usage: GpuBufferUsage.vertex()
+    }
+    assert validate_uniform_buffer_binding(ubuf, 0u64, 80u64) is .Ok(_)
+    assert validate_uniform_buffer_binding(ubuf, 256u64, 80u64) is .Ok(_)
+    // Misaligned 128-byte offset rejected
+    assert validate_uniform_buffer_binding(ubuf, 128u64, 80u64) is .Err(_)
+    // Missing UNIFORM usage rejected
+    assert validate_uniform_buffer_binding(vbuf, 0u64, 64u64) is .Err(_)
+    // Out-of-bounds range rejected
+    assert validate_uniform_buffer_binding(ubuf, 768u64, 512u64) is .Err(_)
+    // Zero size rejected
+    assert validate_uniform_buffer_binding(ubuf, 0u64, 0u64) is .Err(_)
+
+    // 4. Full command buffer + bind group + texture + pipeline validation
+    let tex = GpuTextureDesc { id: 20u32, width: 512u32, height: 512u32, format: .Bgra8Unorm }
+    let bg_ok = GpuBindGroupDesc {
+        id: 30u32
+        label: "frame_uniforms"
+        entries: [
+            .Buffer { binding: 0u32, buffer_id: 10u32, offset: 256u64, size: 80u64 }
+            .Texture { binding: 1u32, texture_id: 20u32 }
+        ]
+    }
+    let bg_dup = GpuBindGroupDesc {
+        id: 31u32
+        entries: [
+            .Buffer { binding: 0u32, buffer_id: 10u32, offset: 0u64, size: 64u64 }
+            .Texture { binding: 0u32, texture_id: 20u32 }
+        ]
+    }
+    assert validate_bind_group_desc(bg_dup, [ubuf, vbuf], [tex]) is .Err(_)
+
+    let enc = GpuCommandEncoder.with_label("composite_pass")
+    enc.begin_render_pass(20u32, crimson.core.Color.white())
+    enc.set_render_pipeline(1u32)
+    enc.set_bind_group(0u32, 30u32)
+    enc.set_vertex_buffer(0u32, 11u32, 0u64, 96u64)
+    enc.draw(6u32, 1u32, 0u32, 0u32)
+    enc.end_render_pass()
+    let cmd_buf = enc.finish()
+
+    let res_ok = validate_command_buffer_full(
+        cmd_buf
+        [ubuf, vbuf]
+        [tex]
+        [bg_ok]
+        GpuPipelineSet { render: [good_rp], compute: [] }
+    )
+    assert res_ok is .Ok(summary) && summary.draw_calls == 1u32 && summary.render_passes == 1u32
+
+    // Unknown bind group ID rejected by full validator
+    let enc_bad = GpuCommandEncoder.new()
+    enc_bad.begin_render_pass(20u32, crimson.core.Color.white())
+    enc_bad.set_render_pipeline(1u32)
+    enc_bad.set_bind_group(0u32, 999u32)
+    enc_bad.end_render_pass()
+    let bad_res = validate_command_buffer_full(
+        enc_bad.finish()
+        [ubuf, vbuf]
+        [tex]
+        []
+        GpuPipelineSet { render: [GpuRenderPipelineDesc { id: 1u32 }], compute: [] }
+    )
+    assert bad_res is .Err(_)
+}
