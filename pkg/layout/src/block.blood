@@ -1,0 +1,730 @@
+/// Block Formatting Context (BFC), vertical margin collapsing, float placement, out-of-flow positioning, and pseudo-element box layout (`crimson.layout`).
+namespace crimson.layout
+
+priv fn is_out_of_flow(st: crimson.css.ComputedStyle) -> bool {
+    st.position is .Absolute || st.position is .Fixed
+}
+
+priv fn inline_contains_block(doc: crimson.dom.Document, styles: crimson.css.StyleTable, id: crimson.core.NodeId, depth: u64) -> bool {
+    if !doc.is_valid(id) || depth > 8u64 { return false }
+    let idx = id.index()
+    if !(doc.nodes[idx].kind is .Element) { return false }
+    let st = styles.get(id)
+    if !(st.display is .Inline) || is_out_of_flow(st) || !(st.float_mode is .None) { return false }
+    let tag = doc.nodes[idx].tag
+    if tag == "br" || is_inline_atomic_tag(tag) { return false }
+    for k in doc.children(id) {
+        if !doc.is_valid(k) { continue }
+        if !(doc.nodes[k.index()].kind is .Element) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None || is_out_of_flow(kst) || !(kst.float_mode is .None) { continue }
+        if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, depth + 1u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_block_level(doc: crimson.dom.Document, styles: crimson.css.StyleTable, id: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(id) { return false }
+    if !(doc.nodes[id.index()].kind is .Element) { return false }
+    let st = styles.get(id)
+    if st.inline_level { return false }
+    match st.display {
+        .Block => true
+        .Flex => true
+        .Grid => true
+        .Table => true
+        .TableRow => true
+        .TableCell => true
+        .ListItem => true
+        _ => false
+    }
+}
+
+priv fn has_non_ws_inline_items(items: Vec<InlineItem>) -> bool {
+    for it in items {
+        if !(it.kind is .Text) { return true }
+        if !it.text.trim().is_empty() { return true }
+    }
+    false
+}
+
+priv fn establishes_new_bfc(st: crimson.css.ComputedStyle, depth: u64) -> bool {
+    if depth == 0u64 { return true }
+    if !(st.overflow is .Visible) { return true }
+    if !(st.float_mode is .None) { return true }
+    if is_out_of_flow(st) { return true }
+    match st.display {
+        .InlineBlock => true
+        .Flex => true
+        .Grid => true
+        .Table => true
+        .TableCell => true
+        _ => false
+    }
+}
+
+priv fn collapses_vertical_margin(st: crimson.css.ComputedStyle) -> bool {
+    match st.display {
+        .Block => true
+        .Flex => true
+        .Grid => true
+        .Table => true
+        .ListItem => true
+        _ => false
+    }
+}
+
+priv fn collapsed_margin_overlap(prev_bottom: f32, cur_top: f32) -> f32 {
+    if prev_bottom >= 0.0 && cur_top >= 0.0 {
+        crimson.core.min_f32(prev_bottom, cur_top)
+    } else if prev_bottom < 0.0 && cur_top < 0.0 {
+        crimson.core.max_f32(prev_bottom, cur_top)
+    } else {
+        0.0
+    }
+}
+priv fn layout_pseudo_box(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    origin_node: crimson.core.NodeId
+    pseudo_tag: str
+    pst: crimson.css.ComputedStyle
+    raw_content: str
+    avail_x: f32
+    avail_y: f32
+    avail_w: f32
+    avail_h: f32
+    shrink_mode: ShrinkMode
+    ctx: LayoutCtx
+    ov: LayoutOverrides
+    depth: u64
+) -> crimson.core.BoxId {
+    if pst.display is .None || depth > 128u64 {
+        return crimson.core.BoxId.none()
+    }
+    let box_id = alloc_box(mut boxes, styles, origin_node, pseudo_tag, pst)
+    let horiz_extra = pst.padding_left + pst.padding_right + pst.border_left + pst.border_right
+    let vert_extra = pst.padding_top + pst.padding_bottom + pst.border_top + pst.border_bottom
+    let cw = if ov.has_forced_bw {
+        crimson.core.max_f32(0.0, ov.forced_bw - horiz_extra)
+    } else if pst.width.is_auto() && height_is_definite(pst.height, avail_h) && pst.aspect_ratio > 0.0 {
+        let def_h = resolve_height(pst, 0.0, avail_h)
+        clamp_content_width(pst, aspect_ratio_content_w(pst, def_h), avail_w)
+    } else {
+        resolve_width(pst, avail_w)
+    }
+
+    let margin_l = pst.margin_left
+    let outer_border_w = cw + horiz_extra
+    if !ov.has_forced_bw {
+        if pst.margin_left_auto && pst.margin_right_auto && outer_border_w < avail_w {
+            margin_l = (avail_w - outer_border_w) * 0.5
+        } else if pst.margin_left_auto && outer_border_w < avail_w {
+            margin_l = avail_w - outer_border_w - pst.margin_right
+        }
+    }
+
+    let cx = avail_x + margin_l + pst.border_left + pst.padding_left
+    let cy = avail_y + pst.margin_top + pst.border_top + pst.padding_top
+    if pst.position is .Relative {
+        if !pst.left.is_auto() { cx += pst.left.resolve_px(avail_w, 0.0) }
+        if !pst.top.is_auto() { cy += pst.top.resolve_px(avail_h, 0.0) }
+    }
+
+    let txt = prepare_pseudo_text(raw_content, pst)
+    let content_h: f32 = 0.0
+    let max_used_w: f32 = 0.0
+    if !txt.is_empty() {
+        let items: Vec<InlineItem> = [InlineItem {
+            kind: .Text
+            node: origin_node
+            text: txt
+            style: pst
+            keep_literal: false
+            pseudo_tag: ""
+        }]
+        let empty_fl: Vec<FloatRect> = []
+        let runs: Vec<TextFragment> = []
+        let res = layout_inline_items(doc, styles, fonts, mut boxes, items, mut empty_fl, cx, cy, cw, avail_h, pst, ctx, depth, mut runs)
+        content_h = res.height
+        max_used_w = res.max_w
+        for r in runs {
+            boxes[box_id.index()].text_runs.push(TextFragment {
+                node: r.node, text: r.text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, font: r.font, underline: r.underline, strike: r.strike
+            })
+        }
+    }
+
+    let final_w = if ov.has_forced_bw {
+        cw
+    } else if shrink_mode is .ShrinkToFit && pst.width.is_auto() {
+        clamp_content_width(pst, crimson.core.min_f32(cw, max_used_w), avail_w)
+    } else {
+        cw
+    }
+    let eff_content_h = content_h
+    if pst.aspect_ratio > 0.0 && pst.height.is_auto() && final_w > 0.0 {
+        let ar_h = aspect_ratio_content_h(pst, final_w)
+        if eff_content_h < ar_h || !(pst.overflow is .Visible) {
+            eff_content_h = ar_h
+        }
+    }
+    let final_h = if ov.has_forced_bh {
+        crimson.core.max_f32(0.0, ov.forced_bh - vert_extra)
+    } else {
+        resolve_height(pst, eff_content_h, avail_h)
+    }
+    set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
+    box_id
+}
+
+priv fn layout_pseudo_out_of_flow(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    origin_node: crimson.core.NodeId
+    pseudo_tag: str
+    pst: crimson.css.ComputedStyle
+    raw_content: str
+    ctx: LayoutCtx
+    depth: u64
+) -> crimson.core.BoxId {
+    if pst.display is .None { return crimson.core.BoxId.none() }
+    let is_fixed = pst.position is .Fixed
+    let ref_x = if is_fixed { 0.0 } else { ctx.cb_x }
+    let ref_y = if is_fixed { 0.0 } else { ctx.cb_y }
+    let ref_w = if is_fixed { ctx.vp_w } else { ctx.cb_w }
+    let ref_h = if is_fixed { ctx.vp_h } else { ctx.cb_h }
+
+    let has_left = !pst.left.is_auto()
+    let has_right = !pst.right.is_auto()
+    let has_top = !pst.top.is_auto()
+    let has_bottom = !pst.bottom.is_auto()
+
+    let avail_w = if has_left && has_right && pst.width.is_auto() {
+        crimson.core.max_f32(0.0, ref_w - pst.left.resolve_px(ref_w, 0.0) - pst.right.resolve_px(ref_w, 0.0))
+    } else {
+        ref_w
+    }
+    let shrink_mode = if pst.width.is_auto() && !(has_left && has_right) { ShrinkMode.ShrinkToFit } else { ShrinkMode.Fill }
+    let ov = LayoutOverrides {}
+    if has_top && has_bottom && pst.height.is_auto() {
+        let stretch_h = crimson.core.max_f32(0.0, ref_h - pst.top.resolve_px(ref_h, 0.0) - pst.bottom.resolve_px(ref_h, 0.0) - pst.margin_top - pst.margin_bottom)
+        ov.has_forced_bh = true
+        ov.forced_bh = stretch_h
+    }
+    let target_x = if has_left { ref_x + pst.left.resolve_px(ref_w, 0.0) } else { ref_x }
+    let target_y = if has_top { ref_y + pst.top.resolve_px(ref_h, 0.0) } else { ref_y }
+
+    let kb = layout_pseudo_box(doc, styles, fonts, mut boxes, origin_node, pseudo_tag, pst, raw_content, target_x, target_y, avail_w, ref_h, shrink_mode, ctx, ov, depth + 1u64)
+    if kb.is_some() {
+        if !has_left && has_right {
+            let rpx = pst.right.resolve_px(ref_w, 0.0)
+            let want_x = ref_x + ref_w - rpx - boxes[kb.index()].margin_rect.w
+            shift_subtree(mut boxes, kb, want_x - boxes[kb.index()].margin_rect.x, 0.0)
+        }
+        if !has_top && has_bottom {
+            let bpx = pst.bottom.resolve_px(ref_h, 0.0)
+            let want_y = ref_y + ref_h - bpx - boxes[kb.index()].margin_rect.h
+            shift_subtree(mut boxes, kb, 0.0, want_y - boxes[kb.index()].margin_rect.y)
+        }
+    }
+    kb
+}
+
+priv fn place_pseudo_float(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    origin_node: crimson.core.NodeId
+    pseudo_tag: str
+    pst: crimson.css.ComputedStyle
+    raw_content: str
+    container_x: f32
+    container_w: f32
+    start_y: f32
+    avail_h: f32
+    child_ctx: LayoutCtx
+    mut floats: Vec<FloatRect>
+    depth: u64
+) -> crimson.core.BoxId {
+    let is_left = pst.float_mode is .Left
+    let fy = clear_floats_y(floats, start_y, pst.clear_mode)
+    let shrink_mode = if pst.width.is_auto() { ShrinkMode.ShrinkToFit } else { ShrinkMode.Fill }
+    let kb = layout_pseudo_box(doc, styles, fonts, mut boxes, origin_node, pseudo_tag, pst, raw_content, container_x, fy, container_w, avail_h, shrink_mode, child_ctx, LayoutOverrides {}, depth + 1u64)
+    if kb.is_none() { return kb }
+    let fw = boxes[kb.index()].margin_rect.w
+    let fh = boxes[kb.index()].margin_rect.h
+    let (avail_l, avail_r) = float_band_bounds(floats, fy, fh, container_x, container_w)
+    let guard: u64 = 0
+    while (avail_r - avail_l) < fw - 0.5 && (avail_l > container_x + 0.5 || avail_r < container_x + container_w - 0.5) && guard < 32u64 {
+        let .Some(next_y) = next_float_drop_y(floats, fy) else { break }
+        fy = next_y
+        let (nl, nr) = float_band_bounds(floats, fy, fh, container_x, container_w)
+        avail_l = nl
+        avail_r = nr
+        guard += 1u64
+    }
+    let target_x = if is_left { avail_l } else { crimson.core.max_f32(avail_l, avail_r - fw) }
+    shift_subtree(mut boxes, kb, target_x - boxes[kb.index()].margin_rect.x, fy - boxes[kb.index()].margin_rect.y)
+    let mr = boxes[kb.index()].margin_rect
+    floats.push(FloatRect { x: mr.x, y: mr.y, w: mr.w, h: mr.h, is_left })
+    kb
+}
+
+priv fn layout_out_of_flow_child(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    k: crimson.core.NodeId
+    ctx: LayoutCtx
+    depth: u64
+) -> crimson.core.BoxId {
+    if !doc.is_valid(k) { return crimson.core.BoxId.none() }
+    let kst = styles.get(k)
+    if kst.display is .None { return crimson.core.BoxId.none() }
+
+    let is_fixed = kst.position is .Fixed
+    let ref_x = if is_fixed { 0.0 } else { ctx.cb_x }
+    let ref_y = if is_fixed { 0.0 } else { ctx.cb_y }
+    let ref_w = if is_fixed { ctx.vp_w } else { ctx.cb_w }
+    let ref_h = if is_fixed { ctx.vp_h } else { ctx.cb_h }
+
+    let has_left = !kst.left.is_auto()
+    let has_right = !kst.right.is_auto()
+    let has_top = !kst.top.is_auto()
+    let has_bottom = !kst.bottom.is_auto()
+
+    let avail_w = if has_left && has_right && kst.width.is_auto() {
+        crimson.core.max_f32(0.0, ref_w - kst.left.resolve_px(ref_w, 0.0) - kst.right.resolve_px(ref_w, 0.0))
+    } else {
+        ref_w
+    }
+    let shrink = kst.width.is_auto() && !(has_left && has_right)
+    let ov = LayoutOverrides {}
+    if has_top && has_bottom && kst.height.is_auto() {
+        let stretch_h = crimson.core.max_f32(0.0, ref_h - kst.top.resolve_px(ref_h, 0.0) - kst.bottom.resolve_px(ref_h, 0.0) - kst.margin_top - kst.margin_bottom)
+        ov.has_forced_bh = true
+        ov.forced_bh = stretch_h
+    }
+    let target_x = if has_left { ref_x + kst.left.resolve_px(ref_w, 0.0) } else { ref_x }
+    let target_y = if has_top { ref_y + kst.top.resolve_px(ref_h, 0.0) } else { ref_y }
+
+    let empty_floats: Vec<FloatRect> = []
+    let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, k, target_x, target_y, avail_w, ref_h, shrink, ctx, ov, mut empty_floats, depth + 1u64)
+    if kb.is_some() {
+        if !has_left && has_right {
+            let rpx = kst.right.resolve_px(ref_w, 0.0)
+            let want_x = ref_x + ref_w - rpx - boxes[kb.index()].margin_rect.w
+            shift_subtree(mut boxes, kb, want_x - boxes[kb.index()].margin_rect.x, 0.0)
+        }
+        if !has_top && has_bottom {
+            let bpx = kst.bottom.resolve_px(ref_h, 0.0)
+            let want_y = ref_y + ref_h - bpx - boxes[kb.index()].margin_rect.h
+            shift_subtree(mut boxes, kb, 0.0, want_y - boxes[kb.index()].margin_rect.y)
+        }
+    }
+    kb
+}
+
+priv fn place_float_child(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    k: crimson.core.NodeId
+    container_x: f32
+    container_w: f32
+    start_y: f32
+    avail_h: f32
+    child_ctx: LayoutCtx
+    mut floats: Vec<FloatRect>
+    depth: u64
+) -> crimson.core.BoxId {
+    let kst = styles.get(k)
+    let is_left = kst.float_mode is .Left
+    let fy = clear_floats_y(floats, start_y, kst.clear_mode)
+    let shrink = kst.width.is_auto()
+
+    // Lay out float to obtain its exact margin-box width and height
+    let empty_floats: Vec<FloatRect> = []
+    let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, k, container_x, fy, container_w, avail_h, shrink, child_ctx, LayoutOverrides {}, mut empty_floats, depth + 1u64)
+    if kb.is_none() { return kb }
+
+    let fw = boxes[kb.index()].margin_rect.w
+    let fh = boxes[kb.index()].margin_rect.h
+
+    // Find highest Y >= fy where the float fits between existing active floats
+    let (avail_l, avail_r) = float_band_bounds(floats, fy, fh, container_x, container_w)
+    let guard: u64 = 0
+    while (avail_r - avail_l) < fw - 0.5 && (avail_l > container_x + 0.5 || avail_r < container_x + container_w - 0.5) && guard < 32u64 {
+        let .Some(next_y) = next_float_drop_y(floats, fy) else { break }
+        fy = next_y
+        let (nl, nr) = float_band_bounds(floats, fy, fh, container_x, container_w)
+        avail_l = nl
+        avail_r = nr
+        guard += 1u64
+    }
+
+    let target_x = if is_left {
+        avail_l
+    } else {
+        crimson.core.max_f32(avail_l, avail_r - fw)
+    }
+    let dx = target_x - boxes[kb.index()].margin_rect.x
+    let dy = fy - boxes[kb.index()].margin_rect.y
+    shift_subtree(mut boxes, kb, dx, dy)
+
+    let mr = boxes[kb.index()].margin_rect
+    floats.push(FloatRect {
+        x: mr.x
+        y: mr.y
+        w: mr.w
+        h: mr.h
+        is_left
+    })
+    kb
+}
+
+priv fn layout_block_flow(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    box_id: crimson.core.BoxId
+    node_id: crimson.core.NodeId
+    st: crimson.css.ComputedStyle
+    kids: Vec<crimson.core.NodeId>
+    cx: f32
+    cy: f32
+    cw: f32
+    avail_h: f32
+    shrink_children: bool
+    child_ctx: LayoutCtx
+    mut abs_kids: Vec<crimson.core.NodeId>
+    mut active_floats: Vec<FloatRect>
+    depth: u64
+) -> (f32, f32) {
+    let cursor_y = cy
+    let max_used_w: f32 = 0.0
+    let pending_inline: Vec<InlineItem> = []
+    let pending_floats: Vec<crimson.core.NodeId> = []
+    let has_prev_block = false
+    let prev_margin_bottom: f32 = 0.0
+
+    // Prepend list marker ("• " or "1. ", "2. ") when Display.ListItem and list_bullet is enabled
+    if st.display is .ListItem && st.list_bullet {
+        let marker = list_item_marker(doc, node_id)
+        let first_is_block = false
+        for k in kids {
+            if !doc.is_valid(k) { continue }
+            let kst = styles.get(k)
+            if kst.display is .None { continue }
+            if doc.nodes[k.index()].kind is .Comment { continue }
+            if doc.nodes[k.index()].kind is .Text {
+                if crimson.core.collapse_whitespace(doc.nodes[k.index()].text).trim().is_empty() {
+                    continue
+                }
+                break
+            }
+            if is_out_of_flow(kst) || !(kst.float_mode is .None) { continue }
+            if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, 0u64) {
+                first_is_block = true
+            }
+            break
+        }
+        if first_is_block {
+            let mfont = st.font_spec()
+            let mm = fonts.measure_text(marker, mfont)
+            let mlh = if st.line_height > 0.0 { st.line_height } else { fonts.line_height_px(mfont) }
+            boxes[box_id.index()].text_runs.push(TextFragment {
+                node: node_id
+                text: marker
+                x: cx - mm.width
+                y: cy
+                w: mm.width
+                h: mlh
+                color: st.color
+                font: mfont
+                underline: false
+                strike: false
+            })
+        } else {
+            pending_inline.push(InlineItem {
+                kind: .Text
+                node: node_id
+                text: marker
+                style: st
+                keep_literal: true
+            })
+        }
+    }
+
+    // Prepend `::before` pseudo-element content/box (in-flow or floated; out-of-flow handled in layout_node_with_floats)
+    if styles.before_style(node_id) is .Some(bst) {
+        if styles.before_content(node_id) is .Some(bcont) {
+            if !(bst.display is .None) && !is_out_of_flow(bst) {
+                if !(bst.float_mode is .None) {
+                    let fb = place_pseudo_float(doc, styles, fonts, mut boxes, node_id, "::before", bst, bcont, cx, cw, cursor_y, avail_h, child_ctx, mut active_floats, depth)
+                    if fb.is_some() {
+                        let fw = boxes[fb.index()].margin_rect.w
+                        if fw > max_used_w { max_used_w = fw }
+                        boxes[box_id.index()].children.push(fb)
+                    }
+                } else if pseudo_is_block_level(bst) {
+                    let cleared_y = clear_floats_y(active_floats, cursor_y, bst.clear_mode)
+                    if cleared_y > cursor_y { cursor_y = cleared_y }
+                    let pb = layout_pseudo_box(doc, styles, fonts, mut boxes, node_id, "::before", bst, bcont, cx, cursor_y, cw, avail_h, ShrinkMode.Fill, child_ctx, LayoutOverrides {}, depth + 1u64)
+                    if pb.is_some() {
+                        let mh = boxes[pb.index()].margin_rect.h
+                        let mw = boxes[pb.index()].margin_rect.w
+                        if mw > max_used_w { max_used_w = mw }
+                        cursor_y += mh
+                        boxes[box_id.index()].children.push(pb)
+                        if collapses_vertical_margin(bst) {
+                            has_prev_block = true
+                            prev_margin_bottom = bst.margin_bottom
+                        }
+                    }
+                } else {
+                    push_inline_pseudo_item(node_id, "::before", bst, bcont, mut pending_inline)
+                }
+            }
+        }
+    }
+
+    let is_collapsed_details = doc.nodes[node_id.index()].tag == "details" && !doc.has_attribute(node_id, "open")
+    let details_summary_shown = false
+
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        if is_collapsed_details {
+            if !(doc.nodes[k.index()].kind is .Element) || doc.nodes[k.index()].tag != "summary" || details_summary_shown {
+                continue
+            }
+            details_summary_shown = true
+        }
+        let kst = styles.get(k)
+        if kst.display is .None { continue }
+        if doc.nodes[k.index()].kind is .Comment { continue }
+
+        // Position: absolute / fixed children are out of flow
+        if doc.nodes[k.index()].kind is .Element && is_out_of_flow(kst) {
+            abs_kids.push(k)
+            continue
+        }
+
+        // Floated children (`float: left | right`)
+        if doc.nodes[k.index()].kind is .Element && !(kst.float_mode is .None) {
+            if has_non_ws_inline_items(pending_inline) {
+                pending_inline.push(InlineItem {
+                    kind: .FloatBox
+                    node: k
+                    text: ""
+                    style: kst
+                    keep_literal: false
+                })
+                continue
+            }
+            pending_inline = []
+            let fb = place_float_child(doc, styles, fonts, mut boxes, k, cx, cw, cursor_y, avail_h, child_ctx, mut active_floats, depth)
+            if fb.is_some() {
+                let fw = boxes[fb.index()].margin_rect.w
+                if fw > max_used_w { max_used_w = fw }
+                boxes[box_id.index()].children.push(fb)
+            }
+            continue
+        }
+
+        if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, 0u64) {
+            // Flush pending inline items first
+            if !pending_inline.is_empty() {
+                let runs: Vec<TextFragment> = []
+                let res = layout_inline_items(doc, styles, fonts, mut boxes, pending_inline, mut active_floats, cx, cursor_y, cw, avail_h, st, child_ctx, depth, mut runs)
+                pending_inline = []
+                if res.max_w > max_used_w { max_used_w = res.max_w }
+                for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
+                if res.height > 0.0 {
+                    cursor_y += res.height
+                    has_prev_block = false
+                    prev_margin_bottom = 0.0
+                    for r in runs {
+                        boxes[box_id.index()].text_runs.push(TextFragment {
+                            node: r.node, text: r.text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, font: r.font, underline: r.underline, strike: r.strike
+                        })
+                    }
+                    for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
+                }
+            }
+            if !pending_floats.is_empty() {
+                for fk in pending_floats {
+                    let fb = place_float_child(doc, styles, fonts, mut boxes, fk, cx, cw, cursor_y, avail_h, child_ctx, mut active_floats, depth)
+                    if fb.is_some() {
+                        boxes[box_id.index()].children.push(fb)
+                    }
+                }
+                pending_floats = []
+            }
+
+            // Apply `clear: left | right | both` against active floats
+            let cleared_y = clear_floats_y(active_floats, cursor_y, kst.clear_mode)
+            if cleared_y > cursor_y {
+                cursor_y = cleared_y
+                has_prev_block = false
+                prev_margin_bottom = 0.0
+            }
+
+            // Vertical margin collapsing between adjacent in-flow block siblings in BFC
+            let can_collapse = collapses_vertical_margin(kst)
+            if can_collapse && has_prev_block {
+                cursor_y -= collapsed_margin_overlap(prev_margin_bottom, kst.margin_top)
+            }
+
+            // BFC-establishing siblings (e.g. `overflow: hidden`, `flex`, `grid`, `table`) avoid overlapping floats
+            let child_x = cx
+            let child_w = cw
+            if establishes_new_bfc(kst, depth + 1u64) && !active_floats.is_empty() {
+                let (bl, br) = float_band_bounds(active_floats, cursor_y, 20.0, cx, cw)
+                let avail_band = crimson.core.max_f32(0.0, br - bl)
+                let need_w = if !kst.width.is_auto() {
+                    let horiz_e = kst.padding_left + kst.padding_right + kst.border_left + kst.border_right
+                    resolve_width(kst, cw) + horiz_e + kst.margin_left + kst.margin_right
+                } else {
+                    1.0
+                }
+                if avail_band >= need_w {
+                    child_x = bl
+                    child_w = avail_band
+                } else {
+                    cursor_y = clear_floats_y(active_floats, cursor_y, .Both)
+                }
+            }
+
+            let child_shrink = shrink_children && kst.width.is_auto()
+            let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, k, child_x, cursor_y, child_w, avail_h, child_shrink, child_ctx, LayoutOverrides {}, mut active_floats, depth + 1u64)
+            if kb.is_some() {
+                let mh = boxes[kb.index()].margin_rect.h
+                let mw = boxes[kb.index()].margin_rect.w
+                if mw > max_used_w { max_used_w = mw }
+                cursor_y += mh
+                boxes[box_id.index()].children.push(kb)
+                if can_collapse {
+                    has_prev_block = true
+                    prev_margin_bottom = kst.margin_bottom
+                } else {
+                    has_prev_block = false
+                    prev_margin_bottom = 0.0
+                }
+            }
+        } else {
+            collect_inline_items(doc, styles, k, mut pending_inline, mut abs_kids, mut pending_floats, 0u64)
+            if !pending_floats.is_empty() {
+                for fk in pending_floats {
+                    let fb = place_float_child(doc, styles, fonts, mut boxes, fk, cx, cw, cursor_y, avail_h, child_ctx, mut active_floats, depth)
+                    if fb.is_some() {
+                        boxes[box_id.index()].children.push(fb)
+                    }
+                }
+                pending_floats = []
+            }
+        }
+    }
+
+    // Append `::after` pseudo-element content/box
+    if styles.after_style(node_id) is .Some(ast) {
+        if styles.after_content(node_id) is .Some(acont) {
+            if !(ast.display is .None) && !is_out_of_flow(ast) {
+                if !(ast.float_mode is .None) {
+                    if !pending_inline.is_empty() {
+                        let runs: Vec<TextFragment> = []
+                        let res = layout_inline_items(doc, styles, fonts, mut boxes, pending_inline, mut active_floats, cx, cursor_y, cw, avail_h, st, child_ctx, depth, mut runs)
+                        pending_inline = []
+                        if res.max_w > max_used_w { max_used_w = res.max_w }
+                        for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
+                        if res.height > 0.0 {
+                            cursor_y += res.height
+                            has_prev_block = false
+                            prev_margin_bottom = 0.0
+                            for r in runs {
+                                boxes[box_id.index()].text_runs.push(TextFragment {
+                                    node: r.node, text: r.text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, font: r.font, underline: r.underline, strike: r.strike
+                                })
+                            }
+                            for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
+                        }
+                    }
+                    let fb = place_pseudo_float(doc, styles, fonts, mut boxes, node_id, "::after", ast, acont, cx, cw, cursor_y, avail_h, child_ctx, mut active_floats, depth)
+                    if fb.is_some() {
+                        let fw = boxes[fb.index()].margin_rect.w
+                        if fw > max_used_w { max_used_w = fw }
+                        boxes[box_id.index()].children.push(fb)
+                    }
+                } else if pseudo_is_block_level(ast) {
+                    if !pending_inline.is_empty() {
+                        let runs: Vec<TextFragment> = []
+                        let res = layout_inline_items(doc, styles, fonts, mut boxes, pending_inline, mut active_floats, cx, cursor_y, cw, avail_h, st, child_ctx, depth, mut runs)
+                        pending_inline = []
+                        if res.max_w > max_used_w { max_used_w = res.max_w }
+                        for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
+                        if res.height > 0.0 {
+                            cursor_y += res.height
+                            has_prev_block = false
+                            prev_margin_bottom = 0.0
+                            for r in runs {
+                                boxes[box_id.index()].text_runs.push(TextFragment {
+                                    node: r.node, text: r.text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, font: r.font, underline: r.underline, strike: r.strike
+                                })
+                            }
+                            for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
+                        }
+                    }
+                    let cleared_y = clear_floats_y(active_floats, cursor_y, ast.clear_mode)
+                    if cleared_y > cursor_y {
+                        cursor_y = cleared_y
+                        has_prev_block = false
+                        prev_margin_bottom = 0.0
+                    }
+                    if collapses_vertical_margin(ast) && has_prev_block {
+                        cursor_y -= collapsed_margin_overlap(prev_margin_bottom, ast.margin_top)
+                    }
+                    let pb = layout_pseudo_box(doc, styles, fonts, mut boxes, node_id, "::after", ast, acont, cx, cursor_y, cw, avail_h, ShrinkMode.Fill, child_ctx, LayoutOverrides {}, depth + 1u64)
+                    if pb.is_some() {
+                        let mh = boxes[pb.index()].margin_rect.h
+                        let mw = boxes[pb.index()].margin_rect.w
+                        if mw > max_used_w { max_used_w = mw }
+                        cursor_y += mh
+                        boxes[box_id.index()].children.push(pb)
+                    }
+                } else {
+                    push_inline_pseudo_item(node_id, "::after", ast, acont, mut pending_inline)
+                }
+            }
+        }
+    }
+
+    // Flush remaining inline items
+    if !pending_inline.is_empty() {
+        let runs: Vec<TextFragment> = []
+        let res = layout_inline_items(doc, styles, fonts, mut boxes, pending_inline, mut active_floats, cx, cursor_y, cw, avail_h, st, child_ctx, depth, mut runs)
+        if res.max_w > max_used_w { max_used_w = res.max_w }
+        for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
+        if res.height > 0.0 {
+            cursor_y += res.height
+            for r in runs {
+                boxes[box_id.index()].text_runs.push(TextFragment {
+                    node: r.node, text: r.text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, font: r.font, underline: r.underline, strike: r.strike
+                })
+            }
+            for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
+        }
+    }
+
+    (cursor_y - cy, max_used_w)
+}

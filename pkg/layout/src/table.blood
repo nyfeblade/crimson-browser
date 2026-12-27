@@ -1,0 +1,454 @@
+/// HTML Table layout engine (2D rowspan/colspan occupancy, auto/explicit column width distribution, border-collapse) (`crimson.layout`).
+namespace crimson.layout
+
+priv fn collect_table_rows(doc: crimson.dom.Document, styles: crimson.css.StyleTable, container_id: crimson.core.NodeId, mut rows: Vec<crimson.core.NodeId>, depth: u64) {
+    if !doc.is_valid(container_id) || depth > 4u64 { return }
+    let kids = doc.children(container_id)
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        if !(doc.nodes[k.index()].kind is .Element) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None { continue }
+        let ktag = doc.nodes[k.index()].tag
+        if kst.display is .TableRow || ktag == "tr" {
+            rows.push(k)
+        } else if ktag == "thead" || ktag == "tbody" || ktag == "tfoot" {
+            collect_table_rows(doc, styles, k, mut rows, depth + 1u64)
+        }
+    }
+}
+
+priv fn collect_row_cells(doc: crimson.dom.Document, styles: crimson.css.StyleTable, row_id: crimson.core.NodeId) -> Vec<crimson.core.NodeId> {
+    let cells: Vec<crimson.core.NodeId> = []
+    if !doc.is_valid(row_id) { return cells }
+    let kids = doc.children(row_id)
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        if !(doc.nodes[k.index()].kind is .Element) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None { continue }
+        let ktag = doc.nodes[k.index()].tag
+        if kst.display is .TableCell || ktag == "td" || ktag == "th" {
+            cells.push(k)
+        }
+    }
+    cells
+}
+
+priv fn parse_colspan(doc: crimson.dom.Document, cell_id: crimson.core.NodeId) -> u64 {
+    let .Some(raw) = doc.get_attr(cell_id, "colspan") else { return 1u64 }
+    let v = std.num.parse_u64(raw.trim()) ?? 1u64
+    if v < 1u64 { 1u64 } else if v > 64u64 { 64u64 } else { v }
+}
+
+priv fn parse_rowspan(doc: crimson.dom.Document, cell_id: crimson.core.NodeId, max_rem_rows: u64) -> u64 {
+    let .Some(raw) = doc.get_attr(cell_id, "rowspan") else { return 1u64 }
+    let trimmed = raw.trim()
+    let parsed: Option<u64> = try { std.num.parse_u64(trimmed)? }
+    let .Some(v) = parsed else { return 1u64 }
+    if v == 0u64 {
+        return if max_rem_rows < 1u64 { 1u64 } else { max_rem_rows }
+    }
+    let clamped = if v > 64u64 { 64u64 } else { v }
+    if clamped > max_rem_rows && max_rem_rows > 0u64 { max_rem_rows } else { clamped }
+}
+@derive(Copy, Eq, Show)
+priv enum TableWidthMode {
+    Auto
+    Explicit
+}
+
+@derive(Copy)
+priv struct TableCellSlot {
+    node: crimson.core.NodeId
+    row_start: u64
+    row_span: u64
+    col_start: u64
+    col_span: u64
+}
+
+/// HTML Table layout with 2D `rowspan`+`colspan` occupancy, CSS automatic min/max column-width
+/// distribution, and `border-collapse: collapse` shared edge resolution.
+priv fn layout_table_container(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    box_id: crimson.core.BoxId
+    node_id: crimson.core.NodeId
+    st: crimson.css.ComputedStyle
+    cx: f32
+    cy: f32
+    cw: f32
+    avail_h: f32
+    width_mode: TableWidthMode
+    child_ctx: LayoutCtx
+    depth: u64
+) -> (f32, f32) {
+    let rows: Vec<crimson.core.NodeId> = []
+    collect_table_rows(doc, styles, node_id, mut rows, 0u64)
+    let rn = rows.len()
+    if rn == 0u64 { return (0.0, 0.0) }
+
+    let cell_pad = parse_html_dim(doc.get_attr(node_id, "cellpadding") ?? "0")
+    let is_collapsed = st.border_collapse
+    let spacing: f32 = if is_collapsed {
+        0.0
+    } else if doc.get_attr(node_id, "cellspacing") is .Some(cs) {
+        parse_html_dim(cs)
+    } else {
+        st.gap
+    }
+
+    // Pass 1: Assign every <td>/<th> to 2D grid slots honoring both rowspan and colspan
+    let occ: Vec<Vec<bool>> = []
+    for _ in 0..rn {
+        let empty_row: Vec<bool> = []
+        occ.push(move empty_row)
+    }
+    let slots: Vec<TableCellSlot> = []
+    let num_cols: u64 = 0
+
+    for ri in 0..rn {
+        let cells = collect_row_cells(doc, styles, rows[ri])
+        let col_cursor: u64 = 0
+        for c_node in cells {
+            while col_cursor < occ[ri].len() && occ[ri][col_cursor] {
+                col_cursor += 1u64
+            }
+            let cspan = parse_colspan(doc, c_node)
+            let rspan = parse_rowspan(doc, c_node, rn - ri)
+            let end_col = col_cursor + cspan
+            if end_col > num_cols { num_cols = end_col }
+            for r in ri..(ri + rspan) {
+                while occ[r].len() < end_col {
+                    occ[r].push(false)
+                }
+                for c in col_cursor..end_col {
+                    occ[r][c] = true
+                }
+            }
+            slots.push(TableCellSlot {
+                node: c_node
+                row_start: ri
+                row_span: rspan
+                col_start: col_cursor
+                col_span: cspan
+            })
+            col_cursor = end_col
+        }
+    }
+
+    if num_cols == 0u64 { return (0.0, 0.0) }
+    let sn = slots.len()
+
+    // Pass 2: Resolve `border-collapse: collapse` shared interior edges
+    let col_left_zero: Vec<bool> = Vec.filled<bool>(sn, false)
+    let col_right_zero: Vec<bool> = Vec.filled<bool>(sn, false)
+    let col_top_zero: Vec<bool> = Vec.filled<bool>(sn, false)
+    let col_bot_zero: Vec<bool> = Vec.filled<bool>(sn, false)
+    if is_collapsed {
+        let cell_grid: Vec<Vec<i64>> = []
+        for _ in 0..rn {
+            cell_grid.push(Vec.filled<i64>(num_cols, -1))
+        }
+        for si in 0..sn {
+            let sl = slots[si]
+            for r in sl.row_start..(sl.row_start + sl.row_span) {
+                for c in sl.col_start..(sl.col_start + sl.col_span) {
+                    cell_grid[r][c] = si.to_i64()
+                }
+            }
+        }
+        for si in 0..sn {
+            let sl = slots[si]
+            let cst = styles.get(sl.node)
+            if sl.col_start > 0u64 {
+                let left_idx = cell_grid[sl.row_start][sl.col_start - 1u64]
+                if left_idx >= 0 {
+                    let lsi = left_idx.to_u64()
+                    let lst = styles.get(slots[lsi].node)
+                    if lst.border_right > 0.0 && cst.border_left > 0.0 {
+                        if lst.border_right >= cst.border_left {
+                            col_left_zero[si] = true
+                        } else {
+                            col_right_zero[lsi] = true
+                        }
+                    }
+                }
+            }
+            if sl.row_start > 0u64 {
+                let up_idx = cell_grid[sl.row_start - 1u64][sl.col_start]
+                if up_idx >= 0 {
+                    let usi = up_idx.to_u64()
+                    let ust = styles.get(slots[usi].node)
+                    if ust.border_bottom > 0.0 && cst.border_top > 0.0 {
+                        if ust.border_bottom >= cst.border_top {
+                            col_top_zero[si] = true
+                        } else {
+                            col_bot_zero[usi] = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Automatic Table Column-Width Distribution (intrinsic min/max content widths)
+    let col_min: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let col_max: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let col_explicit: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let col_has_exp: Vec<bool> = Vec.filled<bool>(num_cols, false)
+
+    // 3a: Single-column cells
+    for si in 0..sn {
+        let sl = slots[si]
+        if sl.col_span != 1u64 { continue }
+        let ci = sl.col_start
+        let cst = styles.get(sl.node)
+        let pad_extra = crimson.core.max_f32(cell_pad, cst.padding_left)
+            + crimson.core.max_f32(cell_pad, cst.padding_right)
+            - (cst.padding_left + cst.padding_right)
+        let collapsed_horiz: f32 = (if col_left_zero[si] { cst.border_left } else { 0.0 })
+            + (if col_right_zero[si] { cst.border_right } else { 0.0 })
+
+        let exp_w: f32 = 0.0
+        if !cst.width.is_auto() {
+            exp_w = cst.width.resolve_px(cw, 0.0)
+            if !(cst.box_sizing is .BorderBox) {
+                exp_w += cst.padding_left + cst.padding_right + cst.border_left + cst.border_right + pad_extra - collapsed_horiz
+            } else {
+                exp_w = crimson.core.max_f32(0.0, exp_w - collapsed_horiz)
+            }
+        } else if doc.get_attr(sl.node, "width") is .Some(cw_attr) {
+            exp_w = parse_html_width_px(cw_attr, cw)
+        }
+        if exp_w > 0.0 {
+            col_has_exp[ci] = true
+            if exp_w > col_explicit[ci] { col_explicit[ci] = exp_w }
+        }
+
+        let (raw_min, raw_max) = estimate_min_max_intrinsic_width(doc, styles, fonts, sl.node, 0u64)
+        let cmin = crimson.core.max_f32(0.0, raw_min + pad_extra - collapsed_horiz)
+        let cmax = crimson.core.max_f32(cmin, raw_max + pad_extra - collapsed_horiz)
+        if cmin > col_min[ci] { col_min[ci] = cmin }
+        if cmax > col_max[ci] { col_max[ci] = cmax }
+    }
+
+    // 3b: Multi-column spanning cells distribute min/max deficit across spanned columns
+    for si in 0..sn {
+        let sl = slots[si]
+        if sl.col_span <= 1u64 { continue }
+        let cst = styles.get(sl.node)
+        let pad_extra = crimson.core.max_f32(cell_pad, cst.padding_left)
+            + crimson.core.max_f32(cell_pad, cst.padding_right)
+            - (cst.padding_left + cst.padding_right)
+        let collapsed_horiz: f32 = (if col_left_zero[si] { cst.border_left } else { 0.0 })
+            + (if col_right_zero[si] { cst.border_right } else { 0.0 })
+        let (raw_min, raw_max) = estimate_min_max_intrinsic_width(doc, styles, fonts, sl.node, 0u64)
+        let cmin = crimson.core.max_f32(0.0, raw_min + pad_extra - collapsed_horiz)
+        let cmax = crimson.core.max_f32(cmin, raw_max + pad_extra - collapsed_horiz)
+        let span_gap = spacing * (sl.col_span - 1u64).to_f32()
+        let cur_min = span_gap
+        let cur_max = span_gap
+        let non_exp_cnt: u64 = 0
+        for ci in sl.col_start..(sl.col_start + sl.col_span) {
+            cur_min += col_min[ci]
+            cur_max += crimson.core.max_f32(col_max[ci], col_explicit[ci])
+            if !col_has_exp[ci] { non_exp_cnt += 1u64 }
+        }
+        let target_cnt = if non_exp_cnt > 0u64 { non_exp_cnt } else { sl.col_span }
+        if cmin > cur_min {
+            let add = (cmin - cur_min) / target_cnt.to_f32()
+            for ci in sl.col_start..(sl.col_start + sl.col_span) {
+                if non_exp_cnt == 0u64 || !col_has_exp[ci] {
+                    col_min[ci] += add
+                    if col_max[ci] < col_min[ci] { col_max[ci] = col_min[ci] }
+                }
+            }
+        }
+        if cmax > cur_max {
+            let add = (cmax - cur_max) / target_cnt.to_f32()
+            for ci in sl.col_start..(sl.col_start + sl.col_span) {
+                if non_exp_cnt == 0u64 || !col_has_exp[ci] {
+                    col_max[ci] += add
+                }
+            }
+        }
+    }
+
+    // 3c: Distribute available width across columns (CSS 2.1 §17.5.2.2)
+    let total_spacing = spacing * (num_cols - 1u64).to_f32()
+    let avail_cols_w = crimson.core.max_f32(1.0, cw - total_spacing)
+    let col_widths: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let col_pref: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let eff_min: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let sum_min: f32 = 0.0
+    let sum_pref: f32 = 0.0
+    let sum_exp_and_other_min: f32 = 0.0
+    let auto_col_cnt: u64 = 0
+
+    for ci in 0..num_cols {
+        let base_min = if col_min[ci] > 0.0 { col_min[ci] } else { 12.0 }
+        let pref = if col_has_exp[ci] {
+            crimson.core.max_f32(base_min, col_explicit[ci])
+        } else {
+            auto_col_cnt += 1u64
+            crimson.core.max_f32(base_min, col_max[ci])
+        }
+        eff_min[ci] = base_min
+        col_pref[ci] = pref
+        sum_min += base_min
+        sum_pref += pref
+        sum_exp_and_other_min += if col_has_exp[ci] { pref } else { base_min }
+    }
+
+    // Honor explicit column widths as floors whenever explicit + auto minimums fit
+    if sum_exp_and_other_min <= avail_cols_w + 0.5 {
+        sum_min = 0.0
+        for ci in 0..num_cols {
+            if col_has_exp[ci] { eff_min[ci] = col_pref[ci] }
+            sum_min += eff_min[ci]
+        }
+    }
+
+    if sum_pref <= avail_cols_w + 0.5 {
+        for ci in 0..num_cols { col_widths[ci] = col_pref[ci] }
+        if width_mode is .Explicit && avail_cols_w - sum_pref > 0.5 {
+            let extra = avail_cols_w - sum_pref
+            if auto_col_cnt > 0u64 {
+                let sum_auto_pref: f32 = 0.0
+                for ci in 0..num_cols {
+                    if !col_has_exp[ci] { sum_auto_pref += col_pref[ci] }
+                }
+                for ci in 0..num_cols {
+                    if !col_has_exp[ci] {
+                        let share = if sum_auto_pref > 0.01 { col_pref[ci] / sum_auto_pref } else { 1.0 / auto_col_cnt.to_f32() }
+                        col_widths[ci] += extra * share
+                    }
+                }
+            } else if sum_pref > 0.01 {
+                for ci in 0..num_cols {
+                    col_widths[ci] += extra * (col_pref[ci] / sum_pref)
+                }
+            }
+        }
+    } else if sum_min <= avail_cols_w + 0.5 {
+        // Interpolate between eff_min and col_pref so compact columns stay compact and wide text columns expand
+        let rem = crimson.core.max_f32(0.0, avail_cols_w - sum_min)
+        let total_flex = crimson.core.max_f32(0.0, sum_pref - sum_min)
+        for ci in 0..num_cols {
+            let flex = crimson.core.max_f32(0.0, col_pref[ci] - eff_min[ci])
+            col_widths[ci] = eff_min[ci] + (if total_flex > 0.01 { rem * (flex / total_flex) } else { 0.0 })
+        }
+    } else {
+        let scale = if sum_min > 0.01 { avail_cols_w / sum_min } else { 1.0 }
+        for ci in 0..num_cols {
+            col_widths[ci] = crimson.core.max_f32(12.0, eff_min[ci] * scale)
+        }
+    }
+
+    let col_x: Vec<f32> = Vec.filled<f32>(num_cols, cx)
+    for ci in 1..num_cols {
+        col_x[ci] = col_x[ci - 1u64] + col_widths[ci - 1u64] + spacing
+    }
+    let total_table_w = (col_x[num_cols - 1u64] + col_widths[num_cols - 1u64]) - cx
+
+    // Pass 4: Allocate <tr> boxes and lay out all cells, computing row heights with rowspan support
+    let row_boxes: Vec<crimson.core.BoxId> = []
+    let row_h: Vec<f32> = Vec.filled<f32>(rn, 0.0)
+    for ri in 0..rn {
+        let r_node = rows[ri]
+        let rst = styles.get(r_node)
+        let rb = alloc_box(mut boxes, styles, r_node, doc.nodes[r_node.index()].tag, rst)
+        row_boxes.push(rb)
+        if !rst.height.is_auto() {
+            let exp_rh = resolve_height(rst, 0.0, avail_h)
+            if exp_rh > row_h[ri] { row_h[ri] = exp_rh }
+        }
+    }
+
+    let slot_boxes: Vec<crimson.core.BoxId> = Vec.filled<crimson.core.BoxId>(sn, crimson.core.BoxId.none())
+    for si in 0..sn {
+        let sl = slots[si]
+        let cell_x = col_x[sl.col_start]
+        let end_col = sl.col_start + sl.col_span - 1u64
+        let cell_w = (col_x[end_col] + col_widths[end_col]) - cell_x
+        let cell_ov = LayoutOverrides {
+            has_forced_bw: true
+            forced_bw: cell_w
+            min_cell_pad: cell_pad
+            collapse_border_top: col_top_zero[si]
+            collapse_border_left: col_left_zero[si]
+            collapse_border_right: col_right_zero[si]
+            collapse_border_bottom: col_bot_zero[si]
+        }
+        let cell_floats: Vec<FloatRect> = []
+        let cell_avail_h = if sl.row_span == 1u64 && row_h[sl.row_start] > 0.0 { row_h[sl.row_start] } else { avail_h }
+        let cb = layout_node_with_floats(doc, styles, fonts, mut boxes, sl.node, cell_x, cy, cell_w, cell_avail_h, false, child_ctx, cell_ov, mut cell_floats, depth + 1u64)
+        slot_boxes[si] = cb
+        if cb.is_some() {
+            boxes[row_boxes[sl.row_start].index()].children.push(cb)
+            if sl.row_span == 1u64 {
+                let ch = boxes[cb.index()].border_rect.h
+                if ch > row_h[sl.row_start] { row_h[sl.row_start] = ch }
+            }
+        }
+    }
+
+    // Ensure multi-row spanning cells have enough combined row height across spanned rows
+    for si in 0..sn {
+        let cb = slot_boxes[si]
+        if cb.is_none() { continue }
+        let sl = slots[si]
+        if sl.row_span <= 1u64 { continue }
+        let ch = boxes[cb.index()].border_rect.h
+        let span_h: f32 = 0.0
+        for r in sl.row_start..(sl.row_start + sl.row_span) {
+            span_h += row_h[r]
+            if r + 1u64 < sl.row_start + sl.row_span { span_h += spacing }
+        }
+        if ch > span_h {
+            let add_each = (ch - span_h) / sl.row_span.to_f32()
+            for r in sl.row_start..(sl.row_start + sl.row_span) {
+                row_h[r] += add_each
+            }
+        }
+    }
+
+    // Compute final row Y positions
+    let row_y: Vec<f32> = Vec.filled<f32>(rn, cy)
+    for ri in 1..rn {
+        row_y[ri] = row_y[ri - 1u64] + row_h[ri - 1u64] + spacing
+    }
+
+    // Shift every cell to its final row Y and stretch to full spanned height
+    for si in 0..sn {
+        let cb = slot_boxes[si]
+        if cb.is_none() { continue }
+        let sl = slots[si]
+        let target_y = row_y[sl.row_start]
+        let dy = target_y - boxes[cb.index()].margin_rect.y
+        if dy > 0.01 || dy < -0.01 {
+            shift_subtree(mut boxes, cb, 0.0, dy)
+        }
+        let end_row = sl.row_start + sl.row_span - 1u64
+        let span_h = (row_y[end_row] + row_h[end_row]) - target_y
+        let bh = boxes[cb.index()].border_rect.h
+        if bh < span_h {
+            let delta = span_h - bh
+            boxes[cb.index()].content_rect.h += delta
+            boxes[cb.index()].padding_rect.h += delta
+            boxes[cb.index()].border_rect.h += delta
+            boxes[cb.index()].margin_rect.h += delta
+        }
+    }
+
+    for ri in 0..rn {
+        set_box_rects(mut boxes, row_boxes[ri], cx, row_y[ri], total_table_w, row_h[ri])
+        boxes[box_id.index()].children.push(row_boxes[ri])
+    }
+
+    let total_table_h = (row_y[rn - 1u64] + row_h[rn - 1u64]) - cy
+    (total_table_h, total_table_w)
+}
