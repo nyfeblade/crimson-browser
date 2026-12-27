@@ -1299,6 +1299,691 @@ def build_wpt_cases() -> list[tuple[str, str, int, int, Callable[[dict], tuple[b
         ),
     )
 
+    # --- Phase 9B WPT Expansion (79..120) ---
+
+    # 79. CSS @import rules (url, bare string, media, layer) parse cleanly alongside layout rules
+    add(
+        "css_import_url_string_media_layer",
+        "<!DOCTYPE html><html><head><style>"
+        "@charset 'utf-8'; "
+        "@import url('basic.css'); "
+        "@import 'theme.css' screen and (min-width: 768px); "
+        "@import url(\"base.css\") layer(reset); "
+        "html,body{margin:0;padding:0;} section { width: 265px; }"
+        "</style></head><body><section style='height:30px;'></section></body></html>",
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 265),
+            f"sec.w={by_tag(t, 'section')[0]['w']} (expected 265)",
+        ),
+    )
+
+    # 80. CSS @import layer(...) registers layer priority order for following @layer blocks
+    add(
+        "css_import_layer_order_registration",
+        "<!DOCTYPE html><html><head><style>"
+        "@import url('reset.css') layer(reset); "
+        "html,body{margin:0;padding:0;} "
+        "@layer theme { section { width: 315px; } } "
+        "@layer reset { section { width: 95px; } }"
+        "</style></head><body><section style='height:25px;'></section></body></html>",
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 315),
+            f"sec.w={by_tag(t, 'section')[0]['w']} (expected 315)",
+        ),
+    )
+
+    # 81. CSS Color 4 space-separated rgb(r g b), rgb(r g b / a), rgba(r g b / a), hsl(h s l / a)
+    add(
+        "css_color4_space_separated_rgb_supports",
+        page(
+            "<section style='height:25px;'></section><article style='height:25px;'></article>",
+            css=(
+                "section { width: 90px; background: rgb(41 100 51 / 0.5); border: 2px solid rgba(41 100 51 / 50%); color: rgb(41 100 51); } "
+                "@supports (color: rgb(41 100 51)) and (background-color: rgb(41 100 51 / 50%)) { section { width: 240px; } } "
+                "@supports (color: hsl(120 100% 50% / 0.5)) { article { width: 190px; } }"
+            ),
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 244)
+            and approx(by_tag(t, "article")[0]["w"], 190),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 82. arXiv .abs-button inline-block padding + margin-right + &nbsp; zero overlap
+    add(
+        "arxiv_inline_block_padding_margin_nbsp",
+        page(
+            "<div class='browse'>"
+            "<div class='prevnext'>"
+            "<a class='abs-button'>&lt;&nbsp;prev</a>"
+            " <span>&nbsp;|&nbsp;</span> "
+            "<a class='abs-button'>next&nbsp;&gt;</a>"
+            "</div>"
+            "<footer style='height:24px;'>new | recent | 2017-06</footer>"
+            "</div>",
+            css=(
+                ".browse { width: 360px; } "
+                ".abs-button { display: inline-block; padding: 8px; margin-right: 6px; border: 1px solid #999; }"
+            ),
+        ),
+        lambda t: (
+            len(by_tag(t, "a")) == 2
+            and approx(by_tag(t, "a")[0]["y"], by_tag(t, "a")[1]["y"], eps=2.0)
+            and by_tag(t, "a")[1]["x"] >= by_tag(t, "a")[0]["x"] + by_tag(t, "a")[0]["w"] + 5.0
+            and by_tag(t, "footer")[0]["y"] >= by_tag(t, "a")[0]["y"] + by_tag(t, "a")[0]["h"] - 0.5,
+            f"a0={by_tag(t, 'a')[0]} a1={by_tag(t, 'a')[1]} footer={by_tag(t, 'footer')[0]}",
+        ),
+    )
+
+    # 83. HTML <br clear="all"> clears floated elements before following sibling block
+    add(
+        "html_br_clear_all_floats",
+        page(
+            "<div><span style='float:left;width:90px;height:52px;'>Prev</span><br clear='all'></div>"
+            "<footer style='height:20px;'>Next section</footer>"
+        ),
+        lambda t: (
+            by_tag(t, "footer")[0]["y"] >= 51.0,
+            f"footer.y={by_tag(t, 'footer')[0]['y']} (expected >= 52)",
+        ),
+    )
+
+    # 84. white-space: nowrap on inline-block still wraps onto line 2 inside narrow container
+    add(
+        "inline_block_nowrap_wraps_outer",
+        page(
+            "<div style='width:160px;'>"
+            "<section style='display:inline-block;width:100px;height:24px;white-space:nowrap;'></section>"
+            "<article style='display:inline-block;width:100px;height:24px;white-space:nowrap;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["y"], 0)
+            and by_tag(t, "article")[0]["y"] >= 23.0
+            and approx(by_tag(t, "article")[0]["x"], 0),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 85. position: relative preserved on inline-block box
+    add(
+        "inline_block_position_relative",
+        page(
+            "<div style='width:300px;'>"
+            "<section style='display:inline-block;width:80px;height:24px;'></section>"
+            "<article style='display:inline-block;position:relative;left:14px;top:9px;width:80px;height:24px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "article")[0]["x"], 94)
+            and approx(by_tag(t, "article")[0]["y"], 9),
+            f"art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 86. Sphinx / docs.python.org div.related inline nav + li.right float right + underline 1px
+    add(
+        "sphinx_related_nav_bar",
+        page(
+            "<div class='related'><ul>"
+            "<li class='right'><a href='#'>index</a></li>"
+            "<li><a href='#'>Python Docs</a></li>"
+            "</ul></div>",
+            css=(
+                "div.related { width: 600px; background: rgb(41 100 51); } "
+                "div.related ul { margin: 0; padding: 0; list-style: none; } "
+                "div.related li { display: inline; margin: 0; } "
+                "div.related li.right { float: right; margin-right: 5px; width: 60px; } "
+                "div.related a { text-decoration: underline 1px rgb(41 100 51); }"
+            ),
+        ),
+        lambda t: (
+            len(by_tag(t, "li")) >= 1
+            and approx(by_tag(t, "li")[0]["x"], 535, eps=2.5)
+            and approx(by_tag(t, "li")[0]["y"], 0, eps=2.0),
+            f"lis={by_tag(t, 'li')}",
+        ),
+    )
+
+    # 87. @keyframes and animation shorthand coexist cleanly with layout rules
+    add(
+        "css_keyframes_and_animation_layout",
+        page(
+            "<section class='anim'></section>",
+            css=(
+                "@keyframes pulse { from { opacity: 0.2; transform: scale(1); } 50% { opacity: 0.8; } to { opacity: 1; transform: scale(1.1); } } "
+                ".anim { width: 180px; height: 45px; animation: pulse 600ms cubic-bezier(0.25, 0.1, 0.25, 1) 100ms infinite alternate both; }"
+            ),
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 180)
+            and approx(by_tag(t, "section")[0]["h"], 45),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 88. CSS Grid min-content / max-content intrinsic column tracks
+    add(
+        "grid_min_content_max_content_tracks",
+        page(
+            "<div style='display:grid;grid-template-columns:min-content max-content 1fr;width:500px;'>"
+            "<section>two words</section>"
+            "<article>two words</article>"
+            "<aside style='height:20px;'></aside>"
+            "</div>"
+        ),
+        lambda t: (
+            by_tag(t, "section")[0]["w"] > 10.0
+            and by_tag(t, "article")[0]["w"] > by_tag(t, "section")[0]["w"]
+            and approx(
+                by_tag(t, "section")[0]["w"] + by_tag(t, "article")[0]["w"] + by_tag(t, "aside")[0]["w"],
+                500,
+                eps=3.0,
+            ),
+            f"ws={[by_tag(t, k)[0]['w'] for k in ('section', 'article', 'aside')]}",
+        ),
+    )
+
+    # 89. CSS Grid minmax(min-content, 1fr) track sizing
+    add(
+        "grid_minmax_min_content_1fr",
+        page(
+            "<div style='display:grid;grid-template-columns:minmax(min-content, 1fr) 150px;width:400px;'>"
+            "<section style='height:30px;'>Hello</section>"
+            "<article style='height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 250)
+            and approx(by_tag(t, "article")[0]["x"], 250)
+            and approx(by_tag(t, "article")[0]["w"], 150),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 90. CSS Grid fit-content() clamps column width
+    add(
+        "grid_fit_content_track",
+        page(
+            "<div style='display:grid;grid-template-columns:fit-content(140px) 1fr;width:400px;'>"
+            "<section style='height:30px;'>A very long sentence that exceeds one hundred forty pixels</section>"
+            "<article style='height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            by_tag(t, "section")[0]["w"] <= 141.5
+            and by_tag(t, "section")[0]["w"] > 20.0
+            and approx(by_tag(t, "article")[0]["x"], by_tag(t, "section")[0]["w"], eps=2.0),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 91. display: inline-flex flows inline side-by-side
+    add(
+        "display_inline_flex_horizontal_flow",
+        page(
+            "<div style='width:400px;'>"
+            "<section style='display:inline-flex;'><div style='width:60px;height:24px;'></div><div style='width:40px;height:24px;'></div></section>"
+            "<article style='display:inline-flex;'><div style='width:80px;height:24px;'></div></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 100)
+            and approx(by_tag(t, "article")[0]["w"], 80)
+            and approx(by_tag(t, "section")[0]["y"], by_tag(t, "article")[0]["y"])
+            and by_tag(t, "article")[0]["x"] >= 99.0,
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 92. display: inline-grid flows inline side-by-side
+    add(
+        "display_inline_grid_horizontal_flow",
+        page(
+            "<div style='width:400px;'>"
+            "<section style='display:inline-grid;grid-template-columns:50px 50px;'><div style='height:20px;'></div><div style='height:20px;'></div></section>"
+            "<article style='display:inline-grid;grid-template-columns:70px;'><div style='height:20px;'></div></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 100)
+            and approx(by_tag(t, "article")[0]["w"], 70)
+            and approx(by_tag(t, "section")[0]["y"], by_tag(t, "article")[0]["y"])
+            and by_tag(t, "article")[0]["x"] >= 99.0,
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 93. BiDi / RTL HTML dir="rtl" right-aligns inline boxes by default
+    add(
+        "bidi_rtl_dir_attribute_alignment",
+        page(
+            "<div dir='rtl' style='width:400px;'>"
+            "<section style='display:inline-block;width:100px;height:24px;'>שלום</section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 300, eps=2.5),
+            f"sec={by_tag(t, 'section')[0]} (expected x=300)",
+        ),
+    )
+
+    # 94. BiDi CSS direction: rtl with text-align: end aligns to left edge
+    add(
+        "bidi_rtl_text_align_end",
+        page(
+            "<div style='direction:rtl;text-align:end;width:400px;'>"
+            "<section style='display:inline-block;width:90px;height:24px;'>مرحبا</section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 0, eps=2.5),
+            f"sec={by_tag(t, 'section')[0]} (expected x=0)",
+        ),
+    )
+
+    # 95. @supports boolean algebra (and, or, not) gating layout
+    add(
+        "css_supports_boolean_algebra",
+        page(
+            "<section style='height:20px;'></section><article style='height:20px;'></article>",
+            css=(
+                "section,article{width:80px;} "
+                "@supports (display: grid) and (not (display: subgrid)) { section { width: 225px; } } "
+                "@supports (display: masonry) or (animation-duration: 1s) { article { width: 175px; } }"
+            ),
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 225)
+            and approx(by_tag(t, "article")[0]["w"], 175),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 96. @supports selector(:host) and selector(:has(> span))
+    add(
+        "css_supports_selector_host_and_has",
+        page(
+            "<section style='height:20px;'></section>",
+            css="section{width:60px;} @supports selector(:host) and selector(:has(> span)) { section { width: 285px; } }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 285),
+            f"sec.w={by_tag(t, 'section')[0]['w']} (expected 285)",
+        ),
+    )
+
+    # 97. @container inline-size query wide vs narrow container
+    add(
+        "container_query_inline_size",
+        page(
+            "<div class='c' style='width:420px;'><section style='height:20px;'></section></div>"
+            "<div class='c' style='width:200px;'><article style='height:20px;'></article></div>",
+            css=(
+                ".c { container-type: inline-size; } "
+                "section,article { width: 100px; } "
+                "@container (min-width: 300px) { section,article { width: 260px; } }"
+            ),
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 260)
+            and approx(by_tag(t, "article")[0]["w"], 100),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 98. @container named container shorthand (`container: card / inline-size`)
+    add(
+        "container_query_named_shorthand",
+        page(
+            "<div style='container:card / inline-size;width:360px;'>"
+            "<section style='height:20px;'></section>"
+            "</div>",
+            css="section{width:80px;} @container card (width >= 300px) { section { width: 310px; } }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 310),
+            f"sec.w={by_tag(t, 'section')[0]['w']} (expected 310)",
+        ),
+    )
+
+    # 99. Flexbox flex-wrap: wrap-reverse puts wrapped line above first line
+    add(
+        "flex_wrap_reverse_cross_axis",
+        page(
+            "<div style='display:flex;flex-wrap:wrap-reverse;width:220px;'>"
+            "<section style='width:140px;height:40px;'></section>"
+            "<article style='width:140px;height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "article")[0]["y"], 0)
+            and approx(by_tag(t, "section")[0]["y"], 30),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 100. CSS Grid grid-auto-flow: dense backfills earlier gap
+    add(
+        "grid_auto_flow_dense_backfill",
+        page(
+            "<div style='display:grid;grid-template-columns:repeat(3, 100px);grid-auto-flow:dense;width:300px;'>"
+            "<section style='grid-column:2 / span 2;height:30px;'></section>"
+            "<article style='height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 100)
+            and approx(by_tag(t, "article")[0]["x"], 0)
+            and approx(by_tag(t, "article")[0]["y"], 0),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 101. CSS Grid justify-items: center and flex-end
+    add(
+        "grid_justify_items_alignment",
+        page(
+            "<div style='display:grid;grid-template-columns:200px 200px;justify-items:center;width:400px;'>"
+            "<section style='width:80px;height:30px;'></section>"
+            "<article style='width:100px;height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 60)
+            and approx(by_tag(t, "article")[0]["x"], 250),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 102. CSS Grid align-content: space-between inside explicit-height grid
+    add(
+        "grid_align_content_space_between",
+        page(
+            "<div style='display:grid;grid-template-columns:200px;grid-template-rows:40px 40px;align-content:space-between;width:200px;height:200px;'>"
+            "<section style='height:40px;'></section>"
+            "<article style='height:40px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["y"], 0)
+            and approx(by_tag(t, "article")[0]["y"], 160),
+            f"sec.y={by_tag(t, 'section')[0]['y']} art.y={by_tag(t, 'article')[0]['y']}",
+        ),
+    )
+
+    # 103. CSS Logical properties margin-inline / margin-block / padding-inline / padding-block
+    add(
+        "css_logical_margin_padding_inline_block",
+        page(
+            "<section style='width:120px;height:40px;margin-inline:25px;margin-block:15px;padding-inline:10px;padding-block:5px;'></section>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 25)
+            and approx(by_tag(t, "section")[0]["y"], 15)
+            and approx(by_tag(t, "section")[0]["w"], 140)
+            and approx(by_tag(t, "section")[0]["h"], 50),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 104. CSS `inset` shorthand stretching position: absolute box
+    add(
+        "css_inset_shorthand_absolute",
+        page(
+            "<div style='position:relative;width:300px;height:200px;'>"
+            "<section style='position:absolute;inset:15px 25px;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 25)
+            and approx(by_tag(t, "section")[0]["y"], 15)
+            and approx(by_tag(t, "section")[0]["w"], 250)
+            and approx(by_tag(t, "section")[0]["h"], 170),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 105. CSS `inset-inline` and `inset-block` logical positioning
+    add(
+        "css_inset_inline_block_absolute",
+        page(
+            "<div style='position:relative;width:300px;height:200px;'>"
+            "<section style='position:absolute;inset-inline:20px;inset-block:30px;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 20)
+            and approx(by_tag(t, "section")[0]["y"], 30)
+            and approx(by_tag(t, "section")[0]["w"], 260)
+            and approx(by_tag(t, "section")[0]["h"], 140),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 106. CSS transform: translateX / translateY shifts box position
+    add(
+        "css_transform_translate_px",
+        page("<section style='width:100px;height:40px;transform:translateX(35px) translateY(25px);'></section>"),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 35)
+            and approx(by_tag(t, "section")[0]["y"], 25),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 107. CSS transform: translate(%) resolves against element's own border box
+    add(
+        "css_transform_translate_percent",
+        page("<section style='width:200px;height:100px;transform:translate(50%, 25%);'></section>"),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 100)
+            and approx(by_tag(t, "section")[0]["y"], 25),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 108. HTML `[hidden]` attribute excludes element from layout flow
+    add(
+        "html_hidden_attribute_excluded",
+        page(
+            "<section hidden style='height:90px;'></section>"
+            "<article style='width:120px;height:30px;'></article>"
+        ),
+        lambda t: (
+            len(by_tag(t, "section")) == 0
+            and approx(by_tag(t, "article")[0]["y"], 0),
+            f"secs={len(by_tag(t, 'section'))} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 109. HTML <details open> and <summary> block layout
+    add(
+        "html_details_open_summary_layout",
+        page(
+            "<details open style='width:300px;'>"
+            "<summary style='height:25px;'>Title</summary>"
+            "<section style='height:60px;'>Details content</section>"
+            "</details>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "summary")[0]["y"], 0)
+            and approx(by_tag(t, "section")[0]["y"], 25)
+            and by_tag(t, "details")[0]["h"] >= 84.0,
+            f"det={by_tag(t, 'details')[0]} sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 110. ::before and ::after block pseudo-elements contribute to parent height
+    add(
+        "pseudo_before_after_block_height",
+        page(
+            "<section style='width:200px;'><div style='height:30px;'></div></section>",
+            css="section::before{content:'';display:block;height:20px;} section::after{content:'';display:block;height:15px;}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["h"], 65),
+            f"sec={by_tag(t, 'section')[0]} (expected h=65)",
+        ),
+    )
+
+    # 111. Selectors L4 :nth-child(2 of .hi) filtered nth-child
+    add(
+        "selector_nth_child_of_s",
+        page(
+            "<ul><li class='hi'>1</li><li>2</li><li class='hi'>3</li><li class='hi'>4</li></ul>",
+            css="ul{margin:0;padding:0;list-style:none;} li{width:100px;height:20px;} li:nth-child(2 of .hi){width:290px;}",
+        ),
+        lambda t: (
+            [round(b["w"]) for b in by_tag(t, "li")] == [100, 100, 290, 100],
+            f"li widths={[b['w'] for b in by_tag(t, 'li')]}",
+        ),
+    )
+
+    # 112. Selectors :first-of-type, :nth-of-type(2), :last-of-type
+    add(
+        "selector_of_type_pseudos",
+        page(
+            "<div><header style='height:10px;'></header>"
+            "<section style='height:20px;'></section>"
+            "<section style='height:20px;'></section>"
+            "<section style='height:20px;'></section></div>",
+            css="section{width:80px;} section:first-of-type{width:150px;} section:nth-of-type(2){width:220px;} section:last-of-type{width:310px;}",
+        ),
+        lambda t: (
+            [round(b["w"]) for b in by_tag(t, "section")] == [150, 220, 310],
+            f"sec widths={[b['w'] for b in by_tag(t, 'section')]}",
+        ),
+    )
+
+    # 113. Attribute substring selectors ^=, $=, *=
+    add(
+        "selector_attr_substring_ops",
+        page(
+            "<section data-k='prefix-one' style='height:20px;'></section>"
+            "<article data-k='two-suffix' style='height:20px;'></article>"
+            "<aside data-k='aa-middle-zz' style='height:20px;'></aside>",
+            css="[data-k^='pre']{width:140px;} [data-k$='suffix']{width:210px;} [data-k*='mid']{width:280px;}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 140)
+            and approx(by_tag(t, "article")[0]["w"], 210)
+            and approx(by_tag(t, "aside")[0]["w"], 280),
+            f"ws={[by_tag(t, k)[0]['w'] for k in ('section', 'article', 'aside')]}",
+        ),
+    )
+
+    # 114. Adjacent (+) and general (~) sibling combinators
+    add(
+        "selector_sibling_combinators",
+        page(
+            "<header style='height:10px;'></header>"
+            "<section style='height:20px;'></section>"
+            "<article style='height:20px;'></article>",
+            css="section,article{width:80px;} header + section{width:190px;} header ~ article{width:270px;}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 190)
+            and approx(by_tag(t, "article")[0]["w"], 270),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 115. CSS calc() with nested parentheses and rem units from :root font-size
+    add(
+        "css_calc_nested_parens_and_rem",
+        page(
+            "<section style='height:20px;'></section>",
+            css=":root{font-size:20px;} section{width:calc((10rem + 40px) - 20px);}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 220),
+            f"sec.w={by_tag(t, 'section')[0]['w']} (expected 220)",
+        ),
+    )
+
+    # 116. vertical-align: top, middle, bottom on inline-block siblings
+    add(
+        "vertical_align_inline_block_modes",
+        page(
+            "<div style='width:400px;'>"
+            "<aside style='display:inline-block;width:40px;height:100px;'></aside>"
+            "<section style='display:inline-block;width:40px;height:20px;vertical-align:top;'></section>"
+            "<article style='display:inline-block;width:40px;height:20px;vertical-align:middle;'></article>"
+            "<nav style='display:inline-block;width:40px;height:20px;vertical-align:bottom;'></nav>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["y"], 0)
+            and approx(by_tag(t, "article")[0]["y"], 40)
+            and approx(by_tag(t, "nav")[0]["y"], 80),
+            f"ys={[by_tag(t, k)[0]['y'] for k in ('section', 'article', 'nav')]}",
+        ),
+    )
+
+    # 117. BFC overflow: hidden contains child floats
+    add(
+        "bfc_overflow_hidden_contains_floats",
+        page(
+            "<div style='overflow:hidden;width:300px;'><section style='float:left;width:100px;height:90px;'></section></div>"
+            "<footer style='height:20px;'></footer>"
+        ),
+        lambda t: (
+            by_tag(t, "footer")[0]["y"] >= 89.0,
+            f"footer.y={by_tag(t, 'footer')[0]['y']} (expected >= 90)",
+        ),
+    )
+
+    # 118. BFC overflow: hidden sibling avoids overlapping left float
+    add(
+        "bfc_overflow_hidden_avoids_float",
+        page(
+            "<div style='width:400px;'>"
+            "<aside style='float:left;width:120px;height:80px;'></aside>"
+            "<section style='overflow:hidden;height:40px;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 120)
+            and approx(by_tag(t, "section")[0]["w"], 280),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 119. CSS Cascade L5 @layer !important reverses layer precedence
+    add(
+        "css_layer_important_reverses_order",
+        page(
+            "<section style='height:20px;'></section>",
+            css="@layer low, high; @layer low { section { width: 335px !important; } } @layer high { section { width: 115px !important; } }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 335),
+            f"sec.w={by_tag(t, 'section')[0]['w']} (expected 335)",
+        ),
+    )
+
+    # 120. HTML form controls intrinsic sizing and hidden input exclusion
+    add(
+        "form_controls_intrinsic_and_hidden",
+        page(
+            "<form>"
+            "<input type='hidden' name='tok' value='abc'>"
+            "<input type='checkbox'>"
+            "<button>Save</button>"
+            "<select><option>Option One</option></select>"
+            "</form>"
+        ),
+        lambda t: (
+            len(by_tag(t, "input")) == 1
+            and approx(by_tag(t, "input")[0]["w"], 14, eps=3.0)
+            and by_tag(t, "button")[0]["w"] > 30.0
+            and by_tag(t, "select")[0]["w"] >= 80.0,
+            f"inputs={by_tag(t, 'input')} btn={by_tag(t, 'button')[0]} sel={by_tag(t, 'select')[0]}",
+        ),
+    )
+
     return cases
 
 
