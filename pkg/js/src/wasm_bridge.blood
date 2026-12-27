@@ -1,0 +1,1351 @@
+/// Pure-Blood `WebAssembly` JavaScript API bridging `crimson.js` <-> `crimson.wasm`.
+/// Implements `WebAssembly.validate`, `Module` (with `.exports`/`.imports`), `compile`,
+/// `Instance` (with live JS host import callbacks & exported functions/memories/globals/tables),
+/// `instantiate`, `Memory` (with bidirectional `.buffer` `ArrayBuffer` sync & `.grow`),
+/// `Global`, `Table`, and `CompileError` / `LinkError` / `RuntimeError`.
+/// Strictly `caps: []`, zero `unsafe`.
+namespace crimson.js
+
+priv const NAT_WASM_VALIDATE: u32 = 300u32
+priv const NAT_WASM_COMPILE: u32 = 301u32
+priv const NAT_WASM_INSTANTIATE: u32 = 302u32
+priv const NAT_WASM_MODULE: u32 = 303u32
+priv const NAT_WASM_MODULE_EXPORTS: u32 = 304u32
+priv const NAT_WASM_MODULE_IMPORTS: u32 = 305u32
+priv const NAT_WASM_INSTANCE: u32 = 306u32
+priv const NAT_WASM_MEMORY: u32 = 307u32
+priv const NAT_WASM_MEMORY_GROW: u32 = 308u32
+priv const NAT_WASM_MEMORY_GET_BUFFER: u32 = 309u32
+priv const NAT_WASM_GLOBAL: u32 = 310u32
+priv const NAT_WASM_GLOBAL_GET_VAL: u32 = 311u32
+priv const NAT_WASM_GLOBAL_SET_VAL: u32 = 312u32
+priv const NAT_WASM_TABLE: u32 = 313u32
+priv const NAT_WASM_TABLE_GET: u32 = 314u32
+priv const NAT_WASM_TABLE_GET_LEN: u32 = 315u32
+priv const NAT_WASM_COMPILE_ERROR: u32 = 316u32
+priv const NAT_WASM_LINK_ERROR: u32 = 317u32
+priv const NAT_WASM_RUNTIME_ERROR: u32 = 318u32
+priv const NAT_WASM_EXPORT_CALL: u32 = 319u32
+
+priv struct WasmJsMemState {
+    mem: crimson.wasm.WasmMemory
+    buf_oid: crimson.core.ObjId
+    linked_inst_id: u32
+}
+
+priv struct WasmJsGlobalState {
+    val_type: crimson.wasm.ValType
+    mutable: bool
+    value: crimson.wasm.WasmVal
+    linked_inst_id: u32
+    linked_export_name: str
+}
+
+priv struct WasmJsTableState {
+    linked_inst_id: u32
+    linked_export_name: str
+    elem_count: u32
+}
+
+priv struct WasmJsHostFunc {
+    module: str
+    name: str
+    js_fn: JsVal
+}
+
+priv struct WasmJsInstState {
+    inst: crimson.wasm.WasmSandbox
+    exports_oid: crimson.core.ObjId
+    linked_mem_id: u32
+    host_funcs: Vec<WasmJsHostFunc>
+}
+
+// ============================================================================
+// Initialization & GC Roots
+// ============================================================================
+
+priv fn wasm_init_globals(mut vm: Vm) {
+    let obj_p = vm.object_proto_oid
+    let fn_p = vm.func_proto_oid
+    let err_p = vm.error_proto_oid
+
+    let wasm_ns = vm.heap.alloc_object_with_proto(false, obj_p)
+    let mod_proto = vm.heap.alloc_object_with_proto(false, obj_p)
+    let inst_proto = vm.heap.alloc_object_with_proto(false, obj_p)
+    let mem_proto = vm.heap.alloc_object_with_proto(false, obj_p)
+    let glob_proto = vm.heap.alloc_object_with_proto(false, obj_p)
+    let tbl_proto = vm.heap.alloc_object_with_proto(false, obj_p)
+    let comp_err_proto = vm.heap.alloc_object_with_proto(false, err_p)
+    let link_err_proto = vm.heap.alloc_object_with_proto(false, err_p)
+    let rt_err_proto = vm.heap.alloc_object_with_proto(false, err_p)
+
+    vm.p9.wasm_ns_oid = wasm_ns
+    vm.p9.wasm_module_proto_oid = mod_proto
+    vm.p9.wasm_instance_proto_oid = inst_proto
+    vm.p9.wasm_memory_proto_oid = mem_proto
+    vm.p9.wasm_global_proto_oid = glob_proto
+    vm.p9.wasm_table_proto_oid = tbl_proto
+    vm.p9.wasm_compile_err_proto_oid = comp_err_proto
+    vm.p9.wasm_link_err_proto_oid = link_err_proto
+    vm.p9.wasm_runtime_err_proto_oid = rt_err_proto
+
+    let ns_tag = vm.heap.intern_str("WebAssembly")
+    let mod_tag = vm.heap.intern_str("WebAssembly.Module")
+    let inst_tag = vm.heap.intern_str("WebAssembly.Instance")
+    let mem_tag = vm.heap.intern_str("WebAssembly.Memory")
+    let glob_tag = vm.heap.intern_str("WebAssembly.Global")
+    let tbl_tag = vm.heap.intern_str("WebAssembly.Table")
+    vm.heap.set_sym_prop_non_enum(wasm_ns, SYM_TO_STRING_TAG, ns_tag)
+    vm.heap.set_sym_prop_non_enum(mod_proto, SYM_TO_STRING_TAG, mod_tag)
+    vm.heap.set_sym_prop_non_enum(inst_proto, SYM_TO_STRING_TAG, inst_tag)
+    vm.heap.set_sym_prop_non_enum(mem_proto, SYM_TO_STRING_TAG, mem_tag)
+    vm.heap.set_sym_prop_non_enum(glob_proto, SYM_TO_STRING_TAG, glob_tag)
+    vm.heap.set_sym_prop_non_enum(tbl_proto, SYM_TO_STRING_TAG, tbl_tag)
+
+    // Memory.prototype: `.grow(delta)` and `.buffer` getter
+    vm.heap.set_prop_non_enum(mem_proto, "grow", .NativeFn { id: NAT_WASM_MEMORY_GROW })
+    heap_define_accessor_key(mut vm.heap, mem_proto, PropKey.from_str("buffer"), false, .NativeFn { id: NAT_WASM_MEMORY_GET_BUFFER }, true)
+
+    // Global.prototype: `.value` getter & setter, `.valueOf()`
+    heap_define_accessor_key(mut vm.heap, glob_proto, PropKey.from_str("value"), false, .NativeFn { id: NAT_WASM_GLOBAL_GET_VAL }, true)
+    heap_define_accessor_key(mut vm.heap, glob_proto, PropKey.from_str("value"), true, .NativeFn { id: NAT_WASM_GLOBAL_SET_VAL }, true)
+    vm.heap.set_prop_non_enum(glob_proto, "valueOf", .NativeFn { id: NAT_WASM_GLOBAL_GET_VAL })
+
+    // Table.prototype: `.length` getter and `.get(index)`
+    heap_define_accessor_key(mut vm.heap, tbl_proto, PropKey.from_str("length"), false, .NativeFn { id: NAT_WASM_TABLE_GET_LEN }, true)
+    vm.heap.set_prop_non_enum(tbl_proto, "get", .NativeFn { id: NAT_WASM_TABLE_GET })
+
+    // Error subclass prototypes
+    let ce_name = vm.heap.intern_str("CompileError")
+    let le_name = vm.heap.intern_str("LinkError")
+    let re_name = vm.heap.intern_str("RuntimeError")
+    vm.heap.set_prop_non_enum(comp_err_proto, "name", ce_name)
+    vm.heap.set_prop_non_enum(link_err_proto, "name", le_name)
+    vm.heap.set_prop_non_enum(rt_err_proto, "name", re_name)
+
+    // Constructors
+    let mod_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_MODULE, fn_p)
+    let inst_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_INSTANCE, fn_p)
+    let mem_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_MEMORY, fn_p)
+    let glob_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_GLOBAL, fn_p)
+    let tbl_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_TABLE, fn_p)
+    let ce_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_COMPILE_ERROR, fn_p)
+    let le_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_LINK_ERROR, fn_p)
+    let re_ctor = vm.heap.alloc_native_fn_object(NAT_WASM_RUNTIME_ERROR, fn_p)
+
+    let pairs: Vec<(crimson.core.ObjId, crimson.core.ObjId)> = [
+        (mod_ctor, mod_proto)
+        (inst_ctor, inst_proto)
+        (mem_ctor, mem_proto)
+        (glob_ctor, glob_proto)
+        (tbl_ctor, tbl_proto)
+        (ce_ctor, comp_err_proto)
+        (le_ctor, link_err_proto)
+        (re_ctor, rt_err_proto)
+    ]
+    for p in pairs {
+        let (ctor_oid, proto_oid) = p
+        vm.heap.set_prop_non_enum(ctor_oid, "prototype", .Obj { id: proto_oid })
+        vm.heap.set_prop_non_enum(proto_oid, "constructor", .Obj { id: ctor_oid })
+    }
+
+    vm.heap.set_prop_non_enum(mod_ctor, "exports", .NativeFn { id: NAT_WASM_MODULE_EXPORTS })
+    vm.heap.set_prop_non_enum(mod_ctor, "imports", .NativeFn { id: NAT_WASM_MODULE_IMPORTS })
+
+    vm.heap.set_prop_non_enum(wasm_ns, "validate", .NativeFn { id: NAT_WASM_VALIDATE })
+    vm.heap.set_prop_non_enum(wasm_ns, "compile", .NativeFn { id: NAT_WASM_COMPILE })
+    vm.heap.set_prop_non_enum(wasm_ns, "instantiate", .NativeFn { id: NAT_WASM_INSTANTIATE })
+    vm.heap.set_prop_non_enum(wasm_ns, "Module", .Obj { id: mod_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "Instance", .Obj { id: inst_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "Memory", .Obj { id: mem_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "Global", .Obj { id: glob_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "Table", .Obj { id: tbl_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "CompileError", .Obj { id: ce_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "LinkError", .Obj { id: le_ctor })
+    vm.heap.set_prop_non_enum(wasm_ns, "RuntimeError", .Obj { id: re_ctor })
+
+    vm.heap.env_define(vm.global_env_id, "WebAssembly", .Obj { id: wasm_ns })
+}
+
+priv fn wasm_collect_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
+    roots.push(.Obj { id: vm.p9.wasm_ns_oid })
+    roots.push(.Obj { id: vm.p9.wasm_module_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_instance_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_memory_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_global_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_table_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_compile_err_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_link_err_proto_oid })
+    roots.push(.Obj { id: vm.p9.wasm_runtime_err_proto_oid })
+    for m in vm.p9.wasm_memories {
+        roots.push(.Obj { id: m.buf_oid })
+    }
+    for inst in vm.p9.wasm_instances {
+        roots.push(.Obj { id: inst.exports_oid })
+        for hf in inst.host_funcs {
+            roots.push(hf.js_fn)
+        }
+    }
+}
+
+// ============================================================================
+// WebAssembly Error & Value Marshaling Helpers
+// ============================================================================
+
+priv fn make_wasm_error(mut vm: Vm, name: str, proto: crimson.core.ObjId, msg: str) -> JsVal {
+    let oid = vm.heap.alloc_object_with_proto(false, proto)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_ERROR
+    let nv = vm.heap.intern_str(name)
+    let mv = vm.heap.intern_str(msg)
+    vm.heap.set_prop_non_enum(oid, "name", nv)
+    vm.heap.set_prop_non_enum(oid, "message", mv)
+    .Obj { id: oid }
+}
+
+priv fn wasm_throw_compile_error(mut vm: Vm, msg: str) {
+    let err = make_wasm_error(mut vm, "CompileError", vm.p9.wasm_compile_err_proto_oid, msg)
+    vm.has_exception = true
+    vm.exception_val = err
+}
+
+priv fn wasm_throw_link_error(mut vm: Vm, msg: str) {
+    let err = make_wasm_error(mut vm, "LinkError", vm.p9.wasm_link_err_proto_oid, msg)
+    vm.has_exception = true
+    vm.exception_val = err
+}
+
+priv fn wasm_throw_runtime_error(mut vm: Vm, msg: str) {
+    let err = make_wasm_error(mut vm, "RuntimeError", vm.p9.wasm_runtime_err_proto_oid, msg)
+    vm.has_exception = true
+    vm.exception_val = err
+}
+
+priv fn wasm_extract_bytes(vm: Vm, val: JsVal) -> Result<Vec<u8>, str> {
+    let oid = match val {
+        .Obj { id } => id
+        _ => return .Err("WebAssembly source must be a TypedArray, ArrayBuffer, DataView, or byte Array")
+    }
+    if oid.is_none() || oid.index() >= vm.heap.objects.len() {
+        return .Err("WebAssembly source must be a valid buffer object")
+    }
+    let oi = oid.index()
+    let kind = vm.heap.objects[oi].obj_kind
+    if kind == OBJ_ARRAY_BUFFER {
+        return .Ok(vm.heap.objects[oi].buf_data.clone())
+    }
+    if kind == OBJ_TYPED_ARRAY || kind == OBJ_DATA_VIEW {
+        let boid = vm.heap.objects[oi].buf_oid
+        if boid.is_none() || boid.index() >= vm.heap.objects.len() {
+            return .Ok([])
+        }
+        let bi = boid.index()
+        let off = vm.heap.objects[oi].view_byte_offset
+        let len = vm.heap.objects[oi].view_byte_length
+        let blen = vm.heap.objects[bi].buf_data.len()
+        let out: Vec<u8> = Vec.with_capacity<u8>(len)
+        for i in 0..len {
+            if off + i < blen {
+                out.push(vm.heap.objects[bi].buf_data[off + i])
+            }
+        }
+        return .Ok(move out)
+    }
+    if vm.heap.objects[oi].is_array {
+        let n = vm.heap.objects[oi].elements.len()
+        let out: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0..n {
+            let num = vm.heap.val_to_num(vm.heap.objects[oi].elements[i])
+            out.push((f64_to_u32(num) & 0xFFu32).to_u8())
+        }
+        return .Ok(move out)
+    }
+    .Err("WebAssembly source must be a TypedArray, ArrayBuffer, DataView, or byte Array")
+}
+
+priv fn bigint_to_wasm_i64(bi: BigIntVal) -> i64 {
+    let lo: u64 = if bi.limbs.len() >= 1u64 { bi.limbs[0u64].to_u64() } else { 0u64 }
+    let hi: u64 = if bi.limbs.len() >= 2u64 { bi.limbs[1u64].to_u64() } else { 0u64 }
+    let mag = lo | (hi << 32u64)
+    if !bi.neg || mag == 0u64 {
+        return mag.to_i64()
+    }
+    let inv = mag ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let neg_u = if inv == 0xFFFF_FFFF_FFFF_FFFFu64 { 0u64 } else { inv + 1u64 }
+    neg_u.to_i64()
+}
+
+priv fn js_val_to_wasm(mut vm: Vm, val: JsVal, vt: crimson.wasm.ValType, depth: u64) -> crimson.wasm.WasmVal {
+    match vt {
+        .I32 => {
+            let n = vm_to_number(mut vm, val, depth + 1u64)
+            crimson.wasm.WasmVal.i32_val(f64_to_i32(n))
+        }
+        .I64 => {
+            match val {
+                .BigInt { id } => {
+                    let bi = vm.heap.get_bigint(id)
+                    crimson.wasm.WasmVal.i64_val(bigint_to_wasm_i64(bi))
+                }
+                _ => {
+                    let n = vm_to_number(mut vm, val, depth + 1u64)
+                    let i64v: i64 = if std.f64.is_nan(n) || std.f64.is_infinite(n) { 0i64 } else { std.f64.trunc(n).to_i64() }
+                    crimson.wasm.WasmVal.i64_val(i64v)
+                }
+            }
+        }
+        .F32 => {
+            let n = vm_to_number(mut vm, val, depth + 1u64)
+            crimson.wasm.WasmVal.f32_val(n.to_f32())
+        }
+        .F64 => {
+            let n = vm_to_number(mut vm, val, depth + 1u64)
+            crimson.wasm.WasmVal.f64_val(n)
+        }
+    }
+}
+
+priv fn wasm_val_to_js(mut vm: Vm, val: crimson.wasm.WasmVal) -> JsVal {
+    match val {
+        .I32 { v } => .Num { v: v.to_f64() }
+        .I64 { v } => vm.heap.intern_bigint(BigIntVal.from_i64(v))
+        .F32 { v } => .Num { v: v.to_f64() }
+        .F64 { v } => .Num { v }
+    }
+}
+
+priv fn wasm_export_kind_str(kind: crimson.wasm.ExportKind) -> str {
+    match kind {
+        .Func => "function"
+        .Table => "table"
+        .Memory => "memory"
+        .Global => "global"
+    }
+}
+
+priv fn wasm_import_kind_str(desc: crimson.wasm.ImportDesc) -> str {
+    match desc {
+        .Func { .. } => "function"
+        .Table { .. } => "table"
+        .Memory { .. } => "memory"
+        .Global { .. } => "global"
+    }
+}
+
+// ============================================================================
+// Bidirectional Linear Memory Sync (`WasmMemory` <-> JS `ArrayBuffer`)
+// ============================================================================
+
+priv fn wasm_alloc_mem_js_obj(
+    mut vm: Vm
+    move mem: crimson.wasm.WasmMemory
+    linked_inst_id: u32
+) -> (crimson.core.ObjId, u32) {
+    let blen = mem.byte_len()
+    let buf_oid = alloc_array_buffer_obj(mut vm, blen)
+    vm.heap.objects[buf_oid.index()].buf_data = mem.bytes.clone()
+    let mem_id = (vm.p9.wasm_memories.len() + 1u64).to_u32()
+    vm.p9.wasm_memories.push(WasmJsMemState {
+        mem: move mem
+        buf_oid
+        linked_inst_id
+    })
+    let oid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_memory_proto_oid)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_WASM_MEMORY
+    vm.heap.objects[oid.index()].aux_id = mem_id
+    (oid, mem_id)
+}
+
+/// Push JS `ArrayBuffer` writes into `WasmJsMemState.mem` and any linked `WasmInstance`.
+priv fn wasm_sync_js_to_mem(mut vm: Vm, mem_id: u32) {
+    if mem_id == 0u32 { return }
+    let mi = (mem_id - 1u32).to_u64()
+    if mi >= vm.p9.wasm_memories.len() { return }
+    let boid = vm.p9.wasm_memories[mi].buf_oid
+    if boid.is_none() || boid.index() >= vm.heap.objects.len() { return }
+    let js_bytes = vm.heap.objects[boid.index()].buf_data.clone()
+    let mlen = vm.p9.wasm_memories[mi].mem.bytes.len()
+    let n = if js_bytes.len() < mlen { js_bytes.len() } else { mlen }
+    for i in 0..n {
+        vm.p9.wasm_memories[mi].mem.bytes[i] = js_bytes[i]
+    }
+    let inst_id = vm.p9.wasm_memories[mi].linked_inst_id
+    if inst_id > 0u32 {
+        let ii = (inst_id - 1u32).to_u64()
+        if ii < vm.p9.wasm_instances.len() && vm.p9.wasm_instances[ii].inst.has_memory() {
+            let _ = vm.p9.wasm_instances[ii].inst.sync_memory_from_bytes(js_bytes.view_of())
+        }
+    }
+}
+
+/// Pull `WasmInstance` linear memory writes (and page growths!) back into the JS `ArrayBuffer`.
+priv fn wasm_sync_inst_to_js(mut vm: Vm, inst_id: u32) {
+    if inst_id == 0u32 { return }
+    let ii = (inst_id - 1u32).to_u64()
+    if ii >= vm.p9.wasm_instances.len() { return }
+    let mem_id = vm.p9.wasm_instances[ii].linked_mem_id
+    if mem_id == 0u32 || !vm.p9.wasm_instances[ii].inst.has_memory() { return }
+    let mi = (mem_id - 1u32).to_u64()
+    if mi >= vm.p9.wasm_memories.len() { return }
+
+    let wasm_bytes = vm.p9.wasm_instances[ii].inst.memory_bytes_copy()
+    vm.p9.wasm_memories[mi].mem.bytes = wasm_bytes.clone()
+    let cur_buf = vm.p9.wasm_memories[mi].buf_oid
+    if cur_buf.is_some() && cur_buf.index() < vm.heap.objects.len()
+        && vm.heap.objects[cur_buf.index()].buf_data.len() == wasm_bytes.len() {
+        vm.heap.objects[cur_buf.index()].buf_data = move wasm_bytes
+    } else {
+        // Memory grew inside Wasm -> allocate a fresh ArrayBuffer of the new byteLength!
+        let new_buf = alloc_array_buffer_obj(mut vm, wasm_bytes.len())
+        vm.heap.objects[new_buf.index()].buf_data = move wasm_bytes
+        vm.p9.wasm_memories[mi].buf_oid = new_buf
+    }
+}
+
+// ============================================================================
+// WebAssembly.Module / compile / validate
+// ============================================================================
+
+priv fn wasm_call_validate(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.validate(): Argument 0 must be a buffer source")
+        return .Bool { v: false }
+    }
+    let bytes = match wasm_extract_bytes(vm, args[0u64]) {
+        .Ok(b) => move b
+        .Err(msg) => {
+            vm_throw_error(mut vm, "TypeError", msg)
+            return .Bool { v: false }
+        }
+    }
+    let m = match crimson.wasm.decode_module(bytes.view_of()) {
+        .Ok(mod_val) => move mod_val
+        .Err(_) => return .Bool { v: false }
+    }
+    match crimson.wasm.validate_module(m) {
+        .Ok(()) => .Bool { v: true }
+        .Err(_) => .Bool { v: false }
+    }
+}
+
+priv fn wasm_construct_module(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Module(): Argument 0 must be a buffer source")
+        return .Undefined
+    }
+    let bytes = match wasm_extract_bytes(vm, args[0u64]) {
+        .Ok(b) => move b
+        .Err(msg) => {
+            vm_throw_error(mut vm, "TypeError", msg)
+            return .Undefined
+        }
+    }
+    let m = match crimson.wasm.decode_module(bytes.view_of()) {
+        .Ok(mod_val) => move mod_val
+        .Err(err) => {
+            wasm_throw_compile_error(mut vm, err)
+            return .Undefined
+        }
+    }
+    if crimson.wasm.validate_module(m) is .Err(err) {
+        wasm_throw_compile_error(mut vm, err)
+        return .Undefined
+    }
+    let mod_id = (vm.p9.wasm_modules.len() + 1u64).to_u32()
+    vm.p9.wasm_modules.push(move m)
+    let oid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_module_proto_oid)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_WASM_MODULE
+    vm.heap.objects[oid.index()].aux_id = mod_id
+    .Obj { id: oid }
+}
+
+priv fn wasm_module_static_exports(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Module.exports(): Argument 0 must be a WebAssembly.Module")
+        return .Undefined
+    }
+    let mod_id = match args[0u64] {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_MODULE {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if mod_id == 0u32 || (mod_id - 1u32).to_u64() >= vm.p9.wasm_modules.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Module.exports(): Argument 0 must be a WebAssembly.Module")
+        return .Undefined
+    }
+    let exs = vm.p9.wasm_modules[(mod_id - 1u32).to_u64()].exports_list()
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: arr })
+    for ex in exs {
+        let item = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        let nv = vm.heap.intern_str(ex.name)
+        let kv = vm.heap.intern_str(wasm_export_kind_str(ex.kind))
+        vm.heap.set_prop(item, "name", nv)
+        vm.heap.set_prop(item, "kind", kv)
+        vm.heap.objects[arr.index()].elements.push(.Obj { id: item })
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: arr }
+}
+
+priv fn wasm_module_static_imports(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Module.imports(): Argument 0 must be a WebAssembly.Module")
+        return .Undefined
+    }
+    let mod_id = match args[0u64] {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_MODULE {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if mod_id == 0u32 || (mod_id - 1u32).to_u64() >= vm.p9.wasm_modules.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Module.imports(): Argument 0 must be a WebAssembly.Module")
+        return .Undefined
+    }
+    let imps = vm.p9.wasm_modules[(mod_id - 1u32).to_u64()].imports_list()
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: arr })
+    for imp in imps {
+        let item = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        let mv = vm.heap.intern_str(imp.module)
+        let nv = vm.heap.intern_str(imp.name)
+        let kv = vm.heap.intern_str(wasm_import_kind_str(imp.desc))
+        vm.heap.set_prop(item, "module", mv)
+        vm.heap.set_prop(item, "name", nv)
+        vm.heap.set_prop(item, "kind", kv)
+        vm.heap.objects[arr.index()].elements.push(.Obj { id: item })
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: arr }
+}
+
+priv fn wasm_call_compile(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: p_oid })
+    let mod_v = wasm_construct_module(mut vm, args)
+    if vm.has_exception {
+        let err = vm.exception_val
+        vm.has_exception = false
+        vm.exception_val = .Undefined
+        vm_reject_promise(mut vm, p_oid, err)
+    } else {
+        vm_resolve_promise(mut vm, p_oid, mod_v)
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: p_oid }
+}
+
+// ============================================================================
+// WebAssembly.Memory & WebAssembly.Global
+// ============================================================================
+
+priv fn wasm_construct_memory(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() || !(args[0u64] is .Obj { .. }) {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Memory(): Argument 0 must be a memory descriptor")
+        return .Undefined
+    }
+    let desc = args[0u64]
+    let init_v = vm_get_property(mut vm, desc, PropKey.from_str("initial"), desc, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    let init_f = vm_to_number(mut vm, init_v, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    if !std.f64.is_finite(init_f) || init_f < 0.0 || init_f > 65536.0 {
+        vm_throw_error(mut vm, "RangeError", "WebAssembly.Memory(): initial pages out of range")
+        return .Undefined
+    }
+    let initial = std.f64.trunc(init_f).to_u32()
+
+    let max_v = vm_get_property(mut vm, desc, PropKey.from_str("maximum"), desc, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    let max_opt: Option<u32> = if max_v is .Undefined {
+        .None
+    } else {
+        let mf = vm_to_number(mut vm, max_v, depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        if !std.f64.is_finite(mf) || mf < 0.0 || mf > 65536.0 {
+            vm_throw_error(mut vm, "RangeError", "WebAssembly.Memory(): maximum pages out of range")
+            return .Undefined
+        }
+        .Some(std.f64.trunc(mf).to_u32())
+    }
+
+    let mem = match crimson.wasm.WasmMemory.new(initial, max_opt, crimson.wasm.DEFAULT_MAX_MEMORY_PAGES) {
+        .Ok(m) => move m
+        .Err(err) => {
+            vm_throw_error(mut vm, "RangeError", err)
+            return .Undefined
+        }
+    }
+    let (oid, _) = wasm_alloc_mem_js_obj(mut vm, move mem, 0u32)
+    .Obj { id: oid }
+}
+
+priv fn wasm_memory_get_buffer(mut vm: Vm, this_val: JsVal) -> JsVal {
+    let mem_id = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_MEMORY {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if mem_id == 0u32 || (mem_id - 1u32).to_u64() >= vm.p9.wasm_memories.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Memory.prototype.buffer called on incompatible receiver")
+        return .Undefined
+    }
+    let mi = (mem_id - 1u32).to_u64()
+    let inst_id = vm.p9.wasm_memories[mi].linked_inst_id
+    if inst_id > 0u32 {
+        wasm_sync_inst_to_js(mut vm, inst_id)
+    }
+    .Obj { id: vm.p9.wasm_memories[mi].buf_oid }
+}
+
+priv fn wasm_memory_grow(mut vm: Vm, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let mem_id = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_MEMORY {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if mem_id == 0u32 || (mem_id - 1u32).to_u64() >= vm.p9.wasm_memories.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Memory.prototype.grow called on incompatible receiver")
+        return .Undefined
+    }
+    let df = if args.is_empty() { 0.0 } else { vm_to_number(mut vm, args[0u64], depth + 1u64) }
+    if vm.has_exception { return .Undefined }
+    if !std.f64.is_finite(df) || df < 0.0 || df > 65536.0 {
+        vm_throw_error(mut vm, "RangeError", "WebAssembly.Memory.grow(): delta out of range")
+        return .Undefined
+    }
+    let delta = std.f64.trunc(df).to_u32()
+
+    // Flush any pending JS writes into the memory before growing
+    wasm_sync_js_to_mem(mut vm, mem_id)
+
+    let mi = (mem_id - 1u32).to_u64()
+    let inst_id = vm.p9.wasm_memories[mi].linked_inst_id
+    let old_pages: i32 = if inst_id > 0u32 && (inst_id - 1u32).to_u64() < vm.p9.wasm_instances.len() {
+        let ii = (inst_id - 1u32).to_u64()
+        let r = vm.p9.wasm_instances[ii].inst.grow_memory(delta)
+        if r >= 0i32 {
+            let grown = vm.p9.wasm_instances[ii].inst.memory_bytes_copy()
+            vm.p9.wasm_memories[mi].mem.bytes = grown.clone()
+            let new_buf = alloc_array_buffer_obj(mut vm, grown.len())
+            vm.heap.objects[new_buf.index()].buf_data = move grown
+            vm.p9.wasm_memories[mi].buf_oid = new_buf
+        }
+        r
+    } else {
+        let r = vm.p9.wasm_memories[mi].mem.grow(delta)
+        if r >= 0i32 {
+            let grown = vm.p9.wasm_memories[mi].mem.bytes.clone()
+            let new_buf = alloc_array_buffer_obj(mut vm, grown.len())
+            vm.heap.objects[new_buf.index()].buf_data = move grown
+            vm.p9.wasm_memories[mi].buf_oid = new_buf
+        }
+        r
+    }
+    if old_pages < 0i32 {
+        vm_throw_error(mut vm, "RangeError", "WebAssembly.Memory.grow(): Unable to grow instance memory")
+        return .Undefined
+    }
+    .Num { v: old_pages.to_f64() }
+}
+
+priv fn parse_wasm_valtype_str(s: str) -> Option<crimson.wasm.ValType> {
+    if s == "i32" { return .Some(.I32) }
+    if s == "i64" { return .Some(.I64) }
+    if s == "f32" { return .Some(.F32) }
+    if s == "f64" { return .Some(.F64) }
+    .None
+}
+
+priv fn wasm_construct_global(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() || !(args[0u64] is .Obj { .. }) {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Global(): Argument 0 must be a global descriptor")
+        return .Undefined
+    }
+    let desc = args[0u64]
+    let vt_v = vm_get_property(mut vm, desc, PropKey.from_str("value"), desc, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    let vt_s = vm.heap.val_to_string(vt_v)
+    let .Some(vt) = parse_wasm_valtype_str(vt_s) else {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Global(): invalid value type '$vt_s'")
+        return .Undefined
+    }
+    let mut_v = vm_get_property(mut vm, desc, PropKey.from_str("mutable"), desc, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    let mutable = vm.heap.is_truthy(mut_v)
+    let init_w: crimson.wasm.WasmVal = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        let w = js_val_to_wasm(mut vm, args[1u64], vt, depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        w
+    } else {
+        crimson.wasm.WasmVal.default_for(vt)
+    }
+    let gid = (vm.p9.wasm_globals.len() + 1u64).to_u32()
+    vm.p9.wasm_globals.push(WasmJsGlobalState {
+        val_type: vt
+        mutable
+        value: init_w
+        linked_inst_id: 0u32
+        linked_export_name: ""
+    })
+    let oid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_global_proto_oid)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_WASM_GLOBAL
+    vm.heap.objects[oid.index()].aux_id = gid
+    .Obj { id: oid }
+}
+
+priv fn wasm_global_get_value(mut vm: Vm, this_val: JsVal) -> JsVal {
+    let gid = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_GLOBAL {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if gid == 0u32 || (gid - 1u32).to_u64() >= vm.p9.wasm_globals.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Global.prototype.value called on incompatible receiver")
+        return .Undefined
+    }
+    let gi = (gid - 1u32).to_u64()
+    let inst_id = vm.p9.wasm_globals[gi].linked_inst_id
+    if inst_id > 0u32 && (inst_id - 1u32).to_u64() < vm.p9.wasm_instances.len() {
+        let ename = vm.p9.wasm_globals[gi].linked_export_name.clone()
+        if vm.p9.wasm_instances[(inst_id - 1u32).to_u64()].inst.get_global(ename) is .Ok(gv) {
+            return wasm_val_to_js(mut vm, gv)
+        }
+    }
+    wasm_val_to_js(mut vm, vm.p9.wasm_globals[gi].value)
+}
+
+priv fn wasm_global_set_value(mut vm: Vm, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let gid = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_GLOBAL {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if gid == 0u32 || (gid - 1u32).to_u64() >= vm.p9.wasm_globals.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Global.prototype.value setter called on incompatible receiver")
+        return .Undefined
+    }
+    let gi = (gid - 1u32).to_u64()
+    if !vm.p9.wasm_globals[gi].mutable {
+        vm_throw_error(mut vm, "TypeError", "Cannot set value of immutable WebAssembly.Global")
+        return .Undefined
+    }
+    let vt = vm.p9.wasm_globals[gi].val_type
+    let raw: JsVal = if args.is_empty() { .Undefined } else { args[0u64] }
+    let wv = js_val_to_wasm(mut vm, raw, vt, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    vm.p9.wasm_globals[gi].value = wv
+    let inst_id = vm.p9.wasm_globals[gi].linked_inst_id
+    if inst_id > 0u32 && (inst_id - 1u32).to_u64() < vm.p9.wasm_instances.len() {
+        let ename = vm.p9.wasm_globals[gi].linked_export_name.clone()
+        let _ = vm.p9.wasm_instances[(inst_id - 1u32).to_u64()].inst.set_global(ename, wv)
+    }
+    .Undefined
+}
+
+// ============================================================================
+// WebAssembly.Instance, Resumable Host-Call Execution & instantiate
+// ============================================================================
+
+priv fn wasm_drive_session(
+    mut vm: Vm
+    inst_id: u32
+    mut sess: crimson.wasm.WasmCallSession
+    move first_step: crimson.wasm.WasmStepResult
+    depth: u64
+) -> Result<Vec<crimson.wasm.WasmVal>, str> {
+    let ii = (inst_id - 1u32).to_u64()
+    let step = move first_step
+    let guard: u64 = 0u64
+    while guard < 100000u64 {
+        guard += 1u64
+        match move step {
+            .Done { results } => {
+                wasm_sync_inst_to_js(mut vm, inst_id)
+                return .Ok(move results)
+            }
+            .Trap { message } => {
+                wasm_sync_inst_to_js(mut vm, inst_id)
+                return .Err(message)
+            }
+            .HostCall { func_idx: _, module, name, args, expected_results } => {
+                // Expose up-to-date linear memory to the JS host callback
+                wasm_sync_inst_to_js(mut vm, inst_id)
+
+                let js_fn: JsVal = .Undefined
+                for hf in vm.p9.wasm_instances[ii].host_funcs {
+                    if hf.module == module && hf.name == name {
+                        js_fn = hf.js_fn
+                        break
+                    }
+                }
+                let js_args: Vec<JsVal> = []
+                let saved = vm.temp_roots.len()
+                vm.temp_roots.push(js_fn)
+                for a in args {
+                    let jv = wasm_val_to_js(mut vm, a)
+                    vm.temp_roots.push(jv)
+                    js_args.push(jv)
+                }
+                let js_ret = vm_invoke_val(mut vm, js_fn, .Undefined, js_args, depth + 1u64)
+                vm_truncate_temp_roots(mut vm, saved)
+                if vm.has_exception {
+                    // Propagate JS exception directly without wrapping as RuntimeError
+                    return .Err("__js_exception__")
+                }
+
+                // Sync any memory writes performed inside the JS host callback back into Wasm
+                let mem_id = vm.p9.wasm_instances[ii].linked_mem_id
+                if mem_id > 0u32 {
+                    wasm_sync_js_to_mem(mut vm, mem_id)
+                }
+
+                let host_rets: Vec<crimson.wasm.WasmVal> = []
+                if expected_results.len() == 1u64 {
+                    let wv = js_val_to_wasm(mut vm, js_ret, expected_results[0u64], depth + 1u64)
+                    if vm.has_exception {
+                        return .Err("__js_exception__")
+                    }
+                    host_rets.push(wv)
+                } else if expected_results.len() > 1u64 {
+                    let items = vm_collect_iterable_full(mut vm, js_ret, depth + 1u64)
+                    if vm.has_exception {
+                        return .Err("__js_exception__")
+                    }
+                    for ri in 0..expected_results.len() {
+                        let iv: JsVal = if ri < items.len() { items[ri] } else { .Undefined }
+                        let wv = js_val_to_wasm(mut vm, iv, expected_results[ri], depth + 1u64)
+                        if vm.has_exception {
+                            return .Err("__js_exception__")
+                        }
+                        host_rets.push(wv)
+                    }
+                }
+                step = vm.p9.wasm_instances[ii].inst.resume_call(mut sess, host_rets.view_of())
+            }
+        }
+    }
+    .Err("wasm host call limit exceeded")
+}
+
+priv fn wasm_construct_instance(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module")
+        return .Undefined
+    }
+    let mod_id = match args[0u64] {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_MODULE {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if mod_id == 0u32 || (mod_id - 1u32).to_u64() >= vm.p9.wasm_modules.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module")
+        return .Undefined
+    }
+    let m = vm.p9.wasm_modules[(mod_id - 1u32).to_u64()].clone()
+
+    let has_imp_obj = args.len() >= 2u64 && !(args[1u64] is .Undefined)
+    let imp_obj: JsVal = if has_imp_obj { args[1u64] } else { .Undefined }
+    if has_imp_obj && !(imp_obj is .Obj { .. }) {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Instance(): Argument 1 must be an object")
+        return .Undefined
+    }
+
+    let wasm_imports = crimson.wasm.WasmImports.new()
+    let host_js_funcs: Vec<WasmJsHostFunc> = []
+    let imported_mem_js_oid = crimson.core.ObjId.none()
+    let imported_mem_id: u32 = 0u32
+
+    let saved = vm.temp_roots.len()
+    if has_imp_obj { vm.temp_roots.push(imp_obj) }
+
+    for imp in m.imports {
+        if !has_imp_obj {
+            vm_truncate_temp_roots(mut vm, saved)
+            wasm_throw_link_error(mut vm, "WebAssembly.Instance(): missing import object for '${imp.module}.${imp.name}'")
+            return .Undefined
+        }
+        let mod_ns = vm_get_property(mut vm, imp_obj, PropKey.from_str(imp.module), imp_obj, depth + 1u64)
+        if vm.has_exception { vm_truncate_temp_roots(mut vm, saved); return .Undefined }
+        if !(mod_ns is .Obj { .. }) {
+            vm_truncate_temp_roots(mut vm, saved)
+            wasm_throw_link_error(mut vm, "WebAssembly.Instance(): import module '${imp.module}' is not an object")
+            return .Undefined
+        }
+        let imp_val = vm_get_property(mut vm, mod_ns, PropKey.from_str(imp.name), mod_ns, depth + 1u64)
+        if vm.has_exception { vm_truncate_temp_roots(mut vm, saved); return .Undefined }
+
+        let key = crimson.wasm.ImportName { module: imp.module.clone(), name: imp.name.clone() }
+        match imp.desc {
+            .Func { .. } => {
+                if !vm.heap.is_callable(imp_val) {
+                    vm_truncate_temp_roots(mut vm, saved)
+                    wasm_throw_link_error(mut vm, "WebAssembly.Instance(): import '${imp.module}.${imp.name}' must be a function")
+                    return .Undefined
+                }
+                wasm_imports.register_yield_func(key)
+                vm.temp_roots.push(imp_val)
+                host_js_funcs.push(WasmJsHostFunc {
+                    module: imp.module.clone()
+                    name: imp.name.clone()
+                    js_fn: imp_val
+                })
+            }
+            .Memory { .. } => {
+                let m_oid = match imp_val {
+                    .Obj { id } => id
+                    _ => crimson.core.ObjId.none()
+                }
+                if m_oid.is_none() || m_oid.index() >= vm.heap.objects.len()
+                    || vm.heap.objects[m_oid.index()].obj_kind != OBJ_WASM_MEMORY {
+                    vm_truncate_temp_roots(mut vm, saved)
+                    wasm_throw_link_error(mut vm, "WebAssembly.Instance(): import '${imp.module}.${imp.name}' must be a WebAssembly.Memory")
+                    return .Undefined
+                }
+                let mid = vm.heap.objects[m_oid.index()].aux_id
+                wasm_sync_js_to_mem(mut vm, mid)
+                let mem_clone = vm.p9.wasm_memories[(mid - 1u32).to_u64()].mem.clone()
+                wasm_imports.register_memory(key, move mem_clone)
+                imported_mem_js_oid = m_oid
+                imported_mem_id = mid
+            }
+            .Global { global_type } => {
+                let (wval, gmut) = if imp_val is .Obj { id: goid } && goid.is_some()
+                    && goid.index() < vm.heap.objects.len()
+                    && vm.heap.objects[goid.index()].obj_kind == OBJ_WASM_GLOBAL {
+                    let gid = vm.heap.objects[goid.index()].aux_id
+                    let gs = vm.p9.wasm_globals[(gid - 1u32).to_u64()]
+                    let m_enum: crimson.wasm.Mutability = if gs.mutable { .Var } else { .Const }
+                    (gs.value, m_enum)
+                } else {
+                    if global_type.mutability == .Var {
+                        vm_truncate_temp_roots(mut vm, saved)
+                        wasm_throw_link_error(mut vm, "WebAssembly.Instance(): mutable global import requires WebAssembly.Global")
+                        return .Undefined
+                    }
+                    let wv = js_val_to_wasm(mut vm, imp_val, global_type.val_type, depth + 1u64)
+                    if vm.has_exception { vm_truncate_temp_roots(mut vm, saved); return .Undefined }
+                    (wv, crimson.wasm.Mutability.Const)
+                }
+                wasm_imports.register_global(key, wval, gmut)
+            }
+            .Table { table_type } => {
+                let elems: Vec<Option<u32>> = Vec.filled<Option<u32>>(table_type.limits.min.to_u64(), .None)
+                wasm_imports.register_table(key, table_type.limits, elems.view_of())
+            }
+        }
+    }
+
+    let inst = match crimson.wasm.WasmSandbox.instantiate_deferred_start(m, wasm_imports, crimson.wasm.WasmConfig {}) {
+        .Ok(ins) => move ins
+        .Err(err) => {
+            vm_truncate_temp_roots(mut vm, saved)
+            if err.contains("out of bounds") || err.contains("does not fit") {
+                wasm_throw_runtime_error(mut vm, err)
+            } else {
+                wasm_throw_link_error(mut vm, err)
+            }
+            return .Undefined
+        }
+    }
+
+    let inst_id = (vm.p9.wasm_instances.len() + 1u64).to_u32()
+    let exports_oid = vm.heap.alloc_object_with_proto(false, crimson.core.ObjId.none())
+    let inst_oid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_instance_proto_oid)
+    vm.heap.objects[inst_oid.index()].obj_kind = OBJ_WASM_INSTANCE
+    vm.heap.objects[inst_oid.index()].aux_id = inst_id
+    vm.heap.set_prop_non_enum(inst_oid, "exports", .Obj { id: exports_oid })
+    vm.temp_roots.push(.Obj { id: exports_oid })
+    vm.temp_roots.push(.Obj { id: inst_oid })
+
+    // Link or allocate JS WebAssembly.Memory wrapper for instance memory 0
+    let mem_js_oid = imported_mem_js_oid
+    let linked_mem_id = imported_mem_id
+    if inst.has_memory() {
+        if linked_mem_id > 0u32 {
+            vm.p9.wasm_memories[(linked_mem_id - 1u32).to_u64()].linked_inst_id = inst_id
+        } else {
+            let mem_copy = inst.memories[0u64].clone()
+            let (moid, mid) = wasm_alloc_mem_js_obj(mut vm, move mem_copy, inst_id)
+            mem_js_oid = moid
+            linked_mem_id = mid
+        }
+    }
+
+    let export_entries = inst.list_exports()
+    vm.p9.wasm_instances.push(WasmJsInstState {
+        inst: move inst
+        exports_oid
+        linked_mem_id
+        host_funcs: move host_js_funcs
+    })
+    let ii = (inst_id - 1u32).to_u64()
+
+    // Sync active data segments into imported/exported JS memory immediately
+    if linked_mem_id > 0u32 {
+        wasm_sync_inst_to_js(mut vm, inst_id)
+    }
+
+    // Populate `instance.exports`
+    for ex in export_entries {
+        match ex.kind {
+            .Func => {
+                let name_v = vm.heap.intern_str(ex.name)
+                let bound_fn = vm.heap.alloc_bound_fn_object(
+                    .NativeFn { id: NAT_WASM_EXPORT_CALL }
+                    .Obj { id: inst_oid }
+                    [name_v]
+                    vm.func_proto_oid
+                )
+                vm.heap.set_prop(exports_oid, ex.name, .Obj { id: bound_fn })
+            }
+            .Memory => {
+                if mem_js_oid.is_some() {
+                    vm.heap.set_prop(exports_oid, ex.name, .Obj { id: mem_js_oid })
+                }
+            }
+            .Global => {
+                if vm.p9.wasm_instances[ii].inst.export_global_info(ex.name) is .Some(ginfo) {
+                    let gid = (vm.p9.wasm_globals.len() + 1u64).to_u32()
+                    vm.p9.wasm_globals.push(WasmJsGlobalState {
+                        val_type: ginfo.val_type
+                        mutable: ginfo.mutability == .Var
+                        value: ginfo.value
+                        linked_inst_id: inst_id
+                        linked_export_name: ex.name.clone()
+                    })
+                    let goid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_global_proto_oid)
+                    vm.heap.objects[goid.index()].obj_kind = OBJ_WASM_GLOBAL
+                    vm.heap.objects[goid.index()].aux_id = gid
+                    vm.heap.set_prop(exports_oid, ex.name, .Obj { id: goid })
+                }
+            }
+            .Table => {
+                let tlen = vm.p9.wasm_instances[ii].inst.export_table_len(ex.name) ?? 0u32
+                let tid = (vm.p9.wasm_tables.len() + 1u64).to_u32()
+                vm.p9.wasm_tables.push(WasmJsTableState {
+                    linked_inst_id: inst_id
+                    linked_export_name: ex.name.clone()
+                    elem_count: tlen
+                })
+                let toid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_table_proto_oid)
+                vm.heap.objects[toid.index()].obj_kind = OBJ_WASM_TABLE
+                vm.heap.objects[toid.index()].aux_id = tid
+                vm.heap.set_prop(exports_oid, ex.name, .Obj { id: toid })
+            }
+        }
+    }
+
+    // Run optional module `start` function with live host-import support!
+    if vm.p9.wasm_instances[ii].inst.start_start_func() is .Some((sess, step)) {
+        match wasm_drive_session(mut vm, inst_id, mut sess, move step, depth) {
+            .Ok(_) => ()
+            .Err(err) => {
+                vm_truncate_temp_roots(mut vm, saved)
+                if err != "__js_exception__" {
+                    wasm_throw_runtime_error(mut vm, err)
+                }
+                return .Undefined
+            }
+        }
+    }
+
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: inst_oid }
+}
+
+priv fn wasm_call_exported_fn(mut vm: Vm, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let inst_id = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_INSTANCE {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if inst_id == 0u32 || (inst_id - 1u32).to_u64() >= vm.p9.wasm_instances.len() || args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "Invalid WebAssembly export invocation")
+        return .Undefined
+    }
+    let export_name = vm.heap.val_to_string(args[0u64])
+    let ii = (inst_id - 1u32).to_u64()
+    let .Some(sig) = vm.p9.wasm_instances[ii].inst.export_func_signature(export_name) else {
+        wasm_throw_runtime_error(mut vm, "exported wasm function '$export_name' not found")
+        return .Undefined
+    }
+
+    // Marshal JS arguments according to Wasm parameter types (missing args default to 0 per spec)
+    let wasm_args: Vec<crimson.wasm.WasmVal> = Vec.with_capacity<crimson.wasm.WasmVal>(sig.params.len())
+    for pi in 0..sig.params.len() {
+        let jv: JsVal = if pi + 1u64 < args.len() { args[pi + 1u64] } else { .Num { v: 0.0 } }
+        let wv = js_val_to_wasm(mut vm, jv, sig.params[pi], depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        wasm_args.push(wv)
+    }
+
+    // Sync any JS mutations to WebAssembly.Memory.buffer into Wasm linear memory before executing
+    let mem_id = vm.p9.wasm_instances[ii].linked_mem_id
+    if mem_id > 0u32 {
+        wasm_sync_js_to_mem(mut vm, mem_id)
+    }
+
+    let start_res = vm.p9.wasm_instances[ii].inst.start_export_call(export_name, wasm_args.view_of())
+    let (sess, step) = match move start_res {
+        .Ok(pair) => move pair
+        .Err(err) => {
+            wasm_throw_runtime_error(mut vm, err)
+            return .Undefined
+        }
+    }
+
+    let results = match wasm_drive_session(mut vm, inst_id, mut sess, move step, depth) {
+        .Ok(outs) => move outs
+        .Err(err) => {
+            if err != "__js_exception__" {
+                wasm_throw_runtime_error(mut vm, err)
+            }
+            return .Undefined
+        }
+    }
+
+    if results.is_empty() {
+        return .Undefined
+    }
+    if results.len() == 1u64 {
+        return wasm_val_to_js(mut vm, results[0u64])
+    }
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: arr })
+    for r in results {
+        let jv = wasm_val_to_js(mut vm, r)
+        vm.heap.objects[arr.index()].elements.push(jv)
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: arr }
+}
+
+priv fn wasm_call_instantiate(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: p_oid })
+    if args.is_empty() {
+        let err = make_error_obj(mut vm, "TypeError", [vm.heap.intern_str("WebAssembly.instantiate(): Argument 0 must be a buffer source or WebAssembly.Module")])
+        vm_reject_promise(mut vm, p_oid, err)
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: p_oid }
+    }
+
+    let is_module_obj = match args[0u64] {
+        .Obj { id } => id.is_some() && id.index() < vm.heap.objects.len()
+            && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_MODULE
+        _ => false
+    }
+    let imports_arg: Vec<JsVal> = if args.len() >= 2u64 { [args[1u64]] } else { [] }
+
+    if is_module_obj {
+        let inst_args: Vec<JsVal> = [args[0u64]]
+        for a in imports_arg { inst_args.push(a) }
+        let inst_v = wasm_construct_instance(mut vm, inst_args, depth + 1u64)
+        if vm.has_exception {
+            let err = vm.exception_val
+            vm.has_exception = false
+            vm.exception_val = .Undefined
+            vm_reject_promise(mut vm, p_oid, err)
+        } else {
+            vm_resolve_promise(mut vm, p_oid, inst_v)
+        }
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: p_oid }
+    }
+
+    let mod_v = wasm_construct_module(mut vm, [args[0u64]])
+    if vm.has_exception {
+        let err = vm.exception_val
+        vm.has_exception = false
+        vm.exception_val = .Undefined
+        vm_reject_promise(mut vm, p_oid, err)
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: p_oid }
+    }
+    vm.temp_roots.push(mod_v)
+    let inst_args: Vec<JsVal> = [mod_v]
+    for a in imports_arg { inst_args.push(a) }
+    let inst_v = wasm_construct_instance(mut vm, inst_args, depth + 1u64)
+    if vm.has_exception {
+        let err = vm.exception_val
+        vm.has_exception = false
+        vm.exception_val = .Undefined
+        vm_reject_promise(mut vm, p_oid, err)
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: p_oid }
+    }
+    let res_obj = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop(res_obj, "module", mod_v)
+    vm.heap.set_prop(res_obj, "instance", inst_v)
+    vm_resolve_promise(mut vm, p_oid, .Obj { id: res_obj })
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: p_oid }
+}
+
+// ============================================================================
+// WebAssembly.Table Helpers & Native Dispatcher
+// ============================================================================
+
+priv fn wasm_table_get_len(mut vm: Vm, this_val: JsVal) -> JsVal {
+    let tid = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_TABLE {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if tid == 0u32 || (tid - 1u32).to_u64() >= vm.p9.wasm_tables.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Table.prototype.length called on incompatible receiver")
+        return .Undefined
+    }
+    .Num { v: vm.p9.wasm_tables[(tid - 1u32).to_u64()].elem_count.to_f64() }
+}
+
+priv fn wasm_table_get_elem(mut vm: Vm, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let tid = match this_val {
+        .Obj { id } => {
+            if id.is_some() && id.index() < vm.heap.objects.len()
+                && vm.heap.objects[id.index()].obj_kind == OBJ_WASM_TABLE {
+                vm.heap.objects[id.index()].aux_id
+            } else {
+                0u32
+            }
+        }
+        _ => 0u32
+    }
+    if tid == 0u32 || (tid - 1u32).to_u64() >= vm.p9.wasm_tables.len() {
+        vm_throw_error(mut vm, "TypeError", "WebAssembly.Table.prototype.get called on incompatible receiver")
+        return .Undefined
+    }
+    let idx_f = if args.is_empty() { 0.0 } else { vm_to_number(mut vm, args[0u64], depth + 1u64) }
+    if vm.has_exception { return .Undefined }
+    if !std.f64.is_finite(idx_f) || idx_f < 0.0 {
+        vm_throw_error(mut vm, "RangeError", "WebAssembly.Table.get(): index out of range")
+        return .Undefined
+    }
+    let elem_idx = std.f64.trunc(idx_f).to_u32()
+    let ts = vm.p9.wasm_tables[(tid - 1u32).to_u64()]
+    if elem_idx >= ts.elem_count {
+        vm_throw_error(mut vm, "RangeError", "WebAssembly.Table.get(): index out of range")
+        return .Undefined
+    }
+    if ts.linked_inst_id > 0u32 && (ts.linked_inst_id - 1u32).to_u64() < vm.p9.wasm_instances.len() {
+        let ii = (ts.linked_inst_id - 1u32).to_u64()
+        if vm.p9.wasm_instances[ii].inst.export_table_get(ts.linked_export_name, elem_idx) is .Ok(opt_fn) {
+            if opt_fn is .Some(fidx) {
+                return .Num { v: fidx.to_f64() }
+            }
+        }
+    }
+    .Null
+}
+
+priv fn call_wasm_native_fn(
+    mut vm: Vm
+    id: u32
+    this_val: JsVal
+    args: Vec<JsVal>
+    depth: u64
+) -> JsVal {
+    if id == NAT_WASM_VALIDATE { return wasm_call_validate(mut vm, args) }
+    if id == NAT_WASM_COMPILE { return wasm_call_compile(mut vm, args) }
+    if id == NAT_WASM_INSTANTIATE { return wasm_call_instantiate(mut vm, args, depth) }
+    if id == NAT_WASM_MODULE { return wasm_construct_module(mut vm, args) }
+    if id == NAT_WASM_MODULE_EXPORTS { return wasm_module_static_exports(mut vm, args) }
+    if id == NAT_WASM_MODULE_IMPORTS { return wasm_module_static_imports(mut vm, args) }
+    if id == NAT_WASM_INSTANCE { return wasm_construct_instance(mut vm, args, depth) }
+    if id == NAT_WASM_MEMORY { return wasm_construct_memory(mut vm, args, depth) }
+    if id == NAT_WASM_MEMORY_GROW { return wasm_memory_grow(mut vm, this_val, args, depth) }
+    if id == NAT_WASM_MEMORY_GET_BUFFER { return wasm_memory_get_buffer(mut vm, this_val) }
+    if id == NAT_WASM_GLOBAL { return wasm_construct_global(mut vm, args, depth) }
+    if id == NAT_WASM_GLOBAL_GET_VAL { return wasm_global_get_value(mut vm, this_val) }
+    if id == NAT_WASM_GLOBAL_SET_VAL { return wasm_global_set_value(mut vm, this_val, args, depth) }
+    if id == NAT_WASM_TABLE {
+        let tid = (vm.p9.wasm_tables.len() + 1u64).to_u32()
+        let init_len: u32 = if !args.is_empty() && args[0u64] is .Obj { .. } {
+            let iv = vm_get_property(mut vm, args[0u64], PropKey.from_str("initial"), args[0u64], depth + 1u64)
+            let nf = vm.heap.val_to_num(iv)
+            if std.f64.is_finite(nf) && nf >= 0.0 { std.f64.trunc(nf).to_u32() } else { 0u32 }
+        } else {
+            0u32
+        }
+        vm.p9.wasm_tables.push(WasmJsTableState { linked_inst_id: 0u32, linked_export_name: "", elem_count: init_len })
+        let toid = vm.heap.alloc_object_with_proto(false, vm.p9.wasm_table_proto_oid)
+        vm.heap.objects[toid.index()].obj_kind = OBJ_WASM_TABLE
+        vm.heap.objects[toid.index()].aux_id = tid
+        return .Obj { id: toid }
+    }
+    if id == NAT_WASM_TABLE_GET { return wasm_table_get_elem(mut vm, this_val, args, depth) }
+    if id == NAT_WASM_TABLE_GET_LEN { return wasm_table_get_len(mut vm, this_val) }
+    if id == NAT_WASM_COMPILE_ERROR {
+        let msg = if args.is_empty() || (args[0u64] is .Undefined) { "" } else { vm.heap.val_to_string(args[0u64]) }
+        return make_wasm_error(mut vm, "CompileError", vm.p9.wasm_compile_err_proto_oid, msg)
+    }
+    if id == NAT_WASM_LINK_ERROR {
+        let msg = if args.is_empty() || (args[0u64] is .Undefined) { "" } else { vm.heap.val_to_string(args[0u64]) }
+        return make_wasm_error(mut vm, "LinkError", vm.p9.wasm_link_err_proto_oid, msg)
+    }
+    if id == NAT_WASM_RUNTIME_ERROR {
+        let msg = if args.is_empty() || (args[0u64] is .Undefined) { "" } else { vm.heap.val_to_string(args[0u64]) }
+        return make_wasm_error(mut vm, "RuntimeError", vm.p9.wasm_runtime_err_proto_oid, msg)
+    }
+    if id == NAT_WASM_EXPORT_CALL { return wasm_call_exported_fn(mut vm, this_val, args, depth) }
+    .Undefined
+}

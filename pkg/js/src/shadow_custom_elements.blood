@@ -1,0 +1,981 @@
+/// Pure-Blood Shadow DOM (`Element.prototype.attachShadow`, `ShadowRoot` encapsulation,
+/// lightweight HTML fragment tree builder, and `JsSession` shadow-update export for Wave 9)
+/// and Custom Elements (`HTMLElement`, `customElements.define`/`get`/`whenDefined`/`upgrade`,
+/// `connectedCallback`/`disconnectedCallback`/`attributeChangedCallback`).
+/// Strictly `caps: []`, zero `unsafe`.
+namespace crimson.js
+
+priv const NAT_HTML_ELEMENT: u32 = 350u32
+priv const NAT_CE_DEFINE: u32 = 351u32
+priv const NAT_CE_GET: u32 = 352u32
+priv const NAT_CE_WHEN_DEFINED: u32 = 353u32
+priv const NAT_CE_UPGRADE: u32 = 354u32
+priv const NAT_SHADOW_GET_INNER_HTML: u32 = 355u32
+priv const NAT_SHADOW_SET_INNER_HTML: u32 = 356u32
+priv const NAT_SHADOW_GET_TEXT_CONTENT: u32 = 357u32
+priv const NAT_SHADOW_SET_TEXT_CONTENT: u32 = 358u32
+priv const NAT_SHADOW_GET_HOST: u32 = 359u32
+priv const NAT_SHADOW_GET_MODE: u32 = 360u32
+priv const NAT_SHADOW_GET_CHILDREN: u32 = 361u32
+priv const NAT_SHADOW_QUERY_SELECTOR: u32 = 362u32
+priv const NAT_SHADOW_QUERY_SELECTOR_ALL: u32 = 363u32
+priv const NAT_SHADOW_GET_BY_ID: u32 = 364u32
+priv const NAT_SHADOW_APPEND_CHILD: u32 = 365u32
+priv const NAT_SHADOW_REMOVE_CHILD: u32 = 366u32
+
+/// Shadow DOM update record emitted whenever a ShadowRoot is attached or mutated,
+/// allowing `pkg/engine` (Wave 9) to sync shadow trees into `crimson.dom.Document`
+/// without altering `DomMutation`.
+@derive(Eq, Show)
+pub struct ShadowUpdate {
+    pub host_id: str
+    pub host_node_id: u64
+    pub mode: str
+    pub html: str
+}
+
+priv struct ShadowRootRecord {
+    host_id: str
+    shadow_key: str
+    mode: str
+    root_oid: crimson.core.ObjId
+    host_oid: crimson.core.ObjId
+    html: str
+    text: str
+}
+
+priv struct CustomElementDef {
+    tag_name: str
+    ctor: JsVal
+    observed_attrs: Vec<str>
+}
+
+priv struct WhenDefinedWaiter {
+    tag_name: str
+    promise_oid: crimson.core.ObjId
+}
+
+priv struct UpgradedElemInstance {
+    dom_key: str
+    elem_oid: crimson.core.ObjId
+}
+
+// ============================================================================
+// Initialization & GC Roots
+// ============================================================================
+
+priv fn shadow_ce_init_globals(mut vm: Vm) {
+    let obj_p = vm.object_proto_oid
+    let fn_p = vm.func_proto_oid
+    let et_p = vm.event_target_proto_oid
+
+    let sr_proto = vm.heap.alloc_object_with_proto(false, et_p)
+    let html_el_proto = vm.heap.alloc_object_with_proto(false, et_p)
+    let ce_reg_oid = vm.heap.alloc_object_with_proto(false, obj_p)
+
+    vm.p9.shadow_root_proto_oid = sr_proto
+    vm.p9.html_element_proto_oid = html_el_proto
+    vm.p9.custom_elements_oid = ce_reg_oid
+
+    let sr_tag = vm.heap.intern_str("ShadowRoot")
+    let he_tag = vm.heap.intern_str("HTMLElement")
+    let ce_tag = vm.heap.intern_str("CustomElementRegistry")
+    vm.heap.set_sym_prop_non_enum(sr_proto, SYM_TO_STRING_TAG, sr_tag)
+    vm.heap.set_sym_prop_non_enum(html_el_proto, SYM_TO_STRING_TAG, he_tag)
+    vm.heap.set_sym_prop_non_enum(ce_reg_oid, SYM_TO_STRING_TAG, ce_tag)
+
+    // ShadowRoot.prototype accessors & methods
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("innerHTML"), false, .NativeFn { id: NAT_SHADOW_GET_INNER_HTML }, true)
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("innerHTML"), true, .NativeFn { id: NAT_SHADOW_SET_INNER_HTML }, true)
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("textContent"), false, .NativeFn { id: NAT_SHADOW_GET_TEXT_CONTENT }, true)
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("textContent"), true, .NativeFn { id: NAT_SHADOW_SET_TEXT_CONTENT }, true)
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("host"), false, .NativeFn { id: NAT_SHADOW_GET_HOST }, true)
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("mode"), false, .NativeFn { id: NAT_SHADOW_GET_MODE }, true)
+    heap_define_accessor_key(mut vm.heap, sr_proto, PropKey.from_str("children"), false, .NativeFn { id: NAT_SHADOW_GET_CHILDREN }, true)
+    vm.heap.set_prop_non_enum(sr_proto, "querySelector", .NativeFn { id: NAT_SHADOW_QUERY_SELECTOR })
+    vm.heap.set_prop_non_enum(sr_proto, "querySelectorAll", .NativeFn { id: NAT_SHADOW_QUERY_SELECTOR_ALL })
+    vm.heap.set_prop_non_enum(sr_proto, "getElementById", .NativeFn { id: NAT_SHADOW_GET_BY_ID })
+    vm.heap.set_prop_non_enum(sr_proto, "appendChild", .NativeFn { id: NAT_SHADOW_APPEND_CHILD })
+    vm.heap.set_prop_non_enum(sr_proto, "append", .NativeFn { id: NAT_SHADOW_APPEND_CHILD })
+    vm.heap.set_prop_non_enum(sr_proto, "removeChild", .NativeFn { id: NAT_SHADOW_REMOVE_CHILD })
+
+    // HTMLElement constructor
+    let html_el_ctor = vm.heap.alloc_native_fn_object(NAT_HTML_ELEMENT, fn_p)
+    vm.heap.set_prop_non_enum(html_el_ctor, "prototype", .Obj { id: html_el_proto })
+    vm.heap.set_prop_non_enum(html_el_proto, "constructor", .Obj { id: html_el_ctor })
+
+    // customElements singleton methods
+    vm.heap.set_prop_non_enum(ce_reg_oid, "define", .NativeFn { id: NAT_CE_DEFINE })
+    vm.heap.set_prop_non_enum(ce_reg_oid, "get", .NativeFn { id: NAT_CE_GET })
+    vm.heap.set_prop_non_enum(ce_reg_oid, "whenDefined", .NativeFn { id: NAT_CE_WHEN_DEFINED })
+    vm.heap.set_prop_non_enum(ce_reg_oid, "upgrade", .NativeFn { id: NAT_CE_UPGRADE })
+
+    vm.heap.env_define(vm.global_env_id, "HTMLElement", .Obj { id: html_el_ctor })
+    vm.heap.env_define(vm.global_env_id, "customElements", .Obj { id: ce_reg_oid })
+}
+
+priv fn shadow_ce_collect_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
+    roots.push(.Obj { id: vm.p9.shadow_root_proto_oid })
+    roots.push(.Obj { id: vm.p9.html_element_proto_oid })
+    roots.push(.Obj { id: vm.p9.custom_elements_oid })
+    for sr in vm.p9.shadow_roots {
+        roots.push(.Obj { id: sr.root_oid })
+        roots.push(.Obj { id: sr.host_oid })
+    }
+    for ce in vm.p9.custom_elements {
+        roots.push(ce.ctor)
+    }
+    for wd in vm.p9.when_defined_waiters {
+        roots.push(.Obj { id: wd.promise_oid })
+    }
+    for up in vm.p9.upgraded_elements {
+        roots.push(.Obj { id: up.elem_oid })
+    }
+}
+
+// ============================================================================
+// Shadow DOM Core Operations & Fragment Parser
+// ============================================================================
+
+priv fn find_shadow_idx_by_host(vm: Vm, host_id: str) -> Option<u64> {
+    if host_id.is_empty() { return .None }
+    for i in 0..vm.p9.shadow_roots.len() {
+        if vm.p9.shadow_roots[i].host_id == host_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn shadow_rec_idx_from_this(vm: Vm, this_val: JsVal) -> Option<u64> {
+    if this_val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len()
+        && vm.heap.objects[id.index()].obj_kind == OBJ_SHADOW_ROOT {
+        let aid = vm.heap.objects[id.index()].aux_id
+        if aid > 0u32 && (aid - 1u32).to_u64() < vm.p9.shadow_roots.len() {
+            return .Some((aid - 1u32).to_u64())
+        }
+    }
+    .None
+}
+
+priv fn shadow_emit_update(mut vm: Vm, rec_idx: u64) {
+    if rec_idx >= vm.p9.shadow_roots.len() { return }
+    let host_id = vm.p9.shadow_roots[rec_idx].host_id.clone()
+    let mode = vm.p9.shadow_roots[rec_idx].mode.clone()
+    let html = vm.p9.shadow_roots[rec_idx].html.clone()
+    let host_node_id = dom_lookup_node_id(vm, host_id)
+    vm.p9.pending_shadow_updates.push(ShadowUpdate {
+        host_id
+        host_node_id
+        mode
+        html
+    })
+}
+
+priv fn dom_get_shadow_root_prop(vm: Vm, host_id: str) -> JsVal {
+    if find_shadow_idx_by_host(vm, host_id) is .Some(idx) {
+        if vm.p9.shadow_roots[idx].mode == "open" {
+            return .Obj { id: vm.p9.shadow_roots[idx].root_oid }
+        }
+    }
+    .Null
+}
+
+priv fn dom_attach_shadow_op(mut vm: Vm, host_oid: crimson.core.ObjId, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() || !(args[0u64] is .Obj { .. }) {
+        vm_throw_error(mut vm, "TypeError", "Failed to execute 'attachShadow': 1 argument required with mode")
+        return .Undefined
+    }
+    let init_v = args[0u64]
+    let mode_v = vm_get_property(mut vm, init_v, PropKey.from_str("mode"), init_v, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    let mode = vm.heap.val_to_string(mode_v)
+    if mode != "open" && mode != "closed" {
+        vm_throw_error(mut vm, "TypeError", "Failed to execute 'attachShadow': mode must be 'open' or 'closed'")
+        return .Undefined
+    }
+
+    let host_id = dom_effective_id(vm, host_oid)
+    if host_id.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "Failed to execute 'attachShadow': invalid host element")
+        return .Undefined
+    }
+    if find_shadow_idx_by_host(vm, host_id).is_some() {
+        vm_throw_error(mut vm, "Error", "NotSupportedError: Shadow root cannot be created on a host which already hosts a shadow tree")
+        return .Undefined
+    }
+
+    let shadow_key = "__shadow_$host_id"
+    let sidx = dom_ensure_node(mut vm, shadow_key, "", "#shadow-root", .AttachedExisting)
+    vm.dom_nodes[sidx].in_shadow = true
+
+    let rec_idx = vm.p9.shadow_roots.len()
+    let root_oid = vm.heap.alloc_object_with_proto(false, vm.p9.shadow_root_proto_oid)
+    vm.heap.objects[root_oid.index()].obj_kind = OBJ_SHADOW_ROOT
+    vm.heap.objects[root_oid.index()].aux_id = (rec_idx + 1u64).to_u32()
+
+    vm.p9.shadow_roots.push(ShadowRootRecord {
+        host_id: host_id.clone()
+        shadow_key
+        mode
+        root_oid
+        host_oid
+        html: ""
+        text: ""
+    })
+    shadow_emit_update(mut vm, rec_idx)
+    .Obj { id: root_oid }
+}
+
+priv fn shadow_mark_subtree(mut vm: Vm, key: str, depth: u64) {
+    if depth > 64u64 || key.is_empty() { return }
+    let kids: Vec<str> = []
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        vm.dom_nodes[idx].in_shadow = true
+        vm.dom_nodes[idx].attached = true
+        vm.dom_nodes[idx].removed = false
+        for ch in vm.dom_nodes[idx].children {
+            kids.push(ch.clone())
+        }
+    }
+    for ck in kids {
+        shadow_mark_subtree(mut vm, ck, depth + 1u64)
+    }
+}
+
+priv fn shadow_clear_children(mut vm: Vm, shadow_key: str) {
+    let kids: Vec<str> = []
+    if dom_find_node_idx(vm, shadow_key) is .Some(idx) {
+        for ch in vm.dom_nodes[idx].children {
+            kids.push(ch.clone())
+        }
+        vm.dom_nodes[idx].children.clear()
+    }
+    for ck in kids {
+        dom_mark_subtree_removed(mut vm, ck, 0u64)
+    }
+}
+
+priv fn is_void_html_tag(tag: str) -> bool {
+    tag == "br" || tag == "hr" || tag == "img" || tag == "input"
+        || tag == "meta" || tag == "link" || tag == "area" || tag == "col"
+        || tag == "embed" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+/// Lightweight pure-Blood HTML fragment parser populating shadow-root child `DomNodeRecord`s
+/// so `shadowRoot.querySelector(...)`, `shadowRoot.getElementById(...)`, and `textContent`
+/// immediately see structured elements created via `shadowRoot.innerHTML = "..."`.
+priv fn shadow_parse_html_into(mut vm: Vm, shadow_key: str, html: str) {
+    shadow_clear_children(mut vm, shadow_key)
+    let stack: Vec<str> = [shadow_key.clone()]
+    let n = html.len()
+    let i: u64 = 0u64
+    let raw_text_tag = ""
+
+    while i < n {
+        let cur_parent = stack[stack.len() - 1u64].clone()
+        if !raw_text_tag.is_empty() {
+            // Scan until closing `</raw_text_tag>`
+            let start = i
+            while i < n {
+                if html.byte(i) == 60u8 && i + 2u64 < n && html.byte(i + 1u64) == 47u8 {
+                    let t0 = i + 2u64
+                    let t1 = t0
+                    while t1 < n && (crimson.core.is_ascii_alnum(html.byte(t1)) || html.byte(t1) == 45u8) { t1 += 1u64 }
+                    if crimson.core.ascii_lower(html[t0..t1].clone()) == raw_text_tag {
+                        break
+                    }
+                }
+                i += 1u64
+            }
+            if i > start && cur_parent != shadow_key {
+                let txt = html[start..i].clone()
+                vm.dom_texts.insert(cur_parent.clone(), txt)
+            }
+            if i < n {
+                while i < n && html.byte(i) != 62u8 { i += 1u64 }
+                if i < n { i += 1u64 }
+            }
+            if stack.len() > 1u64 {
+                let _ = stack.pop() ?? ""
+            }
+            raw_text_tag = ""
+            continue
+        }
+
+        if html.byte(i) != 60u8 {
+            let start = i
+            while i < n && html.byte(i) != 60u8 { i += 1u64 }
+            let seg = html[start..i].clone()
+            if !seg.is_empty() {
+                if cur_parent != shadow_key {
+                    let prev = if vm.dom_texts.get_view_str(cur_parent) is .Some(pt) { pt.to_owned() } else { "" }
+                    vm.dom_texts.insert(cur_parent.clone(), "$prev$seg")
+                }
+            }
+            continue
+        }
+
+        // Comment `<!-- ... -->`
+        if i + 3u64 < n && html.byte(i + 1u64) == 33u8 && html.byte(i + 2u64) == 45u8 && html.byte(i + 3u64) == 45u8 {
+            i += 4u64
+            while i + 2u64 < n {
+                if html.byte(i) == 45u8 && html.byte(i + 1u64) == 45u8 && html.byte(i + 2u64) == 62u8 {
+                    i += 3u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+
+        // Closing tag `</tag>`
+        if i + 1u64 < n && html.byte(i + 1u64) == 47u8 {
+            i += 2u64
+            let t0 = i
+            while i < n && (crimson.core.is_ascii_alnum(html.byte(i)) || html.byte(i) == 45u8) { i += 1u64 }
+            let close_tag = crimson.core.ascii_lower(html[t0..i].clone())
+            while i < n && html.byte(i) != 62u8 { i += 1u64 }
+            if i < n { i += 1u64 }
+            // Pop matching open element from stack (never pop shadow root at index 0)
+            let pop_to = stack.len()
+            let si = stack.len()
+            while si > 1u64 {
+                si -= 1u64
+                if dom_find_node_idx(vm, stack[si]) is .Some(nidx) {
+                    if vm.dom_nodes[nidx].tag == close_tag {
+                        pop_to = si
+                        break
+                    }
+                }
+            }
+            while stack.len() > pop_to {
+                let _ = stack.pop() ?? ""
+            }
+            continue
+        }
+
+        // Opening tag `<tag attr="val" ...>`
+        i += 1u64
+        if i >= n || !crimson.core.is_ascii_alpha(html.byte(i)) {
+            continue
+        }
+        let t0 = i
+        while i < n && (crimson.core.is_ascii_alnum(html.byte(i)) || html.byte(i) == 45u8 || html.byte(i) == 95u8) {
+            i += 1u64
+        }
+        let tag = crimson.core.ascii_lower(html[t0..i].clone())
+        let attrs: Vec<(str, str)> = []
+        let elem_id = ""
+        let elem_class = ""
+        let self_closing = false
+
+        while i < n {
+            while i < n && crimson.core.is_ascii_whitespace(html.byte(i)) { i += 1u64 }
+            if i >= n { break }
+            if html.byte(i) == 62u8 {
+                i += 1u64
+                break
+            }
+            if html.byte(i) == 47u8 && i + 1u64 < n && html.byte(i + 1u64) == 62u8 {
+                self_closing = true
+                i += 2u64
+                break
+            }
+            let a0 = i
+            while i < n && !crimson.core.is_ascii_whitespace(html.byte(i))
+                && html.byte(i) != 61u8 && html.byte(i) != 62u8 && html.byte(i) != 47u8 {
+                i += 1u64
+            }
+            if i == a0 {
+                i += 1u64
+                continue
+            }
+            let aname = crimson.core.ascii_lower(html[a0..i].clone())
+            let aval = ""
+            while i < n && crimson.core.is_ascii_whitespace(html.byte(i)) { i += 1u64 }
+            if i < n && html.byte(i) == 61u8 {
+                i += 1u64
+                while i < n && crimson.core.is_ascii_whitespace(html.byte(i)) { i += 1u64 }
+                if i < n && (html.byte(i) == 34u8 || html.byte(i) == 39u8) {
+                    let q = html.byte(i)
+                    i += 1u64
+                    let v0 = i
+                    while i < n && html.byte(i) != q { i += 1u64 }
+                    aval = html[v0..i].clone()
+                    if i < n && html.byte(i) == q { i += 1u64 }
+                } else {
+                    let v0 = i
+                    while i < n && !crimson.core.is_ascii_whitespace(html.byte(i)) && html.byte(i) != 62u8 {
+                        i += 1u64
+                    }
+                    aval = html[v0..i].clone()
+                }
+            }
+            if aname == "id" {
+                elem_id = aval.clone()
+            } else if aname == "class" {
+                elem_class = aval.clone()
+            } else {
+                attrs.push((aname, aval))
+            }
+        }
+
+        let tid = vm.next_dom_temp_id
+        vm.next_dom_temp_id += 1u64
+        let node_key = "__shnode_$tid"
+        let nidx = dom_ensure_node(mut vm, node_key, elem_id, tag, .AttachedExisting)
+        vm.dom_nodes[nidx].in_shadow = true
+        vm.dom_nodes[nidx].is_temp = elem_id.is_empty()
+        if !elem_class.is_empty() {
+            let tokens = parse_class_tokens(elem_class)
+            vm.dom_classes.insert(node_key.clone(), move tokens)
+        }
+        for ap in attrs {
+            let (ak, av) = ap
+            vm_dom_set_attr(mut vm, node_key, ak, av)
+        }
+        dom_link_child_in_registry(mut vm, cur_parent, node_key)
+
+        if !self_closing && !is_void_html_tag(tag) {
+            stack.push(node_key)
+            if tag == "style" || tag == "script" {
+                raw_text_tag = tag
+            }
+        }
+    }
+}
+
+priv fn shadow_serialize_node_html(vm: Vm, key: str, depth: u64) -> str {
+    if depth > 32u64 { return "" }
+    let .Some(idx) = dom_find_node_idx(vm, key) else { return "" }
+    let tag = vm.dom_nodes[idx].tag.clone()
+    if tag.is_empty() { return "" }
+    let out = "<$tag"
+    if !vm.dom_nodes[idx].is_temp && !vm.dom_nodes[idx].html_id.is_empty() {
+        out.push(" id=\"${vm.dom_nodes[idx].html_id}\"")
+    }
+    let cls = join_class_tokens(vm_dom_get_classes(vm, key))
+    if !cls.is_empty() {
+        out.push(" class=\"$cls\"")
+    }
+    if vm.dom_attrs.get_view_str(key) is .Some(al) {
+        for p in al {
+            let (ak, av) = p
+            if ak != "id" && ak != "class" {
+                out.push(" $ak=\"$av\"")
+            }
+        }
+    }
+    out.push(">")
+    if is_void_html_tag(tag) { return out }
+    if vm.dom_htmls.get_view_str(key) is .Some(h) {
+        out.push(h.to_owned())
+    } else if !vm.dom_nodes[idx].children.is_empty() {
+        let kids: Vec<str> = []
+        for ck in vm.dom_nodes[idx].children { kids.push(ck.clone()) }
+        for ck in kids {
+            out.push(shadow_serialize_node_html(vm, ck, depth + 1u64))
+        }
+    } else if vm.dom_texts.get_view_str(key) is .Some(t) {
+        out.push(t.to_owned())
+    }
+    out.push("</$tag>")
+    out
+}
+
+priv fn shadow_serialize_tree_html(vm: Vm, shadow_key: str) -> str {
+    let .Some(idx) = dom_find_node_idx(vm, shadow_key) else { return "" }
+    let out = ""
+    let kids: Vec<str> = []
+    for ck in vm.dom_nodes[idx].children { kids.push(ck.clone()) }
+    for ck in kids {
+        out.push(shadow_serialize_node_html(vm, ck, 0u64))
+    }
+    out
+}
+
+priv fn shadow_collect_text(vm: Vm, key: str, depth: u64) -> str {
+    if depth > 32u64 { return "" }
+    let out = ""
+    if vm.dom_texts.get_view_str(key) is .Some(t) {
+        out.push(t.to_owned())
+    }
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        let kids: Vec<str> = []
+        for ck in vm.dom_nodes[idx].children { kids.push(ck.clone()) }
+        for ck in kids {
+            out.push(shadow_collect_text(vm, ck, depth + 1u64))
+        }
+    }
+    out
+}
+
+priv fn shadow_append_child_op(mut vm: Vm, rec_idx: u64, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() { return .Undefined }
+    let child_oid = match args[0u64] {
+        .Obj { id } => id
+        _ => return .Undefined
+    }
+    if child_oid.is_none() || child_oid.index() >= vm.heap.objects.len() { return .Undefined }
+    let ci = child_oid.index()
+    let child_key = vm.heap.objects[ci].dom_id.clone()
+    if child_key.is_empty() { return .Undefined }
+
+    // Sync detached textContent into vm.dom_texts
+    if vm.heap.get_own_prop(child_oid, "textContent") is .Some(tcv) && !(tcv is .Undefined) {
+        let t = vm.heap.val_to_string(tcv)
+        if !t.is_empty() {
+            vm.dom_texts.insert(child_key.clone(), t)
+        }
+    }
+
+    let shadow_key = vm.p9.shadow_roots[rec_idx].shadow_key.clone()
+    let tag = vm.heap.objects[ci].dom_tag.clone()
+    let mode = if vm.heap.objects[ci].dom_is_temp { DomAttachKind.DetachedTemp } else { DomAttachKind.AttachedExisting }
+    let hid = if vm.heap.objects[ci].dom_is_temp { "" } else { child_key.clone() }
+    let _ = dom_ensure_node(mut vm, child_key, hid, if tag.is_empty() { "div" } else { tag }, mode)
+    dom_link_child_in_registry(mut vm, shadow_key, child_key)
+    shadow_mark_subtree(mut vm, child_key, 0u64)
+    vm.heap.objects[ci].dom_attached = true
+
+    vm.p9.shadow_roots[rec_idx].html = shadow_serialize_tree_html(vm, shadow_key)
+    shadow_emit_update(mut vm, rec_idx)
+    ce_maybe_connected_callback(mut vm, child_oid, depth + 1u64)
+    .Obj { id: child_oid }
+}
+
+// ============================================================================
+// Public `JsSession` Shadow DOM APIs (Wave 9 Engine Wiring)
+// ============================================================================
+
+/// Return the latest HTML content inside the ShadowRoot attached to `host_id`, if any.
+pub fn JsSession.shadow_html_for(sess: JsSession, host_id: str) -> Option<str> {
+    if find_shadow_idx_by_host(sess.vm, host_id) is .Some(idx) {
+        return .Some(sess.vm.p9.shadow_roots[idx].html.clone())
+    }
+    .None
+}
+
+/// Return the latest HTML content inside the ShadowRoot attached to host `node_id`, if any.
+pub fn JsSession.shadow_html_for_node(sess: JsSession, node_id: u64) -> Option<str> {
+    if node_id == 0u64 { return .None }
+    for sr in sess.vm.p9.shadow_roots {
+        if dom_lookup_node_id(sess.vm, sr.host_id) == node_id {
+            return .Some(sr.html.clone())
+        }
+    }
+    .None
+}
+
+/// Drain all shadow-tree attachment/mutation updates produced since the last drain.
+pub fn JsSession.drain_shadow_updates(mut sess: JsSession) -> Vec<ShadowUpdate> {
+    let out: Vec<ShadowUpdate> = []
+    for u in sess.vm.p9.pending_shadow_updates {
+        out.push(ShadowUpdate {
+            host_id: u.host_id.clone()
+            host_node_id: u.host_node_id
+            mode: u.mode.clone()
+            html: u.html.clone()
+        })
+    }
+    sess.vm.p9.pending_shadow_updates.clear()
+    out
+}
+
+// ============================================================================
+// Custom Elements (`HTMLElement`, `customElements`, Lifecycle Callbacks)
+// ============================================================================
+
+priv fn is_valid_custom_element_name(name: str) -> bool {
+    let n = name.len()
+    if n < 3u64 { return false }
+    let first = name.byte(0u64)
+    if first < 97u8 || first > 122u8 { return false }
+    let has_hyphen = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if b >= 65u8 && b <= 90u8 { return false }
+        if b == 45u8 { has_hyphen = true }
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    if !has_hyphen { return false }
+    if name == "annotation-xml" || name == "color-profile" || name == "font-face"
+        || name == "font-face-src" || name == "font-face-uri" || name == "font-face-format"
+        || name == "font-face-name" || name == "missing-glyph" {
+        return false
+    }
+    true
+}
+
+priv fn find_ce_def_idx(vm: Vm, tag_name: str) -> Option<u64> {
+    let lower = crimson.core.ascii_lower(tag_name)
+    for i in 0..vm.p9.custom_elements.len() {
+        if vm.p9.custom_elements[i].tag_name == lower {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ce_lookup_upgraded_handle(vm: Vm, dom_key: str) -> Option<crimson.core.ObjId> {
+    for u in vm.p9.upgraded_elements {
+        if u.dom_key == dom_key {
+            return .Some(u.elem_oid)
+        }
+    }
+    .None
+}
+
+priv fn ce_register_upgraded_handle(mut vm: Vm, dom_key: str, elem_oid: crimson.core.ObjId) {
+    for i in 0..vm.p9.upgraded_elements.len() {
+        if vm.p9.upgraded_elements[i].dom_key == dom_key {
+            vm.p9.upgraded_elements[i].elem_oid = elem_oid
+            return
+        }
+    }
+    vm.p9.upgraded_elements.push(UpgradedElemInstance {
+        dom_key: dom_key.clone()
+        elem_oid
+    })
+}
+
+priv fn shadow_ce_on_id_renamed(mut vm: Vm, old_key: str, new_key: str) {
+    for i in 0..vm.p9.upgraded_elements.len() {
+        if vm.p9.upgraded_elements[i].dom_key == old_key {
+            vm.p9.upgraded_elements[i].dom_key = new_key.clone()
+        }
+    }
+    for i in 0..vm.p9.shadow_roots.len() {
+        if vm.p9.shadow_roots[i].host_id == old_key {
+            vm.p9.shadow_roots[i].host_id = new_key.clone()
+        }
+    }
+}
+
+priv fn ce_upgrade_dom_element(mut vm: Vm, elem_oid: crimson.core.ObjId, def_idx: u64, depth: u64) {
+    if elem_oid.is_none() || elem_oid.index() >= vm.heap.objects.len() { return }
+    if def_idx >= vm.p9.custom_elements.len() { return }
+    let dom_key = vm.heap.objects[elem_oid.index()].dom_id.clone()
+    let ctor = vm.p9.custom_elements[def_idx].ctor
+    let tag_name = vm.p9.custom_elements[def_idx].tag_name.clone()
+
+    // Attach `ctor.prototype` onto the element handle so methods & `instanceof` work!
+    let proto_v = vm_get_property(mut vm, ctor, PropKey.from_str("prototype"), ctor, depth + 1u64)
+    if !vm.has_exception && proto_v is .Obj { id: poid } && poid.is_some() {
+        vm.heap.objects[elem_oid.index()].proto = poid
+    }
+    vm.heap.objects[elem_oid.index()].dom_tag = tag_name.clone()
+    ce_register_upgraded_handle(mut vm, dom_key, elem_oid)
+
+    let prev_tag = vm.p9.constructing_ce_tag.clone()
+    vm.p9.constructing_ce_tag = tag_name
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: elem_oid })
+    vm.temp_roots.push(ctor)
+    let _ = vm_invoke_val(mut vm, ctor, .Obj { id: elem_oid }, [], depth + 1u64)
+    vm_truncate_temp_roots(mut vm, saved)
+    vm.p9.constructing_ce_tag = prev_tag
+}
+
+priv fn dom_create_element_with_ce(mut vm: Vm, tag: str, depth: u64) -> JsVal {
+    let elem_oid = dom_create_element_handle(mut vm, tag)
+    if find_ce_def_idx(vm, tag) is .Some(def_idx) {
+        ce_upgrade_dom_element(mut vm, elem_oid, def_idx, depth)
+    }
+    .Obj { id: elem_oid }
+}
+
+priv fn ce_maybe_connected_callback(mut vm: Vm, elem_oid: crimson.core.ObjId, depth: u64) {
+    if elem_oid.is_none() || elem_oid.index() >= vm.heap.objects.len() { return }
+    let tag = vm.heap.objects[elem_oid.index()].dom_tag.clone()
+    if find_ce_def_idx(vm, tag).is_none() { return }
+    let cb = vm_get_property(mut vm, .Obj { id: elem_oid }, PropKey.from_str("connectedCallback"), .Obj { id: elem_oid }, depth + 1u64)
+    if vm.has_exception || !vm.heap.is_callable(cb) { return }
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: elem_oid })
+    vm.temp_roots.push(cb)
+    let _ = vm_invoke_val(mut vm, cb, .Obj { id: elem_oid }, [], depth + 1u64)
+    vm_truncate_temp_roots(mut vm, saved)
+}
+
+priv fn ce_maybe_disconnected_callback(mut vm: Vm, elem_oid: crimson.core.ObjId) {
+    if elem_oid.is_none() || elem_oid.index() >= vm.heap.objects.len() { return }
+    let tag = vm.heap.objects[elem_oid.index()].dom_tag.clone()
+    if find_ce_def_idx(vm, tag).is_none() { return }
+    let cb = vm_get_property(mut vm, .Obj { id: elem_oid }, PropKey.from_str("disconnectedCallback"), .Obj { id: elem_oid }, 1u64)
+    if vm.has_exception || !vm.heap.is_callable(cb) { return }
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: elem_oid })
+    vm.temp_roots.push(cb)
+    let _ = vm_invoke_val(mut vm, cb, .Obj { id: elem_oid }, [], 1u64)
+    vm_truncate_temp_roots(mut vm, saved)
+}
+
+priv fn ce_maybe_attr_changed_callback(
+    mut vm: Vm
+    elem_oid: crimson.core.ObjId
+    attr_name: str
+    old_val: Option<str>
+    new_val: str
+    depth: u64
+) {
+    if elem_oid.is_none() || elem_oid.index() >= vm.heap.objects.len() { return }
+    let tag = vm.heap.objects[elem_oid.index()].dom_tag.clone()
+    let .Some(def_idx) = find_ce_def_idx(vm, tag) else { return }
+    let observed = for oa in vm.p9.custom_elements[def_idx].observed_attrs {
+        if oa == attr_name { break true }
+    } else {
+        false
+    }
+    if !observed { return }
+    let cb = vm_get_property(mut vm, .Obj { id: elem_oid }, PropKey.from_str("attributeChangedCallback"), .Obj { id: elem_oid }, depth + 1u64)
+    if vm.has_exception || !vm.heap.is_callable(cb) { return }
+    let name_v = vm.heap.intern_str(attr_name)
+    let old_v: JsVal = if old_val is .Some(ov) { vm.heap.intern_str(ov) } else { .Null }
+    let new_v = vm.heap.intern_str(new_val)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: elem_oid })
+    vm.temp_roots.push(cb)
+    let _ = vm_invoke_val(mut vm, cb, .Obj { id: elem_oid }, [name_v, old_v, new_v], depth + 1u64)
+    vm_truncate_temp_roots(mut vm, saved)
+}
+
+priv fn call_ce_define(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.len() < 2u64 {
+        vm_throw_error(mut vm, "TypeError", "Failed to execute 'define' on 'CustomElementRegistry': 2 arguments required")
+        return .Undefined
+    }
+    let tag_name = vm.heap.val_to_string(args[0u64])
+    if !is_valid_custom_element_name(tag_name) {
+        vm_throw_error(mut vm, "SyntaxError", "Failed to execute 'define' on 'CustomElementRegistry': '$tag_name' is not a valid custom element name")
+        return .Undefined
+    }
+    let ctor = args[1u64]
+    if !vm.heap.is_callable(ctor) {
+        vm_throw_error(mut vm, "TypeError", "Failed to execute 'define' on 'CustomElementRegistry': parameter 2 is not a constructor")
+        return .Undefined
+    }
+    if find_ce_def_idx(vm, tag_name).is_some() {
+        vm_throw_error(mut vm, "Error", "NotSupportedError: the name '$tag_name' has already been used with this registry")
+        return .Undefined
+    }
+
+    let obs_attrs: Vec<str> = []
+    let obs_v = vm_get_property(mut vm, ctor, PropKey.from_str("observedAttributes"), ctor, depth + 1u64)
+    if !vm.has_exception && obs_v is .Obj { .. } {
+        let items = vm_collect_iterable_full(mut vm, obs_v, depth + 1u64)
+        if !vm.has_exception {
+            for it in items {
+                obs_attrs.push(vm.heap.val_to_string(it))
+            }
+        }
+    }
+    if vm.has_exception { return .Undefined }
+
+    let def_idx = vm.p9.custom_elements.len()
+    vm.p9.custom_elements.push(CustomElementDef {
+        tag_name: tag_name.clone()
+        ctor
+        observed_attrs: move obs_attrs
+    })
+
+    // Resolve any pending `whenDefined(tagName)` promises!
+    let remaining_waiters: Vec<WhenDefinedWaiter> = []
+    let to_resolve: Vec<crimson.core.ObjId> = []
+    for w in vm.p9.when_defined_waiters {
+        if w.tag_name == tag_name {
+            to_resolve.push(w.promise_oid)
+        } else {
+            remaining_waiters.push(WhenDefinedWaiter {
+                tag_name: w.tag_name.clone()
+                promise_oid: w.promise_oid
+            })
+        }
+    }
+    vm.p9.when_defined_waiters = move remaining_waiters
+    for p_oid in to_resolve {
+        vm_resolve_promise(mut vm, p_oid, ctor)
+    }
+
+    // Upgrade any existing attached DOM elements matching `tag_name`!
+    let matching_keys: Vec<str> = []
+    for n in vm.dom_nodes {
+        if !n.removed && n.attached && n.tag == tag_name {
+            matching_keys.push(n.key.clone())
+        }
+    }
+    for mkey in matching_keys {
+        if ce_lookup_upgraded_handle(vm, mkey).is_none() {
+            let h = dom_make_element_handle(mut vm, mkey)
+            ce_upgrade_dom_element(mut vm, h, def_idx, depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            ce_maybe_connected_callback(mut vm, h, depth + 1u64)
+            if vm.has_exception { return .Undefined }
+        }
+    }
+    .Undefined
+}
+
+priv fn call_ce_when_defined(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: p_oid })
+    let tag_name = if args.is_empty() { "" } else { vm.heap.val_to_string(args[0u64]) }
+    if !is_valid_custom_element_name(tag_name) {
+        let err = make_error_obj(mut vm, "SyntaxError", [vm.heap.intern_str("'$tag_name' is not a valid custom element name")])
+        vm_reject_promise(mut vm, p_oid, err)
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: p_oid }
+    }
+    if find_ce_def_idx(vm, tag_name) is .Some(idx) {
+        let ctor = vm.p9.custom_elements[idx].ctor
+        vm_resolve_promise(mut vm, p_oid, ctor)
+    } else {
+        vm.p9.when_defined_waiters.push(WhenDefinedWaiter {
+            tag_name
+            promise_oid: p_oid
+        })
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: p_oid }
+}
+
+// ============================================================================
+// Unified Native Dispatcher for Shadow DOM & Custom Elements
+// ============================================================================
+
+priv fn call_shadow_ce_native_fn(
+    mut vm: Vm
+    id: u32
+    this_val: JsVal
+    args: Vec<JsVal>
+    depth: u64
+) -> JsVal {
+    if id == NAT_HTML_ELEMENT {
+        // When called via `super()` on an already-created DOM element handle (e.g. createElement/upgrade),
+        // preserve that handle untouched; otherwise allocate a fresh detached DOM element handle.
+        if this_val is .Obj { id: toid } && toid.is_some() && toid.index() < vm.heap.objects.len()
+            && !vm.heap.objects[toid.index()].dom_id.is_empty() {
+            return this_val
+        }
+        let tag = if !vm.p9.constructing_ce_tag.is_empty() {
+            vm.p9.constructing_ce_tag.clone()
+        } else {
+            "div"
+        }
+        return .Obj { id: dom_create_element_handle(mut vm, tag) }
+    }
+    if id == NAT_CE_DEFINE { return call_ce_define(mut vm, args, depth) }
+    if id == NAT_CE_GET {
+        if args.is_empty() { return .Undefined }
+        let tag_name = vm.heap.val_to_string(args[0u64])
+        if find_ce_def_idx(vm, tag_name) is .Some(idx) {
+            return vm.p9.custom_elements[idx].ctor
+        }
+        return .Undefined
+    }
+    if id == NAT_CE_WHEN_DEFINED { return call_ce_when_defined(mut vm, args) }
+    if id == NAT_CE_UPGRADE {
+        if !args.is_empty() && args[0u64] is .Obj { id: eoid } && eoid.is_some() && eoid.index() < vm.heap.objects.len() {
+            let dom_key = vm.heap.objects[eoid.index()].dom_id.clone()
+            let tag = vm.heap.objects[eoid.index()].dom_tag.clone()
+            if find_ce_def_idx(vm, tag) is .Some(def_idx) && ce_lookup_upgraded_handle(vm, dom_key).is_none() {
+                ce_upgrade_dom_element(mut vm, eoid, def_idx, depth)
+                if !vm.has_exception && vm.heap.objects[eoid.index()].dom_attached {
+                    ce_maybe_connected_callback(mut vm, eoid, depth)
+                }
+            }
+        }
+        return .Undefined
+    }
+
+    // ShadowRoot methods & accessors
+    let .Some(ridx) = shadow_rec_idx_from_this(vm, this_val) else {
+        vm_throw_error(mut vm, "TypeError", "ShadowRoot method called on incompatible receiver")
+        return .Undefined
+    }
+    if id == NAT_SHADOW_GET_INNER_HTML {
+        return vm.heap.intern_str(vm.p9.shadow_roots[ridx].html.clone())
+    }
+    if id == NAT_SHADOW_SET_INNER_HTML {
+        let html = if args.is_empty() { "" } else { vm.heap.val_to_string(args[0u64]) }
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        vm.p9.shadow_roots[ridx].html = html.clone()
+        vm.p9.shadow_roots[ridx].text = ""
+        shadow_parse_html_into(mut vm, skey, html)
+        shadow_emit_update(mut vm, ridx)
+        return .Undefined
+    }
+    if id == NAT_SHADOW_GET_TEXT_CONTENT {
+        if !vm.p9.shadow_roots[ridx].text.is_empty() {
+            return vm.heap.intern_str(vm.p9.shadow_roots[ridx].text.clone())
+        }
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        return vm.heap.intern_str(shadow_collect_text(vm, skey, 0u64))
+    }
+    if id == NAT_SHADOW_SET_TEXT_CONTENT {
+        let txt = if args.is_empty() { "" } else { vm.heap.val_to_string(args[0u64]) }
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        shadow_clear_children(mut vm, skey)
+        vm.p9.shadow_roots[ridx].text = txt.clone()
+        vm.p9.shadow_roots[ridx].html = txt
+        shadow_emit_update(mut vm, ridx)
+        return .Undefined
+    }
+    if id == NAT_SHADOW_GET_HOST {
+        return .Obj { id: vm.p9.shadow_roots[ridx].host_oid }
+    }
+    if id == NAT_SHADOW_GET_MODE {
+        return vm.heap.intern_str(vm.p9.shadow_roots[ridx].mode.clone())
+    }
+    if id == NAT_SHADOW_GET_CHILDREN {
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+        let kids: Vec<str> = []
+        if dom_find_node_idx(vm, skey) is .Some(nidx) {
+            for ck in vm.dom_nodes[nidx].children { kids.push(ck.clone()) }
+        }
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: arr })
+        for ck in kids {
+            let h = dom_make_element_handle(mut vm, ck)
+            vm.heap.objects[arr.index()].elements.push(.Obj { id: h })
+        }
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: arr }
+    }
+    if id == NAT_SHADOW_QUERY_SELECTOR {
+        if args.is_empty() { return .Null }
+        let sel = vm.heap.val_to_string(args[0u64])
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        return dom_query_selector_one(mut vm, .Some(skey), sel)
+    }
+    if id == NAT_SHADOW_QUERY_SELECTOR_ALL {
+        if args.is_empty() { return .Obj { id: vm.heap.alloc_object_with_proto(true, vm.array_proto_oid) } }
+        let sel = vm.heap.val_to_string(args[0u64])
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        return dom_query_selector_all(mut vm, .Some(skey), sel)
+    }
+    if id == NAT_SHADOW_GET_BY_ID {
+        if args.is_empty() { return .Null }
+        let target_id = vm.heap.val_to_string(args[0u64])
+        let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+        return dom_query_selector_one(mut vm, .Some(skey), "#$target_id")
+    }
+    if id == NAT_SHADOW_APPEND_CHILD {
+        return shadow_append_child_op(mut vm, ridx, args, depth)
+    }
+    if id == NAT_SHADOW_REMOVE_CHILD {
+        if !args.is_empty() && args[0u64] is .Obj { id: cid } {
+            dom_remove_element_op(mut vm, cid)
+            let skey = vm.p9.shadow_roots[ridx].shadow_key.clone()
+            vm.p9.shadow_roots[ridx].html = shadow_serialize_tree_html(vm, skey)
+            shadow_emit_update(mut vm, ridx)
+            return .Obj { id: cid }
+        }
+        return .Undefined
+    }
+    .Undefined
+}

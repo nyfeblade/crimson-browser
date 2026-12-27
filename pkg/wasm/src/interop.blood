@@ -1,0 +1,503 @@
+/// Pure-Blood WebAssembly JS-interop, pure-data `WasmSandbox`, and host-inspection helpers (`crimson.wasm`).
+/// Provides memory byte-length/growth/sync, export & import introspection, mutable global
+/// access, `f64` marshaling, and closure-free resumable `WasmCallSession` execution for JS host imports.
+/// Zero capabilities (`caps: []`), zero unsafe.
+namespace crimson.wasm
+
+/// Return a cloned list of all module exports for `WebAssembly.Module.exports`.
+pub fn WasmModule.exports_list(m: WasmModule) -> Vec<ExportEntry> {
+    let out: Vec<ExportEntry> = Vec.with_capacity<ExportEntry>(m.exports.len())
+    for i in 0..m.exports.len() {
+        out.push(m.exports[i].clone())
+    }
+    out
+}
+
+/// Return a cloned list of all module imports for `WebAssembly.Module.imports`.
+pub fn WasmModule.imports_list(m: WasmModule) -> Vec<ImportEntry> {
+    let out: Vec<ImportEntry> = Vec.with_capacity<ImportEntry>(m.imports.len())
+    for i in 0..m.imports.len() {
+        out.push(m.imports[i].clone())
+    }
+    out
+}
+
+// ============================================================================
+// Pure-Data `WasmSandbox` API (Zero Closures — Embeddable in `JsSession`/`Page`)
+// ============================================================================
+
+/// Instantiate a decoded `WasmModule` into a closure-free `WasmSandbox` without running
+/// the optional `start` function yet (host drives `start` via `start_start_func` / `resume_call`).
+pub fn WasmSandbox.instantiate_deferred_start(
+    m: WasmModule,
+    imports: WasmImports,
+    config: WasmConfig
+) -> Result<WasmSandbox, str> {
+    validate_module(m)?
+
+    let host_metas: Vec<HostFuncMeta> = []
+    let memories: Vec<WasmMemory> = []
+    let tables: Vec<WasmTable> = []
+    let globals: Vec<RuntimeGlobal> = []
+
+    for i in 0..m.imports.len() {
+        let imp = m.imports[i]
+        match imp.desc {
+            .Func { type_idx } => {
+                let _ = find_host_func(imports, imp.module, imp.name)?
+                host_metas.push(HostFuncMeta {
+                    module: imp.module.clone()
+                    name: imp.name.clone()
+                    type_idx
+                })
+            }
+            .Global { global_type } => {
+                let g = find_host_global(imports, imp.module, imp.name, global_type)?
+                globals.push(g)
+            }
+            .Memory { mem_type } => {
+                let mem = find_host_memory(imports, imp.module, imp.name, mem_type, config.max_memory_pages)?
+                memories.push(move mem)
+            }
+            .Table { table_type } => {
+                let tbl = find_host_table(imports, imp.module, imp.name, table_type)?
+                tables.push(move tbl)
+            }
+        }
+    }
+
+    let imported_func_count = host_metas.len().to_u32()
+
+    for i in 0..m.tables.len() {
+        let tt = m.tables[i]
+        if tt.limits.min > 1000000u32 {
+            return .Err("table initial size exceeds sandbox limit")
+        }
+        let elems: Vec<Option<u32>> = Vec.filled<Option<u32>>(tt.limits.min.to_u64(), .None)
+        tables.push(WasmTable { limits: tt.limits, elems: move elems })
+    }
+
+    for i in 0..m.memories.len() {
+        let mt = m.memories[i]
+        let mem = WasmMemory.new(mt.limits.min, mt.limits.max, config.max_memory_pages)?
+        memories.push(move mem)
+    }
+
+    for i in 0..m.globals.len() {
+        let gdef = m.globals[i]
+        let init_val = eval_const_expr(gdef.init_expr.view_of(), globals.view_of())?
+        if init_val.val_type() != gdef.global_type.val_type {
+            return .Err("global initializer runtime type mismatch")
+        }
+        globals.push(RuntimeGlobal {
+            val_type: gdef.global_type.val_type
+            mutability: gdef.global_type.mutability
+            value: init_val
+        })
+    }
+
+    for i in 0..m.elements.len() {
+        let seg = m.elements[i]
+        let off_val = eval_const_expr(seg.offset_expr.view_of(), globals.view_of())?
+        let .Some(off_i32) = off_val.as_i32() else {
+            return .Err("element segment offset must evaluate to i32")
+        }
+        let off = off_i32.to_u32().to_u64()
+        let tidx = seg.table_idx.to_u64()
+        if tidx >= tables.len() { return .Err("element segment table index invalid") }
+        let tlen = tables[tidx].elems.len()
+        let slen = seg.func_indices.len()
+        if slen > tlen || off > tlen - slen {
+            return .Err("elements segment does not fit in table")
+        }
+        for j in 0..slen {
+            tables[tidx].elems[off + j] = .Some(seg.func_indices[j])
+        }
+    }
+
+    for i in 0..m.data_segments.len() {
+        let seg = m.data_segments[i]
+        let off_val = eval_const_expr(seg.offset_expr.view_of(), globals.view_of())?
+        let .Some(off_i32) = off_val.as_i32() else {
+            return .Err("data segment offset must evaluate to i32")
+        }
+        let off = off_i32.to_u32()
+        let midx = seg.mem_idx.to_u64()
+        if midx >= memories.len() { return .Err("data segment memory index invalid") }
+        memories[midx].write_bytes(off, seg.data.view_of())?
+    }
+
+    .Ok(WasmSandbox {
+        module: m.clone()
+        memories: move memories
+        tables: move tables
+        globals: move globals
+        host_calls: []
+        max_steps: config.max_steps
+        steps_used: 0u64
+        max_call_depth: config.max_call_depth
+        host_metas: move host_metas
+        imported_func_count
+    })
+}
+
+pub fn WasmSandbox.has_memory(inst: WasmSandbox) -> bool {
+    !inst.memories.is_empty()
+}
+
+pub fn WasmSandbox.memory_byte_len(inst: WasmSandbox) -> u64 {
+    if inst.memories.is_empty() { return 0u64 }
+    inst.memories[0u64].byte_len()
+}
+
+pub fn WasmSandbox.grow_memory(mut inst: WasmSandbox, delta_pages: u32) -> i32 {
+    if inst.memories.is_empty() { return -1i32 }
+    inst.memories[0u64].grow(delta_pages)
+}
+
+pub fn WasmSandbox.memory_bytes_copy(inst: WasmSandbox) -> Vec<u8> {
+    if inst.memories.is_empty() { return [] }
+    inst.memories[0u64].bytes.clone()
+}
+
+pub fn WasmSandbox.sync_memory_from_bytes(mut inst: WasmSandbox, data: [u8]) -> Result<(), str> {
+    if inst.memories.is_empty() { return .Err("module has no linear memory") }
+    let mlen = inst.memories[0u64].bytes.len()
+    let n = if data.len() < mlen { data.len() } else { mlen }
+    for i in 0..n {
+        inst.memories[0u64].bytes[i] = data[i]
+    }
+    .Ok(())
+}
+
+pub fn WasmSandbox.list_exports(inst: WasmSandbox) -> Vec<ExportEntry> {
+    inst.module.exports_list()
+}
+
+pub fn WasmSandbox.export_func_signature(inst: WasmSandbox, name: str) -> Option<FuncType> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Func {
+            if inst.module.func_type_for(ex.index) is .Some(tidx) {
+                let ti = tidx.to_u64()
+                if ti < inst.module.types.len() {
+                    return .Some(inst.module.types[ti].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn WasmSandbox.export_global_info(inst: WasmSandbox, name: str) -> Option<RuntimeGlobal> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Global {
+            let idx = ex.index.to_u64()
+            if idx < inst.globals.len() {
+                return .Some(inst.globals[idx])
+            }
+        }
+    }
+    .None
+}
+
+pub fn WasmSandbox.get_global(inst: WasmSandbox, name: str) -> Result<WasmVal, str> {
+    if inst.export_global_info(name) is .Some(g) {
+        return .Ok(g.value)
+    }
+    .Err("exported global not found")
+}
+
+pub fn WasmSandbox.set_global(mut inst: WasmSandbox, name: str, val: WasmVal) -> Result<(), str> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Global {
+            let idx = ex.index.to_u64()
+            if idx >= inst.globals.len() { return .Err("exported global index out of bounds") }
+            if inst.globals[idx].mutability != .Var { return .Err("cannot mutate immutable wasm global") }
+            if val.val_type() != inst.globals[idx].val_type { return .Err("wasm global value type mismatch") }
+            inst.globals[idx].value = val
+            return .Ok(())
+        }
+    }
+    .Err("exported global not found")
+}
+
+pub fn WasmSandbox.export_table_len(inst: WasmSandbox, name: str) -> Option<u32> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Table {
+            let idx = ex.index.to_u64()
+            if idx < inst.tables.len() {
+                return .Some(inst.tables[idx].elems.len().to_u32())
+            }
+        }
+    }
+    .None
+}
+
+pub fn WasmSandbox.export_table_get(inst: WasmSandbox, name: str, elem_idx: u32) -> Result<Option<u32>, str> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Table {
+            let idx = ex.index.to_u64()
+            if idx >= inst.tables.len() { return .Err("exported table index out of bounds") }
+            let ei = elem_idx.to_u64()
+            if ei >= inst.tables[idx].elems.len() { return .Err("table element index out of bounds") }
+            return .Ok(inst.tables[idx].elems[ei])
+        }
+    }
+    .Err("exported table not found")
+}
+
+pub fn WasmSandbox.start_export_call(
+    mut inst: WasmSandbox
+    name: str
+    args: [WasmVal]
+) -> Result<(WasmCallSession, WasmStepResult), str> {
+    let found_idx: Option<u32> = .None
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Func {
+            found_idx = .Some(ex.index)
+            break
+        }
+    }
+    let .Some(func_idx) = found_idx else {
+        return .Err("exported function not found")
+    }
+    let .Some(tidx) = inst.module.func_type_for(func_idx) else {
+        return .Err("function type missing")
+    }
+    let ft = inst.module.types[tidx.to_u64()]
+    if args.len() != ft.params.len() {
+        return .Err("export call argument count mismatch")
+    }
+    for i in 0..args.len() {
+        if args[i].val_type() != ft.params[i] {
+            return .Err("export call argument type mismatch")
+        }
+    }
+    inst.steps_used = 0u64
+    .Ok(start_func_session(mut inst, func_idx, args))
+}
+
+pub fn WasmSandbox.start_start_func(
+    mut inst: WasmSandbox
+) -> Option<(WasmCallSession, WasmStepResult)> {
+    let .Some(start_idx) = inst.module.start_func else {
+        return .None
+    }
+    inst.steps_used = 0u64
+    .Some(start_func_session(mut inst, start_idx, []))
+}
+
+pub fn WasmSandbox.resume_call(
+    mut inst: WasmSandbox
+    mut sess: WasmCallSession
+    host_results: [WasmVal]
+) -> WasmStepResult {
+    if sess.finished {
+        return .Trap { message: "wasm call session already finished" }
+    }
+    if host_results.len() != sess.pending_host_expected.len() {
+        sess.finished = true
+        return .Trap { message: "host function returned wrong number of values" }
+    }
+    for i in 0..host_results.len() {
+        if host_results[i].val_type() != sess.pending_host_expected[i] {
+            sess.finished = true
+            return .Trap { message: "host function returned wrong value type" }
+        }
+    }
+    sess.pending_host_expected.clear()
+    if sess.frames.is_empty() {
+        sess.finished = true
+        let owned: Vec<WasmVal> = Vec.with_capacity<WasmVal>(host_results.len())
+        for i in 0..host_results.len() {
+            owned.push(host_results[i])
+        }
+        return .Done { results: move owned }
+    }
+    let top = sess.frames.len() - 1u64
+    for i in 0..host_results.len() {
+        sess.frames[top].stack.push(host_results[i])
+    }
+    run_wasm_session(mut inst, mut sess)
+}
+
+// ============================================================================
+// Convenience Interop Methods on `WasmInstance`
+// ============================================================================
+
+/// Return `true` if this instance has at least one linear memory.
+pub fn WasmInstance.has_memory(inst: WasmInstance) -> bool {
+    !inst.memories.is_empty()
+}
+
+/// Return the current byte length of linear memory 0 (or `0` if the instance has no memory).
+pub fn WasmInstance.memory_byte_len(inst: WasmInstance) -> u64 {
+    if inst.memories.is_empty() { return 0u64 }
+    inst.memories[0u64].byte_len()
+}
+
+/// Grow linear memory 0 by `delta_pages` 64 KiB pages. Returns previous page count or `-1`.
+pub fn WasmInstance.grow_memory(mut inst: WasmInstance, delta_pages: u32) -> i32 {
+    if inst.memories.is_empty() { return -1i32 }
+    inst.memories[0u64].grow(delta_pages)
+}
+
+/// Snapshot all bytes of linear memory 0 for host buffer synchronization.
+pub fn WasmInstance.memory_bytes_copy(inst: WasmInstance) -> Vec<u8> {
+    if inst.memories.is_empty() { return [] }
+    inst.memories[0u64].bytes.clone()
+}
+
+/// Synchronize host buffer mutations back into linear memory 0.
+pub fn WasmInstance.sync_memory_from_bytes(mut inst: WasmInstance, data: [u8]) -> Result<(), str> {
+    if inst.memories.is_empty() { return .Err("module has no linear memory") }
+    let mlen = inst.memories[0u64].bytes.len()
+    let n = if data.len() < mlen { data.len() } else { mlen }
+    for i in 0..n {
+        inst.memories[0u64].bytes[i] = data[i]
+    }
+    .Ok(())
+}
+
+/// List all exported function names on this instance.
+pub fn WasmInstance.list_exported_functions(inst: WasmInstance) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.kind == .Func {
+            out.push(ex.name.clone())
+        }
+    }
+    out
+}
+
+/// List all exports (functions, memories, tables, globals) on this instance.
+pub fn WasmInstance.list_exports(inst: WasmInstance) -> Vec<ExportEntry> {
+    inst.module.exports_list()
+}
+
+/// Inspect the `(params) -> (results)` signature of an exported function by name.
+pub fn WasmInstance.export_func_signature(inst: WasmInstance, name: str) -> Option<FuncType> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Func {
+            if inst.module.func_type_for(ex.index) is .Some(tidx) {
+                let ti = tidx.to_u64()
+                if ti < inst.module.types.len() {
+                    return .Some(inst.module.types[ti].clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Inspect an exported global's runtime type, mutability, and current value.
+pub fn WasmInstance.export_global_info(inst: WasmInstance, name: str) -> Option<RuntimeGlobal> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Global {
+            let idx = ex.index.to_u64()
+            if idx < inst.globals.len() {
+                return .Some(inst.globals[idx])
+            }
+        }
+    }
+    .None
+}
+
+/// Mutate a mutable exported global by name.
+pub fn WasmInstance.set_global(mut inst: WasmInstance, name: str, val: WasmVal) -> Result<(), str> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Global {
+            let idx = ex.index.to_u64()
+            if idx >= inst.globals.len() { return .Err("exported global index out of bounds") }
+            if inst.globals[idx].mutability != .Var { return .Err("cannot mutate immutable wasm global") }
+            if val.val_type() != inst.globals[idx].val_type { return .Err("wasm global value type mismatch") }
+            inst.globals[idx].value = val
+            return .Ok(())
+        }
+    }
+    .Err("exported global not found")
+}
+
+/// Return the element count of an exported table by name.
+pub fn WasmInstance.export_table_len(inst: WasmInstance, name: str) -> Option<u32> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Table {
+            let idx = ex.index.to_u64()
+            if idx < inst.tables.len() {
+                return .Some(inst.tables[idx].elems.len().to_u32())
+            }
+        }
+    }
+    .None
+}
+
+/// Inspect a function index stored in an exported table slot.
+pub fn WasmInstance.export_table_get(inst: WasmInstance, name: str, elem_idx: u32) -> Result<Option<u32>, str> {
+    for i in 0..inst.module.exports.len() {
+        let ex = inst.module.exports[i]
+        if ex.name == name && ex.kind == .Table {
+            let idx = ex.index.to_u64()
+            if idx >= inst.tables.len() { return .Err("exported table index out of bounds") }
+            let ei = elem_idx.to_u64()
+            if ei >= inst.tables[idx].elems.len() { return .Err("table element index out of bounds") }
+            return .Ok(inst.tables[idx].elems[ei])
+        }
+    }
+    .Err("exported table not found")
+}
+
+priv fn f64_to_wasm_i32(x: f64) -> i32 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x == 0.0 { return 0i32 }
+    let t = std.f64.trunc(x)
+    let two32 = 4294967296.0
+    let m = t - std.f64.floor(t / two32) * two32
+    m.to_i64().to_u32().to_i32()
+}
+
+/// Marshal `f64` JS-style arguments according to the exported function's parameter types,
+/// invoke the exported function, and return its first result as `Option<f64>`.
+pub fn WasmInstance.call_export_f64(
+    mut inst: WasmInstance
+    name: str
+    args: [f64]
+) -> Result<Option<f64>, str> {
+    let .Some(sig) = inst.export_func_signature(name) else {
+        return .Err("exported function not found")
+    }
+    let typed_args: Vec<WasmVal> = Vec.with_capacity<WasmVal>(sig.params.len())
+    for i in 0..sig.params.len() {
+        let raw = if i < args.len() { args[i] } else { 0.0 }
+        let v: WasmVal = match sig.params[i] {
+            .I32 => .I32 { v: f64_to_wasm_i32(raw) }
+            .I64 => {
+                let v64 = if std.f64.is_nan(raw) || std.f64.is_infinite(raw) { 0i64 } else { std.f64.trunc(raw).to_i64() }
+                .I64 { v: v64 }
+            }
+            .F32 => .F32 { v: raw.to_f32() }
+            .F64 => .F64 { v: raw }
+        }
+        typed_args.push(v)
+    }
+    let outs = inst.call_export(name, typed_args.view_of())?
+    if outs.is_empty() {
+        return .Ok(.None)
+    }
+    let out_f: f64 = match outs[0u64] {
+        .I32 { v } => v.to_f64()
+        .I64 { v } => v.to_f64()
+        .F32 { v } => v.to_f64()
+        .F64 { v } => v
+    }
+    .Ok(.Some(out_f))
+}

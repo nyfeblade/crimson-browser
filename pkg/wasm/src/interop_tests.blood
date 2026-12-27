@@ -1,0 +1,175 @@
+/// Unit tests for `crimson.wasm` JS-interop, `WasmSandbox` pure-data execution,
+/// resumable `WasmCallSession` host callbacks, memory sync/growth, and export introspection.
+namespace crimson.wasm
+
+test "wasm interop: memory_byte_len, grow_memory, memory_bytes_copy, sync_memory_from_bytes" {
+    let m = w_module_header()
+    // type 0: (i32) -> (i32)
+    let ts: Vec<u8> = [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8]
+    w_push_section(mut m, 1u8, ts.view_of())
+    w_push_section(mut m, 3u8, [1u8, 0u8])
+    // memory: min=1, max=3
+    w_push_section(mut m, 5u8, [1u8, 0x01u8, 1u8, 3u8])
+    // export "read_u32" func 0, "memory" mem 0
+    let ex: Vec<u8> = [2u8]
+    w_push_name(mut ex, "read_u32")
+    ex.push(0x00u8)
+    ex.push(0u8)
+    w_push_name(mut ex, "memory")
+    ex.push(0x02u8)
+    ex.push(0u8)
+    w_push_section(mut m, 7u8, ex.view_of())
+    // body: local.get 0; i32.load align=2 offset=0; end
+    let body: Vec<u8> = [0u8, 0x20u8, 0u8, 0x28u8, 2u8, 0u8, 0x0Bu8]
+    let cs: Vec<u8> = [1u8]
+    w_push_uleb(mut cs, body.len().to_u32())
+    w_push_bytes(mut cs, body.view_of())
+    w_push_section(mut m, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(m.view_of(), WasmImports.new()) else {
+        assert false
+        return
+    }
+    assert inst.has_memory()
+    assert inst.memory_byte_len() == 65536u64
+    let fns = inst.list_exported_functions()
+    assert fns.len() == 1u64
+    assert fns[0u64] == "read_u32"
+
+    // Mutate copied buffer and sync back into linear memory
+    let buf = inst.memory_bytes_copy()
+    assert buf.len() == 65536u64
+    buf[16u64] = 0x78u8
+    buf[17u64] = 0x56u8
+    buf[18u64] = 0x34u8
+    buf[19u64] = 0x12u8
+    assert inst.sync_memory_from_bytes(buf.view_of()).is_ok()
+
+    let .Ok(.Some(v)) = inst.call_export_f64("read_u32", [16.0]) else {
+        assert false
+        return
+    }
+    assert v == 305419896.0 // 0x12345678
+
+    // Grow memory by 2 pages -> 3 pages total, further grow exceeds max=3
+    assert inst.grow_memory(2u32) == 1i32
+    assert inst.memory_byte_len() == 196608u64
+    assert inst.grow_memory(1u32) == -1i32
+}
+
+test "wasm interop: mutable global set_global and export_global_info" {
+    let m = w_module_header()
+    let ts: Vec<u8> = [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8]
+    w_push_section(mut m, 1u8, ts.view_of())
+    w_push_section(mut m, 3u8, [1u8, 0u8])
+    // global 0: mut i32 = 10
+    let gs: Vec<u8> = [1u8, 0x7Fu8, 0x01u8, 0x41u8, 10u8, 0x0Bu8]
+    w_push_section(mut m, 6u8, gs.view_of())
+    let ex: Vec<u8> = [2u8]
+    w_push_name(mut ex, "inc")
+    ex.push(0x00u8)
+    ex.push(0u8)
+    w_push_name(mut ex, "counter")
+    ex.push(0x03u8)
+    ex.push(0u8)
+    w_push_section(mut m, 7u8, ex.view_of())
+    // inc(): global 0 += 1; return global 0
+    let body: Vec<u8> = [0u8, 0x23u8, 0u8, 0x41u8, 1u8, 0x6Au8, 0x24u8, 0u8, 0x23u8, 0u8, 0x0Bu8]
+    let cs: Vec<u8> = [1u8]
+    w_push_uleb(mut cs, body.len().to_u32())
+    w_push_bytes(mut cs, body.view_of())
+    w_push_section(mut m, 10u8, cs.view_of())
+
+    let .Ok(inst) = WasmInstance.from_bytes(m.view_of(), WasmImports.new()) else {
+        assert false
+        return
+    }
+    let .Some(g0) = inst.export_global_info("counter") else { assert false; return }
+    assert g0.mutability == .Var
+    assert g0.value == WasmVal.i32_val(10i32)
+
+    assert inst.set_global("counter", WasmVal.i32_val(41i32)).is_ok()
+    let .Ok(.Some(r)) = inst.call_export_f64("inc", []) else { assert false; return }
+    assert r == 42.0
+    assert inst.get_global("counter") == .Ok(WasmVal.i32_val(42i32))
+}
+
+test "wasm interop: WasmSandbox resumable WasmCallSession yields HostCall and resumes" {
+    let m = w_module_header()
+    // type 0: (i32, i32) -> (i32)
+    let ts: Vec<u8> = [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8]
+    w_push_section(mut m, 1u8, ts.view_of())
+    // import 0: env.scale(i32, i32) -> i32
+    let imps: Vec<u8> = [1u8]
+    w_push_name(mut imps, "env")
+    w_push_name(mut imps, "scale")
+    imps.push(0x00u8)
+    imps.push(0u8)
+    w_push_section(mut m, 2u8, imps.view_of())
+    // func 1 (local 0): type 0
+    w_push_section(mut m, 3u8, [1u8, 0u8])
+    let ex: Vec<u8> = [1u8]
+    w_push_name(mut ex, "run")
+    ex.push(0x00u8)
+    ex.push(1u8)
+    w_push_section(mut m, 7u8, ex.view_of())
+    // run(a, b) = scale(a, b) + scale(b, 2)
+    let body: Vec<u8> = [
+        0u8,
+        0x20u8, 0u8, 0x20u8, 1u8, 0x10u8, 0u8,
+        0x20u8, 1u8, 0x41u8, 2u8, 0x10u8, 0u8,
+        0x6Au8, 0x0Bu8
+    ]
+    let cs: Vec<u8> = [1u8]
+    w_push_uleb(mut cs, body.len().to_u32())
+    w_push_bytes(mut cs, body.view_of())
+    w_push_section(mut m, 10u8, cs.view_of())
+
+    let .Ok(decoded) = decode_module(m.view_of()) else { assert false; return }
+    let wi = WasmImports.new()
+    wi.register_yield_func(ImportName { module: "env", name: "scale" })
+    let .Ok(sb) = WasmSandbox.instantiate_deferred_start(decoded, wi, WasmConfig {}) else {
+        assert false
+        return
+    }
+    let .Ok((sess, step)) = sb.start_export_call("run", [WasmVal.i32_val(6i32), WasmVal.i32_val(5i32)]) else {
+        assert false
+        return
+    }
+
+    // First yield: scale(6, 5) -> host computes 6 * 5 = 30
+    let step2 = match move step {
+        .HostCall { func_idx: _, module, name, args, expected_results } => {
+            assert module == "env"
+            assert name == "scale"
+            assert args.len() == 2u64
+            assert expected_results.len() == 1u64
+            let a = args[0u64].as_i32() ?? 0i32
+            let b = args[1u64].as_i32() ?? 0i32
+            sb.resume_call(mut sess, [WasmVal.i32_val(a * b)])
+        }
+        _ => { assert false; return }
+    }
+
+    // Second yield: scale(5, 2) -> host computes 5 * 2 = 10
+    let step3 = match move step2 {
+        .HostCall { func_idx: _, module, name, args, expected_results: _ } => {
+            assert module == "env"
+            assert name == "scale"
+            let a = args[0u64].as_i32() ?? 0i32
+            let b = args[1u64].as_i32() ?? 0i32
+            sb.resume_call(mut sess, [WasmVal.i32_val(a * b)])
+        }
+        _ => { assert false; return }
+    }
+
+    // Done: 30 + 10 == 40
+    match move step3 {
+        .Done { results } => {
+            assert results.len() == 1u64
+            assert results[0u64] == WasmVal.i32_val(40i32)
+        }
+        _ => assert false
+    }
+    assert sb.host_calls.len() == 2u64
+}
