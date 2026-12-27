@@ -197,6 +197,26 @@ priv fn is_out_of_flow(st: crimson.css.ComputedStyle) -> bool {
     st.position is .Absolute || st.position is .Fixed
 }
 
+priv fn inline_contains_block(doc: crimson.dom.Document, styles: crimson.css.StyleTable, id: crimson.core.NodeId, depth: u64) -> bool {
+    if !doc.is_valid(id) || depth > 8u64 { return false }
+    let idx = id.index()
+    if !(doc.nodes[idx].kind is .Element) { return false }
+    let st = styles.get(id)
+    if !(st.display is .Inline) || is_out_of_flow(st) || !(st.float_mode is .None) { return false }
+    let tag = doc.nodes[idx].tag
+    if tag == "br" || is_inline_atomic_tag(tag) { return false }
+    for k in doc.children(id) {
+        if !doc.is_valid(k) { continue }
+        if !(doc.nodes[k.index()].kind is .Element) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None || is_out_of_flow(kst) || !(kst.float_mode is .None) { continue }
+        if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, depth + 1u64) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn is_block_level(doc: crimson.dom.Document, styles: crimson.css.StyleTable, id: crimson.core.NodeId) -> bool {
     if !doc.is_valid(id) { return false }
     if !(doc.nodes[id.index()].kind is .Element) { return false }
@@ -564,6 +584,11 @@ priv fn estimate_content_min_max_width(doc: crimson.dom.Document, styles: crimso
             let inline_min_acc: f32 = 0.0
             let inline_max_acc: f32 = 0.0
             let elem_nowrap = (st.white_space is .NoWrap) || (st.white_space is .Pre)
+            let is_row_flex = (st.display is .Flex) && ((st.flex_direction is .Row) || (st.flex_direction is .RowReverse))
+            let flex_cgap = if st.has_col_gap { st.column_gap } else { st.gap }
+            let flex_row_min: f32 = 0.0
+            let flex_row_max: f32 = 0.0
+            let flex_vis_cnt: u64 = 0u64
 
             if styles.before_style(id) is .Some(bst) {
                 if styles.before_content(id) is .Some(bcont) {
@@ -598,7 +623,19 @@ priv fn estimate_content_min_max_width(doc: crimson.dom.Document, styles: crimso
                 let (kmin_raw, kmax_raw) = estimate_min_max_intrinsic_width(doc, styles, fonts, k, depth + 1u64)
                 let kmin = kmin_raw + k_margins
                 let kmax = kmax_raw + k_margins
-                if is_block_level(doc, styles, k) {
+                if is_row_flex {
+                    if flex_vis_cnt > 0u64 {
+                        flex_row_max += flex_cgap
+                        if !st.flex_wrap { flex_row_min += flex_cgap }
+                    }
+                    flex_row_max += kmax
+                    if st.flex_wrap {
+                        if kmin > flex_row_min { flex_row_min = kmin }
+                    } else {
+                        flex_row_min += kmin
+                    }
+                    flex_vis_cnt += 1u64
+                } else if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, 0u64) {
                     if inline_max_acc > best_max { best_max = inline_max_acc }
                     if inline_min_acc > best_min { best_min = inline_min_acc }
                     inline_max_acc = 0.0
@@ -635,6 +672,10 @@ priv fn estimate_content_min_max_width(doc: crimson.dom.Document, styles: crimso
                 }
             }
 
+            if is_row_flex {
+                if flex_row_min > best_min { best_min = flex_row_min }
+                if flex_row_max > best_max { best_max = flex_row_max }
+            }
             if inline_max_acc > best_max { best_max = inline_max_acc }
             if inline_min_acc > best_min { best_min = inline_min_acc }
             (best_min + extra, best_max + extra)
@@ -709,9 +750,27 @@ priv fn resolve_width(st: crimson.css.ComputedStyle, avail_w: f32) -> f32 {
     clamp_content_width(st, cw, avail_w)
 }
 
+priv fn length_uses_percent(l: crimson.css.Length) -> bool {
+    match l {
+        .Percent { v: _ } => true
+        .Calc { px: _, pct } => pct != 0.0
+        .Clamp { lo_px: _, lo_pct, pref_px: _, pref_pct, hi_px: _, hi_pct, mode: _ } =>
+            lo_pct != 0.0 || pref_pct != 0.0 || hi_pct != 0.0
+        _ => false
+    }
+}
+
+/// CSS 2.1 §10.5: Percentage height/min-height/max-height against an indefinite (`parent_h <= 0.0`)
+/// containing block height computes to `auto` / no constraint.
+priv fn height_is_definite(l: crimson.css.Length, parent_h: f32) -> bool {
+    if l.is_auto() { return false }
+    if length_uses_percent(l) && parent_h <= 0.0 { return false }
+    true
+}
+
 priv fn resolve_height(st: crimson.css.ComputedStyle, intrinsic_h: f32, parent_h: f32) -> f32 {
     let vert_extra = st.padding_top + st.padding_bottom + st.border_top + st.border_bottom
-    let ch = if st.height.is_auto() {
+    let ch = if !height_is_definite(st.height, parent_h) {
         intrinsic_h
     } else {
         let raw = st.height.resolve_px(parent_h, intrinsic_h)
@@ -721,12 +780,12 @@ priv fn resolve_height(st: crimson.css.ComputedStyle, intrinsic_h: f32, parent_h
             crimson.core.max_f32(0.0, raw)
         }
     }
-    if !st.max_height.is_auto() {
+    if height_is_definite(st.max_height, parent_h) {
         let mx = st.max_height.resolve_px(parent_h, ch)
         let cap = if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, mx - vert_extra) } else { crimson.core.max_f32(0.0, mx) }
         if ch > cap { ch = cap }
     }
-    if !st.min_height.is_auto() {
+    if height_is_definite(st.min_height, parent_h) {
         let mn = st.min_height.resolve_px(parent_h, ch)
         let floor_h = if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, mn - vert_extra) } else { crimson.core.max_f32(0.0, mn) }
         if ch < floor_h { ch = floor_h }
@@ -782,7 +841,7 @@ priv fn layout_pseudo_box(
     let vert_extra = pst.padding_top + pst.padding_bottom + pst.border_top + pst.border_bottom
     let cw = if ov.has_forced_bw {
         crimson.core.max_f32(0.0, ov.forced_bw - horiz_extra)
-    } else if pst.width.is_auto() && !pst.height.is_auto() && pst.aspect_ratio > 0.0 {
+    } else if pst.width.is_auto() && height_is_definite(pst.height, avail_h) && pst.aspect_ratio > 0.0 {
         let def_h = resolve_height(pst, 0.0, avail_h)
         clamp_content_width(pst, aspect_ratio_content_w(pst, def_h), avail_w)
     } else {
@@ -1077,6 +1136,7 @@ priv fn layout_block_flow(
     cy: f32
     cw: f32
     avail_h: f32
+    shrink_children: bool
     child_ctx: LayoutCtx
     mut abs_kids: Vec<crimson.core.NodeId>
     mut active_floats: Vec<FloatRect>
@@ -1105,7 +1165,7 @@ priv fn layout_block_flow(
                 break
             }
             if is_out_of_flow(kst) || !(kst.float_mode is .None) { continue }
-            if is_block_level(doc, styles, k) {
+            if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, 0u64) {
                 first_is_block = true
             }
             break
@@ -1210,7 +1270,7 @@ priv fn layout_block_flow(
             continue
         }
 
-        if is_block_level(doc, styles, k) {
+        if is_block_level(doc, styles, k) || inline_contains_block(doc, styles, k, 0u64) {
             // Flush pending inline items first
             if !pending_inline.is_empty() {
                 let runs: Vec<TextFragment> = []
@@ -1273,7 +1333,8 @@ priv fn layout_block_flow(
                 }
             }
 
-            let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, k, child_x, cursor_y, child_w, avail_h, false, child_ctx, LayoutOverrides {}, mut active_floats, depth + 1u64)
+            let child_shrink = shrink_children && kst.width.is_auto()
+            let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, k, child_x, cursor_y, child_w, avail_h, child_shrink, child_ctx, LayoutOverrides {}, mut active_floats, depth + 1u64)
             if kb.is_some() {
                 let mh = boxes[kb.index()].margin_rect.h
                 let mw = boxes[kb.index()].margin_rect.w
@@ -1860,7 +1921,7 @@ priv fn layout_node_with_floats(
     let has_ar_width = false
     let cw = if ov.has_forced_bw {
         crimson.core.max_f32(0.0, ov.forced_bw - horiz_extra)
-    } else if st.width.is_auto() && !st.height.is_auto() && st.aspect_ratio > 0.0 {
+    } else if st.width.is_auto() && height_is_definite(st.height, avail_h) && st.aspect_ratio > 0.0 {
         has_ar_width = true
         let def_h = resolve_height(st, 0.0, avail_h)
         clamp_content_width(st, aspect_ratio_content_w(st, def_h), avail_w)
@@ -2086,22 +2147,25 @@ priv fn layout_node_with_floats(
 
     let def_h_opt: Option<f32> = if ov.has_forced_bh {
         .Some(crimson.core.max_f32(0.0, ov.forced_bh - vert_extra))
-    } else if !st.height.is_auto() {
+    } else if height_is_definite(st.height, avail_h) {
         .Some(resolve_height(st, 0.0, avail_h))
     } else {
         .None
     }
-    let child_avail_h = def_h_opt ?? avail_h
+    // CSS 2.1 §10.5: only boxes with a definite height supply a percentage-height basis to in-flow children.
+    let child_avail_h = def_h_opt ?? 0.0
 
     // Containing block passed to in-flow descendants (updated if this box is positioned)
     let is_positioned = !(st.position is .Static)
     let child_ctx = if is_positioned {
         let cb_h_est = if ov.has_forced_bh {
             crimson.core.max_f32(0.0, ov.forced_bh - st.border_top - st.border_bottom)
-        } else if !st.height.is_auto() {
+        } else if height_is_definite(st.height, avail_h) {
             resolve_height(st, 0.0, avail_h) + st.padding_top + st.padding_bottom
-        } else {
+        } else if avail_h > 0.0 {
             avail_h
+        } else {
+            ctx.cb_h
         }
         LayoutCtx {
             vp_w: ctx.vp_w
@@ -2156,14 +2220,15 @@ priv fn layout_node_with_floats(
         max_used_w = fw
     } else {
         // Normal Block / InlineBlock / ListItem / TableCell flow with BFC floats, clear, inline-block, and margin collapsing
+        let pass_shrink = shrink_to_fit && st.width.is_auto() && !ov.has_forced_bw && !has_ar_width
         if establishes_new_bfc(st, depth) {
             let bfc_floats: Vec<FloatRect> = []
-            let (bh, bw) = layout_block_flow(doc, styles, fonts, mut boxes, box_id, node_id, st, kids, cx, cy, cw, child_avail_h, child_ctx, mut abs_kids, mut bfc_floats, depth)
+            let (bh, bw) = layout_block_flow(doc, styles, fonts, mut boxes, box_id, node_id, st, kids, cx, cy, cw, child_avail_h, pass_shrink, child_ctx, mut abs_kids, mut bfc_floats, depth)
             let float_h = crimson.core.max_f32(0.0, max_float_bottom(bfc_floats) - cy)
             content_h = crimson.core.max_f32(bh, float_h)
             max_used_w = bw
         } else {
-            let (bh, bw) = layout_block_flow(doc, styles, fonts, mut boxes, box_id, node_id, st, kids, cx, cy, cw, child_avail_h, child_ctx, mut abs_kids, mut parent_floats, depth)
+            let (bh, bw) = layout_block_flow(doc, styles, fonts, mut boxes, box_id, node_id, st, kids, cx, cy, cw, child_avail_h, pass_shrink, child_ctx, mut abs_kids, mut parent_floats, depth)
             content_h = bh
             max_used_w = bw
         }
@@ -2329,7 +2394,8 @@ pub fn layout_document_with_fonts(doc: crimson.dom.Document, styles: crimson.css
         apply_transforms(mut boxes, root)
     }
     let content_h = if root.is_some() && root.index() < boxes.len() {
-        crimson.core.max_f32(viewport_h, boxes[root.index()].margin_rect.bottom())
+        let (_, overflow_b) = measure_content_overflow_extent(boxes, root, 0u64)
+        crimson.core.max_f32(viewport_h, crimson.core.max_f32(boxes[root.index()].margin_rect.bottom(), overflow_b))
     } else {
         viewport_h
     }

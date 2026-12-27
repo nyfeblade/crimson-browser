@@ -424,29 +424,111 @@ priv fn find_enclosing_label_target(doc: crimson.dom.Document, start: crimson.co
     .None
 }
 
-/// Interactive click handler for human browsing: navigates links, toggles checkboxes/radios,
-/// forwards `<label for>` clicks, and focuses `<input>`/`<textarea>` text controls.
-pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font.FontSet) -> ClickAction {
-    if page.hit_link_at(vx, vy) is .Some(href) {
-        return .Navigate { url: href }
+priv fn find_enclosing_onclick(doc: crimson.dom.Document, start: crimson.core.NodeId) -> Option<str> {
+    let cur = start
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 16u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element {
+            if doc.get_attr(cur, "onclick") is .Some(handler) {
+                let trimmed = handler.trim()
+                if !trimmed.is_empty() {
+                    return .Some(trimmed)
+                }
+            }
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
     }
+    .None
+}
+
+priv fn run_event_script(mut page: Page, script: str) -> bool {
+    let res = crimson.js.eval(script)
+    page.js_gc_runs += res.gc_runs
+    page.js_gc_reclaimed += res.gc_reclaimed
+    let changed = !res.mutations.is_empty() || !res.logs.is_empty()
+    for line in res.logs {
+        page.console_logs.push(line.clone())
+    }
+    if res.error is .Some(err) {
+        page.js_errors.push(err.clone())
+        changed = true
+    }
+    let next_title = apply_js_mutations(mut page.doc, page.title.clone(), res.mutations)
+    page.title = next_title
+    changed
+}
+
+/// Interactive click handler for human browsing: navigates links, executes `onclick` & `javascript:`
+/// handlers with live DOM re-layout, toggles checkboxes/radios, forwards `<label for>`, and focuses inputs.
+pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font.FontSet) -> ClickAction {
     let doc_y = vy + page.scroll_y
+    let hit_opt = page.layout.hit_test(vx, doc_y)
+    let raw_href_opt: Option<str> = if hit_opt is .Some(hn) {
+        page.doc.closest_link_href(hn)
+    } else {
+        .None
+    }
+
+    // Run enclosing `onclick="..."` handler if present
+    let js_mutated = false
+    if hit_opt is .Some(hn) {
+        if find_enclosing_onclick(page.doc, hn) is .Some(code) {
+            if run_event_script(mut page, code) {
+                js_mutated = true
+            }
+        }
+    }
+
+    // Handle `<a href="...">` (evaluating `javascript:` links inline, ignoring `#` after `onclick`)
+    if raw_href_opt is .Some(raw_href) {
+        let low = crimson.core.ascii_lower(raw_href.trim())
+        if low.starts_with("javascript:") {
+            let js_code = raw_href.trim()[11..raw_href.trim().len()].trim()
+            if !js_code.is_empty() && run_event_script(mut page, js_code) {
+                js_mutated = true
+            }
+            if js_mutated {
+                relayout_after_dom_change(mut page, fonts)
+                return .Mutated
+            }
+            return .None
+        }
+        if low == "#" && js_mutated {
+            relayout_after_dom_change(mut page, fonts)
+            return .Mutated
+        }
+        if page.hit_link_at(vx, vy) is .Some(href) {
+            if js_mutated { relayout_after_dom_change(mut page, fonts) }
+            return .Navigate { url: href }
+        }
+    }
+
     let ctrl_opt: Option<crimson.core.NodeId> = if page.layout.hit_form_control(vx, doc_y) is .Some(c) {
         .Some(c)
-    } else if page.layout.hit_test(vx, doc_y) is .Some(hit) {
+    } else if hit_opt is .Some(hit) {
         find_enclosing_label_target(page.doc, hit)
     } else {
         .None
     }
     let .Some(ctrl) = ctrl_opt else {
+        let focus_changed = false
         if page.doc.focused_node.is_some() {
             page.doc.set_focused(crimson.core.NodeId.none())
+            focus_changed = true
+        }
+        if js_mutated || focus_changed {
             relayout_after_dom_change(mut page, fonts)
             return .Mutated
         }
         return .None
     }
     if !page.doc.is_valid(ctrl) || page.doc.is_disabled(ctrl) {
+        if js_mutated {
+            relayout_after_dom_change(mut page, fonts)
+            return .Mutated
+        }
         return .None
     }
     let tag = page.doc.nodes[ctrl.index()].tag
@@ -470,6 +552,10 @@ pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font
     }
     if tag == "textarea" || tag == "select" || tag == "button" {
         page.doc.set_focused(ctrl)
+        relayout_after_dom_change(mut page, fonts)
+        return .Mutated
+    }
+    if js_mutated {
         relayout_after_dom_change(mut page, fonts)
         return .Mutated
     }
