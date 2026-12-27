@@ -1,0 +1,863 @@
+/// Multi-line Flexbox (`flex-wrap`, `flex-grow`, `flex-shrink`, `flex-basis`, `order`, `align-self`,
+/// `justify-content: space-around | space-evenly`, `row-gap` & `column-gap`) and upgraded CSS Grid
+/// (2D occupancy placement, `grid-column`/`grid-row` spans & explicit start/end, negative lines,
+/// mixed `px`/`%`/`fr`/`auto`/`minmax` columns, `grid-template-rows`, `row-gap` & `column-gap`) (`crimson.layout`).
+namespace crimson.layout
+
+priv fn eff_row_gap(st: crimson.css.ComputedStyle) -> f32 {
+    if st.has_row_gap { st.row_gap } else { st.gap }
+}
+
+priv fn eff_col_gap(st: crimson.css.ComputedStyle) -> f32 {
+    if st.has_col_gap { st.column_gap } else { st.gap }
+}
+
+priv fn sort_nodes_by_order(styles: crimson.css.StyleTable, mut nodes: Vec<crimson.core.NodeId>) {
+    let n = nodes.len()
+    for i in 1..n {
+        let key_node = nodes[i]
+        let key_ord = styles.get(key_node).order
+        let j = i
+        while j > 0u64 {
+            let prev_ord = styles.get(nodes[j - 1u64]).order
+            if prev_ord <= key_ord { break }
+            nodes[j] = nodes[j - 1u64]
+            j -= 1u64
+        }
+        nodes[j] = key_node
+    }
+}
+
+priv fn effective_item_align(container_align: crimson.css.AlignItems, item_self: crimson.css.AlignSelf) -> crimson.css.AlignItems {
+    match item_self {
+        .Auto => container_align
+        .Stretch => .Stretch
+        .FlexStart => .FlexStart
+        .Center => .Center
+        .FlexEnd => .FlexEnd
+    }
+}
+
+priv fn clamp_border_width(kst: crimson.css.ComputedStyle, bw: f32, container_w: f32) -> f32 {
+    let horiz_extra = kst.padding_left + kst.padding_right + kst.border_left + kst.border_right
+    let res = crimson.core.max_f32(horiz_extra, bw)
+    if !kst.max_width.is_auto() {
+        let raw = kst.max_width.resolve_px(container_w, res)
+        let cap = if kst.box_sizing is .BorderBox { crimson.core.max_f32(horiz_extra, raw) } else { raw + horiz_extra }
+        if res > cap { res = cap }
+    }
+    if !kst.min_width.is_auto() {
+        let raw = kst.min_width.resolve_px(container_w, res)
+        let fl = if kst.box_sizing is .BorderBox { crimson.core.max_f32(horiz_extra, raw) } else { raw + horiz_extra }
+        if res < fl { res = fl }
+    }
+    res
+}
+
+priv fn item_min_border_width(kst: crimson.css.ComputedStyle, container_w: f32) -> f32 {
+    let horiz_extra = kst.padding_left + kst.padding_right + kst.border_left + kst.border_right
+    if !kst.min_width.is_auto() {
+        let raw = kst.min_width.resolve_px(container_w, 0.0)
+        if kst.box_sizing is .BorderBox { crimson.core.max_f32(horiz_extra, raw) } else { raw + horiz_extra }
+    } else {
+        horiz_extra
+    }
+}
+
+priv fn flex_item_base_border_w(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    vk: crimson.core.NodeId
+    kst: crimson.css.ComputedStyle
+    cw: f32
+) -> (f32, bool) {
+    let horiz_extra = kst.padding_left + kst.padding_right + kst.border_left + kst.border_right
+    if !kst.flex_basis.is_auto() {
+        let raw = kst.flex_basis.resolve_px(cw, 0.0)
+        let bw = if kst.box_sizing is .BorderBox {
+            crimson.core.max_f32(0.0, raw)
+        } else {
+            crimson.core.max_f32(0.0, raw) + horiz_extra
+        }
+        return (bw, true)
+    }
+    if !kst.width.is_auto() {
+        let content_w = resolve_width(kst, cw)
+        return (content_w + horiz_extra, true)
+    }
+    let intr = estimate_intrinsic_width(doc, styles, fonts, vk, 0u64)
+    let capped = crimson.core.min_f32(cw, crimson.core.max_f32(horiz_extra, intr))
+    (clamp_border_width(kst, capped, cw), false)
+}
+
+priv fn apply_justify_horizontal(mut boxes: Vec<LayoutBox>, line_boxes: Vec<crimson.core.BoxId>, jc: crimson.css.JustifyContent, free_w: f32) {
+    if free_w <= 0.5 || line_boxes.is_empty() { return }
+    let ln = line_boxes.len()
+    match jc {
+        .Center => {
+            let shift = free_w * 0.5
+            for fb in line_boxes { shift_subtree(mut boxes, fb, shift, 0.0) }
+        }
+        .FlexEnd => {
+            for fb in line_boxes { shift_subtree(mut boxes, fb, free_w, 0.0) }
+        }
+        .SpaceBetween => {
+            if ln > 1u64 {
+                let extra = free_w / (ln - 1u64).to_f32()
+                for fi in 1..ln {
+                    shift_subtree(mut boxes, line_boxes[fi], extra * fi.to_f32(), 0.0)
+                }
+            }
+        }
+        .SpaceAround => {
+            let step = free_w / ln.to_f32()
+            for fi in 0..ln {
+                shift_subtree(mut boxes, line_boxes[fi], step * (fi.to_f32() + 0.5), 0.0)
+            }
+        }
+        .SpaceEvenly => {
+            let step = free_w / (ln + 1u64).to_f32()
+            for fi in 0..ln {
+                shift_subtree(mut boxes, line_boxes[fi], step * (fi + 1u64).to_f32(), 0.0)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn apply_justify_vertical(mut boxes: Vec<LayoutBox>, col_boxes: Vec<crimson.core.BoxId>, jc: crimson.css.JustifyContent, free_h: f32) {
+    if free_h <= 0.5 || col_boxes.is_empty() { return }
+    let ln = col_boxes.len()
+    match jc {
+        .Center => {
+            let shift = free_h * 0.5
+            for fb in col_boxes { shift_subtree(mut boxes, fb, 0.0, shift) }
+        }
+        .FlexEnd => {
+            for fb in col_boxes { shift_subtree(mut boxes, fb, 0.0, free_h) }
+        }
+        .SpaceBetween => {
+            if ln > 1u64 {
+                let extra = free_h / (ln - 1u64).to_f32()
+                for fi in 1..ln {
+                    shift_subtree(mut boxes, col_boxes[fi], 0.0, extra * fi.to_f32())
+                }
+            }
+        }
+        .SpaceAround => {
+            let step = free_h / ln.to_f32()
+            for fi in 0..ln {
+                shift_subtree(mut boxes, col_boxes[fi], 0.0, step * (fi.to_f32() + 0.5))
+            }
+        }
+        .SpaceEvenly => {
+            let step = free_h / (ln + 1u64).to_f32()
+            for fi in 0..ln {
+                shift_subtree(mut boxes, col_boxes[fi], 0.0, step * (fi + 1u64).to_f32())
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn layout_flex_container(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    box_id: crimson.core.BoxId
+    st: crimson.css.ComputedStyle
+    kids: Vec<crimson.core.NodeId>
+    cx: f32
+    cy: f32
+    cw: f32
+    avail_h: f32
+    child_ctx: LayoutCtx
+    mut abs_kids: Vec<crimson.core.NodeId>
+    depth: u64
+) -> (f32, f32) {
+    let visible_kids: Vec<crimson.core.NodeId> = []
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None { continue }
+        if doc.nodes[k.index()].kind is .Text {
+            if crimson.core.collapse_whitespace(doc.nodes[k.index()].text).trim().is_empty() {
+                continue
+            }
+        }
+        if doc.nodes[k.index()].kind is .Comment { continue }
+        if doc.nodes[k.index()].kind is .Element && is_out_of_flow(kst) {
+            abs_kids.push(k)
+            continue
+        }
+        visible_kids.push(k)
+    }
+
+    let vn = visible_kids.len()
+    if vn == 0u64 { return (0.0, 0.0) }
+
+    sort_nodes_by_order(styles, mut visible_kids)
+
+    let is_row = (st.flex_direction is .Row) || (st.flex_direction is .RowReverse)
+    let is_rev = (st.flex_direction is .RowReverse) || (st.flex_direction is .ColumnReverse)
+    let rgap = eff_row_gap(st)
+    let cgap = eff_col_gap(st)
+
+    if is_row {
+        // Compute hypothetical main sizes for all flex items
+        let base_bws: Vec<f32> = Vec.filled<f32>(vn, 0.0)
+        let base_outers: Vec<f32> = Vec.filled<f32>(vn, 0.0)
+        let has_explicit: Vec<bool> = Vec.filled<bool>(vn, false)
+        for vi in 0..vn {
+            let vk = visible_kids[vi]
+            let kst = styles.get(vk)
+            let (bw, exp) = flex_item_base_border_w(doc, styles, fonts, vk, kst, cw)
+            base_bws[vi] = bw
+            base_outers[vi] = bw + kst.margin_left + kst.margin_right
+            has_explicit[vi] = exp
+        }
+
+        // Partition items into flex lines
+        let lines: Vec<Vec<u64>> = []
+        if !st.flex_wrap {
+            let single: Vec<u64> = []
+            for vi in 0..vn { single.push(vi) }
+            lines.push(move single)
+        } else {
+            let cur_line: Vec<u64> = []
+            let line_w: f32 = 0.0
+            for vi in 0..vn {
+                let ow = base_outers[vi]
+                let add_gap = if cur_line.is_empty() { 0.0 } else { cgap }
+                if !cur_line.is_empty() && line_w + add_gap + ow > cw + 0.5 {
+                    lines.push(move cur_line)
+                    cur_line = []
+                    cur_line.push(vi)
+                    line_w = ow
+                } else {
+                    cur_line.push(vi)
+                    line_w += add_gap + ow
+                }
+            }
+            if !cur_line.is_empty() {
+                lines.push(move cur_line)
+            }
+        }
+
+        // Handle flex-wrap: wrap-reverse by reversing line stacking order
+        if st.flex_wrap_reverse && lines.len() > 1u64 {
+            let rev_lines: Vec<Vec<u64>> = []
+            let li = lines.len()
+            while li > 0u64 {
+                li -= 1u64
+                let copy_line: Vec<u64> = []
+                for idx in lines[li] { copy_line.push(idx) }
+                rev_lines.push(move copy_line)
+            }
+            lines = move rev_lines
+        }
+
+        let cursor_y = cy
+        let max_used_w: f32 = 0.0
+        let num_lines = lines.len()
+
+        for line_i in 0..num_lines {
+            let line_indices: Vec<u64> = []
+            if is_rev {
+                let k = lines[line_i].len()
+                while k > 0u64 {
+                    k -= 1u64
+                    line_indices.push(lines[line_i][k])
+                }
+            } else {
+                for idx in lines[line_i] { line_indices.push(idx) }
+            }
+            let ln = line_indices.len()
+            if ln == 0u64 { continue }
+
+            let total_gap = cgap * (ln - 1u64).to_f32()
+            let sum_outer: f32 = 0.0
+            let total_grow: f32 = 0.0
+            let total_scaled_shrink: f32 = 0.0
+            for idx in line_indices {
+                let kst = styles.get(visible_kids[idx])
+                sum_outer += base_outers[idx]
+                total_grow += kst.flex_grow
+                total_scaled_shrink += kst.flex_shrink * crimson.core.max_f32(1.0, base_bws[idx])
+            }
+            let free_space = cw - total_gap - sum_outer
+
+            let line_boxes: Vec<crimson.core.BoxId> = []
+            let cursor_x = cx
+            let line_h: f32 = 0.0
+
+            for li_pos in 0..ln {
+                let vi = line_indices[li_pos]
+                let vk = visible_kids[vi]
+                let kst = styles.get(vk)
+                let target_bw = base_bws[vi]
+                let force_bw: f32 = 0.0
+                let want_shrink = false
+
+                if free_space > 0.5 && total_grow > 0.0 && kst.flex_grow > 0.0 {
+                    let grown = target_bw + free_space * (kst.flex_grow / total_grow)
+                    force_bw = clamp_border_width(kst, grown, cw)
+                } else if free_space < -0.5 && total_scaled_shrink > 0.0 && kst.flex_shrink > 0.0 {
+                    let overflow = -free_space
+                    let share = (kst.flex_shrink * crimson.core.max_f32(1.0, target_bw)) / total_scaled_shrink
+                    let shrunk = crimson.core.max_f32(item_min_border_width(kst, cw), target_bw - overflow * share)
+                    force_bw = clamp_border_width(kst, shrunk, cw)
+                } else if has_explicit[vi] {
+                    force_bw = clamp_border_width(kst, target_bw, cw)
+                } else {
+                    want_shrink = true
+                }
+
+                let item_avail = if force_bw > 0.0 {
+                    force_bw + kst.margin_left + kst.margin_right
+                } else {
+                    cw
+                }
+                let empty_floats: Vec<FloatRect> = []
+                let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cursor_x, cursor_y, item_avail, avail_h, want_shrink, child_ctx, force_bw, 0.0, mut empty_floats, depth + 1u64)
+                if kb.is_none() { continue }
+                let kw = boxes[kb.index()].margin_rect.w
+                let kh = boxes[kb.index()].margin_rect.h
+                cursor_x += kw
+                if li_pos + 1u64 < ln { cursor_x += cgap }
+                if kh > line_h { line_h = kh }
+                line_boxes.push(kb)
+                boxes[box_id.index()].children.push(kb)
+            }
+
+            // Compute actual free space after layout for justify-content
+            let actual_used: f32 = 0.0
+            for fb in line_boxes { actual_used += boxes[fb.index()].margin_rect.w }
+            if line_boxes.len() > 1u64 {
+                actual_used += cgap * (line_boxes.len() - 1u64).to_f32()
+            }
+            if actual_used > max_used_w { max_used_w = actual_used }
+            let rem_free = crimson.core.max_f32(0.0, cw - actual_used)
+            apply_justify_horizontal(mut boxes, line_boxes, st.justify_content, rem_free)
+
+            // Apply align-items / align-self vertically on every line
+            for fb in line_boxes {
+                let bh = boxes[fb.index()].margin_rect.h
+                if bh < line_h {
+                    let kst = boxes[fb.index()].style
+                    let eff_align = effective_item_align(st.align_items, kst.align_self)
+                    match eff_align {
+                        .Stretch => {
+                            if kst.height.is_auto() {
+                                let delta = line_h - bh
+                                boxes[fb.index()].content_rect.h += delta
+                                boxes[fb.index()].padding_rect.h += delta
+                                boxes[fb.index()].border_rect.h += delta
+                                boxes[fb.index()].margin_rect.h += delta
+                            }
+                        }
+                        .Center => shift_subtree(mut boxes, fb, 0.0, (line_h - bh) * 0.5)
+                        .FlexEnd => shift_subtree(mut boxes, fb, 0.0, line_h - bh)
+                        _ => ()
+                    }
+                }
+            }
+
+            cursor_y += line_h
+            if line_i + 1u64 < num_lines { cursor_y += rgap }
+        }
+
+        let content_h = cursor_y - cy
+        let final_used_w = crimson.core.min_f32(cw, max_used_w)
+        return (content_h, final_used_w)
+    }
+
+    // Flex Column (and ColumnReverse)
+    let ordered_indices: Vec<u64> = []
+    if is_rev {
+        let k = vn
+        while k > 0u64 {
+            k -= 1u64
+            ordered_indices.push(k)
+        }
+    } else {
+        for vi in 0..vn { ordered_indices.push(vi) }
+    }
+
+    let col_boxes: Vec<crimson.core.BoxId> = []
+    let cursor_y = cy
+    let max_used_w: f32 = 0.0
+    for pos in 0..vn {
+        let vi = ordered_indices[pos]
+        let vk = visible_kids[vi]
+        let kst = styles.get(vk)
+        let eff_align = effective_item_align(st.align_items, kst.align_self)
+        let want_shrink = kst.width.is_auto() && !(eff_align is .Stretch)
+        let empty_floats: Vec<FloatRect> = []
+        let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cx, cursor_y, cw, avail_h, want_shrink, child_ctx, 0.0, 0.0, mut empty_floats, depth + 1u64)
+        if kb.is_none() { continue }
+        let mh = boxes[kb.index()].margin_rect.h
+        let mw = boxes[kb.index()].margin_rect.w
+        if mw > max_used_w { max_used_w = mw }
+        if mw < cw {
+            match eff_align {
+                .Center => shift_subtree(mut boxes, kb, (cw - mw) * 0.5, 0.0)
+                .FlexEnd => shift_subtree(mut boxes, kb, cw - mw, 0.0)
+                _ => ()
+            }
+        }
+        cursor_y += mh
+        if pos + 1u64 < vn { cursor_y += rgap }
+        col_boxes.push(kb)
+        boxes[box_id.index()].children.push(kb)
+    }
+
+    // If container has explicit height, distribute flex-grow / justify-content vertically
+    let total_col_h = cursor_y - cy
+    if !st.height.is_auto() && !col_boxes.is_empty() {
+        let target_h = resolve_height(st, total_col_h, avail_h)
+        let free_h = crimson.core.max_f32(0.0, target_h - total_col_h)
+        if free_h > 0.5 {
+            let total_grow: f32 = 0.0
+            for cb in col_boxes { total_grow += boxes[cb.index()].style.flex_grow }
+            if total_grow > 0.0 {
+                let acc_shift: f32 = 0.0
+                for cb in col_boxes {
+                    if acc_shift > 0.01 {
+                        shift_subtree(mut boxes, cb, 0.0, acc_shift)
+                    }
+                    let fg = boxes[cb.index()].style.flex_grow
+                    if fg > 0.0 {
+                        let add_h = free_h * (fg / total_grow)
+                        boxes[cb.index()].content_rect.h += add_h
+                        boxes[cb.index()].padding_rect.h += add_h
+                        boxes[cb.index()].border_rect.h += add_h
+                        boxes[cb.index()].margin_rect.h += add_h
+                        acc_shift += add_h
+                    }
+                }
+                total_col_h = target_h
+            } else {
+                apply_justify_vertical(mut boxes, col_boxes, st.justify_content, free_h)
+            }
+        }
+    }
+    (total_col_h, max_used_w)
+}
+
+@derive(Copy)
+priv struct GridPlacement {
+    node_idx: u64
+    col_start: u64
+    col_span: u64
+    row_start: u64
+    row_span: u64
+}
+
+priv fn ensure_grid_rows(mut occ: Vec<Vec<bool>>, want_rows: u64, num_cols: u64) {
+    while occ.len() < want_rows {
+        occ.push(Vec.filled<bool>(num_cols, false))
+    }
+}
+
+priv fn grid_rect_free(occ: Vec<Vec<bool>>, r0: u64, rspan: u64, c0: u64, cspan: u64, num_cols: u64) -> bool {
+    if c0 + cspan > num_cols { return false }
+    for r in r0..(r0 + rspan) {
+        if r >= occ.len() { continue }
+        for c in c0..(c0 + cspan) {
+            if occ[r][c] { return false }
+        }
+    }
+    true
+}
+
+priv fn mark_grid_rect(mut occ: Vec<Vec<bool>>, r0: u64, rspan: u64, c0: u64, cspan: u64, num_cols: u64) {
+    ensure_grid_rows(mut occ, r0 + rspan, num_cols)
+    for r in r0..(r0 + rspan) {
+        for c in c0..(c0 + cspan) {
+            if c < num_cols { occ[r][c] = true }
+        }
+    }
+}
+
+priv fn resolve_grid_line(line: i16, track_count: u64) -> u64 {
+    if line > 0i16 {
+        let z = (line - 1i16).to_u64()
+        if z > track_count { track_count } else { z }
+    } else if line < 0i16 {
+        let total = track_count.to_i64() + 1 + line.to_i64()
+        if total < 0 { 0u64 } else if total.to_u64() > track_count { track_count } else { total.to_u64() }
+    } else {
+        0u64
+    }
+}
+
+priv fn resolve_axis_placement(start_line: i16, end_line: i16, span_hint: u16, track_count: u64) -> (bool, u64, u64) {
+    let sp = if span_hint < 1u16 { 1u64 } else { span_hint.to_u64() }
+    if start_line != 0i16 && end_line != 0i16 {
+        let s = resolve_grid_line(start_line, track_count)
+        let e = resolve_grid_line(end_line, track_count)
+        if e > s {
+            let cs = if s >= track_count { track_count - 1u64 } else { s }
+            let span = crimson.core.max_f32(1.0, (e - cs).to_f32()).to_u64()
+            let clamped_span = if cs + span > track_count { track_count - cs } else { span }
+            return (true, cs, if clamped_span < 1u64 { 1u64 } else { clamped_span })
+        }
+        let cs = if s >= track_count { track_count - 1u64 } else { s }
+        return (true, cs, 1u64)
+    }
+    if start_line != 0i16 {
+        let s = resolve_grid_line(start_line, track_count)
+        let cs = if s >= track_count { track_count - 1u64 } else { s }
+        let clamped_span = if cs + sp > track_count { track_count - cs } else { sp }
+        return (true, cs, if clamped_span < 1u64 { 1u64 } else { clamped_span })
+    }
+    if end_line != 0i16 {
+        let e = resolve_grid_line(end_line, track_count)
+        let clamped_sp = if sp > track_count { track_count } else { sp }
+        let cs = if e >= clamped_sp { e - clamped_sp } else { 0u64 }
+        return (true, cs, if clamped_sp < 1u64 { 1u64 } else { clamped_sp })
+    }
+    let clamped_sp = if sp > track_count { track_count } else { sp }
+    (false, 0u64, if clamped_sp < 1u64 { 1u64 } else { clamped_sp })
+}
+
+priv fn layout_grid_container(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    box_id: crimson.core.BoxId
+    st: crimson.css.ComputedStyle
+    kids: Vec<crimson.core.NodeId>
+    cx: f32
+    cy: f32
+    cw: f32
+    avail_h: f32
+    child_ctx: LayoutCtx
+    mut abs_kids: Vec<crimson.core.NodeId>
+    depth: u64
+) -> (f32, f32) {
+    let visible_kids: Vec<crimson.core.NodeId> = []
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None { continue }
+        if doc.nodes[k.index()].kind is .Comment { continue }
+        if doc.nodes[k.index()].kind is .Text {
+            if crimson.core.collapse_whitespace(doc.nodes[k.index()].text).trim().is_empty() {
+                continue
+            }
+        }
+        if doc.nodes[k.index()].kind is .Element && is_out_of_flow(kst) {
+            abs_kids.push(k)
+            continue
+        }
+        visible_kids.push(k)
+    }
+
+    let vn = visible_kids.len()
+    if vn == 0u64 { return (0.0, 0.0) }
+
+    let rgap = eff_row_gap(st)
+    let cgap = eff_col_gap(st)
+
+    // Build column tracks list
+    let col_tracks: Vec<crimson.css.GridTrack> = []
+    if st.grid_min_col_px > 0.0 {
+        let fit = ((cw + cgap) / (st.grid_min_col_px + cgap)).to_i64()
+        let cnt: u64 = if fit < 1 { 1u64 } else { fit.to_u64() }
+        for _ in 0..cnt {
+            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
+        }
+    } else if st.grid_col_tracks_id > 0u32 {
+        col_tracks = styles.col_tracks(st.grid_col_tracks_id)
+    }
+    if col_tracks.is_empty() {
+        let cnt: u64 = if st.grid_cols > 0u8 { st.grid_cols.to_u64() } else { 1u64 }
+        for _ in 0..cnt {
+            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
+        }
+    }
+
+    let num_cols = col_tracks.len()
+    let row_tracks = styles.row_tracks(st.grid_row_tracks_id)
+    let explicit_row_count = if row_tracks.len() > 0u64 { row_tracks.len() } else { 1u64 }
+
+    // 2D occupancy grid placement
+    let occ: Vec<Vec<bool>> = []
+    let placements: Vec<GridPlacement> = Vec.filled<GridPlacement>(vn, GridPlacement { node_idx: 0u64, col_start: 0u64, col_span: 1u64, row_start: 0u64, row_span: 1u64 })
+    let placed: Vec<bool> = Vec.filled<bool>(vn, false)
+
+    // Pass A: items with an explicit grid-row placement
+    for vi in 0..vn {
+        let kst = styles.get(visible_kids[vi])
+        let has_row = kst.grid_row_start != 0i16 || kst.grid_row_end != 0i16
+        if !has_row { continue }
+        let (has_col, c0, cspan) = resolve_axis_placement(kst.grid_col_start, kst.grid_col_end, kst.grid_col_span, num_cols)
+        let rspan: u64 = if kst.grid_row_start > 0i16 && kst.grid_row_end > kst.grid_row_start {
+            (kst.grid_row_end - kst.grid_row_start).to_u64()
+        } else if kst.grid_row_span > 1u16 {
+            kst.grid_row_span.to_u64()
+        } else {
+            1u64
+        }
+        let r0: u64 = if kst.grid_row_start > 0i16 {
+            (kst.grid_row_start - 1i16).to_u64()
+        } else if kst.grid_row_end > 0i16 {
+            let e = (kst.grid_row_end - 1i16).to_u64()
+            if e >= rspan { e - rspan } else { 0u64 }
+        } else {
+            0u64
+        }
+        let fc0 = if has_col {
+            c0
+        } else {
+            let cc: u64 = 0
+            while !grid_rect_free(occ, r0, rspan, cc, cspan, num_cols) && cc + cspan <= num_cols {
+                cc += 1u64
+            }
+            if cc + cspan > num_cols { 0u64 } else { cc }
+        }
+        mark_grid_rect(mut occ, r0, rspan, fc0, cspan, num_cols)
+        placements[vi] = GridPlacement { node_idx: vi, col_start: fc0, col_span: cspan, row_start: r0, row_span: rspan }
+        placed[vi] = true
+    }
+
+    // Pass B: auto-row items (both explicit-column and fully-auto) in document order
+    let cur_r: u64 = 0
+    let cur_c: u64 = 0
+    for vi in 0..vn {
+        if placed[vi] { continue }
+        let kst = styles.get(visible_kids[vi])
+        let (has_col, exp_c0, cspan) = resolve_axis_placement(kst.grid_col_start, kst.grid_col_end, kst.grid_col_span, num_cols)
+        let rspan: u64 = if kst.grid_row_span < 1u16 { 1u64 } else { kst.grid_row_span.to_u64() }
+        if has_col {
+            if exp_c0 < cur_c {
+                cur_r += 1u64
+            }
+            let rr = cur_r
+            while !grid_rect_free(occ, rr, rspan, exp_c0, cspan, num_cols) && rr < 512u64 {
+                rr += 1u64
+            }
+            mark_grid_rect(mut occ, rr, rspan, exp_c0, cspan, num_cols)
+            placements[vi] = GridPlacement { node_idx: vi, col_start: exp_c0, col_span: cspan, row_start: rr, row_span: rspan }
+            placed[vi] = true
+            cur_r = rr
+            cur_c = exp_c0 + cspan
+        } else {
+            let guard: u64 = 0
+            while guard < 4096u64 {
+                if cur_c + cspan > num_cols {
+                    cur_r += 1u64
+                    cur_c = 0u64
+                }
+                if grid_rect_free(occ, cur_r, rspan, cur_c, cspan, num_cols) {
+                    break
+                }
+                cur_c += 1u64
+                guard += 1u64
+            }
+            mark_grid_rect(mut occ, cur_r, rspan, cur_c, cspan, num_cols)
+            placements[vi] = GridPlacement { node_idx: vi, col_start: cur_c, col_span: cspan, row_start: cur_r, row_span: rspan }
+            placed[vi] = true
+            cur_c += cspan
+        }
+    }
+
+    let num_rows = if occ.len() > explicit_row_count { occ.len() } else { explicit_row_count }
+    if num_rows == 0u64 { return (0.0, 0.0) }
+
+    // Resolve column widths (Px, Percent, Auto, MinMax, Fr)
+    let total_col_gap = cgap * (num_cols - 1u64).to_f32()
+    let avail_track_w = crimson.core.max_f32(1.0, cw - total_col_gap)
+    let col_w: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
+    let used_non_fr: f32 = 0.0
+    let total_fr: f32 = 0.0
+
+    for ci in 0..num_cols {
+        let tr = col_tracks[ci]
+        match tr.kind {
+            .Px => {
+                col_w[ci] = tr.value
+                used_non_fr += tr.value
+            }
+            .Percent => {
+                let w = cw * (tr.value / 100.0)
+                col_w[ci] = w
+                used_non_fr += w
+            }
+            .Auto => {
+                let max_intr: f32 = 0.0
+                for p in placements {
+                    if p.col_start == ci && p.col_span == 1u64 {
+                        let iw = estimate_intrinsic_width(doc, styles, fonts, visible_kids[p.node_idx], 0u64)
+                        if iw > max_intr { max_intr = iw }
+                    }
+                }
+                let w = if max_intr > 0.0 { crimson.core.min_f32(avail_track_w, max_intr) } else { 24.0 }
+                col_w[ci] = w
+                used_non_fr += w
+            }
+            .MinMax => {
+                col_w[ci] = tr.value
+                if tr.max_is_fr {
+                    total_fr += tr.max_value
+                } else {
+                    used_non_fr += tr.max_value
+                    col_w[ci] = tr.max_value
+                }
+            }
+            .Fr => {
+                total_fr += tr.value
+            }
+        }
+    }
+
+    if total_fr > 0.0 {
+        let rem_w = crimson.core.max_f32(0.0, avail_track_w - used_non_fr)
+        for ci in 0..num_cols {
+            let tr = col_tracks[ci]
+            if tr.kind is .Fr {
+                col_w[ci] = crimson.core.max_f32(1.0, rem_w * (tr.value / total_fr))
+            } else if tr.kind is .MinMax && tr.max_is_fr {
+                let share = rem_w * (tr.max_value / total_fr)
+                col_w[ci] = crimson.core.max_f32(tr.value, share)
+            }
+        }
+    }
+
+    let col_x: Vec<f32> = Vec.filled<f32>(num_cols, cx)
+    for ci in 1..num_cols {
+        col_x[ci] = col_x[ci - 1u64] + col_w[ci - 1u64] + cgap
+    }
+
+    // Initialize explicit row track heights (if `grid-template-rows` is set)
+    let row_h: Vec<f32> = Vec.filled<f32>(num_rows, 0.0)
+    let row_is_fixed: Vec<bool> = Vec.filled<bool>(num_rows, false)
+    let def_container_h = if !st.height.is_auto() { resolve_height(st, 0.0, avail_h) } else { 0.0 }
+    let used_fixed_rh: f32 = 0.0
+    let total_row_fr: f32 = 0.0
+    for ri in 0..row_tracks.len() {
+        if ri >= num_rows { break }
+        let tr = row_tracks[ri]
+        match tr.kind {
+            .Px => {
+                row_h[ri] = tr.value
+                row_is_fixed[ri] = true
+                used_fixed_rh += tr.value
+            }
+            .Percent => {
+                if def_container_h > 0.0 {
+                    let rh = def_container_h * (tr.value / 100.0)
+                    row_h[ri] = rh
+                    row_is_fixed[ri] = true
+                    used_fixed_rh += rh
+                }
+            }
+            .Fr => {
+                total_row_fr += tr.value
+            }
+            .MinMax => {
+                row_h[ri] = tr.value
+                if tr.max_is_fr {
+                    total_row_fr += tr.max_value
+                } else {
+                    row_h[ri] = tr.max_value
+                    row_is_fixed[ri] = true
+                    used_fixed_rh += tr.max_value
+                }
+            }
+            _ => ()
+        }
+    }
+    if total_row_fr > 0.0 && def_container_h > 0.0 {
+        let total_rgap = rgap * (num_rows - 1u64).to_f32()
+        let rem_h = crimson.core.max_f32(0.0, def_container_h - total_rgap - used_fixed_rh)
+        for ri in 0..row_tracks.len() {
+            if ri >= num_rows { break }
+            let tr = row_tracks[ri]
+            if tr.kind is .Fr {
+                row_h[ri] = crimson.core.max_f32(0.0, rem_h * (tr.value / total_row_fr))
+            } else if tr.kind is .MinMax && tr.max_is_fr {
+                row_h[ri] = crimson.core.max_f32(tr.value, rem_h * (tr.max_value / total_row_fr))
+            }
+        }
+    }
+
+    // Lay out all grid items at their resolved column X and width (temporary Y = cy, shifted once row heights finalize)
+    let item_boxes: Vec<crimson.core.BoxId> = Vec.filled<crimson.core.BoxId>(vn, crimson.core.BoxId.none())
+    for vi in 0..vn {
+        let p = placements[vi]
+        let vk = visible_kids[p.node_idx]
+        let cell_x = col_x[p.col_start]
+        let cell_w: f32 = 0.0
+        for ci in p.col_start..(p.col_start + p.col_span) {
+            cell_w += col_w[ci]
+            if ci + 1u64 < p.col_start + p.col_span { cell_w += cgap }
+        }
+        let empty_floats: Vec<FloatRect> = []
+        let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cell_x, cy, cell_w, avail_h, false, child_ctx, 0.0, 0.0, mut empty_floats, depth + 1u64)
+        item_boxes[vi] = kb
+        if kb.is_some() {
+            boxes[box_id.index()].children.push(kb)
+            if p.row_span == 1u64 && !row_is_fixed[p.row_start] {
+                let kh = boxes[kb.index()].margin_rect.h
+                if kh > row_h[p.row_start] { row_h[p.row_start] = kh }
+            }
+        }
+    }
+
+    // Ensure multi-row spanning items have sufficient combined row height
+    for vi in 0..vn {
+        let kb = item_boxes[vi]
+        if kb.is_none() { continue }
+        let p = placements[vi]
+        if p.row_span <= 1u64 { continue }
+        let kh = boxes[kb.index()].margin_rect.h
+        let span_h: f32 = 0.0
+        for r in p.row_start..(p.row_start + p.row_span) {
+            span_h += row_h[r]
+            if r + 1u64 < p.row_start + p.row_span { span_h += rgap }
+        }
+        if kh > span_h {
+            row_h[p.row_start + p.row_span - 1u64] += kh - span_h
+        }
+    }
+
+    // Compute final row Y coordinates
+    let row_y: Vec<f32> = Vec.filled<f32>(num_rows, cy)
+    for ri in 1..num_rows {
+        row_y[ri] = row_y[ri - 1u64] + row_h[ri - 1u64] + rgap
+    }
+
+    // Shift items to final row Y and stretch auto-height items to their spanned row height
+    for vi in 0..vn {
+        let kb = item_boxes[vi]
+        if kb.is_none() { continue }
+        let p = placements[vi]
+        let target_y = row_y[p.row_start]
+        let dy = target_y - boxes[kb.index()].margin_rect.y
+        if dy > 0.01 || dy < -0.01 {
+            shift_subtree(mut boxes, kb, 0.0, dy)
+        }
+        let span_h: f32 = 0.0
+        for r in p.row_start..(p.row_start + p.row_span) {
+            span_h += row_h[r]
+            if r + 1u64 < p.row_start + p.row_span { span_h += rgap }
+        }
+        let bh = boxes[kb.index()].margin_rect.h
+        if bh < span_h && boxes[kb.index()].style.height.is_auto() {
+            let delta = span_h - bh
+            boxes[kb.index()].content_rect.h += delta
+            boxes[kb.index()].padding_rect.h += delta
+            boxes[kb.index()].border_rect.h += delta
+            boxes[kb.index()].margin_rect.h += delta
+        }
+    }
+
+    let total_h = (row_y[num_rows - 1u64] + row_h[num_rows - 1u64]) - cy
+    (total_h, cw)
+}
