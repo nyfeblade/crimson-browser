@@ -1,0 +1,212 @@
+/// Streaming ring/sliding-buffer IPC frame decoder (`crimson.ipc`).
+/// Handles arbitrary chunk boundaries (1-byte trickle reads, multi-frame coalesced reads,
+/// partial headers/payloads), enforces strict frame/string/buffer DoS ceilings, and
+/// compacts consumed memory with zero unbounded growth.
+namespace crimson.ipc
+
+priv const COMPACT_THRESHOLD_BYTES: u64 = 4096u64
+
+@derive(Eq, Show)
+pub enum IpcDecodeStatus {
+    NeedMore
+    Message(IpcMsg)
+    ProtocolError(str)
+}
+
+pub struct IpcStreamDecoder {
+    priv buf: Vec<u8>
+    priv read_pos: u64
+    pub max_frame_bytes: u64
+    pub max_str_bytes: u64
+    pub max_buffer_bytes: u64
+    priv poison_reason: Option<str>
+    priv frames_decoded: u64
+    priv compactions: u64
+}
+
+pub fn IpcStreamDecoder.new() -> IpcStreamDecoder {
+    IpcStreamDecoder {
+        buf: []
+        read_pos: 0u64
+        max_frame_bytes: MAX_IPC_FRAME_BYTES
+        max_str_bytes: MAX_IPC_STRING_BYTES
+        max_buffer_bytes: (MAX_IPC_FRAME_BYTES + IPC_FRAME_HEADER_BYTES) * 2u64
+        poison_reason: .None
+        frames_decoded: 0u64
+        compactions: 0u64
+    }
+}
+
+/// Construct a decoder with tighter custom DoS ceilings (never exceeds global hard caps).
+pub fn IpcStreamDecoder.with_limits(frame_limit: u64, str_limit: u64) -> IpcStreamDecoder {
+    let clamped_frame = if frame_limit == 0u64 {
+        1u64
+    } else if frame_limit > MAX_IPC_FRAME_BYTES {
+        MAX_IPC_FRAME_BYTES
+    } else {
+        frame_limit
+    }
+    let clamped_str = if str_limit > clamped_frame {
+        clamped_frame
+    } else if str_limit > MAX_IPC_STRING_BYTES {
+        MAX_IPC_STRING_BYTES
+    } else {
+        str_limit
+    }
+    IpcStreamDecoder {
+        buf: []
+        read_pos: 0u64
+        max_frame_bytes: clamped_frame
+        max_str_bytes: clamped_str
+        max_buffer_bytes: (clamped_frame + IPC_FRAME_HEADER_BYTES) * 2u64
+        poison_reason: .None
+        frames_decoded: 0u64
+        compactions: 0u64
+    }
+}
+
+/// Number of unread bytes currently buffered.
+pub fn IpcStreamDecoder.buffered_bytes(dec: IpcStreamDecoder) -> u64 {
+    if dec.read_pos >= dec.buf.len() { 0u64 } else { dec.buf.len() - dec.read_pos }
+}
+
+/// Underlying backing vector length (verifies consumed bytes are compacted).
+pub fn IpcStreamDecoder.raw_buffer_len(dec: IpcStreamDecoder) -> u64 {
+    dec.buf.len()
+}
+
+pub fn IpcStreamDecoder.frames_decoded(dec: IpcStreamDecoder) -> u64 {
+    dec.frames_decoded
+}
+
+pub fn IpcStreamDecoder.compactions(dec: IpcStreamDecoder) -> u64 {
+    dec.compactions
+}
+
+pub fn IpcStreamDecoder.is_poisoned(dec: IpcStreamDecoder) -> bool {
+    dec.poison_reason is .Some(_)
+}
+
+/// Compact consumed leading bytes out of the internal sliding buffer.
+pub fn IpcStreamDecoder.compact(mut dec: IpcStreamDecoder) {
+    if dec.read_pos == 0u64 { return }
+    let total = dec.buf.len()
+    if dec.read_pos >= total {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.compactions += 1u64
+        return
+    }
+    let rem = total - dec.read_pos
+    let fresh: Vec<u8> = Vec.with_capacity<u8>(rem)
+    fresh.push_bytes(dec.buf.view_of()[dec.read_pos..total])
+    dec.buf = move fresh
+    dec.read_pos = 0u64
+    dec.compactions += 1u64
+}
+
+/// Reset decoder state, clearing buffered bytes and any fatal protocol error.
+pub fn IpcStreamDecoder.reset(mut dec: IpcStreamDecoder) {
+    dec.buf.clear()
+    dec.read_pos = 0u64
+    dec.poison_reason = .None
+}
+
+/// Append raw incoming transport bytes into the decoder buffer with bounded memory growth.
+pub fn IpcStreamDecoder.push(mut dec: IpcStreamDecoder, chunk: [u8]) {
+    if dec.poison_reason is .Some(_) || chunk.len() == 0u64 { return }
+    // Reclaim consumed prefix before enforcing buffer cap.
+    if dec.read_pos > 0u64 {
+        let unread = dec.buffered_bytes()
+        if dec.buf.len() + chunk.len() > dec.max_buffer_bytes || dec.read_pos >= COMPACT_THRESHOLD_BYTES {
+            dec.compact()
+        }
+        if unread + chunk.len() > dec.max_buffer_bytes {
+            dec.buf.clear()
+            dec.read_pos = 0u64
+            dec.poison_reason = .Some("stream buffer limit exceeded")
+            return
+        }
+    } else if dec.buf.len() + chunk.len() > dec.max_buffer_bytes {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poison_reason = .Some("stream buffer limit exceeded")
+        return
+    }
+    dec.buf.push_bytes(chunk)
+}
+
+/// Attempt to decode the next complete message from buffered bytes.
+pub fn IpcStreamDecoder.next_msg(mut dec: IpcStreamDecoder) -> IpcDecodeStatus {
+    if dec.poison_reason is .Some(reason) {
+        return .ProtocolError(reason.clone())
+    }
+    let avail = dec.buffered_bytes()
+    if avail < IPC_FRAME_HEADER_BYTES {
+        if dec.read_pos > 0u64 && avail == 0u64 {
+            dec.compact()
+        }
+        return .NeedMore
+    }
+    let view = dec.buf.view_of()
+    let .Some(plen32) = read_u32_le(view, dec.read_pos) else {
+        return .NeedMore
+    }
+    let plen = plen32.to_u64()
+    if plen == 0u64 {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poison_reason = .Some("zero-length IPC frame")
+        return .ProtocolError("zero-length IPC frame")
+    }
+    if plen > dec.max_frame_bytes {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poison_reason = .Some("IPC frame exceeds max size")
+        return .ProtocolError("IPC frame exceeds max size")
+    }
+    let needed = IPC_FRAME_HEADER_BYTES + plen
+    if avail < needed {
+        return .NeedMore
+    }
+    let payload_start = dec.read_pos + IPC_FRAME_HEADER_BYTES
+    let payload_end = payload_start + plen
+    let status = decode_payload_strict(
+        view[payload_start..payload_end],
+        dec.max_frame_bytes,
+        dec.max_str_bytes
+    )
+    match status {
+        .Message(msg) => {
+            dec.read_pos = payload_end
+            dec.frames_decoded += 1u64
+            if dec.read_pos >= dec.buf.len() {
+                dec.compact()
+            } else if dec.read_pos >= COMPACT_THRESHOLD_BYTES && dec.read_pos * 2u64 >= dec.buf.len() {
+                dec.compact()
+            }
+            .Message(move msg)
+        }
+        .ProtocolError(reason) => {
+            dec.buf.clear()
+            dec.read_pos = 0u64
+            dec.poison_reason = .Some(reason.clone())
+            .ProtocolError(reason)
+        }
+        .NeedMore => .NeedMore
+    }
+}
+
+/// Push `chunk` and drain all complete messages currently available, stopping on `.NeedMore` or first error.
+pub fn IpcStreamDecoder.drain_chunk(mut dec: IpcStreamDecoder, chunk: [u8]) -> (Vec<IpcMsg>, Option<str>) {
+    dec.push(chunk)
+    let msgs: Vec<IpcMsg> = []
+    while true {
+        match dec.next_msg() {
+            .Message(m) => msgs.push(move m)
+            .NeedMore => return (move msgs, .None)
+            .ProtocolError(err) => return (move msgs, .Some(err))
+        }
+    }
+    (move msgs, .None)
+}

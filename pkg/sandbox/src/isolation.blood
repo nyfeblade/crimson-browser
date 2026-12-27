@@ -1,0 +1,442 @@
+/// Multi-process Site-Isolation `ProcessTable` (`crimson.sandbox`).
+/// Enforces strict cross-origin process swap on navigation, same-origin process sharing only
+/// for valid HTTP(S) origins, strict isolation of `about:` / `file://` / opaque origins,
+/// renderer crash recovery with fresh PID replacement, and bounded process caps with LRU reaping.
+namespace crimson.sandbox
+
+pub const DEFAULT_RENDERER_MEMORY_BUDGET_MB: u32 = 256u32
+priv const INITIAL_RENDERER_PID: u32 = 1000u32
+
+@derive(Copy, Eq, Show)
+pub enum ProcState {
+    Alive
+    Crashed
+    Terminated
+}
+
+@derive(Eq, Show)
+pub struct RendererProc {
+    pub pid: u32
+    pub site_key: str
+    pub tab_ids: Vec<u32>
+    pub state: ProcState
+    pub memory_budget_mb: u32
+    pub shareable: bool
+    pub last_active_tick: u64
+    pub crash_reason: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProcessAssignment {
+    pub pid: u32
+    pub swapped: bool
+    pub spawned: bool
+    pub prev_pid: Option<u32>
+    pub reaped_pid: Option<u32>
+}
+
+@derive(Eq, Show)
+pub struct CrashRecoveryResult {
+    pub crashed_pid: u32
+    pub site_key: str
+    pub detached_tabs: Vec<u32>
+    pub replacement_pid: Option<u32>
+}
+
+pub struct ProcessTable {
+    pub procs: Vec<RendererProc>
+    pub max_active_procs: u32
+    pub default_memory_budget_mb: u32
+    priv next_pid: u32
+    priv logical_tick: u64
+    pub total_swaps: u64
+    pub total_crashes: u64
+    pub total_reaped: u64
+}
+
+pub fn ProcessTable.new(max_active_procs: u32) -> ProcessTable {
+    ProcessTable.with_budget(max_active_procs, DEFAULT_RENDERER_MEMORY_BUDGET_MB)
+}
+
+pub fn ProcessTable.with_budget(max_active_procs: u32, memory_budget_mb: u32) -> ProcessTable {
+    let cap = if max_active_procs == 0u32 { 1u32 } else { max_active_procs }
+    let budget = if memory_budget_mb == 0u32 { DEFAULT_RENDERER_MEMORY_BUDGET_MB } else { memory_budget_mb }
+    ProcessTable {
+        procs: []
+        max_active_procs: cap
+        default_memory_budget_mb: budget
+        next_pid: INITIAL_RENDERER_PID
+        logical_tick: 0u64
+        total_swaps: 0u64
+        total_crashes: 0u64
+        total_reaped: 0u64
+    }
+}
+
+priv fn contains_u32(xs: [u32], target: u32) -> bool {
+    let n = xs.len()
+    for i in 0..n {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn remove_u32(xs: [u32], target: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = xs.len()
+    for i in 0..n {
+        if xs[i] != target {
+            out.push(xs[i])
+        }
+    }
+    out
+}
+
+priv fn clone_proc(p: RendererProc) -> RendererProc {
+    RendererProc {
+        pid: p.pid
+        site_key: p.site_key.clone()
+        tab_ids: p.tab_ids.clone()
+        state: p.state
+        memory_budget_mb: p.memory_budget_mb
+        shareable: p.shareable
+        last_active_tick: p.last_active_tick
+        crash_reason: p.crash_reason.clone()
+    }
+}
+
+priv fn find_alive_proc_index_for_tab(table: ProcessTable, tab_id: u32) -> Option<u64> {
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive && contains_u32(table.procs[i].tab_ids.view_of(), tab_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_alive_shareable_index(table: ProcessTable, site_key: str) -> Option<u64> {
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive && table.procs[i].shareable && table.procs[i].site_key == site_key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_proc_index_by_pid(table: ProcessTable, pid: u32) -> Option<u64> {
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].pid == pid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Number of currently `.Alive` renderer processes.
+pub fn ProcessTable.active_proc_count(table: ProcessTable) -> u32 {
+    let count: u32 = 0u32
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive {
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Number of currently `.Alive` renderer processes that have zero attached tabs (idle candidates for LRU reaping).
+pub fn ProcessTable.idle_proc_count(table: ProcessTable) -> u32 {
+    let count: u32 = 0u32
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive && table.procs[i].tab_ids.is_empty() {
+            count += 1u32
+        }
+    }
+    count
+}
+
+/// Look up the `.Alive` renderer PID currently hosting `tab_id`.
+pub fn ProcessTable.find_tab_pid(table: ProcessTable, tab_id: u32) -> Option<u32> {
+    if find_alive_proc_index_for_tab(table, tab_id) is .Some(idx) {
+        .Some(table.procs[idx].pid)
+    } else {
+        .None
+    }
+}
+
+/// Return a snapshot copy of the `RendererProc` entry for `pid`.
+pub fn ProcessTable.get_proc(table: ProcessTable, pid: u32) -> Option<RendererProc> {
+    if find_proc_index_by_pid(table, pid) is .Some(idx) {
+        .Some(clone_proc(table.procs[idx]))
+    } else {
+        .None
+    }
+}
+
+/// Reap the least-recently-used idle `.Alive` process (one with zero attached tabs).
+pub fn ProcessTable.reap_lru_idle_proc(mut table: ProcessTable) -> Option<u32> {
+    let best_idx: Option<u64> = .None
+    let best_tick: u64 = 0u64
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive && table.procs[i].tab_ids.is_empty() {
+            if best_idx is .None || table.procs[i].last_active_tick < best_tick {
+                best_idx = .Some(i)
+                best_tick = table.procs[i].last_active_tick
+            }
+        }
+    }
+    if best_idx is .Some(idx) {
+        let rpid = table.procs[idx].pid
+        table.procs[idx].state = .Terminated
+        table.total_reaped += 1u64
+        return .Some(rpid)
+    }
+    .None
+}
+
+/// Fallback eviction when all active slots have attached tabs: evict the oldest LRU background process
+/// rather than ever co-locating cross-origin tabs in the same renderer.
+priv fn evict_lru_active_proc(mut table: ProcessTable) -> Option<u32> {
+    let best_idx: Option<u64> = .None
+    let best_tick: u64 = 0u64
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive {
+            if best_idx is .None || table.procs[i].last_active_tick < best_tick {
+                best_idx = .Some(i)
+                best_tick = table.procs[i].last_active_tick
+            }
+        }
+    }
+    if best_idx is .Some(idx) {
+        let rpid = table.procs[idx].pid
+        table.procs[idx].tab_ids.clear()
+        table.procs[idx].state = .Terminated
+        table.total_reaped += 1u64
+        return .Some(rpid)
+    }
+    .None
+}
+
+/// Reap every currently idle `.Alive` renderer process, returning their PIDs.
+pub fn ProcessTable.reap_all_idle_procs(mut table: ProcessTable) -> Vec<u32> {
+    let reaped: Vec<u32> = []
+    let n = table.procs.len()
+    for i in 0..n {
+        if table.procs[i].state == .Alive && table.procs[i].tab_ids.is_empty() {
+            table.procs[i].state = .Terminated
+            table.total_reaped += 1u64
+            reaped.push(table.procs[i].pid)
+        }
+    }
+    reaped
+}
+
+/// Detach `tab_id` from its current `.Alive` renderer process (making the process idle if no tabs remain).
+pub fn ProcessTable.close_tab(mut table: ProcessTable, tab_id: u32) -> Option<u32> {
+    let .Some(idx) = find_alive_proc_index_for_tab(table, tab_id) else {
+        return .None
+    }
+    let pid = table.procs[idx].pid
+    table.procs[idx].tab_ids = remove_u32(table.procs[idx].tab_ids.view_of(), tab_id)
+    .Some(pid)
+}
+
+/// Assign `tab_id` to the renderer process responsible for `raw_url`.
+/// Enforces strict cross-origin process swap, same-origin sharing only for HTTP(S),
+/// per-tab isolation for `about:` / `file://` / opaque URLs, and max-process cap via LRU reaping.
+pub fn ProcessTable.assign_tab_to_url(mut table: ProcessTable, tab_id: u32, raw_url: str) -> ProcessAssignment {
+    table.logical_tick += 1u64
+    let tick = table.logical_tick
+    let site_key = site_isolation_key(raw_url)
+    let shareable = is_shareable_site_key(site_key)
+    let is_ephemeral_opaque = site_key.starts_with("opaque://")
+
+    let cur_idx = find_alive_proc_index_for_tab(table, tab_id)
+    let prev_pid: Option<u32> = if cur_idx is .Some(ci) {
+        .Some(table.procs[ci].pid)
+    } else {
+        .None
+    }
+
+    // Same-origin stay on current process (except opaque unique origins which always isolate fresh).
+    if cur_idx is .Some(ci) {
+        if table.procs[ci].site_key == site_key && !is_ephemeral_opaque {
+            table.procs[ci].last_active_tick = tick
+            return ProcessAssignment {
+                pid: table.procs[ci].pid
+                swapped: false
+                spawned: false
+                prev_pid
+                reaped_pid: .None
+            }
+        }
+        // Cross-origin navigation: detach tab from previous renderer before swapping.
+        table.procs[ci].tab_ids = remove_u32(table.procs[ci].tab_ids.view_of(), tab_id)
+    }
+
+    // Reuse existing alive renderer ONLY if this origin is shareable (`http://` / `https://`).
+    if shareable {
+        if find_alive_shareable_index(table, site_key) is .Some(ti) {
+            if !contains_u32(table.procs[ti].tab_ids.view_of(), tab_id) {
+                table.procs[ti].tab_ids.push(tab_id)
+            }
+            table.procs[ti].last_active_tick = tick
+            let target_pid = table.procs[ti].pid
+            let swapped = if prev_pid is .Some(old) { old != target_pid } else { false }
+            if swapped {
+                table.total_swaps += 1u64
+            }
+            return ProcessAssignment {
+                pid: target_pid
+                swapped
+                spawned: false
+                prev_pid
+                reaped_pid: .None
+            }
+        }
+    }
+
+    // Spawn a fresh isolated renderer process, enforcing `max_active_procs` via LRU reaping.
+    let reaped_pid: Option<u32> = .None
+    if table.active_proc_count() >= table.max_active_procs {
+        if table.reap_lru_idle_proc() is .Some(rpid) {
+            reaped_pid = .Some(rpid)
+        } else if evict_lru_active_proc(mut table) is .Some(epid) {
+            reaped_pid = .Some(epid)
+        }
+    }
+
+    let new_pid = table.next_pid
+    table.next_pid += 1u32
+    let tabs: Vec<u32> = [tab_id]
+    table.procs.push(RendererProc {
+        pid: new_pid
+        site_key
+        tab_ids: move tabs
+        state: .Alive
+        memory_budget_mb: table.default_memory_budget_mb
+        shareable
+        last_active_tick: tick
+        crash_reason: ""
+    })
+
+    let swapped = prev_pid is .Some(_)
+    if swapped {
+        table.total_swaps += 1u64
+    }
+    ProcessAssignment {
+        pid: new_pid
+        swapped
+        spawned: true
+        prev_pid
+        reaped_pid
+    }
+}
+
+/// Handle a renderer crash: mark `crashed_pid` as `.Crashed`, detach its tabs,
+/// and spawn a fresh clean replacement PID for any active tabs that were hosted on it.
+pub fn ProcessTable.handle_crash(mut table: ProcessTable, crashed_pid: u32, reason: str) -> Option<CrashRecoveryResult> {
+    let .Some(idx) = find_proc_index_by_pid(table, crashed_pid) else {
+        return .None
+    }
+    if table.procs[idx].state != .Alive {
+        return .None
+    }
+    table.procs[idx].state = .Crashed
+    table.procs[idx].crash_reason = reason.clone()
+    let detached = table.procs[idx].tab_ids.clone()
+    let site_key = table.procs[idx].site_key.clone()
+    let shareable = table.procs[idx].shareable
+    let budget = table.procs[idx].memory_budget_mb
+    table.procs[idx].tab_ids.clear()
+    table.total_crashes += 1u64
+
+    if detached.is_empty() {
+        return .Some(CrashRecoveryResult {
+            crashed_pid
+            site_key
+            detached_tabs: []
+            replacement_pid: .None
+        })
+    }
+
+    if table.active_proc_count() >= table.max_active_procs {
+        let _ = table.reap_lru_idle_proc()
+    }
+    table.logical_tick += 1u64
+    let fresh_pid = table.next_pid
+    table.next_pid += 1u32
+    table.procs.push(RendererProc {
+        pid: fresh_pid
+        site_key: site_key.clone()
+        tab_ids: detached.clone()
+        state: .Alive
+        memory_budget_mb: budget
+        shareable
+        last_active_tick: table.logical_tick
+        crash_reason: ""
+    })
+
+    .Some(CrashRecoveryResult {
+        crashed_pid
+        site_key
+        detached_tabs: move detached
+        replacement_pid: .Some(fresh_pid)
+    })
+}
+
+/// Gracefully terminate an `.Alive` renderer process and detach any tabs.
+pub fn ProcessTable.terminate_proc(mut table: ProcessTable, pid: u32) -> bool {
+    let .Some(idx) = find_proc_index_by_pid(table, pid) else {
+        return false
+    }
+    if table.procs[idx].state != .Alive {
+        return false
+    }
+    table.procs[idx].state = .Terminated
+    table.procs[idx].tab_ids.clear()
+    true
+}
+
+/// Verify global Site-Isolation and process-table integrity invariants.
+/// Returns `.None` when all invariants hold, or `.Some(violation)` describing the first failure.
+pub fn ProcessTable.verify_invariants(table: ProcessTable) -> Option<str> {
+    if table.active_proc_count() > table.max_active_procs {
+        return .Some("active renderer count exceeds max_active_procs")
+    }
+    let seen_tabs: Vec<u32> = []
+    let n = table.procs.len()
+    for i in 0..n {
+        let p = table.procs[i]
+        if p.state != .Alive {
+            if !p.tab_ids.is_empty() {
+                return .Some("non-alive process still owns tabs")
+            }
+        } else {
+            if p.site_key.is_empty() {
+                return .Some("alive process has empty site_key")
+            }
+            if p.memory_budget_mb == 0u32 {
+                return .Some("alive process has zero memory budget")
+            }
+            if !p.shareable && p.tab_ids.len() > 1u64 {
+                return .Some("non-shareable opaque/file/about process shared across multiple tabs")
+            }
+            let tn = p.tab_ids.len()
+            for ti in 0..tn {
+                let tid = p.tab_ids[ti]
+                if contains_u32(seen_tabs.view_of(), tid) {
+                    return .Some("tab assigned to multiple alive renderer processes")
+                }
+                seen_tabs.push(tid)
+            }
+        }
+    }
+    .None
+}
