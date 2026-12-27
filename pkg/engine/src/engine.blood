@@ -10,6 +10,7 @@ pub struct Page {
     pub styles: crimson.css.StyleTable
     pub layout: crimson.layout.LayoutTree
     pub images: crimson.paint.ImageBank
+    pub js_session: crimson.js.JsSession
     pub scroll_y: f32
     pub viewport_w: f32
     pub viewport_h: f32
@@ -119,6 +120,33 @@ priv fn apply_js_mutations(mut doc: crimson.dom.Document, move title: str, muts:
     cur_title
 }
 
+priv fn seed_js_dom_snapshot(doc: crimson.dom.Document, title: str, mut sess: crimson.js.JsSession) {
+    let id_texts: Vec<(str, str)> = []
+    let id_values: Vec<(str, str)> = []
+    let id_classes: Vec<(str, str)> = []
+    let n = doc.nodes.len()
+    for i in 0..n {
+        if doc.nodes[i].kind is .Element {
+            let nid = crimson.core.NodeId.from_index(i)
+            if doc.get_attr(nid, "id") is .Some(el_id) {
+                if !el_id.is_empty() {
+                    let tag = doc.nodes[i].tag
+                    if tag == "input" || tag == "textarea" || tag == "select" {
+                        id_values.push((el_id.clone(), doc.input_value(nid)))
+                    } else {
+                        id_texts.push((el_id.clone(), doc.text_content(nid)))
+                    }
+                    if doc.get_attr(nid, "class") is .Some(cls) {
+                        id_classes.push((el_id.clone(), cls))
+                    }
+                }
+            }
+        }
+    }
+    sess.seed_dom_snapshot(id_texts, id_values, id_classes)
+    sess.set_dom_value("document", "title", title)
+}
+
 priv fn rasterize_inline_svgs(layout: crimson.layout.LayoutTree, mut images: crimson.paint.ImageBank) {
     let n = layout.boxes.len()
     for i in 0..n {
@@ -130,7 +158,8 @@ priv fn rasterize_inline_svgs(layout: crimson.layout.LayoutTree, mut images: cri
             let ch = if h > 2048u32 { 2048u32 } else { h }
             let key = "svg:${layout.boxes[i].id.raw}"
             let svg_bytes = std.bytes.of_str(layout.boxes[i].svg_markup)
-            let _ = images.add_svg(key, svg_bytes.view_of(), cw, ch)
+            let cur_col = layout.boxes[i].style.color
+            let _ = images.add_svg_with_color(key, svg_bytes.view_of(), cw, ch, cur_col)
         }
     }
 }
@@ -150,22 +179,26 @@ pub fn Page.load_full(
     let title = doc.title()
     if title.is_empty() { title = url.clone() }
 
-    // Execute external + inline <script> elements and apply resulting DOM mutations
+    // Execute external + inline <script> elements in one persistent JsSession and apply DOM mutations
+    let js_session = crimson.js.JsSession.new()
+    seed_js_dom_snapshot(doc, title, mut js_session)
     let console_logs: Vec<str> = []
     let js_errors: Vec<str> = []
     let gc_runs: u64 = 0u64
     let gc_reclaimed: u64 = 0u64
     for sc in external_js {
-        let res = crimson.js.eval(sc)
+        let res = js_session.eval(sc)
         gc_runs += res.gc_runs
         gc_reclaimed += res.gc_reclaimed
         for line in res.logs { console_logs.push(line.clone()) }
         if res.error is .Some(err) { js_errors.push(err.clone()) }
+        let had_muts = !res.mutations.is_empty()
         title = apply_js_mutations(mut doc, move title, res.mutations)
+        if had_muts { seed_js_dom_snapshot(doc, title, mut js_session) }
     }
     let scripts = doc.extract_inline_scripts()
     for sc in scripts {
-        let res = crimson.js.eval(sc)
+        let res = js_session.eval(sc)
         gc_runs += res.gc_runs
         gc_reclaimed += res.gc_reclaimed
         for line in res.logs {
@@ -174,7 +207,9 @@ pub fn Page.load_full(
         if res.error is .Some(err) {
             js_errors.push(err.clone())
         }
+        let had_muts = !res.mutations.is_empty()
         title = apply_js_mutations(mut doc, move title, res.mutations)
+        if had_muts { seed_js_dom_snapshot(doc, title, mut js_session) }
     }
 
     // Parse external + inline <style> stylesheets
@@ -200,6 +235,7 @@ pub fn Page.load_full(
         styles: move styles
         layout: move layout
         images: move images
+        js_session: move js_session
         scroll_y: 0.0
         viewport_w
         viewport_h
@@ -234,21 +270,72 @@ pub fn Page.load_about(url: str, viewport_w: f32, viewport_h: f32) -> Page {
     Page.load_about_with_fonts(url, empty_fonts, viewport_w, viewport_h)
 }
 
-/// Extract relative/absolute stylesheet URLs referenced by `<link rel="stylesheet" href="...">`.
+priv fn resolve_href_against(base_url: str, raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("data:") || trimmed.starts_with("file://") || trimmed.starts_with("about:") {
+        return trimmed
+    }
+    if trimmed.starts_with("//") {
+        let scheme = if base_url.starts_with("http://") { "http:" } else { "https:" }
+        return "$scheme$trimmed"
+    }
+    if crimson.core.Url.parse(base_url) is .Some(base) {
+        if crimson.core.Url.resolve(base, trimmed) is .Some(u) {
+            return crimson.core.Url.to_string(u)
+        }
+    }
+    trimmed
+}
+
+priv fn pick_srcset_candidate(srcset: str) -> Option<str> {
+    let best_url = ""
+    let best_score: f32 = -1.0
+    for part in srcset.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let sp = try { p.find(" ")? }
+        let (u, desc) = match sp {
+            .Ok(si) => (p[0..si].trim(), crimson.core.ascii_lower(p[si + 1..p.len()].trim()))
+            .Err(_) => (p, "")
+        }
+        if u.is_empty() { continue }
+        let score: f32 = if desc.ends_with("x") {
+            let d = (std.num.parse_f64(desc[0..desc.len() - 1u64].trim()) ?? 1.0).to_f32()
+            // Prefer 2x Retina candidates closely
+            let diff = if d > 2.0 { d - 2.0 } else { 2.0 - d }
+            100.0 - diff * 20.0
+        } else if desc.ends_with("w") {
+            let w = (std.num.parse_f64(desc[0..desc.len() - 1u64].trim()) ?? 0.0).to_f32()
+            if w > 0.0 && w <= 2048.0 { w * 0.05 } else { 1.0 }
+        } else {
+            50.0
+        }
+        if score > best_score {
+            best_score = score
+            best_url = u
+        }
+    }
+    if best_url.is_empty() { .None } else { .Some(best_url) }
+}
+
+/// Extract active, deduplicated stylesheet URLs from `<link rel="stylesheet" href="...">`
+/// (skipping `disabled` and print-only stylesheets).
 pub fn Page.stylesheet_urls(page: Page) -> Vec<str> {
     let out: Vec<str> = []
-    let base_opt = crimson.core.Url.parse(page.url)
+    let seen = Map.new<str, bool>()
     let links = page.doc.find_all_tag("link")
     for lid in links {
+        if page.doc.has_attribute(lid, "disabled") { continue }
+        let media = crimson.core.ascii_lower((page.doc.get_attr(lid, "media") ?? "").trim())
+        if media == "print" { continue }
         let rel = crimson.core.ascii_lower(page.doc.get_attr(lid, "rel") ?? "")
-        if rel.contains("stylesheet") {
+        if rel.contains("stylesheet") && !rel.contains("alternate") {
             if page.doc.get_attr(lid, "href") is .Some(href) {
-                if base_opt is .Some(base) {
-                    if crimson.core.Url.resolve(base, href) is .Some(resolved) {
-                        out.push(crimson.core.Url.to_string(resolved))
-                    }
-                } else {
-                    out.push(href)
+                let resolved = resolve_href_against(page.url, href)
+                if !resolved.is_empty() && seen.lookup(resolved).is_none() {
+                    seen.insert(resolved.clone(), true)
+                    out.push(resolved)
                 }
             }
         }
@@ -259,42 +346,50 @@ pub fn Page.stylesheet_urls(page: Page) -> Vec<str> {
 /// Extract relative/absolute script URLs referenced by `<script src="...">`.
 pub fn Page.script_urls(page: Page) -> Vec<str> {
     let out: Vec<str> = []
-    let base_opt = crimson.core.Url.parse(page.url)
+    let seen = Map.new<str, bool>()
     let scripts = page.doc.find_all_tag("script")
     for sid in scripts {
         if page.doc.get_attr(sid, "src") is .Some(src_val) {
-            if base_opt is .Some(base) {
-                if crimson.core.Url.resolve(base, src_val) is .Some(resolved) {
-                    out.push(crimson.core.Url.to_string(resolved))
-                }
-            } else {
-                out.push(src_val)
+            let resolved = resolve_href_against(page.url, src_val)
+            if !resolved.is_empty() && seen.lookup(resolved).is_none() {
+                seen.insert(resolved.clone(), true)
+                out.push(resolved)
             }
         }
     }
     out
 }
 
-/// Return `(raw_src_key, resolved_url)` pairs for every `<img>` in the laid-out document.
+/// Return deduplicated `(raw_src_key, resolved_url)` pairs for every `<img>` (honoring `srcset`)
+/// and CSS `background-image: url(...)` in the laid-out document.
 pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    let base_opt = crimson.core.Url.parse(page.url)
+    let seen = Map.new<str, bool>()
     let n = page.layout.boxes.len()
     for i in 0..n {
-        let raw_src = page.layout.boxes[i].img_src
-        if !raw_src.is_empty() {
-            let resolved = if raw_src.starts_with("http://") || raw_src.starts_with("https://") || raw_src.starts_with("data:") || raw_src.starts_with("file://") {
-                raw_src.clone()
-            } else if base_opt is .Some(base) {
-                if crimson.core.Url.resolve(base, raw_src) is .Some(u) {
-                    crimson.core.Url.to_string(u)
+        let bx = page.layout.boxes[i]
+        if !bx.img_src.is_empty() && seen.lookup(bx.img_src).is_none() {
+            seen.insert(bx.img_src.clone(), true)
+            let fetch_raw = if page.doc.is_valid(bx.node) {
+                if page.doc.get_attr(bx.node, "srcset") is .Some(ss) {
+                    pick_srcset_candidate(ss) ?? bx.img_src.clone()
                 } else {
-                    raw_src.clone()
+                    bx.img_src.clone()
                 }
             } else {
-                raw_src.clone()
+                bx.img_src.clone()
             }
-            out.push((raw_src.clone(), resolved))
+            let resolved = resolve_href_against(page.url, fetch_raw)
+            if !resolved.is_empty() {
+                out.push((bx.img_src.clone(), resolved))
+            }
+        }
+        if !bx.bg_img_src.is_empty() && seen.lookup(bx.bg_img_src).is_none() {
+            seen.insert(bx.bg_img_src.clone(), true)
+            let resolved = resolve_href_against(page.url, bx.bg_img_src)
+            if !resolved.is_empty() {
+                out.push((bx.bg_img_src.clone(), resolved))
+            }
         }
     }
     out
@@ -303,6 +398,27 @@ pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
 /// Decode encoded PNG/JPEG/GIF/WebP bytes for `raw_src` into the page's `ImageBank`.
 pub fn Page.add_image_bytes(mut page: Page, raw_src: str, bytes: [u8]) -> bool {
     page.images.add_encoded(raw_src, bytes)
+}
+
+/// Decode an external or `data:image/svg+xml` SVG into `page.images`, sized & tinted from matching box.
+pub fn Page.add_svg_image(mut page: Page, raw_src: str, svg_bytes: [u8]) -> bool {
+    let tw: u32 = 96u32
+    let th: u32 = 96u32
+    let tint = crimson.core.Color.black()
+    let n = page.layout.boxes.len()
+    for i in 0..n {
+        let b = page.layout.boxes[i]
+        if b.img_src == raw_src || b.bg_img_src == raw_src {
+            let r = if b.img_src == raw_src { b.content_rect } else { b.border_rect }
+            let bw = crimson.core.max_f32(16.0, r.w * 2.0).to_u32()
+            let bh = crimson.core.max_f32(16.0, r.h * 2.0).to_u32()
+            tw = if bw > 1024u32 { 1024u32 } else { bw }
+            th = if bh > 1024u32 { 1024u32 } else { bh }
+            tint = b.style.color
+            break
+        }
+    }
+    page.images.add_svg_with_color(raw_src, svg_bytes, tw, th, tint)
 }
 
 pub fn Page.resize_with_fonts(mut page: Page, w: f32, h: f32, fonts: crimson.font.FontSet) {
@@ -443,11 +559,100 @@ priv fn find_enclosing_onclick(doc: crimson.dom.Document, start: crimson.core.No
     .None
 }
 
-priv fn run_event_script(mut page: Page, script: str) -> bool {
-    let res = crimson.js.eval(script)
+priv fn find_enclosing_tag(doc: crimson.dom.Document, start: crimson.core.NodeId, target_tag: str) -> Option<crimson.core.NodeId> {
+    let cur = start
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 24u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element && doc.nodes[idx].tag == target_tag {
+            return .Some(cur)
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    .None
+}
+
+priv fn find_enclosing_id(doc: crimson.dom.Document, start: crimson.core.NodeId) -> Option<str> {
+    let cur = start
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 16u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element {
+            if doc.get_attr(cur, "id") is .Some(el_id) {
+                if !el_id.is_empty() { return .Some(el_id) }
+            }
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    .None
+}
+
+priv fn build_form_submit_url(doc: crimson.dom.Document, form_id: crimson.core.NodeId, page_url: str) -> str {
+    let raw_action = (doc.get_attr(form_id, "action") ?? "").trim()
+    let base_target = if raw_action.is_empty() {
+        let qpos = try { page_url.find("?")? }
+        match qpos {
+            .Ok(qi) => page_url[0..qi].clone()
+            .Err(_) => page_url.clone()
+        }
+    } else {
+        resolve_href_against(page_url, raw_action)
+    }
+    let query = doc.serialize_form_urlencoded(form_id)
+    if query.is_empty() {
+        return base_target
+    }
+    if base_target.contains("?") {
+        "$base_target&$query"
+    } else {
+        "$base_target?$query"
+    }
+}
+
+priv fn cycle_select_option(mut doc: crimson.dom.Document, sel_id: crimson.core.NodeId) -> bool {
+    let opts: Vec<crimson.core.NodeId> = []
+    let kids = doc.children(sel_id)
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        if doc.nodes[k.index()].kind is .Element {
+            let kt = doc.nodes[k.index()].tag
+            if kt == "option" {
+                opts.push(k)
+            } else if kt == "optgroup" {
+                for gk in doc.children(k) {
+                    if doc.is_valid(gk) && doc.nodes[gk.index()].kind is .Element && doc.nodes[gk.index()].tag == "option" {
+                        opts.push(gk)
+                    }
+                }
+            }
+        }
+    }
+    let n = opts.len()
+    if n < 2u64 { return false }
+    let cur_idx: u64 = 0u64
+    for i in 0..n {
+        if doc.has_attribute(opts[i], "selected") {
+            cur_idx = i
+            break
+        }
+    }
+    let next_idx = (cur_idx + 1u64) % n
+    for i in 0..n {
+        let _ = doc.remove_attribute(opts[i], "selected")
+    }
+    doc.set_attr(opts[next_idx], "selected", "selected")
+    let new_val = doc.get_attr(opts[next_idx], "value") ?? crimson.core.collapse_whitespace(doc.text_content(opts[next_idx])).trim()
+    doc.set_input_value(sel_id, new_val)
+    true
+}
+
+priv fn apply_eval_result_to_page(mut page: Page, move res: crimson.js.EvalResult) -> bool {
     page.js_gc_runs += res.gc_runs
     page.js_gc_reclaimed += res.gc_reclaimed
-    let changed = !res.mutations.is_empty() || !res.logs.is_empty()
+    let has_muts = !res.mutations.is_empty()
+    let changed = has_muts || !res.logs.is_empty()
     for line in res.logs {
         page.console_logs.push(line.clone())
     }
@@ -457,23 +662,139 @@ priv fn run_event_script(mut page: Page, script: str) -> bool {
     }
     let next_title = apply_js_mutations(mut page.doc, page.title.clone(), res.mutations)
     page.title = next_title
+    if has_muts {
+        seed_js_dom_snapshot(page.doc, page.title, mut page.js_session)
+    }
     changed
 }
 
-/// Interactive click handler for human browsing: navigates links, executes `onclick` & `javascript:`
-/// handlers with live DOM re-layout, toggles checkboxes/radios, forwards `<label for>`, and focuses inputs.
+priv fn run_event_script(mut page: Page, script: str) -> bool {
+    let res = page.js_session.eval(script)
+    apply_eval_result_to_page(mut page, move res)
+}
+
+priv fn dispatch_js_event(mut page: Page, target_id: str, event_type: str) -> bool {
+    let res = page.js_session.dispatch_event(target_id, event_type)
+    apply_eval_result_to_page(mut page, move res)
+}
+
+/// Evaluate JavaScript directly inside this page's persistent live `JsSession` (e.g., DevTools Console)
+/// and re-layout if any DOM mutations occurred.
+pub fn Page.eval_in_session(mut page: Page, script: str, fonts: crimson.font.FontSet) -> crimson.js.EvalResult {
+    let res = page.js_session.eval(script)
+    page.js_gc_runs += res.gc_runs
+    page.js_gc_reclaimed += res.gc_reclaimed
+    let has_muts = !res.mutations.is_empty()
+    for line in res.logs { page.console_logs.push(line.clone()) }
+    if res.error is .Some(err) { page.js_errors.push(err.clone()) }
+    let next_title = apply_js_mutations(mut page.doc, page.title.clone(), res.mutations)
+    page.title = next_title
+    if has_muts {
+        seed_js_dom_snapshot(page.doc, page.title, mut page.js_session)
+        relayout_after_dom_change(mut page, fonts)
+    }
+    move res
+}
+
+/// Advance pending `setTimeout`/`requestAnimationFrame` callbacks in `page.js_session`.
+/// Returns `true` if any DOM mutations or logs occurred and the viewport needs repainting.
+pub fn Page.tick_js_timers(mut page: Page, now_ms: u64, fonts: crimson.font.FontSet) -> bool {
+    if page.js_session.pending_timer_count() == 0u64 { return false }
+    let res = page.js_session.tick_timers(now_ms)
+    let has_muts = !res.mutations.is_empty()
+    let changed = apply_eval_result_to_page(mut page, move res)
+    if has_muts {
+        relayout_after_dom_change(mut page, fonts)
+    }
+    changed
+}
+
+/// Submit the `<form>` enclosing the currently focused control (e.g. pressing Enter in `<input>`).
+pub fn Page.submit_focused_form(mut page: Page, fonts: crimson.font.FontSet) -> ClickAction {
+    let f = page.doc.focused_node
+    if !page.doc.is_valid(f) { return .None }
+    let .Some(form_id) = find_enclosing_tag(page.doc, f, "form") else { return .None }
+    if page.doc.get_attr(form_id, "id") is .Some(fid) {
+        if dispatch_js_event(mut page, fid, "submit") {
+            relayout_after_dom_change(mut page, fonts)
+        }
+    }
+    let url = build_form_submit_url(page.doc, form_id, page.url)
+    if url.is_empty() { .None } else { .Navigate { url } }
+}
+
+/// Cycle keyboard focus across visible, enabled form controls (`Tab` / `Shift+Tab`).
+pub fn Page.focus_next_control(mut page: Page, reverse: bool, fonts: crimson.font.FontSet) -> bool {
+    let ctrls: Vec<crimson.core.NodeId> = []
+    let n = page.layout.boxes.len()
+    for i in 0..n {
+        let b = page.layout.boxes[i]
+        if (b.tag == "input" || b.tag == "textarea" || b.tag == "select" || b.tag == "button")
+            && page.doc.is_valid(b.node) && !page.doc.is_disabled(b.node)
+        {
+            if b.tag == "input" {
+                let it = crimson.core.ascii_lower((page.doc.get_attr(b.node, "type") ?? "text").trim())
+                if it == "hidden" { continue }
+            }
+            ctrls.push(b.node)
+        }
+    }
+    let cn = ctrls.len()
+    if cn == 0u64 { return false }
+    let cur = page.doc.focused_node
+    let found_idx: Option<u64> = for i in 0..cn {
+        if ctrls[i] == cur { break .Some(i) }
+    } else {
+        .None
+    }
+    let next_idx = match found_idx {
+        .Some(ci) => if reverse {
+            if ci == 0u64 { cn - 1u64 } else { ci - 1u64 }
+        } else {
+            (ci + 1u64) % cn
+        }
+        .None => if reverse { cn - 1u64 } else { 0u64 }
+    }
+    page.doc.set_focused(ctrls[next_idx])
+    relayout_after_dom_change(mut page, fonts)
+    true
+}
+
+/// Interactive click handler for human browsing: toggles `<details>/<summary>`, dispatches live
+/// `addEventListener("click")` & `onclick`/`javascript:` in persistent `JsSession`, submits `<form>`s,
+/// navigates links, toggles checkboxes/radios, cycles `<select>`, forwards `<label for>`, and focuses inputs.
 pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font.FontSet) -> ClickAction {
     let doc_y = vy + page.scroll_y
     let hit_opt = page.layout.hit_test(vx, doc_y)
+
+    // 1. Toggle enclosing `<details>` when clicking its `<summary>`
+    if hit_opt is .Some(hn) {
+        if find_enclosing_tag(page.doc, hn, "summary").is_some() {
+            if find_enclosing_tag(page.doc, hn, "details") is .Some(det) {
+                if page.doc.has_attribute(det, "open") {
+                    let _ = page.doc.remove_attribute(det, "open")
+                } else {
+                    page.doc.set_attr(det, "open", "")
+                }
+                relayout_after_dom_change(mut page, fonts)
+                return .Mutated
+            }
+        }
+    }
+
     let raw_href_opt: Option<str> = if hit_opt is .Some(hn) {
         page.doc.closest_link_href(hn)
     } else {
         .None
     }
 
-    // Run enclosing `onclick="..."` handler if present
+    // 2. Dispatch persistent JS `addEventListener("click")` & enclosing `onclick="..."`
     let js_mutated = false
     if hit_opt is .Some(hn) {
+        let ev_target = find_enclosing_id(page.doc, hn) ?? "document"
+        if dispatch_js_event(mut page, ev_target, "click") {
+            js_mutated = true
+        }
         if find_enclosing_onclick(page.doc, hn) is .Some(code) {
             if run_event_script(mut page, code) {
                 js_mutated = true
@@ -481,7 +802,7 @@ pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font
         }
     }
 
-    // Handle `<a href="...">` (evaluating `javascript:` links inline, ignoring `#` after `onclick`)
+    // 3. Handle `<a href="...">` (evaluating `javascript:` inline, ignoring `#` after JS mutation)
     if raw_href_opt is .Some(raw_href) {
         let low = crimson.core.ascii_lower(raw_href.trim())
         if low.starts_with("javascript:") {
@@ -534,15 +855,27 @@ pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font
     let tag = page.doc.nodes[ctrl.index()].tag
     if tag == "input" {
         let itype = crimson.core.ascii_lower((page.doc.get_attr(ctrl, "type") ?? "text").trim())
+        if itype == "submit" {
+            if find_enclosing_tag(page.doc, ctrl, "form") is .Some(form_id) {
+                let sub_url = build_form_submit_url(page.doc, form_id, page.url)
+                if !sub_url.is_empty() { return .Navigate { url: sub_url } }
+            }
+        }
         if itype == "checkbox" {
             page.doc.toggle_checked(ctrl)
             page.doc.set_focused(ctrl)
+            if page.doc.get_attr(ctrl, "id") is .Some(cid) {
+                let _ = dispatch_js_event(mut page, cid, "change")
+            }
             relayout_after_dom_change(mut page, fonts)
             return .Mutated
         }
         if itype == "radio" {
             page.doc.set_checked(ctrl, true)
             page.doc.set_focused(ctrl)
+            if page.doc.get_attr(ctrl, "id") is .Some(cid) {
+                let _ = dispatch_js_event(mut page, cid, "change")
+            }
             relayout_after_dom_change(mut page, fonts)
             return .Mutated
         }
@@ -550,7 +883,29 @@ pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font
         relayout_after_dom_change(mut page, fonts)
         return .Mutated
     }
-    if tag == "textarea" || tag == "select" || tag == "button" {
+    if tag == "select" {
+        let _ = cycle_select_option(mut page.doc, ctrl)
+        page.doc.set_focused(ctrl)
+        if page.doc.get_attr(ctrl, "id") is .Some(cid) {
+            page.js_session.set_dom_value(cid, "value", page.doc.input_value(ctrl))
+            let _ = dispatch_js_event(mut page, cid, "change")
+        }
+        relayout_after_dom_change(mut page, fonts)
+        return .Mutated
+    }
+    if tag == "button" {
+        let btype = crimson.core.ascii_lower((page.doc.get_attr(ctrl, "type") ?? "submit").trim())
+        if btype == "submit" && !js_mutated {
+            if find_enclosing_tag(page.doc, ctrl, "form") is .Some(form_id) {
+                let sub_url = build_form_submit_url(page.doc, form_id, page.url)
+                if !sub_url.is_empty() { return .Navigate { url: sub_url } }
+            }
+        }
+        page.doc.set_focused(ctrl)
+        relayout_after_dom_change(mut page, fonts)
+        return .Mutated
+    }
+    if tag == "textarea" {
         page.doc.set_focused(ctrl)
         relayout_after_dom_change(mut page, fonts)
         return .Mutated
@@ -578,7 +933,12 @@ pub fn Page.type_char(mut page: Page, ch: u32, fonts: crimson.font.FontSet) -> b
     let cur = page.doc.input_value(f)
     let buf = std.bytes.of_str(cur)
     buf.push_byte(ch.to_u8())
-    page.doc.set_input_value(f, buf.to_str() ?? cur)
+    let next_val = buf.to_str() ?? cur
+    page.doc.set_input_value(f, next_val)
+    if page.doc.get_attr(f, "id") is .Some(fid) {
+        page.js_session.set_dom_value(fid, "value", next_val)
+        let _ = dispatch_js_event(mut page, fid, "input")
+    }
     relayout_after_dom_change(mut page, fonts)
     true
 }
@@ -595,7 +955,12 @@ pub fn Page.backspace_focused(mut page: Page, fonts: crimson.font.FontSet) -> bo
     while cut > 0u64 && (cur.byte(cut) & 0xC0u8) == 0x80u8 {
         cut -= 1u64
     }
-    page.doc.set_input_value(f, cur[0..cut].clone())
+    let next_val = cur[0..cut].clone()
+    page.doc.set_input_value(f, next_val)
+    if page.doc.get_attr(f, "id") is .Some(fid) {
+        page.js_session.set_dom_value(fid, "value", next_val)
+        let _ = dispatch_js_event(mut page, fid, "input")
+    }
     relayout_after_dom_change(mut page, fonts)
     true
 }
