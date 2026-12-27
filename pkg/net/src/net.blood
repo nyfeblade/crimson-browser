@@ -1,7 +1,78 @@
 /// Network, file, and data URL fetcher (`crimson.net`) with bounded in-memory LRU ResourceCache,
-/// gzip/deflate/zstd/brotli decoding, RFC 6265 CookieJar integration, conditional ETag/304 caching,
-/// POST submission, and hardened SSRF protection (including per-hop redirect validation).
+/// `Cache-Control` (`no-store`/`no-cache`/`max-age`/`must-revalidate`) & `Last-Modified`/`ETag` 304
+/// conditional caching, gzip/deflate/zstd/brotli decoding, RFC 6265bis CookieJar integration,
+/// POST submission, safe download-to-file, and hardened SSRF protection.
 namespace crimson.net
+
+/// Parsed HTTP `Cache-Control` directives (RFC 9111 §5.2).
+@derive(Copy, Eq, Show)
+pub struct CacheControl {
+    pub no_store: bool = false
+    pub no_cache: bool = false
+    pub must_revalidate: bool = false
+    pub is_public: bool = false
+    pub is_private: bool = false
+    pub max_age: Option<u64> = .None
+    pub s_maxage: Option<u64> = .None
+}
+
+pub fn CacheControl.default() -> CacheControl {
+    CacheControl {}
+}
+
+/// Returns `true` if a response with these directives may be stored in `ResourceCache`.
+pub fn CacheControl.allows_storage(cc: CacheControl) -> bool {
+    !cc.no_store
+}
+
+/// Returns `true` if a cached response must be revalidated before reuse (`no-cache` or `max-age=0`).
+pub fn CacheControl.requires_revalidation(cc: CacheControl) -> bool {
+    cc.no_cache || cc.max_age == .Some(0u64)
+}
+
+priv fn cc_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1..t.len() - 1u64].clone()
+    }
+    t
+}
+
+/// Parse an HTTP `Cache-Control` header value into typed directives.
+pub fn parse_cache_control(header: str) -> CacheControl {
+    let cc = CacheControl.default()
+    for part in header.split(",") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let (dk, dv) = if find_byte_in(t, 61u8) is .Some(eq) {
+            (crimson.core.ascii_lower(t[0..eq].trim()), cc_strip_quotes(t[eq + 1..t.len()].trim()))
+        } else {
+            (crimson.core.ascii_lower(t), "")
+        }
+        if dk == "no-store" {
+            cc.no_store = true
+        } else if dk == "no-cache" {
+            cc.no_cache = true
+        } else if dk == "must-revalidate" {
+            cc.must_revalidate = true
+        } else if dk == "public" {
+            cc.is_public = true
+        } else if dk == "private" {
+            cc.is_private = true
+        } else if dk == "max-age" {
+            let parsed: Option<u64> = try { std.num.parse_u64(dv)? }
+            if parsed is .Some(secs) {
+                cc.max_age = .Some(secs)
+            }
+        } else if dk == "s-maxage" {
+            let parsed: Option<u64> = try { std.num.parse_u64(dv)? }
+            if parsed is .Some(secs) {
+                cc.s_maxage = .Some(secs)
+            }
+        }
+    }
+    cc
+}
 
 pub struct FetchResponse {
     pub url: str
@@ -12,6 +83,8 @@ pub struct FetchResponse {
     pub from_cache: bool = false
     pub etag: str = ""
     pub not_modified: bool = false
+    pub last_modified: str = ""
+    pub cache_control: str = ""
 }
 
 pub fn FetchResponse.body_text(resp: FetchResponse) -> str {
@@ -28,6 +101,8 @@ pub fn FetchResponse.clone_resp(resp: FetchResponse) -> FetchResponse {
         from_cache: resp.from_cache
         etag: resp.etag.clone()
         not_modified: resp.not_modified
+        last_modified: resp.last_modified.clone()
+        cache_control: resp.cache_control.clone()
     }
 }
 
@@ -37,14 +112,15 @@ pub struct HeaderPair {
     pub value: str
 }
 
-/// Configurable HTTP request options: custom headers, POST body, conditional `If-None-Match` ETag,
-/// redirect ceiling, and SSRF enforcement.
+/// Configurable HTTP request options: custom headers, POST body, conditional `If-None-Match` ETag
+/// and `If-Modified-Since` Last-Modified, redirect ceiling, and SSRF enforcement.
 pub struct RequestOptions {
     pub method: str = "GET"
     pub headers: Vec<HeaderPair> = []
     pub body: Vec<u8> = []
     pub content_type: str = ""
     pub if_none_match: str = ""
+    pub if_modified_since: str = ""
     pub max_redirects: u32 = 10u32
     pub block_private: bool = true
 }
@@ -134,6 +210,29 @@ pub fn ResourceCache.get_etag(cache: ResourceCache, url: str) -> Option<str> {
     .None
 }
 
+/// Return the stored `Last-Modified` validator for `url` if cached and non-empty.
+pub fn ResourceCache.get_last_modified(cache: ResourceCache, url: str) -> Option<str> {
+    if cache.index.lookup(url) is .Some(idx) {
+        if idx < cache.entries.len() && cache.entries[idx].key == url {
+            let lm = cache.entries[idx].resp.last_modified
+            if !lm.is_empty() {
+                return .Some(lm.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Return the parsed `Cache-Control` directives for a cached `url` (or default if uncached).
+pub fn ResourceCache.get_cache_control(cache: ResourceCache, url: str) -> CacheControl {
+    if cache.index.lookup(url) is .Some(idx) {
+        if idx < cache.entries.len() && cache.entries[idx].key == url {
+            return parse_cache_control(cache.entries[idx].resp.cache_control)
+        }
+    }
+    CacheControl.default()
+}
+
 priv fn evict_lru(mut cache: ResourceCache) {
     if cache.entries.is_empty() { return }
     let victim: u64 = 0u64
@@ -169,6 +268,8 @@ priv fn evict_lru(mut cache: ResourceCache) {
 
 pub fn ResourceCache.put(mut cache: ResourceCache, url: str, resp: FetchResponse) {
     if resp.error.is_some() || resp.status < 200u16 || resp.status >= 400u16 { return }
+    // RFC 9111 §5.2.2.5: responses with `Cache-Control: no-store` MUST NEVER be stored
+    if !parse_cache_control(resp.cache_control).allows_storage() { return }
     let blen = resp.body.len()
     if blen > cache.max_bytes / 2u64 { return }
     cache.clock += 1u64
@@ -675,15 +776,20 @@ priv fn is_redirect_status(status: u16) -> bool {
     status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
 }
 
+priv struct HopMeta {
+    content_type: str
+    if_none_match: str
+    if_modified_since: str
+    cookie_hdr: str
+    cross_origin: bool
+}
+
 priv fn build_hop_request(
     method: http.Method
     url: str
     headers: [HeaderPair]
     body_bytes: [u8]
-    content_type: str
-    if_none_match: str
-    cookie_hdr: str
-    cross_origin: bool
+    meta: HopMeta
 ) -> http.ClientRequest {
     let req = http.ClientRequest.new(method, url)
         .with_timeout(http.ClientTimeout { connect_ms: 10000u64, headers_ms: 15000u64, total_ms: 30000u64, idle_ms: 15000u64 })
@@ -698,7 +804,7 @@ priv fn build_hop_request(
     for i in 0..headers.len() {
         let hname = headers[i].name
         let low = crimson.core.ascii_lower(hname.trim())
-        if cross_origin && (low == "authorization" || low == "cookie") {
+        if meta.cross_origin && (low == "authorization" || low == "cookie") {
             continue
         }
         if low == "cookie" { has_custom_cookie = true }
@@ -706,14 +812,17 @@ priv fn build_hop_request(
         req = try_add_header(move req, hname, headers[i].value)
     }
 
-    if !has_custom_ct && !content_type.is_empty() && !body_bytes.is_empty() {
-        req = try_add_header(move req, "Content-Type", content_type)
+    if !has_custom_ct && !meta.content_type.is_empty() && !body_bytes.is_empty() {
+        req = try_add_header(move req, "Content-Type", meta.content_type)
     }
-    if !if_none_match.is_empty() {
-        req = try_add_header(move req, "If-None-Match", if_none_match)
+    if !meta.if_none_match.is_empty() {
+        req = try_add_header(move req, "If-None-Match", meta.if_none_match)
     }
-    if !has_custom_cookie && !cookie_hdr.is_empty() {
-        req = try_add_header(move req, "Cookie", cookie_hdr)
+    if !meta.if_modified_since.is_empty() {
+        req = try_add_header(move req, "If-Modified-Since", meta.if_modified_since)
+    }
+    if !has_custom_cookie && !meta.cookie_hdr.is_empty() {
+        req = try_add_header(move req, "Cookie", meta.cookie_hdr)
     }
     if !body_bytes.is_empty() {
         let owned: Vec<u8> = Vec.with_capacity<u8>(body_bytes.len())
@@ -757,16 +866,20 @@ pub fn fetch_with_options(
         let empty_body: Vec<u8> = []
         let body_view = if send_body { options.body.view_of() } else { empty_body.view_of() }
         let inm = if hops == 0u32 { options.if_none_match } else { "" }
+        let ims = if hops == 0u32 { options.if_modified_since } else { "" }
 
         let req = build_hop_request(
             cur_method
             cur_url
             options.headers.view_of()
             body_view
-            options.content_type
-            inm
-            cookie_hdr
-            cross_origin
+            HopMeta {
+                content_type: options.content_type.clone()
+                if_none_match: inm.clone()
+                if_modified_since: ims.clone()
+                cookie_hdr
+                cross_origin
+            }
         )
 
         let res = try { http.Client.execute(req)? }
@@ -786,6 +899,8 @@ pub fn fetch_with_options(
                 }
 
                 let etag = resp.headers.get("etag") ?? ""
+                let last_modified = resp.headers.get("last-modified") ?? ""
+                let cache_control = resp.headers.get("cache-control") ?? ""
                 let ct = resp.headers.get("content-type") ?? "text/html"
 
                 if is_redirect_status(resp.status) {
@@ -799,6 +914,8 @@ pub fn fetch_with_options(
                             body: move decoded
                             error: .None
                             etag
+                            last_modified
+                            cache_control
                         }
                     }
                     if hops >= options.max_redirects {
@@ -848,6 +965,8 @@ pub fn fetch_with_options(
                         error: .None
                         etag
                         not_modified: true
+                        last_modified
+                        cache_control
                     }
                 }
 
@@ -860,6 +979,8 @@ pub fn fetch_with_options(
                     body: move decoded
                     error: .None
                     etag
+                    last_modified
+                    cache_control
                 }
             }
         }
@@ -874,17 +995,19 @@ pub fn fetch_safe(raw_url: str, max_redirects: u32) -> FetchResponse needs { htt
     fetch_with_options(raw_url, opts, mut jar)
 }
 
-/// Fetch `raw_url` with ETag conditional validation (`If-None-Match` -> `304 Not Modified`)
-/// backed by `cache` and `jar`. On `304`, returns the cached body with `from_cache = true`
-/// and `not_modified = true` while updating the cache's LRU timestamp.
+/// Fetch `raw_url` with conditional ETag (`If-None-Match`) and `Last-Modified` (`If-Modified-Since`)
+/// validation backed by `cache` and `jar`. Respects `Cache-Control: no-store`. On `304`, returns
+/// the cached body with `from_cache = true` and `not_modified = true` while updating LRU stamp.
 pub fn fetch_cached_conditional(
     raw_url: str
     mut cache: ResourceCache
     mut jar: CookieJar
 ) -> FetchResponse needs { http.Client } {
     let etag = cache.get_etag(raw_url) ?? ""
+    let last_mod = cache.get_last_modified(raw_url) ?? ""
     let opts = RequestOptions {
         if_none_match: etag
+        if_modified_since: last_mod
         block_private: true
     }
     let resp = fetch_with_options(raw_url, opts, mut jar)
@@ -893,6 +1016,12 @@ pub fn fetch_cached_conditional(
             cached.not_modified = true
             if !resp.etag.is_empty() {
                 cached.etag = resp.etag
+            }
+            if !resp.last_modified.is_empty() {
+                cached.last_modified = resp.last_modified
+            }
+            if !resp.cache_control.is_empty() {
+                cached.cache_control = resp.cache_control
             }
             return cached
         }
@@ -903,6 +1032,23 @@ pub fn fetch_cached_conditional(
         if resp.url != raw_url {
             cache.put(resp.url, resp)
         }
+    }
+    resp
+}
+
+/// Safely fetch `raw_url` (with SSRF + redirect guards) and write the decoded response body to `dest_path`.
+pub fn fetch_to_file(
+    raw_url: str
+    dest_path: str
+    max_redirects: u32
+) -> FetchResponse needs { std.sys.Fs, http.Client } {
+    let resp = fetch_safe(raw_url, max_redirects)
+    if resp.error.is_some() || resp.status < 200u16 || resp.status >= 300u16 {
+        return resp
+    }
+    let wr = try { std.sys.Fs.write(dest_path, resp.body)? }
+    if wr is .Err(io_err) {
+        resp.error = .Some("Failed to write download to ${dest_path}: $io_err")
     }
     resp
 }
@@ -963,6 +1109,8 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
             let ct = resp.headers.get("content-type") ?? "text/html"
             let enc = resp.headers.get("content-encoding") ?? ""
             let etag = resp.headers.get("etag") ?? ""
+            let last_modified = resp.headers.get("last-modified") ?? ""
+            let cache_control = resp.headers.get("cache-control") ?? ""
             let decoded = decode_body(move resp.body, enc)
             FetchResponse {
                 url: resp.url
@@ -971,6 +1119,8 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
                 body: move decoded
                 error: .None
                 etag
+                last_modified
+                cache_control
             }
         }
         .Err(err) => FetchResponse {
@@ -983,10 +1133,13 @@ pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
     }
 }
 
-/// Fetch `raw_url` through `cache` (returning cached hits immediately without network I/O).
+/// Fetch `raw_url` through `cache` (returning cached hits immediately without network I/O
+/// unless cached directives require revalidation; `Cache-Control: no-store` is never stored).
 pub fn fetch_cached(raw_url: str, mut cache: ResourceCache) -> FetchResponse needs { std.sys.Fs, http.Client } {
-    if cache.get(raw_url) is .Some(hit) {
-        return hit
+    if !cache.get_cache_control(raw_url).requires_revalidation() {
+        if cache.get(raw_url) is .Some(hit) {
+            return hit
+        }
     }
     let resp = fetch(raw_url)
     if resp.error.is_none() && resp.status >= 200u16 && resp.status < 400u16 {

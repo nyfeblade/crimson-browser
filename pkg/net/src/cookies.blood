@@ -1,6 +1,7 @@
-/// RFC 6265 bounded in-memory HTTP Cookie Jar (`crimson.net`).
+/// RFC 6265 / RFC 6265bis bounded in-memory HTTP Cookie Jar (`crimson.net`).
 /// Supports Domain suffix matching, Path prefix matching, Secure (HTTPS-only),
-/// HttpOnly/SameSite parsing, Max-Age=0 deletion, and strict LRU cap (default 512 cookies).
+/// HttpOnly, `__Secure-` / `__Host-` cookie prefixes, `SameSite=Strict | Lax | None`
+/// cross-site filtering, Max-Age=0 deletion, and strict LRU cap (default 512 cookies).
 namespace crimson.net
 
 @derive(Eq, Show)
@@ -14,6 +15,30 @@ pub struct Cookie {
     pub http_only: bool
     pub same_site: str
     priv stamp: u64
+}
+
+/// Request context for RFC 6265bis `SameSite` and `HttpOnly` cookie filtering.
+@derive(Copy, Eq, Show)
+pub struct CookieRequestContext {
+    pub is_cross_site: bool = false
+    pub is_top_level_get: bool = false
+    pub include_http_only: bool = true
+}
+
+pub fn CookieRequestContext.same_site() -> CookieRequestContext {
+    CookieRequestContext {}
+}
+
+pub fn CookieRequestContext.cross_site_subresource() -> CookieRequestContext {
+    CookieRequestContext { is_cross_site: true, is_top_level_get: false, include_http_only: true }
+}
+
+pub fn CookieRequestContext.cross_site_top_level_get() -> CookieRequestContext {
+    CookieRequestContext { is_cross_site: true, is_top_level_get: true, include_http_only: true }
+}
+
+pub fn CookieRequestContext.script_access() -> CookieRequestContext {
+    CookieRequestContext { is_cross_site: false, is_top_level_get: false, include_http_only: false }
 }
 
 pub struct CookieJar {
@@ -118,8 +143,10 @@ priv fn remove_cookie_slot(mut jar: CookieJar, idx: u64) {
 }
 
 /// Parse a `Set-Cookie` response header for `url` and store/update/delete it in `jar`.
+/// Enforces RFC 6265bis `__Secure-` and `__Host-` prefixes and `SameSite=None` + `Secure`.
 pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str) {
-    let .Some((_, req_host, req_path)) = cookie_parse_url(url) else { return }
+    let .Some((scheme, req_host, req_path)) = cookie_parse_url(url) else { return }
+    let is_https = scheme == "https"
     let parts = header_val.split(";")
     if parts.is_empty() { return }
 
@@ -131,7 +158,9 @@ pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str)
 
     let domain = req_host.clone()
     let host_only = true
+    let has_domain_attr = false
     let path = default_cookie_path(req_path)
+    let has_path_attr = false
     let secure = false
     let http_only = false
     let same_site = ""
@@ -153,6 +182,7 @@ pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str)
             let stripped = if raw_d.starts_with(".") { raw_d[1..raw_d.len()].clone() } else { raw_d }
             let clean_d = strip_trailing_dots(stripped)
             if clean_d.is_empty() { continue }
+            has_domain_attr = true
             // Reject single-label public suffix unless request host itself matches
             if !clean_d.contains(".") && req_host != clean_d {
                 return
@@ -166,13 +196,17 @@ pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str)
         } else if ak == "path" {
             if av.starts_with("/") {
                 path = av
+                has_path_attr = true
             }
         } else if ak == "secure" {
             secure = true
         } else if ak == "httponly" {
             http_only = true
         } else if ak == "samesite" {
-            same_site = crimson.core.ascii_lower(av)
+            let ss = crimson.core.ascii_lower(av)
+            if ss == "strict" || ss == "lax" || ss == "none" {
+                same_site = ss
+            }
         } else if ak == "max-age" {
             let parsed: Option<i64> = try { std.num.parse_i64(av)? }
             if parsed is .Some(secs) {
@@ -183,6 +217,23 @@ pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str)
             if av.contains("1970") {
                 expired_by_date = true
             }
+        }
+    }
+
+    // RFC 6265bis §5.4: `SameSite=None` cookies MUST carry the `Secure` attribute
+    if same_site == "none" && !secure {
+        return
+    }
+
+    // RFC 6265bis §4.1.3.1 & §4.1.3.2: Enforce `__Secure-` and `__Host-` cookie name prefixes
+    let low_name = crimson.core.ascii_lower(name)
+    if low_name.starts_with("__secure-") {
+        if !secure || !is_https {
+            return
+        }
+    } else if low_name.starts_with("__host-") {
+        if !secure || !is_https || has_domain_attr || !has_path_attr || path != "/" {
+            return
         }
     }
 
@@ -237,8 +288,28 @@ pub fn CookieJar.store_set_cookie(mut jar: CookieJar, url: str, header_val: str)
     jar.cookies.push(move cookie)
 }
 
-/// Build the `Cookie` HTTP request header value for `url` (or `""` if no cookies match).
-pub fn CookieJar.cookie_header_for(jar: CookieJar, url: str) -> str {
+priv fn same_site_permits_cookie(cookie: Cookie, is_https: bool, ctx: CookieRequestContext) -> bool {
+    if !ctx.include_http_only && cookie.http_only {
+        return false
+    }
+    if !ctx.is_cross_site {
+        return true
+    }
+    // RFC 6265bis: unspecified SameSite defaults to Lax
+    let ss = if cookie.same_site.is_empty() { "lax" } else { cookie.same_site }
+    if ss == "strict" {
+        return false
+    }
+    if ss == "lax" {
+        return ctx.is_top_level_get
+    }
+    if ss == "none" {
+        return cookie.secure && is_https
+    }
+    false
+}
+
+priv fn build_cookie_header(jar: CookieJar, url: str, ctx: CookieRequestContext) -> str {
     let .Some((scheme, req_host, req_path)) = cookie_parse_url(url) else { return "" }
     let is_https = scheme == "https"
 
@@ -247,6 +318,7 @@ pub fn CookieJar.cookie_header_for(jar: CookieJar, url: str) -> str {
         if jar.cookies[i].secure && !is_https { continue }
         if !domain_matches(req_host, jar.cookies[i].domain, jar.cookies[i].host_only) { continue }
         if !path_matches(req_path, jar.cookies[i].path) { continue }
+        if !same_site_permits_cookie(jar.cookies[i], is_https, ctx) { continue }
         matched.push(i)
     }
     if matched.is_empty() { return "" }
@@ -273,4 +345,24 @@ pub fn CookieJar.cookie_header_for(jar: CookieJar, url: str) -> str {
         out.push_str(jar.cookies[idx].value)
     }
     out.to_str() ?? ""
+}
+
+/// Build the `Cookie` HTTP request header value for same-site requests to `url` (or `""` if none match).
+pub fn CookieJar.cookie_header_for(jar: CookieJar, url: str) -> str {
+    build_cookie_header(jar, url, CookieRequestContext.same_site())
+}
+
+/// Build the `Cookie` header for `url` applying RFC 6265bis `SameSite=Strict | Lax | None`
+/// and `HttpOnly` rules from `ctx`.
+pub fn CookieJar.cookie_header_for_context(
+    jar: CookieJar
+    url: str
+    ctx: CookieRequestContext
+) -> str {
+    build_cookie_header(jar, url, ctx)
+}
+
+/// Build the `document.cookie` string visible to JavaScript (omitting all `HttpOnly` cookies).
+pub fn CookieJar.cookie_header_for_script(jar: CookieJar, url: str) -> str {
+    build_cookie_header(jar, url, CookieRequestContext.script_access())
 }

@@ -1,0 +1,854 @@
+/// RFC 9113 HTTP/2 Connection & Stream State Machine (`crimson.http2`, pure `caps: []`).
+/// Manages stream states (`Idle`, `Open`, `HalfClosedLocal`, `HalfClosedRemote`, `Closed`),
+/// `SETTINGS`/`SETTINGS_ACK`, `HEADERS`+`CONTINUATION` assembly, `DATA`, `WINDOW_UPDATE`
+/// connection + per-stream flow control, `PING`/`PING_ACK`, `RST_STREAM`, `GOAWAY`,
+/// frame size validation, and stream-ID monotonicity checks.
+namespace crimson.http2
+
+pub const H2_MAX_CONTINUATION_BYTES: u64 = 256u64 * 1024u64
+pub const H2_MAX_TRACKED_STREAMS: u64 = 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum H2StreamState {
+    Idle
+    Open
+    HalfClosedLocal
+    HalfClosedRemote
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub struct H2Settings {
+    pub header_table_size: u32 = 4096u32
+    pub enable_push: bool = true
+    pub max_concurrent_streams: u32 = 100u32
+    pub initial_window_size: u32 = 65535u32
+    pub max_frame_size: u32 = 16384u32
+    pub max_header_list_size: u32 = 65536u32
+}
+
+pub fn H2Settings.default() -> H2Settings {
+    H2Settings {}
+}
+
+pub struct H2Stream {
+    pub id: u32
+    pub state: H2StreamState
+    pub send_window: i64
+    pub recv_window: i64
+    pub headers: Vec<HpackHeader>
+    pub recv_data: Vec<u8>
+    pub reset_error_code: Option<u32>
+}
+
+@derive(Eq, Show)
+pub enum H2Event {
+    SettingsApplied
+    SettingsAcked
+    HeadersReceived { stream_id: u32, headers: Vec<HpackHeader>, end_stream: bool }
+    HeadersPending { stream_id: u32 }
+    DataReceived { stream_id: u32, data: Vec<u8>, end_stream: bool }
+    StreamReset { stream_id: u32, error_code: u32 }
+    PingReceived { opaque: [u8; 8], is_ack: bool }
+    WindowUpdated { stream_id: u32, increment: u32 }
+    GoAwayReceived { last_stream_id: u32, error_code: u32, debug_data: Vec<u8> }
+    Ignored
+    StreamError { stream_id: u32, error_code: u32, message: str }
+    ConnectionError { error_code: u32, message: str }
+}
+
+pub struct H2Connection {
+    pub is_client: bool
+    pub local_settings: H2Settings
+    pub peer_settings: H2Settings
+    pub conn_send_window: i64
+    pub conn_recv_window: i64
+    pub last_peer_stream_id: u32
+    pub last_local_stream_id: u32
+    pub goaway_sent: bool
+    pub goaway_received: bool
+    pub goaway_last_stream_id: u32
+    pub hpack_encoder: HpackEncoder
+    pub hpack_decoder: HpackDecoder
+    priv streams: Vec<H2Stream>
+    priv stream_index: Map<u32, u64>
+    priv expecting_cont_stream: u32
+    priv cont_buf: Vec<u8>
+    priv cont_end_stream: bool
+    priv outbound: Vec<Vec<u8>>
+}
+
+pub fn H2Connection.new_client() -> H2Connection {
+    H2Connection {
+        is_client: true
+        local_settings: H2Settings.default()
+        peer_settings: H2Settings.default()
+        conn_send_window: H2_DEFAULT_WINDOW_SIZE
+        conn_recv_window: H2_DEFAULT_WINDOW_SIZE
+        last_peer_stream_id: 0u32
+        last_local_stream_id: 0u32
+        goaway_sent: false
+        goaway_received: false
+        goaway_last_stream_id: 0u32
+        hpack_encoder: HpackEncoder.default()
+        hpack_decoder: HpackDecoder.default()
+        streams: []
+        stream_index: Map.new<u32, u64>()
+        expecting_cont_stream: 0u32
+        cont_buf: []
+        cont_end_stream: false
+        outbound: []
+    }
+}
+
+pub fn H2Connection.new_server() -> H2Connection {
+    let conn = H2Connection.new_client()
+    conn.is_client = false
+    conn
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn find_stream_slot(conn: H2Connection, stream_id: u32) -> Option<u64> {
+    if conn.stream_index.lookup(stream_id) is .Some(idx) {
+        if idx < conn.streams.len() && conn.streams[idx].id == stream_id {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn ensure_stream_slot(mut conn: H2Connection, stream_id: u32) -> Option<u64> {
+    if find_stream_slot(conn, stream_id) is .Some(idx) {
+        return .Some(idx)
+    }
+    if conn.streams.len() >= H2_MAX_TRACKED_STREAMS {
+        return .None
+    }
+    let slot = conn.streams.len()
+    conn.streams.push(H2Stream {
+        id: stream_id
+        state: .Idle
+        send_window: conn.peer_settings.initial_window_size.to_i64()
+        recv_window: conn.local_settings.initial_window_size.to_i64()
+        headers: []
+        recv_data: []
+        reset_error_code: .None
+    })
+    conn.stream_index.insert(stream_id, slot)
+    .Some(slot)
+}
+
+/// Inspect the RFC 9113 state of `stream_id` (unseen streams are `Idle`).
+pub fn H2Connection.stream_state(conn: H2Connection, stream_id: u32) -> H2StreamState {
+    if find_stream_slot(conn, stream_id) is .Some(idx) {
+        return conn.streams[idx].state
+    }
+    .Idle
+}
+
+/// Inspect the current outbound flow-control window for `stream_id`.
+pub fn H2Connection.stream_send_window(conn: H2Connection, stream_id: u32) -> Option<i64> {
+    if find_stream_slot(conn, stream_id) is .Some(idx) {
+        return .Some(conn.streams[idx].send_window)
+    }
+    .None
+}
+
+/// Inspect the current inbound flow-control window for `stream_id`.
+pub fn H2Connection.stream_recv_window(conn: H2Connection, stream_id: u32) -> Option<i64> {
+    if find_stream_slot(conn, stream_id) is .Some(idx) {
+        return .Some(conn.streams[idx].recv_window)
+    }
+    .None
+}
+
+/// Allocate the next valid locally-initiated stream ID (1, 3, 5... for client; 2, 4, 6... for server).
+pub fn H2Connection.next_stream_id(conn: H2Connection) -> u32 {
+    if conn.last_local_stream_id == 0u32 {
+        if conn.is_client { 1u32 } else { 2u32 }
+    } else {
+        conn.last_local_stream_id + 2u32
+    }
+}
+
+/// Drain any automatically queued control response frames (e.g. `SETTINGS_ACK`, `PING_ACK`).
+pub fn H2Connection.take_outbound(mut conn: H2Connection) -> Vec<Vec<u8>> {
+    let drained: Vec<Vec<u8>> = []
+    for i in 0..conn.outbound.len() {
+        drained.push(conn.outbound[i].clone())
+    }
+    conn.outbound.clear()
+    drained
+}
+
+/// Encode a `SETTINGS` frame for `settings`.
+pub fn encode_settings_frame(settings: H2Settings) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(36u64)
+    push_u16_be(mut payload, H2_SETTINGS_HEADER_TABLE_SIZE)
+    push_u32_be(mut payload, settings.header_table_size)
+    push_u16_be(mut payload, H2_SETTINGS_ENABLE_PUSH)
+    push_u32_be(mut payload, if settings.enable_push { 1u32 } else { 0u32 })
+    push_u16_be(mut payload, H2_SETTINGS_MAX_CONCURRENT_STREAMS)
+    push_u32_be(mut payload, settings.max_concurrent_streams)
+    push_u16_be(mut payload, H2_SETTINGS_INITIAL_WINDOW_SIZE)
+    push_u32_be(mut payload, settings.initial_window_size)
+    push_u16_be(mut payload, H2_SETTINGS_MAX_FRAME_SIZE)
+    push_u32_be(mut payload, settings.max_frame_size)
+    push_u16_be(mut payload, H2_SETTINGS_MAX_HEADER_LIST_SIZE)
+    push_u32_be(mut payload, settings.max_header_list_size)
+    encode_frame(
+        H2FrameHeader { length: payload.len().to_u32(), frame_type: H2_FRAME_SETTINGS, flags: 0u8, stream_id: 0u32 }
+        payload.view_of()
+    )
+}
+
+/// Encode an empty `SETTINGS` frame with the `ACK` flag set.
+pub fn encode_settings_ack_frame() -> Vec<u8> {
+    let empty: Vec<u8> = []
+    encode_frame(
+        H2FrameHeader { length: 0u32, frame_type: H2_FRAME_SETTINGS, flags: H2_FLAG_ACK, stream_id: 0u32 }
+        empty.view_of()
+    )
+}
+
+/// Apply new local `settings` and emit the wire `SETTINGS` frame.
+pub fn H2Connection.send_settings(mut conn: H2Connection, settings: H2Settings) -> Vec<u8> {
+    let old_init = conn.local_settings.initial_window_size.to_i64()
+    let new_init = settings.initial_window_size.to_i64()
+    let delta = new_init - old_init
+    if delta != 0 {
+        for i in 0..conn.streams.len() {
+            let st = conn.streams[i].state
+            if st == .Open || st == .HalfClosedLocal || st == .HalfClosedRemote {
+                conn.streams[i].recv_window += delta
+            }
+        }
+    }
+    conn.local_settings = settings
+    conn.hpack_decoder.set_max_allowed_table_size(settings.header_table_size.to_u64())
+    encode_settings_frame(settings)
+}
+
+/// Encode a `PING` (or `PING_ACK`) frame with 8-byte opaque payload.
+pub fn encode_ping_frame(opaque: [u8; 8], ack: bool) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    for i in 0..8u64 {
+        payload.push(opaque[i])
+    }
+    let flags = if ack { H2_FLAG_ACK } else { 0u8 }
+    encode_frame(
+        H2FrameHeader { length: 8u32, frame_type: H2_FRAME_PING, flags, stream_id: 0u32 }
+        payload.view_of()
+    )
+}
+
+/// Encode a `HEADERS` (+ `CONTINUATION` if larger than `peer_settings.max_frame_size`) sequence
+/// and advance the local stream state machine.
+pub fn H2Connection.send_headers(
+    mut conn: H2Connection
+    stream_id: u32
+    headers: [HpackHeader]
+    end_stream: bool
+) -> Result<Vec<u8>, u32> {
+    if stream_id == 0u32 || (stream_id & 0x80000000u32) != 0u32 {
+        return .Err(H2_PROTOCOL_ERROR)
+    }
+    if conn.goaway_received && stream_id > conn.goaway_last_stream_id {
+        return .Err(H2_REFUSED_STREAM)
+    }
+
+    let cur_state = conn.stream_state(stream_id)
+    if cur_state == .Idle {
+        // Verify local parity (client = odd, server = even) and strict monotonicity
+        let expected_odd = conn.is_client
+        let is_odd = (stream_id & 1u32) == 1u32
+        if is_odd != expected_odd {
+            return .Err(H2_PROTOCOL_ERROR)
+        }
+        if stream_id <= conn.last_local_stream_id {
+            return .Err(H2_PROTOCOL_ERROR)
+        }
+        conn.last_local_stream_id = stream_id
+    } else if cur_state == .HalfClosedLocal || cur_state == .Closed {
+        return .Err(H2_STREAM_CLOSED)
+    }
+
+    let .Some(slot) = ensure_stream_slot(mut conn, stream_id) else {
+        return .Err(H2_ENHANCE_YOUR_CALM)
+    }
+
+    let block = conn.hpack_encoder.encode_block(headers)
+    let max_fsz = conn.peer_settings.max_frame_size.to_u64()
+    let eff_max = if max_fsz < 16384u64 { 16384u64 } else { max_fsz }
+
+    let wire: Vec<u8> = []
+    if block.len() <= eff_max {
+        let flags = H2_FLAG_END_HEADERS | (if end_stream { H2_FLAG_END_STREAM } else { 0u8 })
+        let f = encode_frame(
+            H2FrameHeader { length: block.len().to_u32(), frame_type: H2_FRAME_HEADERS, flags, stream_id }
+            block.view_of()
+        )
+        wire.push_bytes(f.view_of())
+    } else {
+        let off: u64 = 0u64
+        let first = true
+        while off < block.len() {
+            let rem = block.len() - off
+            let chunk_len = if rem > eff_max { eff_max } else { rem }
+            let is_last = off + chunk_len == block.len()
+            let ftype = if first { H2_FRAME_HEADERS } else { H2_FRAME_CONTINUATION }
+            let flags: u8 = 0u8
+            if first && end_stream { flags = flags | H2_FLAG_END_STREAM }
+            if is_last { flags = flags | H2_FLAG_END_HEADERS }
+            let f = encode_frame(
+                H2FrameHeader { length: chunk_len.to_u32(), frame_type: ftype, flags, stream_id }
+                block[off..off + chunk_len]
+            )
+            wire.push_bytes(f.view_of())
+            off += chunk_len
+            first = false
+        }
+    }
+
+    // State transition
+    if cur_state == .Idle {
+        conn.streams[slot].state = if end_stream { .HalfClosedLocal } else { .Open }
+    } else if end_stream {
+        conn.streams[slot].state = if cur_state == .HalfClosedRemote { .Closed } else { .HalfClosedLocal }
+    }
+    .Ok(move wire)
+}
+
+/// Send `DATA` on `stream_id`, enforcing both connection-level and per-stream send flow-control windows.
+pub fn H2Connection.send_data(
+    mut conn: H2Connection
+    stream_id: u32
+    payload: [u8]
+    end_stream: bool
+) -> Result<Vec<u8>, u32> {
+    if stream_id == 0u32 { return .Err(H2_PROTOCOL_ERROR) }
+    let .Some(slot) = find_stream_slot(conn, stream_id) else {
+        return .Err(H2_PROTOCOL_ERROR)
+    }
+    let st = conn.streams[slot].state
+    if st != .Open && st != .HalfClosedRemote {
+        return .Err(H2_STREAM_CLOSED)
+    }
+    let needed = payload.len().to_i64()
+    if needed > conn.conn_send_window || needed > conn.streams[slot].send_window {
+        return .Err(H2_FLOW_CONTROL_ERROR)
+    }
+
+    conn.conn_send_window -= needed
+    conn.streams[slot].send_window -= needed
+
+    let max_fsz = conn.peer_settings.max_frame_size.to_u64()
+    let eff_max = if max_fsz < 16384u64 { 16384u64 } else { max_fsz }
+    let wire: Vec<u8> = []
+
+    if payload.is_empty() {
+        let flags = if end_stream { H2_FLAG_END_STREAM } else { 0u8 }
+        let f = encode_frame(
+            H2FrameHeader { length: 0u32, frame_type: H2_FRAME_DATA, flags, stream_id }
+            payload
+        )
+        wire.push_bytes(f.view_of())
+    } else {
+        let off: u64 = 0u64
+        while off < payload.len() {
+            let rem = payload.len() - off
+            let chunk_len = if rem > eff_max { eff_max } else { rem }
+            let is_last = off + chunk_len == payload.len()
+            let flags = if is_last && end_stream { H2_FLAG_END_STREAM } else { 0u8 }
+            let f = encode_frame(
+                H2FrameHeader { length: chunk_len.to_u32(), frame_type: H2_FRAME_DATA, flags, stream_id }
+                payload[off..off + chunk_len]
+            )
+            wire.push_bytes(f.view_of())
+            off += chunk_len
+        }
+    }
+
+    if end_stream {
+        conn.streams[slot].state = if st == .HalfClosedRemote { .Closed } else { .HalfClosedLocal }
+    }
+    .Ok(move wire)
+}
+
+/// Emit a `WINDOW_UPDATE` frame for connection (`stream_id == 0`) or stream, updating local recv window.
+pub fn H2Connection.send_window_update(
+    mut conn: H2Connection
+    stream_id: u32
+    increment: u32
+) -> Result<Vec<u8>, u32> {
+    let inc = increment & 0x7FFFFFFFu32
+    if inc == 0u32 { return .Err(H2_PROTOCOL_ERROR) }
+    if stream_id == 0u32 {
+        if conn.conn_recv_window + inc.to_i64() > H2_MAX_WINDOW_SIZE {
+            return .Err(H2_FLOW_CONTROL_ERROR)
+        }
+        conn.conn_recv_window += inc.to_i64()
+    } else {
+        let .Some(slot) = find_stream_slot(conn, stream_id) else {
+            return .Err(H2_PROTOCOL_ERROR)
+        }
+        if conn.streams[slot].recv_window + inc.to_i64() > H2_MAX_WINDOW_SIZE {
+            return .Err(H2_FLOW_CONTROL_ERROR)
+        }
+        conn.streams[slot].recv_window += inc.to_i64()
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    push_u32_be(mut payload, inc)
+    .Ok(encode_frame(
+        H2FrameHeader { length: 4u32, frame_type: H2_FRAME_WINDOW_UPDATE, flags: 0u8, stream_id }
+        payload.view_of()
+    ))
+}
+
+/// Emit a `RST_STREAM` frame and transition `stream_id` to `Closed`.
+pub fn H2Connection.send_rst_stream(
+    mut conn: H2Connection
+    stream_id: u32
+    error_code: u32
+) -> Result<Vec<u8>, u32> {
+    if stream_id == 0u32 { return .Err(H2_PROTOCOL_ERROR) }
+    let .Some(slot) = find_stream_slot(conn, stream_id) else {
+        return .Err(H2_PROTOCOL_ERROR)
+    }
+    if conn.streams[slot].state == .Idle {
+        return .Err(H2_PROTOCOL_ERROR)
+    }
+    conn.streams[slot].state = .Closed
+    conn.streams[slot].reset_error_code = .Some(error_code)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    push_u32_be(mut payload, error_code)
+    .Ok(encode_frame(
+        H2FrameHeader { length: 4u32, frame_type: H2_FRAME_RST_STREAM, flags: 0u8, stream_id }
+        payload.view_of()
+    ))
+}
+
+/// Emit a `GOAWAY` frame and mark `goaway_sent = true`.
+pub fn H2Connection.send_goaway(
+    mut conn: H2Connection
+    last_stream_id: u32
+    error_code: u32
+    debug_data: [u8]
+) -> Vec<u8> {
+    conn.goaway_sent = true
+    let payload: Vec<u8> = Vec.with_capacity<u8>(8u64 + debug_data.len())
+    push_u32_be(mut payload, last_stream_id & 0x7FFFFFFFu32)
+    push_u32_be(mut payload, error_code)
+    payload.push_bytes(debug_data)
+    encode_frame(
+        H2FrameHeader { length: payload.len().to_u32(), frame_type: H2_FRAME_GOAWAY, flags: 0u8, stream_id: 0u32 }
+        payload.view_of()
+    )
+}
+
+// ============================================================================
+// Inbound Frame State Machine (RFC 9113)
+// ============================================================================
+
+priv fn handle_settings(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if hdr.stream_id != 0u32 {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "SETTINGS on non-zero stream" }
+    }
+    let is_ack = (hdr.flags & H2_FLAG_ACK) != 0u8
+    if is_ack {
+        if payload.len() != 0u64 {
+            return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "SETTINGS ACK with non-empty payload" }
+        }
+        return .SettingsAcked
+    }
+    if (payload.len() % 6u64) != 0u64 {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "SETTINGS payload not multiple of 6" }
+    }
+
+    let i: u64 = 0u64
+    while i < payload.len() {
+        let id = read_u16_be(payload, i)
+        let val = read_u32_be(payload, i + 2u64)
+        i += 6u64
+
+        if id == H2_SETTINGS_HEADER_TABLE_SIZE {
+            conn.peer_settings.header_table_size = val
+            conn.hpack_encoder.set_max_table_size(val.to_u64())
+        } else if id == H2_SETTINGS_ENABLE_PUSH {
+            if val > 1u32 {
+                return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Invalid SETTINGS_ENABLE_PUSH value" }
+            }
+            conn.peer_settings.enable_push = val == 1u32
+        } else if id == H2_SETTINGS_MAX_CONCURRENT_STREAMS {
+            conn.peer_settings.max_concurrent_streams = val
+        } else if id == H2_SETTINGS_INITIAL_WINDOW_SIZE {
+            if val > 0x7FFFFFFFu32 {
+                return .ConnectionError { error_code: H2_FLOW_CONTROL_ERROR, message: "SETTINGS_INITIAL_WINDOW_SIZE overflow" }
+            }
+            let delta = val.to_i64() - conn.peer_settings.initial_window_size.to_i64()
+            conn.peer_settings.initial_window_size = val
+            for si in 0..conn.streams.len() {
+                let st = conn.streams[si].state
+                if st == .Open || st == .HalfClosedLocal || st == .HalfClosedRemote {
+                    let updated = conn.streams[si].send_window + delta
+                    if updated > H2_MAX_WINDOW_SIZE {
+                        return .ConnectionError { error_code: H2_FLOW_CONTROL_ERROR, message: "Stream send window overflow after SETTINGS" }
+                    }
+                    conn.streams[si].send_window = updated
+                }
+            }
+        } else if id == H2_SETTINGS_MAX_FRAME_SIZE {
+            if val < H2_DEFAULT_MAX_FRAME_SIZE || val > H2_MAX_MAX_FRAME_SIZE {
+                return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Invalid SETTINGS_MAX_FRAME_SIZE" }
+            }
+            conn.peer_settings.max_frame_size = val
+        } else if id == H2_SETTINGS_MAX_HEADER_LIST_SIZE {
+            conn.peer_settings.max_header_list_size = val
+        }
+    }
+
+    conn.outbound.push(encode_settings_ack_frame())
+    .SettingsApplied
+}
+
+priv fn finalize_header_block(mut conn: H2Connection, stream_id: u32, end_stream: bool, block: [u8]) -> H2Event {
+    let decoded = match conn.hpack_decoder.decode_block(block) {
+        .Ok(hdrs) => hdrs
+        .Err(_) => return .ConnectionError { error_code: H2_COMPRESSION_ERROR, message: "HPACK header block decoding failed" }
+    }
+    let .Some(slot) = ensure_stream_slot(mut conn, stream_id) else {
+        return .ConnectionError { error_code: H2_ENHANCE_YOUR_CALM, message: "Max tracked streams reached" }
+    }
+    let st = conn.streams[slot].state
+    if st == .Idle {
+        conn.streams[slot].state = if end_stream { .HalfClosedRemote } else { .Open }
+    } else if end_stream {
+        conn.streams[slot].state = if st == .HalfClosedLocal { .Closed } else { .HalfClosedRemote }
+    }
+    let copy_hdrs: Vec<HpackHeader> = []
+    for i in 0..decoded.len() {
+        conn.streams[slot].headers.push(decoded[i].clone_header())
+        copy_hdrs.push(decoded[i].clone_header())
+    }
+    .HeadersReceived { stream_id, headers: move copy_hdrs, end_stream }
+}
+
+priv fn handle_headers(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if hdr.stream_id == 0u32 {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "HEADERS on stream 0" }
+    }
+    let cur_state = conn.stream_state(hdr.stream_id)
+    if cur_state == .HalfClosedRemote || cur_state == .Closed {
+        return .StreamError { stream_id: hdr.stream_id, error_code: H2_STREAM_CLOSED, message: "HEADERS on closed/half-closed-remote stream" }
+    }
+    if cur_state == .Idle {
+        // RFC 9113 §5.1.1: peer-initiated streams must match peer parity and increase monotonically
+        let peer_must_be_odd = !conn.is_client
+        let is_odd = (hdr.stream_id & 1u32) == 1u32
+        if is_odd != peer_must_be_odd {
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Invalid peer stream ID parity" }
+        }
+        if hdr.stream_id <= conn.last_peer_stream_id {
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Non-monotonic peer stream ID" }
+        }
+        conn.last_peer_stream_id = hdr.stream_id
+    }
+
+    let start: u64 = 0u64
+    let end = payload.len()
+    if (hdr.flags & H2_FLAG_PADDED) != 0u8 {
+        if end < 1u64 {
+            return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "Padded HEADERS missing pad length" }
+        }
+        let pad_len = payload[0u64].to_u64()
+        start = 1u64
+        if pad_len >= end - start {
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "HEADERS pad length exceeds payload" }
+        }
+        end -= pad_len
+    }
+    if (hdr.flags & H2_FLAG_PRIORITY) != 0u8 {
+        if end - start < 5u64 {
+            return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "HEADERS PRIORITY truncated" }
+        }
+        let dep = read_u32_be(payload, start) & 0x7FFFFFFFu32
+        if dep == hdr.stream_id {
+            return .StreamError { stream_id: hdr.stream_id, error_code: H2_PROTOCOL_ERROR, message: "Stream cannot depend on itself" }
+        }
+        start += 5u64
+    }
+
+    let end_stream = (hdr.flags & H2_FLAG_END_STREAM) != 0u8
+    let end_headers = (hdr.flags & H2_FLAG_END_HEADERS) != 0u8
+    let frag = payload[start..end]
+
+    if end_headers {
+        return finalize_header_block(mut conn, hdr.stream_id, end_stream, frag)
+    }
+
+    if frag.len() > H2_MAX_CONTINUATION_BYTES {
+        return .ConnectionError { error_code: H2_ENHANCE_YOUR_CALM, message: "Header block too large" }
+    }
+    conn.expecting_cont_stream = hdr.stream_id
+    conn.cont_end_stream = end_stream
+    conn.cont_buf.clear()
+    conn.cont_buf.push_bytes(frag)
+    .HeadersPending { stream_id: hdr.stream_id }
+}
+
+priv fn handle_continuation(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if conn.expecting_cont_stream == 0u32 || hdr.stream_id != conn.expecting_cont_stream {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Unexpected CONTINUATION frame" }
+    }
+    if conn.cont_buf.len() + payload.len() > H2_MAX_CONTINUATION_BYTES {
+        conn.expecting_cont_stream = 0u32
+        conn.cont_buf.clear()
+        return .ConnectionError { error_code: H2_ENHANCE_YOUR_CALM, message: "CONTINUATION header block exceeded limit" }
+    }
+    conn.cont_buf.push_bytes(payload)
+    if (hdr.flags & H2_FLAG_END_HEADERS) != 0u8 {
+        let sid = conn.expecting_cont_stream
+        let es = conn.cont_end_stream
+        let assembled = conn.cont_buf.clone()
+        conn.expecting_cont_stream = 0u32
+        conn.cont_end_stream = false
+        conn.cont_buf.clear()
+        return finalize_header_block(mut conn, sid, es, assembled.view_of())
+    }
+    .HeadersPending { stream_id: hdr.stream_id }
+}
+
+priv fn handle_data(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if hdr.stream_id == 0u32 {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "DATA on stream 0" }
+    }
+    let .Some(slot) = find_stream_slot(conn, hdr.stream_id) else {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "DATA on idle stream" }
+    }
+    let st = conn.streams[slot].state
+    if st == .Idle {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "DATA on idle stream" }
+    }
+    if st == .HalfClosedRemote || st == .Closed {
+        return .StreamError { stream_id: hdr.stream_id, error_code: H2_STREAM_CLOSED, message: "DATA on closed/half-closed-remote stream" }
+    }
+
+    // RFC 9113 §6.9.1: entire DATA frame payload (including padding) counts against flow control
+    let fc_len = payload.len().to_i64()
+    if fc_len > conn.conn_recv_window {
+        return .ConnectionError { error_code: H2_FLOW_CONTROL_ERROR, message: "Connection receive flow-control window exceeded" }
+    }
+    if fc_len > conn.streams[slot].recv_window {
+        return .StreamError { stream_id: hdr.stream_id, error_code: H2_FLOW_CONTROL_ERROR, message: "Stream receive flow-control window exceeded" }
+    }
+    conn.conn_recv_window -= fc_len
+    conn.streams[slot].recv_window -= fc_len
+
+    let start: u64 = 0u64
+    let end = payload.len()
+    if (hdr.flags & H2_FLAG_PADDED) != 0u8 {
+        if end < 1u64 {
+            return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "Padded DATA missing pad length" }
+        }
+        let pad_len = payload[0u64].to_u64()
+        start = 1u64
+        if pad_len > end - start {
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "DATA pad length exceeds payload" }
+        }
+        end -= pad_len
+    }
+
+    let data_out: Vec<u8> = Vec.with_capacity<u8>(end - start)
+    data_out.push_bytes(payload[start..end])
+    conn.streams[slot].recv_data.push_bytes(payload[start..end])
+
+    let end_stream = (hdr.flags & H2_FLAG_END_STREAM) != 0u8
+    if end_stream {
+        conn.streams[slot].state = if st == .HalfClosedLocal { .Closed } else { .HalfClosedRemote }
+    }
+    .DataReceived { stream_id: hdr.stream_id, data: move data_out, end_stream }
+}
+
+priv fn handle_window_update(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if payload.len() != 4u64 {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "WINDOW_UPDATE payload length must be 4" }
+    }
+    let inc = read_u32_be(payload, 0u64) & 0x7FFFFFFFu32
+    if inc == 0u32 {
+        if hdr.stream_id == 0u32 {
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Connection WINDOW_UPDATE increment 0" }
+        }
+        return .StreamError { stream_id: hdr.stream_id, error_code: H2_PROTOCOL_ERROR, message: "Stream WINDOW_UPDATE increment 0" }
+    }
+    if hdr.stream_id == 0u32 {
+        let updated = conn.conn_send_window + inc.to_i64()
+        if updated > H2_MAX_WINDOW_SIZE {
+            return .ConnectionError { error_code: H2_FLOW_CONTROL_ERROR, message: "Connection send window overflow" }
+        }
+        conn.conn_send_window = updated
+        return .WindowUpdated { stream_id: 0u32, increment: inc }
+    }
+    let .Some(slot) = find_stream_slot(conn, hdr.stream_id) else {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "WINDOW_UPDATE on idle stream" }
+    }
+    if conn.streams[slot].state == .Idle {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "WINDOW_UPDATE on idle stream" }
+    }
+    let updated = conn.streams[slot].send_window + inc.to_i64()
+    if updated > H2_MAX_WINDOW_SIZE {
+        return .StreamError { stream_id: hdr.stream_id, error_code: H2_FLOW_CONTROL_ERROR, message: "Stream send window overflow" }
+    }
+    conn.streams[slot].send_window = updated
+    .WindowUpdated { stream_id: hdr.stream_id, increment: inc }
+}
+
+priv fn handle_ping(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if hdr.stream_id != 0u32 {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "PING on non-zero stream" }
+    }
+    if payload.len() != 8u64 {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "PING payload length must be 8" }
+    }
+    let opaque: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        opaque[i] = payload[i]
+    }
+    let is_ack = (hdr.flags & H2_FLAG_ACK) != 0u8
+    if !is_ack {
+        conn.outbound.push(encode_ping_frame(opaque, true))
+    }
+    .PingReceived { opaque, is_ack }
+}
+
+priv fn handle_rst_stream(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if hdr.stream_id == 0u32 {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "RST_STREAM on stream 0" }
+    }
+    if payload.len() != 4u64 {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "RST_STREAM payload length must be 4" }
+    }
+    let .Some(slot) = find_stream_slot(conn, hdr.stream_id) else {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "RST_STREAM on idle stream" }
+    }
+    if conn.streams[slot].state == .Idle {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "RST_STREAM on idle stream" }
+    }
+    let code = read_u32_be(payload, 0u64)
+    conn.streams[slot].state = .Closed
+    conn.streams[slot].reset_error_code = .Some(code)
+    .StreamReset { stream_id: hdr.stream_id, error_code: code }
+}
+
+priv fn handle_goaway(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if hdr.stream_id != 0u32 {
+        return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "GOAWAY on non-zero stream" }
+    }
+    if payload.len() < 8u64 {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "GOAWAY payload shorter than 8 bytes" }
+    }
+    let last_sid = read_u32_be(payload, 0u64) & 0x7FFFFFFFu32
+    let code = read_u32_be(payload, 4u64)
+    let debug: Vec<u8> = []
+    if payload.len() > 8u64 {
+        debug.push_bytes(payload[8..payload.len()])
+    }
+    conn.goaway_received = true
+    conn.goaway_last_stream_id = last_sid
+    .GoAwayReceived { last_stream_id: last_sid, error_code: code, debug_data: move debug }
+}
+
+/// Process a single decoded HTTP/2 frame header and payload slice through the RFC 9113 state machine.
+pub fn H2Connection.feed_frame(mut conn: H2Connection, hdr: H2FrameHeader, payload: [u8]) -> H2Event {
+    if payload.len().to_u32() > conn.local_settings.max_frame_size || hdr.length > conn.local_settings.max_frame_size {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "Frame payload exceeds local max_frame_size" }
+    }
+    if payload.len().to_u32() != hdr.length {
+        return .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "Frame header length mismatch" }
+    }
+
+    // RFC 9113 §6.10: while assembling a header block, ONLY CONTINUATION on the same stream is valid
+    if conn.expecting_cont_stream != 0u32 {
+        if hdr.frame_type != H2_FRAME_CONTINUATION || hdr.stream_id != conn.expecting_cont_stream {
+            conn.expecting_cont_stream = 0u32
+            conn.cont_buf.clear()
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Expected CONTINUATION frame for open header block" }
+        }
+        return handle_continuation(mut conn, hdr, payload)
+    }
+
+    if hdr.frame_type == H2_FRAME_DATA {
+        handle_data(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_HEADERS {
+        handle_headers(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_PRIORITY {
+        if hdr.stream_id == 0u32 {
+            return .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "PRIORITY on stream 0" }
+        }
+        if payload.len() != 5u64 {
+            return .StreamError { stream_id: hdr.stream_id, error_code: H2_FRAME_SIZE_ERROR, message: "PRIORITY payload must be 5 bytes" }
+        }
+        let dep = read_u32_be(payload, 0u64) & 0x7FFFFFFFu32
+        if dep == hdr.stream_id {
+            return .StreamError { stream_id: hdr.stream_id, error_code: H2_PROTOCOL_ERROR, message: "PRIORITY self-dependency" }
+        }
+        .Ignored
+    } else if hdr.frame_type == H2_FRAME_RST_STREAM {
+        handle_rst_stream(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_SETTINGS {
+        handle_settings(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_PING {
+        handle_ping(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_GOAWAY {
+        handle_goaway(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_WINDOW_UPDATE {
+        handle_window_update(mut conn, hdr, payload)
+    } else if hdr.frame_type == H2_FRAME_CONTINUATION {
+        .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Unexpected CONTINUATION outside header block" }
+    } else {
+        .Ignored
+    }
+}
+
+/// Parse and feed one or more concatenated wire HTTP/2 frames into `conn`.
+pub fn H2Connection.feed_wire(mut conn: H2Connection, wire: [u8]) -> Result<Vec<H2Event>, u32> {
+    let events: Vec<H2Event> = []
+    let pos: u64 = 0u64
+    while pos < wire.len() {
+        let .Some(hdr) = decode_frame_header(wire[pos..wire.len()]) else {
+            return .Err(H2_FRAME_SIZE_ERROR)
+        }
+        let f_len = hdr.length.to_u64()
+        if hdr.length > conn.local_settings.max_frame_size {
+            return .Err(H2_FRAME_SIZE_ERROR)
+        }
+        if pos + 9u64 + f_len > wire.len() {
+            return .Err(H2_FRAME_SIZE_ERROR)
+        }
+        let ev = conn.feed_frame(hdr, wire[pos + 9u64..pos + 9u64 + f_len])
+        events.push(move ev)
+        pos += 9u64 + f_len
+    }
+    .Ok(move events)
+}

@@ -1,0 +1,534 @@
+/// RFC 6455 WebSocket Frame Codec, Fragmented Message Reassembler, and Opening Handshake
+/// (`crimson.http2`, pure `caps: []`, zero `unsafe`).
+namespace crimson.http2
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_MAX_CONTROL_PAYLOAD: u64 = 125u64
+pub const WS_DEFAULT_MAX_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const WS_DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Show)
+pub enum WsOpcode {
+    Continuation
+    Text
+    Binary
+    Close
+    Ping
+    Pong
+}
+
+pub fn WsOpcode.from_u8(v: u8) -> Option<WsOpcode> {
+    if v == 0x0u8 { .Some(.Continuation) }
+    else if v == 0x1u8 { .Some(.Text) }
+    else if v == 0x2u8 { .Some(.Binary) }
+    else if v == 0x8u8 { .Some(.Close) }
+    else if v == 0x9u8 { .Some(.Ping) }
+    else if v == 0xAu8 { .Some(.Pong) }
+    else { .None }
+}
+
+pub fn WsOpcode.to_u8(op: WsOpcode) -> u8 {
+    match op {
+        .Continuation => 0x0u8
+        .Text => 0x1u8
+        .Binary => 0x2u8
+        .Close => 0x8u8
+        .Ping => 0x9u8
+        .Pong => 0xAu8
+    }
+}
+
+pub fn WsOpcode.is_control(op: WsOpcode) -> bool {
+    match op {
+        .Close | .Ping | .Pong => true
+        .Continuation | .Text | .Binary => false
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsError {
+    Truncated
+    ReservedBitsNonZero
+    InvalidOpcode { raw: u8 }
+    FragmentedControlFrame
+    ControlPayloadTooLarge
+    InvalidExtendedLength
+    PayloadTooLarge
+    UnexpectedContinuation
+    ExpectedContinuation
+    InvalidUtf8
+}
+
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool
+    pub rsv: u8
+    pub opcode: WsOpcode
+    pub masked: bool
+    pub mask_key: [u8; 4]
+    pub payload: Vec<u8>
+}
+
+pub fn WsFrame.text(s: str, mask_key: Option<[u8; 4]>) -> WsFrame {
+    let (masked, key) = if mask_key is .Some(k) { (true, k) } else { (false, [0u8; 4]) }
+    WsFrame {
+        fin: true
+        rsv: 0u8
+        opcode: .Text
+        masked
+        mask_key: key
+        payload: std.bytes.of_str(s)
+    }
+}
+
+pub fn WsFrame.binary(data: [u8], mask_key: Option<[u8; 4]>) -> WsFrame {
+    let (masked, key) = if mask_key is .Some(k) { (true, k) } else { (false, [0u8; 4]) }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    payload.push_bytes(data)
+    WsFrame {
+        fin: true
+        rsv: 0u8
+        opcode: .Binary
+        masked
+        mask_key: key
+        payload: move payload
+    }
+}
+
+pub fn WsFrame.ping(data: [u8], mask_key: Option<[u8; 4]>) -> WsFrame {
+    let (masked, key) = if mask_key is .Some(k) { (true, k) } else { (false, [0u8; 4]) }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    payload.push_bytes(data)
+    WsFrame {
+        fin: true
+        rsv: 0u8
+        opcode: .Ping
+        masked
+        mask_key: key
+        payload: move payload
+    }
+}
+
+pub fn WsFrame.pong(data: [u8], mask_key: Option<[u8; 4]>) -> WsFrame {
+    let (masked, key) = if mask_key is .Some(k) { (true, k) } else { (false, [0u8; 4]) }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    payload.push_bytes(data)
+    WsFrame {
+        fin: true
+        rsv: 0u8
+        opcode: .Pong
+        masked
+        mask_key: key
+        payload: move payload
+    }
+}
+
+pub fn WsFrame.close(code: u16, reason: str, mask_key: Option<[u8; 4]>) -> WsFrame {
+    let (masked, key) = if mask_key is .Some(k) { (true, k) } else { (false, [0u8; 4]) }
+    let rbytes = std.bytes.of_str(reason)
+    let payload: Vec<u8> = Vec.with_capacity<u8>(2u64 + rbytes.len())
+    payload.push(((code >> 8u16) & 0xFFu16).to_u8())
+    payload.push((code & 0xFFu16).to_u8())
+    payload.push_bytes(rbytes.view_of())
+    WsFrame {
+        fin: true
+        rsv: 0u8
+        opcode: .Close
+        masked
+        mask_key: key
+        payload: move payload
+    }
+}
+
+/// Apply RFC 6455 §5.3 symmetric 4-byte XOR masking/unmasking in place.
+pub fn ws_apply_mask(mut data: Vec<u8>, mask_key: [u8; 4]) {
+    for i in 0..data.len() {
+        data[i] = data[i] ^ mask_key[i & 3u64]
+    }
+}
+
+/// Encode `frame` into RFC 6455 wire bytes supporting 7-bit, 16-bit, and 64-bit payload lengths
+/// and optional 4-byte client masking.
+pub fn ws_encode_frame(frame: WsFrame) -> Vec<u8> {
+    let plen = frame.payload.len()
+    let extra_len: u64 = if plen <= 125u64 { 0u64 } else if plen <= 65535u64 { 2u64 } else { 8u64 }
+    let mask_len: u64 = if frame.masked { 4u64 } else { 0u64 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(2u64 + extra_len + mask_len + plen)
+
+    let b0: u8 = (if frame.fin { 0x80u8 } else { 0u8 })
+        | ((frame.rsv & 0x7u8) << 4u8)
+        | (frame.opcode.to_u8() & 0x0Fu8)
+    out.push(b0)
+
+    let mask_bit: u8 = if frame.masked { 0x80u8 } else { 0u8 }
+    if plen <= 125u64 {
+        out.push(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push(mask_bit | 126u8)
+        out.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    } else {
+        out.push(mask_bit | 127u8)
+        out.push(((plen >> 56u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 48u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 40u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 32u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 24u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 16u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    }
+
+    if frame.masked {
+        for i in 0..4u64 {
+            out.push(frame.mask_key[i])
+        }
+        for i in 0..plen {
+            out.push(frame.payload[i] ^ frame.mask_key[i & 3u64])
+        }
+    } else {
+        out.push_bytes(frame.payload.view_of())
+    }
+    out
+}
+
+/// Decode a single RFC 6455 frame from `wire` with explicit payload byte cap.
+/// Returns `.Ok((frame, bytes_consumed))` with `frame.payload` unmasked.
+pub fn ws_decode_frame_capped(wire: [u8], max_payload_bytes: u64) -> Result<(WsFrame, u64), WsError> {
+    if wire.len() < 2u64 {
+        return .Err(.Truncated)
+    }
+    let b0 = wire[0u64]
+    let b1 = wire[1u64]
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv = (b0 >> 4u8) & 0x07u8
+    if rsv != 0u8 {
+        return .Err(.ReservedBitsNonZero)
+    }
+    let raw_op = b0 & 0x0Fu8
+    let .Some(opcode) = WsOpcode.from_u8(raw_op) else {
+        return .Err(.InvalidOpcode { raw: raw_op })
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let pos: u64 = 2u64
+    let plen: u64 = if len7 < 126u64 {
+        len7
+    } else if len7 == 126u64 {
+        if wire.len() < 4u64 { return .Err(.Truncated) }
+        pos = 4u64
+        (wire[2u64].to_u64() << 8u64) | wire[3u64].to_u64()
+    } else {
+        if wire.len() < 10u64 { return .Err(.Truncated) }
+        // RFC 6455 §5.2: most significant bit of 64-bit length MUST be 0
+        if (wire[2u64] & 0x80u8) != 0u8 {
+            return .Err(.InvalidExtendedLength)
+        }
+        pos = 10u64
+        (wire[2u64].to_u64() << 56u64)
+            | (wire[3u64].to_u64() << 48u64)
+            | (wire[4u64].to_u64() << 40u64)
+            | (wire[5u64].to_u64() << 32u64)
+            | (wire[6u64].to_u64() << 24u64)
+            | (wire[7u64].to_u64() << 16u64)
+            | (wire[8u64].to_u64() << 8u64)
+            | wire[9u64].to_u64()
+    }
+
+    // RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload <= 125 bytes
+    if opcode.is_control() {
+        if !fin { return .Err(.FragmentedControlFrame) }
+        if plen > WS_MAX_CONTROL_PAYLOAD { return .Err(.ControlPayloadTooLarge) }
+    }
+    if plen > max_payload_bytes {
+        return .Err(.PayloadTooLarge)
+    }
+
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if pos + 4u64 > wire.len() { return .Err(.Truncated) }
+        mask_key[0u64] = wire[pos]
+        mask_key[1u64] = wire[pos + 1u64]
+        mask_key[2u64] = wire[pos + 2u64]
+        mask_key[3u64] = wire[pos + 3u64]
+        pos += 4u64
+    }
+
+    if plen > wire.len() - pos {
+        return .Err(.Truncated)
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+    payload.push_bytes(wire[pos..pos + plen])
+    if masked {
+        ws_apply_mask(mut payload, mask_key)
+    }
+    let total = pos + plen
+    .Ok((WsFrame { fin, rsv, opcode, masked, mask_key, payload: move payload }, total))
+}
+
+/// Decode a single RFC 6455 frame using the default 16 MiB payload limit.
+pub fn ws_decode_frame(wire: [u8]) -> Result<(WsFrame, u64), WsError> {
+    ws_decode_frame_capped(wire, WS_DEFAULT_MAX_FRAME_BYTES)
+}
+
+/// Parse an RFC 6455 Close frame payload into `(status_code, utf8_reason)`.
+pub fn ws_parse_close_payload(payload: [u8]) -> Result<(u16, str), WsError> {
+    if payload.is_empty() {
+        return .Ok((1005u16, ""))
+    }
+    if payload.len() == 1u64 {
+        return .Err(.Truncated)
+    }
+    let code = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+    let r_res = try { std.text.from_utf8_slice(payload[2..payload.len()])? }
+    let .Ok(reason) = r_res else {
+        return .Err(.InvalidUtf8)
+    }
+    .Ok((code, reason))
+}
+
+// ============================================================================
+// RFC 6455 §5.4: Fragmented Message Reassembler (`WsMessageAssembler`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub enum WsMessage {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+    Ping { payload: Vec<u8> }
+    Pong { payload: Vec<u8> }
+    Close { code: u16, reason: str }
+}
+
+@derive(Eq, Show)
+pub enum WsAssemblerStep {
+    NeedMore
+    Complete { msg: WsMessage }
+    Error { err: WsError }
+}
+
+pub struct WsMessageAssembler {
+    priv max_message_bytes: u64
+    priv active_opcode: Option<WsOpcode>
+    priv buf: Vec<u8>
+}
+
+pub fn WsMessageAssembler.new(max_message_bytes: u64) -> WsMessageAssembler {
+    WsMessageAssembler {
+        max_message_bytes: if max_message_bytes == 0u64 { WS_DEFAULT_MAX_MESSAGE_BYTES } else { max_message_bytes }
+        active_opcode: .None
+        buf: []
+    }
+}
+
+pub fn WsMessageAssembler.default() -> WsMessageAssembler {
+    WsMessageAssembler.new(WS_DEFAULT_MAX_MESSAGE_BYTES)
+}
+
+/// Feed a decoded `WsFrame` into the assembler. Control frames (`Ping`, `Pong`, `Close`)
+/// may legally interleave in the middle of a fragmented data message (RFC 6455 §5.4).
+pub fn WsMessageAssembler.push_frame(mut asm: WsMessageAssembler, frame: WsFrame) -> WsAssemblerStep {
+    // Interleaved control frames pass through immediately without disturbing fragmented state
+    if frame.opcode.is_control() {
+        if !frame.fin { return .Error { err: .FragmentedControlFrame } }
+        if frame.payload.len() > WS_MAX_CONTROL_PAYLOAD { return .Error { err: .ControlPayloadTooLarge } }
+        return match frame.opcode {
+            .Ping => .Complete { msg: .Ping { payload: frame.payload.clone() } }
+            .Pong => .Complete { msg: .Pong { payload: frame.payload.clone() } }
+            .Close => match ws_parse_close_payload(frame.payload.view_of()) {
+                .Ok((code, reason)) => .Complete { msg: .Close { code, reason } }
+                .Err(e) => .Error { err: e }
+            }
+            .Continuation | .Text | .Binary => .Error { err: .InvalidOpcode { raw: frame.opcode.to_u8() } }
+        }
+    }
+
+    if frame.opcode == .Continuation {
+        let .Some(orig_op) = asm.active_opcode else {
+            return .Error { err: .UnexpectedContinuation }
+        }
+        if asm.buf.len() + frame.payload.len() > asm.max_message_bytes {
+            asm.active_opcode = .None
+            asm.buf.clear()
+            return .Error { err: .PayloadTooLarge }
+        }
+        asm.buf.push_bytes(frame.payload.view_of())
+        if !frame.fin {
+            return .NeedMore
+        }
+        let finished = asm.buf.clone()
+        asm.active_opcode = .None
+        asm.buf.clear()
+        return if orig_op == .Text {
+            let t_res = try { std.text.from_utf8_slice(finished.view_of())? }
+            let .Ok(s) = t_res else { return .Error { err: .InvalidUtf8 } }
+            .Complete { msg: .Text { text: s } }
+        } else {
+            .Complete { msg: .Binary { data: move finished } }
+        }
+    }
+
+    // Data frame (Text or Binary)
+    if asm.active_opcode.is_some() {
+        return .Error { err: .ExpectedContinuation }
+    }
+    if frame.payload.len() > asm.max_message_bytes {
+        return .Error { err: .PayloadTooLarge }
+    }
+    if frame.fin {
+        return if frame.opcode == .Text {
+            let t_res = try { std.text.from_utf8_slice(frame.payload.view_of())? }
+            let .Ok(s) = t_res else { return .Error { err: .InvalidUtf8 } }
+            .Complete { msg: .Text { text: s } }
+        } else {
+            .Complete { msg: .Binary { data: frame.payload.clone() } }
+        }
+    }
+
+    asm.active_opcode = .Some(frame.opcode)
+    asm.buf.clear()
+    asm.buf.push_bytes(frame.payload.view_of())
+    .NeedMore
+}
+
+// ============================================================================
+// Pure-Blood Base64 (RFC 4648) & SHA-1 (RFC 3174) for RFC 6455 Handshake
+// ============================================================================
+
+priv fn add32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn rotl32(x: u32, n: u32) -> u32 {
+    (x << n) | (x >> (32u32 - n))
+}
+
+/// Encode `bytes` to standard RFC 4648 Base64 (with `=` padding).
+pub fn base64_encode(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(alpha.byte(((triple >> 18u32) & 0x3Fu32).to_u64()))
+        out.push_byte(alpha.byte(((triple >> 12u32) & 0x3Fu32).to_u64()))
+        if has1 {
+            out.push_byte(alpha.byte(((triple >> 6u32) & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(alpha.byte((triple & 0x3Fu32).to_u64()))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Pure-Blood RFC 3174 SHA-1 digest (used strictly for RFC 6455 Sec-WebSocket-Accept handshake).
+pub fn sha1_digest(data: [u8]) -> [u8; 20] {
+    let orig_bits: u64 = data.len() * 8u64
+    let rem = (data.len() + 9u64) % 64u64
+    let pad_zeros = if rem == 0u64 { 0u64 } else { 64u64 - rem }
+    let msg: Vec<u8> = Vec.with_capacity<u8>(data.len() + 9u64 + pad_zeros)
+    msg.push_bytes(data)
+    msg.push(0x80u8)
+    for _ in 0..pad_zeros {
+        msg.push(0u8)
+    }
+    msg.push(((orig_bits >> 56u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 48u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 40u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 32u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 24u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 16u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 8u64) & 0xFFu64).to_u8())
+    msg.push((orig_bits & 0xFFu64).to_u8())
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let w: [u32; 80] = [0u32; 80]
+    let off: u64 = 0u64
+    while off < msg.len() {
+        for t in 0..16u64 {
+            let p = off + t * 4u64
+            w[t] = (msg[p].to_u32() << 24u32)
+                | (msg[p + 1u64].to_u32() << 16u32)
+                | (msg[p + 2u64].to_u32() << 8u32)
+                | msg[p + 3u64].to_u32()
+        }
+        for t in 16..80u64 {
+            w[t] = rotl32(w[t - 3u64] ^ w[t - 8u64] ^ w[t - 14u64] ^ w[t - 16u64], 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for t in 0..80u64 {
+            let (f, k) = if t < 20u64 {
+                ((b & c) | ((b ^ 0xFFFFFFFFu32) & d), 0x5A827999u32)
+            } else if t < 40u64 {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if t < 60u64 {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            }
+            let tmp = add32(add32(add32(add32(rotl32(a, 5u32), f), e), k), w[t])
+            e = d
+            d = c
+            c = rotl32(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        off += 64u64
+    }
+
+    let words: [u32; 5] = [h0, h1, h2, h3, h4]
+    let digest: [u8; 20] = [0u8; 20]
+    for i in 0..5u64 {
+        let word = words[i]
+        digest[i * 4u64] = ((word >> 24u32) & 0xFFu32).to_u8()
+        digest[i * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        digest[i * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        digest[i * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
+    }
+    digest
+}
+
+/// Compute RFC 6455 §1.3 `Sec-WebSocket-Accept` response header value for a client `Sec-WebSocket-Key`.
+pub fn ws_compute_accept_key(sec_websocket_key: str) -> str {
+    let combined = "${sec_websocket_key.trim()}${WS_GUID}"
+    let raw = std.bytes.of_str(combined)
+    let digest = sha1_digest(raw.view_of())
+    let dvec: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    for i in 0..20u64 {
+        dvec.push(digest[i])
+    }
+    base64_encode(dvec.view_of())
+}
+
+/// Verify that a server's `Sec-WebSocket-Accept` header matches the client's `Sec-WebSocket-Key`.
+pub fn ws_verify_accept_key(client_key: str, server_accept: str) -> bool {
+    let trimmed_key = client_key.trim()
+    if trimmed_key.is_empty() { return false }
+    ws_compute_accept_key(trimmed_key) == server_accept.trim()
+}

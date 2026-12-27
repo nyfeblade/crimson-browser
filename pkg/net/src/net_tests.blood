@@ -407,3 +407,205 @@ test "cdp codec handles empty payloads, negative numbers, and escaping helpers" 
     assert cdp_param_str("{\"x\":1}", "missing").is_none()
     assert cdp_param_i64("not-json", "x").is_none()
 }
+
+test "cache_control parser parses no-store, no-cache, max-age, public, private, and must-revalidate" {
+    let cc1 = parse_cache_control("public, max-age=3600, must-revalidate")
+    assert cc1.is_public && !cc1.is_private
+    assert cc1.max_age == .Some(3600u64)
+    assert cc1.must_revalidate
+    assert cc1.allows_storage()
+    assert !cc1.requires_revalidation()
+
+    let cc2 = parse_cache_control("private, no-store, no-cache, max-age=0")
+    assert cc2.is_private && cc2.no_store && cc2.no_cache
+    assert cc2.max_age == .Some(0u64)
+    assert !cc2.allows_storage()
+    assert cc2.requires_revalidation()
+
+    let cc3 = parse_cache_control("max-age=\"120\", s-maxage=600")
+    assert cc3.max_age == .Some(120u64)
+    assert cc3.s_maxage == .Some(600u64)
+}
+
+test "resource cache never stores Cache-Control no-store and fetch_cached revalidates no-cache" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let cache = ResourceCache.new(1024u64 * 1024u64, 16u64)
+
+        // Direct ResourceCache.put rejects no-store
+        let secret_resp = FetchResponse {
+            url: "https://bank.example/balance"
+            status: 200u16
+            content_type: "application/json"
+            body: std.bytes.of_str("{\"balance\":9999}")
+            error: .None
+            cache_control: "private, no-store"
+        }
+        cache.put("https://bank.example/balance", secret_resp)
+        assert cache.get("https://bank.example/balance").is_none()
+
+        // Stubbed HTTP endpoint returning Cache-Control: no-store must NEVER be cached
+        let ns_hdrs = make_stub_headers([
+            HeaderPair { name: "Cache-Control", value: "no-store, must-revalidate" }
+            HeaderPair { name: "Content-Type", value: "text/plain" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/secret" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move ns_hdrs, body: std.bytes.of_str("otp=123456") }
+        })
+        let r1 = fetch_cached("https://bank.example/secret", mut cache)
+        assert r1.status == 200u16 && !r1.from_cache
+        let r2 = fetch_cached("https://bank.example/secret", mut cache)
+        assert !r2.from_cache
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        // Endpoint returning Cache-Control: no-cache must re-fetch rather than silently returning stale cache
+        http.ClientStubCtrl.clear_requests()
+        let nc_hdrs = make_stub_headers([
+            HeaderPair { name: "Cache-Control", value: "no-cache" }
+            HeaderPair { name: "Content-Type", value: "text/plain" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/live" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move nc_hdrs, body: std.bytes.of_str("fresh") }
+        })
+        let l1 = fetch_cached("https://bank.example/live", mut cache)
+        assert l1.body_text() == "fresh" && !l1.from_cache
+        let l2 = fetch_cached("https://bank.example/live", mut cache)
+        assert !l2.from_cache
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "fetch_cached_conditional sends If-Modified-Since alongside If-None-Match and respects 304 and no-store" {
+    provide { http.Client.Stub(.empty()) } {
+        let cache = ResourceCache.new(1024u64 * 1024u64, 16u64)
+        let jar = CookieJar.new()
+        let lm_date = "Wed, 21 Oct 2015 07:28:00 GMT"
+
+        let hdrs1 = make_stub_headers([
+            HeaderPair { name: "Last-Modified", value: lm_date.clone() }
+            HeaderPair { name: "ETag", value: "\"v42\"" }
+            HeaderPair { name: "Cache-Control", value: "public, max-age=60" }
+            HeaderPair { name: "Content-Type", value: "text/plain" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/doc" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move hdrs1, body: std.bytes.of_str("Document V42") }
+        })
+        let r1 = fetch_cached_conditional("https://docs.example/doc", mut cache, mut jar)
+        assert r1.status == 200u16 && r1.last_modified == lm_date && r1.etag == "\"v42\""
+        assert cache.get_last_modified("https://docs.example/doc") == .Some(lm_date.clone())
+
+        // Next request triggers 304 Not Modified and must include BOTH If-None-Match and If-Modified-Since
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        let hdrs304 = make_stub_headers([HeaderPair { name: "Last-Modified", value: lm_date.clone() }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/doc" }
+            reply: http.StubReply.Ok { status: 304u16, headers: move hdrs304, body: [] }
+        })
+        let r2 = fetch_cached_conditional("https://docs.example/doc", mut cache, mut jar)
+        assert r2.from_cache && r2.not_modified && r2.body_text() == "Document V42"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert (reqs[0u64].headers.get("if-none-match") ?? "") == "\"v42\""
+        assert (reqs[0u64].headers.get("if-modified-since") ?? "") == lm_date
+    }
+}
+
+test "cookie jar enforces RFC 6265bis __Secure- and __Host- prefixes strictly" {
+    let jar = CookieJar.new()
+
+    // __Secure- MUST have Secure attribute AND HTTPS origin
+    jar.store_set_cookie("http://app.example/", "__Secure-a=1; Secure; Path=/")
+    jar.store_set_cookie("https://app.example/", "__Secure-b=1; Path=/")
+    jar.store_set_cookie("http://app.example/", "__SECURE-case=1; Secure; Path=/")
+    assert jar.len() == 0u64
+    jar.store_set_cookie("https://app.example/", "__Secure-ok=yes; Secure; Path=/; Domain=app.example")
+    assert jar.len() == 1u64
+
+    // __Host- MUST have Secure, HTTPS origin, Path=/, AND NO Domain attribute
+    jar.store_set_cookie("http://app.example/", "__Host-h1=1; Secure; Path=/")
+    jar.store_set_cookie("https://app.example/", "__Host-h2=1; Path=/")
+    jar.store_set_cookie("https://app.example/", "__Host-h3=1; Secure; Path=/; Domain=app.example")
+    jar.store_set_cookie("https://app.example/", "__Host-h4=1; Secure; Path=/sub")
+    jar.store_set_cookie("https://app.example/", "__Host-h5=1; Secure")
+    jar.store_set_cookie("https://app.example/", "__HOST-h6=1; Secure; Path=/sub")
+    assert jar.len() == 1u64
+
+    // Valid __Host- cookie succeeds
+    jar.store_set_cookie("https://app.example/dashboard", "__Host-sid=tok; Secure; Path=/; HttpOnly")
+    assert jar.len() == 2u64
+    let hdr = jar.cookie_header_for("https://app.example/dashboard")
+    assert hdr.contains("__Host-sid=tok")
+    assert hdr.contains("__Secure-ok=yes")
+    // __Host- cookie is strictly host-only (never sent to subdomains)
+    let sub_hdr = jar.cookie_header_for("https://sub.app.example/dashboard")
+    assert !sub_hdr.contains("__Host-sid=tok")
+    assert sub_hdr.contains("__Secure-ok=yes")
+}
+
+test "cookie jar enforces SameSite Strict, Lax, None cross-site filtering and Secure requirement for None" {
+    let jar = CookieJar.new()
+
+    // SameSite=None WITHOUT Secure MUST be rejected (RFC 6265bis)
+    jar.store_set_cookie("https://site.example/", "bad_none=1; Path=/; SameSite=None")
+    assert jar.len() == 0u64
+
+    // Store Strict, Lax, default (unset -> Lax), and None+Secure cookies
+    jar.store_set_cookie("https://site.example/", "c_strict=1; Path=/; SameSite=Strict; Secure")
+    jar.store_set_cookie("https://site.example/", "c_lax=2; Path=/; SameSite=Lax; Secure")
+    jar.store_set_cookie("https://site.example/", "c_def=3; Path=/; Secure")
+    jar.store_set_cookie("https://site.example/", "c_none=4; Path=/; SameSite=None; Secure")
+    assert jar.len() == 4u64
+
+    // 1. Same-site context receives all 4 cookies
+    let same = jar.cookie_header_for_context("https://site.example/", CookieRequestContext.same_site())
+    assert same.contains("c_strict=1") && same.contains("c_lax=2") && same.contains("c_def=3") && same.contains("c_none=4")
+
+    // 2. Cross-site subresource (e.g. XHR/img/POST) receives ONLY SameSite=None; Secure
+    let x_sub = jar.cookie_header_for_context("https://site.example/", CookieRequestContext.cross_site_subresource())
+    assert !x_sub.contains("c_strict=1")
+    assert !x_sub.contains("c_lax=2")
+    assert !x_sub.contains("c_def=3")
+    assert x_sub == "c_none=4"
+
+    // 3. Cross-site top-level GET navigation receives Lax, default-Lax, and None (NOT Strict)
+    let x_nav = jar.cookie_header_for_context("https://site.example/", CookieRequestContext.cross_site_top_level_get())
+    assert !x_nav.contains("c_strict=1")
+    assert x_nav.contains("c_lax=2")
+    assert x_nav.contains("c_def=3")
+    assert x_nav.contains("c_none=4")
+}
+
+test "cookie jar hides HttpOnly cookies from script access while sending on HTTP requests" {
+    let jar = CookieJar.new()
+    jar.store_set_cookie("https://site.example/", "auth=secret; Path=/; Secure; HttpOnly")
+    jar.store_set_cookie("https://site.example/", "prefs=dark; Path=/; Secure")
+
+    let http_hdr = jar.cookie_header_for("https://site.example/")
+    assert http_hdr.contains("auth=secret") && http_hdr.contains("prefs=dark")
+
+    let js_hdr = jar.cookie_header_for_script("https://site.example/")
+    assert !js_hdr.contains("auth=secret")
+    assert js_hdr == "prefs=dark"
+}
+
+test "fetch_to_file writes downloaded bytes safely and blocks SSRF targets" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/release.bin", 200u16, "CRIMSON-BINARY-PAYLOAD")
+        let ok = fetch_to_file("https://downloads.example/release.bin", "out.bin", 5u32)
+        assert ok.status == 200u16 && ok.error.is_none()
+        let saved = std.sys.Fs.read("out.bin")?
+        assert (std.text.from_utf8_slice(saved.view_of()) ?? "") == "CRIMSON-BINARY-PAYLOAD"
+
+        // SSRF private target blocked before writing anything
+        let blocked = fetch_to_file("http://169.254.169.254/latest/meta-data/", "evil.bin", 5u32)
+        assert blocked.status == 403u16 && blocked.error.is_some()
+        assert !(std.sys.Fs.exists("evil.bin") ?? false)
+    }
+}
