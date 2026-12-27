@@ -1,0 +1,607 @@
+/// Comprehensive unit tests for `crimson.canvas` (`CanvasRenderingContext2D` / `Canvas2D`):
+/// 2D affine transforms, adaptive quadratic/cubic Béziers, arcs, ellipses, rounded rects,
+/// Non-Zero & Even-Odd 4x supersampled scanline polygon fills, thick AA strokes with caps/joins/dashes,
+/// linear & radial gradients, arbitrary path clipping, `ImageData`, bilinear framebuffer blitting,
+/// TrueType & bitmap `fill_text`, and RGBA8 == BGRA8 byte parity.
+namespace crimson.canvas
+
+test "Affine2D translate, scale, rotate, transform, set_transform, reset_transform, and save/restore" {
+    let cv = Canvas2D.new(100u32, 100u32)
+    cv.save()
+    cv.translate(20.0, 30.0)
+    cv.scale(2.0, 3.0)
+    let (px, py) = cv.state.mat.apply(5.0, 4.0)
+    assert px > 29.9 && px < 30.1
+    assert py > 41.9 && py < 42.1
+
+    cv.reset_transform()
+    let (rx, ry) = cv.state.mat.apply(5.0, 4.0)
+    assert rx > 4.99 && rx < 5.01 && ry > 3.99 && ry < 4.01
+
+    cv.set_transform(1.0, 0.0, 0.0, 1.0, 12.0, 18.0)
+    cv.transform(2.0, 0.0, 0.0, 2.0, 0.0, 0.0)
+    let (tx, ty) = cv.state.mat.apply(3.0, 4.0)
+    assert tx > 17.9 && tx < 18.1 && ty > 25.9 && ty < 26.1
+
+    cv.restore()
+    assert cv.state.mat == Affine2D.identity()
+    assert cv.state.tx == 0.0 && cv.state.ty == 0.0
+}
+
+test "Canvas2D rotated and scaled fill_rect and clear_rect render anti-aliased transformed quads" {
+    let cv = Canvas2D.new(100u32, 100u32)
+    cv.set_fill_color(crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    cv.save()
+    cv.translate(50.0, 50.0)
+    cv.rotate((std.f64.PI * 0.25).to_f32()) // 45 degrees -> diamond
+    cv.fill_rect(-20.0, -20.0, 40.0, 40.0)
+    cv.restore()
+
+    // Center of diamond is solid crimson
+    assert cv.fb.get_pixel(50u32, 50u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8)
+    // Top tip of 45deg rotated 40x40 square reaches ~50 - 20*sqrt(2) ≈ 21.7
+    assert cv.fb.get_pixel(50u32, 26u32).r > 200u8
+    // Unrotated corner (32, 32) is outside the diamond!
+    assert cv.fb.get_pixel(31u32, 31u32).a == 0u8
+
+    // Rotated clear_rect punches a hole in the center
+    cv.save()
+    cv.translate(50.0, 50.0)
+    cv.rotate((std.f64.PI * 0.25).to_f32())
+    cv.clear_rect(-6.0, -6.0, 12.0, 12.0)
+    cv.restore()
+    assert cv.fb.get_pixel(50u32, 50u32).a == 0u8
+    assert cv.fb.get_pixel(50u32, 32u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8)
+}
+
+test "Canvas2D quadratic_curve_to adaptive Bézier fills and strokes smoothly" {
+    let cv = Canvas2D.new(100u32, 80u32)
+    cv.set_fill_color(crimson.core.Color.rgb(37u8, 99u8, 235u8))
+    cv.begin_path()
+    cv.move_to(10.0, 70.0)
+    cv.quadratic_curve_to(50.0, 0.0, 90.0, 70.0)
+    cv.close_path()
+    // Adaptive flattening produced many smooth curve segments
+    assert cv.path.len() > 10u64
+    cv.fill()
+
+    // Apex of quadratic Bézier at t=0.5 is y = 0.25*70 + 0.5*0 + 0.25*70 = 35
+    assert cv.fb.get_pixel(50u32, 50u32) == crimson.core.Color.rgb(37u8, 99u8, 235u8)
+    assert cv.fb.get_pixel(50u32, 25u32).a == 0u8
+    assert cv.fb.get_pixel(15u32, 40u32).a == 0u8
+}
+
+test "Canvas2D bezier_curve_to cubic Bézier flattens and strokes smooth S-curve" {
+    let cv = Canvas2D.new(100u32, 100u32)
+    cv.set_stroke_color(crimson.core.Color.rgb(22u8, 163u8, 74u8))
+    cv.state.line_width = 4.0
+    cv.begin_path()
+    cv.move_to(10.0, 50.0)
+    cv.bezier_curve_to(35.0, 5.0, 65.0, 95.0, 90.0, 50.0)
+    assert cv.path.len() > 12u64
+    cv.stroke()
+
+    // Passes through inflection center (50, 50)
+    assert cv.fb.get_pixel(50u32, 50u32) == crimson.core.Color.rgb(22u8, 163u8, 74u8)
+    // Curves upward on left half (x=30 -> y < 40) and downward on right half (x=70 -> y > 60)
+    let left_hits: u64 = 0u64
+    for py in 20..42u32 {
+        if cv.fb.get_pixel(32u32, py).g > 120u8 { left_hits += 1u64 }
+    }
+    let right_hits: u64 = 0u64
+    for py in 58..80u32 {
+        if cv.fb.get_pixel(68u32, py).g > 120u8 { right_hits += 1u64 }
+    }
+    assert left_hits >= 3u64 && right_hits >= 3u64
+}
+
+test "Canvas2D arc full circle, clockwise pie wedge, and counterclockwise sweep" {
+    let cv = Canvas2D.new(120u32, 80u32)
+    let two_pi = (std.f64.PI * 2.0).to_f32()
+    let half_pi = (std.f64.PI * 0.5).to_f32()
+
+    // Full filled circle centered at (30, 40), r=20
+    cv.set_fill_color(crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    cv.begin_path()
+    cv.arc(30.0, 40.0, 20.0, 0.0, two_pi, false)
+    cv.fill()
+    assert cv.fb.get_pixel(30u32, 40u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8)
+    assert cv.fb.get_pixel(12u32, 22u32).a == 0u8 // corner outside circle
+
+    // Counterclockwise 270deg Pac-Man wedge centered at (85, 40): skips bottom-right quadrant (0..PI/2)
+    cv.set_fill_color(crimson.core.Color.rgb(234u8, 179u8, 8u8))
+    cv.begin_path()
+    cv.move_to(85.0, 40.0)
+    cv.arc(85.0, 40.0, 20.0, 0.0, half_pi, true)
+    cv.close_path()
+    cv.fill()
+    // Top-left quadrant is filled
+    assert cv.fb.get_pixel(75u32, 30u32) == crimson.core.Color.rgb(234u8, 179u8, 8u8)
+    // Bottom-right quadrant is empty!
+    assert cv.fb.get_pixel(95u32, 50u32).a == 0u8
+}
+
+test "Canvas2D rotated ellipse fills accurately along rotated axes" {
+    let cv = Canvas2D.new(100u32, 100u32)
+    let two_pi = (std.f64.PI * 2.0).to_f32()
+    let half_pi = (std.f64.PI * 0.5).to_f32()
+    cv.set_fill_color(crimson.core.Color.rgb(147u8, 51u8, 234u8))
+    cv.begin_path()
+    // Horizontal rx=35, vertical ry=10, rotated 90deg -> tall vertical ellipse (rx_eff=10, ry_eff=35)
+    cv.ellipse(50.0, 50.0, 35.0, 10.0, half_pi, 0.0, two_pi, false)
+    cv.fill()
+
+    assert cv.fb.get_pixel(50u32, 50u32) == crimson.core.Color.rgb(147u8, 51u8, 234u8)
+    assert cv.fb.get_pixel(50u32, 22u32) == crimson.core.Color.rgb(147u8, 51u8, 234u8)
+    assert cv.fb.get_pixel(22u32, 50u32).a == 0u8
+}
+
+test "Canvas2D round_rect fills anti-aliased rounded corners and preserves outer corners" {
+    let cv = Canvas2D.new(80u32, 60u32)
+    cv.set_fill_color(crimson.core.Color.rgb(6u8, 182u8, 212u8))
+    cv.begin_path()
+    cv.round_rect(10.0, 10.0, 60.0, 40.0, 14.0)
+    cv.fill()
+
+    assert cv.fb.get_pixel(40u32, 30u32) == crimson.core.Color.rgb(6u8, 182u8, 212u8)
+    assert cv.fb.get_pixel(11u32, 11u32).a == 0u8
+    assert cv.fb.get_pixel(68u32, 11u32).a == 0u8
+    assert cv.fb.get_pixel(11u32, 48u32).a == 0u8
+    assert cv.fb.get_pixel(68u32, 48u32).a == 0u8
+}
+
+test "Canvas2D Non-Zero vs Even-Odd fill rule on concentric same-winding rectangles" {
+    let cv_nz = Canvas2D.new(80u32, 80u32)
+    let cv_eo = Canvas2D.new(80u32, 80u32)
+    let col = crimson.core.Color.rgb(220u8, 20u8, 60u8)
+
+    // Both outer and inner rectangles wound clockwise (same direction!)
+    cv_nz.set_fill_color(col)
+    cv_nz.begin_path()
+    cv_nz.rect(10.0, 10.0, 60.0, 60.0)
+    cv_nz.rect(25.0, 25.0, 30.0, 30.0)
+    cv_nz.fill()
+
+    cv_eo.set_fill_color(col)
+    cv_eo.begin_path()
+    cv_eo.rect(10.0, 10.0, 60.0, 60.0)
+    cv_eo.rect(25.0, 25.0, 30.0, 30.0)
+    cv_eo.fill_evenodd()
+
+    // Outer ring is filled in both rules
+    assert cv_nz.fb.get_pixel(15u32, 40u32) == col
+    assert cv_eo.fb.get_pixel(15u32, 40u32) == col
+    // Center has winding=2: Non-Zero fills it, Even-Odd punches a clean hollow hole!
+    assert cv_nz.fb.get_pixel(40u32, 40u32) == col
+    assert cv_eo.fb.get_pixel(40u32, 40u32).a == 0u8
+}
+
+priv fn build_star_path(mut cv: Canvas2D) {
+    cv.begin_path()
+    let cx: f64 = 50.0
+    let cy: f64 = 50.0
+    let r: f64 = 38.0
+    // Connect vertices 0 -> 2 -> 4 -> 1 -> 3 -> 0 (classic pentagram)
+    let order: [u64; 5] = [0u64, 2u64, 4u64, 1u64, 3u64]
+    for k in 0..5u64 {
+        let ang = -std.f64.PI * 0.5 + (order[k].to_f64() * 2.0 * std.f64.PI / 5.0)
+        let x = (cx + r * std.f64.cos(ang)).to_f32()
+        let y = (cy + r * std.f64.sin(ang)).to_f32()
+        if k == 0u64 { cv.move_to(x, y) } else { cv.line_to(x, y) }
+    }
+    cv.close_path()
+}
+
+test "Canvas2D Non-Zero vs Even-Odd on self-intersecting 5-point star pentagram" {
+    let col = crimson.core.Color.rgb(245u8, 158u8, 11u8)
+    let cv_nz = Canvas2D.new(100u32, 100u32)
+    cv_nz.set_fill_color(col)
+    build_star_path(mut cv_nz)
+    cv_nz.fill()
+
+    let cv_eo = Canvas2D.new(100u32, 100u32)
+    cv_eo.set_fill_color(col)
+    build_star_path(mut cv_eo)
+    cv_eo.fill_evenodd()
+
+    // Star tip (50, 20) is filled in both
+    assert cv_nz.fb.get_pixel(50u32, 22u32) == col
+    assert cv_eo.fb.get_pixel(50u32, 22u32) == col
+    // Center pentagon has winding=2 -> filled in NonZero, hollow in EvenOdd!
+    assert cv_nz.fb.get_pixel(50u32, 50u32) == col
+    assert cv_eo.fb.get_pixel(50u32, 50u32).a == 0u8
+}
+
+test "Canvas2D thick anti-aliased stroke supports Butt, Round, and Square line caps" {
+    let cv = Canvas2D.new(100u32, 90u32)
+    let col = crimson.core.Color.rgb(37u8, 99u8, 235u8)
+    cv.set_stroke_color(col)
+    cv.state.line_width = 12.0
+
+    // Butt cap at y=20, x in [30..70] -> ends sharply at x=30 and x=70
+    cv.state.line_cap = .Butt
+    cv.begin_path(); cv.move_to(30.0, 20.0); cv.line_to(70.0, 20.0); cv.stroke()
+
+    // Square cap at y=45, x in [30..70] -> extends by half_w=6 to [24..76]
+    cv.state.line_cap = .Square
+    cv.begin_path(); cv.move_to(30.0, 45.0); cv.line_to(70.0, 45.0); cv.stroke()
+
+    // Round cap at y=70, x in [30..70] -> extends to 24 at centerline, rounded corners at (25, 65)
+    cv.state.line_cap = .Round
+    cv.begin_path(); cv.move_to(30.0, 70.0); cv.line_to(70.0, 70.0); cv.stroke()
+
+    // Butt stops before x=27; Square & Round cover x=26 on centerline!
+    assert cv.fb.get_pixel(27u32, 20u32).a == 0u8
+    assert cv.fb.get_pixel(26u32, 45u32) == col
+    assert cv.fb.get_pixel(26u32, 70u32) == col
+    // Square covers corner (25, 40) while Round curves away from corner (25, 65)
+    assert cv.fb.get_pixel(25u32, 40u32) == col
+    assert cv.fb.get_pixel(25u32, 65u32).a < 180u8
+}
+
+priv fn draw_join_corner_test(join: LineJoin, col: crimson.core.Color) -> Canvas2D {
+    let cv = Canvas2D.new(80u32, 80u32)
+    cv.set_stroke_color(col)
+    cv.state.line_width = 14.0
+    cv.state.line_join = join
+    cv.begin_path()
+    cv.move_to(20.0, 60.0)
+    cv.line_to(20.0, 20.0)
+    cv.line_to(60.0, 20.0)
+    cv.stroke()
+    cv
+}
+
+test "Canvas2D thick anti-aliased stroke supports Miter, Bevel, and Round line joins" {
+    let col = crimson.core.Color.rgb(220u8, 20u8, 60u8)
+    let cv_miter = draw_join_corner_test(.Miter, col)
+    let cv_bevel = draw_join_corner_test(.Bevel, col)
+    let cv_round = draw_join_corner_test(.Round, col)
+
+    // Outer sharp miter corner (14, 14) is filled ONLY by Miter!
+    assert cv_miter.fb.get_pixel(14u32, 14u32) == col
+    assert cv_bevel.fb.get_pixel(14u32, 14u32).a == 0u8
+    assert cv_round.fb.get_pixel(14u32, 14u32).a == 0u8
+    // Mid-arc point (15, 16) at radius ~6.4 from (20,20): Round fills it, Bevel cuts straight across it!
+    assert cv_round.fb.get_pixel(16u32, 16u32).a > 120u8
+    assert cv_bevel.fb.get_pixel(15u32, 15u32).a == 0u8
+}
+
+test "Canvas2D set_line_dash renders dashed strokes with odd-length repeat, dash offset, and save/restore" {
+    let cv = Canvas2D.new(120u32, 40u32)
+    let col = crimson.core.Color.rgb(0u8, 0u8, 0u8)
+    cv.set_stroke_color(col)
+    cv.state.line_width = 4.0
+
+    cv.save()
+    // Single-element dash [10] repeats to [10, 10]
+    cv.set_line_dash([10.0])
+    assert cv.get_line_dash().len() == 1u64
+    cv.begin_path()
+    cv.move_to(10.0, 12.0)
+    cv.line_to(110.0, 12.0)
+    cv.stroke()
+
+    // Shifted by dash_offset = 10 -> swaps dashes and gaps!
+    cv.state.line_dash_offset = 10.0
+    cv.begin_path()
+    cv.move_to(10.0, 28.0)
+    cv.line_to(110.0, 28.0)
+    cv.stroke()
+    cv.restore()
+
+    // Dash pattern restored to empty solid stroke
+    assert cv.get_line_dash().is_empty()
+    // At x=15 (first dash): y=12 painted, y=28 gap!
+    assert cv.fb.get_pixel(15u32, 12u32) == col
+    assert cv.fb.get_pixel(15u32, 28u32).a == 0u8
+    // At x=25 (first gap): y=12 gap, y=28 painted!
+    assert cv.fb.get_pixel(25u32, 12u32).a == 0u8
+    assert cv.fb.get_pixel(25u32, 28u32) == col
+}
+
+test "Canvas2D LinearGradient and RadialGradient fills work with multi-stop interpolation" {
+    let cv = Canvas2D.new(120u32, 80u32)
+
+    // 1. Horizontal 3-stop linear gradient on left half
+    let lg = cv.create_linear_gradient(0.0, 0.0, 60.0, 0.0)
+    lg.add_color_stop(0.0, crimson.core.Color.rgb(255u8, 0u8, 0u8))
+    lg.add_color_stop(0.5, crimson.core.Color.rgb(0u8, 255u8, 0u8))
+    lg.add_color_stop(1.0, crimson.core.Color.rgb(0u8, 0u8, 255u8))
+    cv.set_fill_gradient(move lg)
+    cv.fill_rect(0.0, 0.0, 60.0, 80.0)
+
+    let l_start = cv.fb.get_pixel(2u32, 40u32)
+    let l_mid = cv.fb.get_pixel(30u32, 40u32)
+    let l_end = cv.fb.get_pixel(58u32, 40u32)
+    assert l_start.r > 230u8 && l_start.g < 30u8
+    assert l_mid.g > 230u8 && l_mid.r < 30u8 && l_mid.b < 30u8
+    assert l_end.b > 230u8 && l_end.g < 30u8
+
+    // 2. Radial gradient on right half centered at (90, 40)
+    let rg = cv.create_radial_gradient(90.0, 40.0, 2.0, 90.0, 40.0, 28.0)
+    rg.add_color_stop(0.0, crimson.core.Color.white())
+    rg.add_color_stop(1.0, crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    cv.set_fill_gradient(move rg)
+    cv.fill_rect(60.0, 0.0, 60.0, 80.0)
+
+    let r_center = cv.fb.get_pixel(90u32, 40u32)
+    let r_outer = cv.fb.get_pixel(118u32, 40u32)
+    assert r_center.r > 245u8 && r_center.g > 245u8 && r_center.b > 245u8
+    assert r_outer.r > 210u8 && r_outer.g < 30u8 && r_outer.b < 70u8
+}
+
+test "Canvas2D clip() intersects arbitrary circular paths and restores cleanly on restore()" {
+    let cv = Canvas2D.new(80u32, 80u32)
+    let two_pi = (std.f64.PI * 2.0).to_f32()
+    cv.save()
+    cv.begin_path()
+    cv.arc(40.0, 40.0, 24.0, 0.0, two_pi, false)
+    cv.clip()
+
+    // Intersect second clip shifted right -> lens intersection around x in [32..64]
+    cv.begin_path()
+    cv.arc(56.0, 40.0, 24.0, 0.0, two_pi, false)
+    cv.clip()
+
+    cv.set_fill_color(crimson.core.Color.rgb(37u8, 99u8, 235u8))
+    cv.fill_rect(0.0, 0.0, 80.0, 80.0)
+    cv.restore()
+
+    // Overlap center (48, 40) is blue; outside first circle (70, 40) and outside second (24, 40) are empty!
+    assert cv.fb.get_pixel(48u32, 40u32) == crimson.core.Color.rgb(37u8, 99u8, 235u8)
+    assert cv.fb.get_pixel(24u32, 40u32).a == 0u8
+    assert cv.fb.get_pixel(70u32, 40u32).a == 0u8
+
+    // After restore(), clip is gone and drawing at (5, 5) succeeds
+    cv.set_fill_color(crimson.core.Color.rgb(22u8, 163u8, 74u8))
+    cv.fill_rect(2.0, 2.0, 8.0, 8.0)
+    assert cv.fb.get_pixel(5u32, 5u32) == crimson.core.Color.rgb(22u8, 163u8, 74u8)
+}
+
+test "Canvas2D get_image_data and put_image_data round-trip cleanly in RGBA8 and BGRA8" {
+    let cv = Canvas2D.new_bgra(40u32, 40u32)
+    cv.set_fill_color(crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    cv.fill_rect(5.0, 5.0, 10.0, 10.0)
+
+    // Read region partially out-of-bounds (-2, -2, 16, 16) -> out-of-bounds pixels are zeroed
+    let snap = cv.get_image_data(-2, -2, 16u32, 16u32)
+    assert snap.width == 16u32 && snap.height == 16u32
+    assert snap.get_pixel(0u32, 0u32) == crimson.core.Color.transparent()
+    assert snap.get_pixel(9u32, 9u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8)
+
+    // Modify one pixel and put_image_data at (20, 20)
+    snap.set_pixel(1u32, 1u32, crimson.core.Color.rgb(10u8, 200u8, 120u8))
+    cv.put_image_data(snap, 20, 20)
+    assert cv.fb.get_pixel(21u32, 21u32) == crimson.core.Color.rgb(10u8, 200u8, 120u8)
+    assert cv.fb.get_pixel(29u32, 29u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8)
+}
+
+test "Canvas2D draw_framebuffer performs bilinear blitting with scaling, global_alpha, and rotation" {
+    // Build a 2x2 source framebuffer (Red, Green / Blue, Yellow)
+    let src = crimson.paint.Framebuffer.new(2u32, 2u32, crimson.core.Color.white())
+    let q_px: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,
+        0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,
+        255u8, 255u8, 0u8, 255u8
+    ]
+    src.rgba = move q_px
+
+    let cv = Canvas2D.new(100u32, 100u32)
+    cv.draw_framebuffer(src, 10.0, 10.0, 40.0, 40.0)
+    assert cv.fb.get_pixel(15u32, 15u32).r > 230u8
+    assert cv.fb.get_pixel(45u32, 15u32).g > 230u8
+    assert cv.fb.get_pixel(15u32, 45u32).b > 230u8
+    let br = cv.fb.get_pixel(45u32, 45u32)
+    assert br.r > 230u8 && br.g > 230u8 && br.b < 25u8
+
+    // Rotated 180deg + 50% alpha blit on right half swaps red (top-left) to bottom-right!
+    cv.save()
+    cv.translate(75.0, 75.0)
+    cv.rotate(std.f64.PI.to_f32())
+    cv.state.global_alpha = 0.5
+    cv.draw_framebuffer(src, -20.0, -20.0, 40.0, 40.0)
+    cv.restore()
+    let rot_br = cv.fb.get_pixel(90u32, 90u32)
+    assert rot_br.r > 200u8 && rot_br.a >= 120u8 && rot_br.a <= 135u8
+}
+
+test "Canvas2D fill_text and measure_text render crisp glyphs in fallback mode" {
+    let cv = Canvas2D.new(120u32, 50u32)
+    let fonts = crimson.font.FontSet.empty()
+    let spec = crimson.core.FontSpec { size_px: 18.0, bold: true }
+    let m = cv.measure_text("Hello", fonts, spec)
+    assert m.width > 20.0 && m.height > 10.0
+
+    cv.set_fill_color(crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    cv.fill_text("Hello", 10.0, 32.0, mut fonts, spec)
+
+    let ink: u64 = 0u64
+    for py in 12..36u32 {
+        for px in 10..100u32 {
+            let p = cv.fb.get_pixel(px, py)
+            if p.r > 200u8 && p.a > 200u8 { ink += 1u64 }
+        }
+    }
+    assert ink > 40u64
+}
+
+priv fn draw_parity_scene(mut cv: Canvas2D) {
+    let two_pi = (std.f64.PI * 2.0).to_f32()
+    // Background fill
+    cv.set_fill_color(crimson.core.Color.white())
+    cv.fill_rect(0.0, 0.0, 100.0, 80.0)
+
+    // Linear gradient circle
+    let lg = cv.create_linear_gradient(10.0, 10.0, 90.0, 70.0)
+    lg.add_color_stop(0.0, crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    lg.add_color_stop(1.0, crimson.core.Color.rgb(37u8, 99u8, 235u8))
+    cv.set_fill_gradient(move lg)
+    cv.begin_path()
+    cv.arc(50.0, 40.0, 28.0, 0.0, two_pi, false)
+    cv.fill()
+
+    // Thick dashed rounded stroke
+    cv.set_stroke_color(crimson.core.Color.rgba(255u8, 255u8, 255u8, 200u8))
+    cv.state.line_width = 4.0
+    cv.state.line_cap = .Round
+    cv.state.line_join = .Round
+    cv.set_line_dash([8.0, 4.0])
+    cv.begin_path()
+    cv.round_rect(12.0, 12.0, 76.0, 56.0, 12.0)
+    cv.stroke()
+
+    // Text on top
+    let fonts = crimson.font.FontSet.empty()
+    cv.set_fill_color(crimson.core.Color.rgb(24u8, 24u8, 27u8))
+    cv.fill_text("2D", 38.0, 46.0, mut fonts, crimson.core.FontSpec { size_px: 16.0, bold: true })
+}
+
+test "Canvas2D RGBA8 vs BGRA8 byte-for-byte parity across paths, gradients, strokes, clips, and text" {
+    let cv_r = Canvas2D.new(100u32, 80u32)
+    let cv_b = Canvas2D.new_bgra(100u32, 80u32)
+    draw_parity_scene(mut cv_r)
+    draw_parity_scene(mut cv_b)
+
+    let conv = cv_r.fb.to_bgra()
+    assert conv.len() == cv_b.fb.rgba.len()
+    for i in 0..conv.len() {
+        assert conv[i] == cv_b.fb.rgba[i]
+    }
+}
+
+priv fn cv_push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn cv_push_be16_i(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    cv_push_be16(mut out, u)
+}
+
+priv fn cv_push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn cv_push_tag(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a); out.push(b); out.push(c); out.push(d)
+}
+
+priv fn cv_pad4(mut out: Vec<u8>) {
+    while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+}
+
+priv fn build_canvas_test_ttf() -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8
+    hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8
+    hhea[35u64] = 2u8
+    let maxp: Vec<u8> = []
+    cv_push_be32(mut maxp, 0x00005000u32); cv_push_be16(mut maxp, 2u16)
+    let hmtx: Vec<u8> = []
+    cv_push_be16(mut hmtx, 500u16); cv_push_be16_i(mut hmtx, 0i16)
+    cv_push_be16(mut hmtx, 700u16); cv_push_be16_i(mut hmtx, 50i16)
+    let glyf: Vec<u8> = []
+    cv_push_be16_i(mut glyf, 1i16)
+    cv_push_be16_i(mut glyf, 100i16); cv_push_be16_i(mut glyf, 0i16)
+    cv_push_be16_i(mut glyf, 600i16); cv_push_be16_i(mut glyf, 700i16)
+    cv_push_be16(mut glyf, 3u16); cv_push_be16(mut glyf, 0u16)
+    glyf.push(0x01u8); glyf.push(0x01u8); glyf.push(0x01u8); glyf.push(0x01u8)
+    cv_push_be16_i(mut glyf, 100i16); cv_push_be16_i(mut glyf, 500i16); cv_push_be16_i(mut glyf, 0i16); cv_push_be16_i(mut glyf, -500i16)
+    cv_push_be16_i(mut glyf, 0i16); cv_push_be16_i(mut glyf, 0i16); cv_push_be16_i(mut glyf, 700i16); cv_push_be16_i(mut glyf, 0i16)
+    let g_end = glyf.len()
+    let loca: Vec<u8> = []
+    cv_push_be16(mut loca, 0u16); cv_push_be16(mut loca, 0u16); cv_push_be16(mut loca, (g_end / 2u64).to_u16())
+    let cmap: Vec<u8> = []
+    cv_push_be16(mut cmap, 0u16); cv_push_be16(mut cmap, 1u16)
+    cv_push_be16(mut cmap, 3u16); cv_push_be16(mut cmap, 1u16); cv_push_be32(mut cmap, 12u32)
+    cv_push_be16(mut cmap, 4u16); cv_push_be16(mut cmap, 32u16); cv_push_be16(mut cmap, 0u16)
+    cv_push_be16(mut cmap, 4u16); cv_push_be16(mut cmap, 4u16); cv_push_be16(mut cmap, 1u16); cv_push_be16(mut cmap, 0u16)
+    cv_push_be16(mut cmap, 65u16); cv_push_be16(mut cmap, 0xFFFFu16)
+    cv_push_be16(mut cmap, 0u16)
+    cv_push_be16(mut cmap, 65u16); cv_push_be16(mut cmap, 0xFFFFu16)
+    cv_push_be16_i(mut cmap, -64i16); cv_push_be16_i(mut cmap, 1i16)
+    cv_push_be16(mut cmap, 0u16); cv_push_be16(mut cmap, 0u16)
+
+    let dir_end = 12u64 + 7u64 * 16u64
+    let body: Vec<u8> = []
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); cv_pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); cv_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); cv_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); cv_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); cv_pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); cv_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); cv_pad4(mut body)
+
+    let out: Vec<u8> = []
+    cv_push_be32(mut out, 0x00010000u32); cv_push_be16(mut out, 7u16); cv_push_be16(mut out, 64u16); cv_push_be16(mut out, 2u16); cv_push_be16(mut out, 48u16)
+    cv_push_tag(mut out, 99u8, 109u8, 97u8, 112u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, cmap_off.to_u32()); cv_push_be32(mut out, cmap_len.to_u32())
+    cv_push_tag(mut out, 103u8, 108u8, 121u8, 102u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, glyf_off.to_u32()); cv_push_be32(mut out, glyf_len.to_u32())
+    cv_push_tag(mut out, 104u8, 101u8, 97u8, 100u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, head_off.to_u32()); cv_push_be32(mut out, head_len.to_u32())
+    cv_push_tag(mut out, 104u8, 104u8, 101u8, 97u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, hhea_off.to_u32()); cv_push_be32(mut out, hhea_len.to_u32())
+    cv_push_tag(mut out, 104u8, 109u8, 116u8, 120u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, hmtx_off.to_u32()); cv_push_be32(mut out, hmtx_len.to_u32())
+    cv_push_tag(mut out, 108u8, 111u8, 99u8, 97u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, loca_off.to_u32()); cv_push_be32(mut out, loca_len.to_u32())
+    cv_push_tag(mut out, 109u8, 97u8, 120u8, 112u8); cv_push_be32(mut out, 0u32); cv_push_be32(mut out, maxp_off.to_u32()); cv_push_be32(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "Canvas2D fill_text renders anti-aliased TrueType FontSet glyphs with gradient fill" {
+    let ttf = build_canvas_test_ttf()
+    let fonts = crimson.font.FontSet.empty()
+    assert fonts.load_regular(ttf.view_of())
+
+    let cv = Canvas2D.new(100u32, 60u32)
+    let lg = cv.create_linear_gradient(10.0, 0.0, 80.0, 0.0)
+    lg.add_color_stop(0.0, crimson.core.Color.rgb(255u8, 0u8, 0u8))
+    lg.add_color_stop(1.0, crimson.core.Color.rgb(0u8, 0u8, 255u8))
+    cv.set_fill_gradient(move lg)
+    cv.fill_text("AAA", 10.0, 44.0, mut fonts, crimson.core.FontSpec { size_px: 30.0 })
+
+    // Left 'A' glyph has red pixels, right 'A' glyph has blue pixels
+    let left_red: u64 = 0u64
+    let right_blue: u64 = 0u64
+    for py in 18..46u32 {
+        for px in 10..32u32 {
+            let p = cv.fb.get_pixel(px, py)
+            if p.r > 180u8 && p.a > 200u8 { left_red += 1u64 }
+        }
+        for px in 52..82u32 {
+            let p = cv.fb.get_pixel(px, py)
+            if p.b > 140u8 && p.a > 200u8 { right_blue += 1u64 }
+        }
+    }
+    assert left_red > 60u64 && right_blue > 60u64
+}
+
+test "Canvas2D clip_evenodd donut clipping and stroke_rect work accurately" {
+    let cv = Canvas2D.new(80u32, 80u32)
+    cv.save()
+    cv.begin_path()
+    cv.rect(10.0, 10.0, 60.0, 60.0)
+    cv.rect(26.0, 26.0, 28.0, 28.0)
+    cv.clip_evenodd()
+
+    cv.set_fill_color(crimson.core.Color.rgb(22u8, 163u8, 74u8))
+    cv.fill_rect(0.0, 0.0, 80.0, 80.0)
+    cv.restore()
+
+    // Donut ring is green, center hole and outer border remain transparent
+    assert cv.fb.get_pixel(16u32, 40u32) == crimson.core.Color.rgb(22u8, 163u8, 74u8)
+    assert cv.fb.get_pixel(40u32, 40u32).a == 0u8
+    assert cv.fb.get_pixel(4u32, 4u32).a == 0u8
+
+    // stroke_rect draws a crisp border around center hole
+    cv.set_stroke_color(crimson.core.Color.rgb(220u8, 20u8, 60u8))
+    cv.state.line_width = 4.0
+    cv.stroke_rect(26.0, 26.0, 28.0, 28.0)
+    assert cv.fb.get_pixel(40u32, 26u32) == crimson.core.Color.rgb(220u8, 20u8, 60u8)
+    assert cv.fb.get_pixel(40u32, 40u32).a == 0u8
+}

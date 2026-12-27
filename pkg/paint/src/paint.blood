@@ -52,6 +52,54 @@ pub enum DisplayCommand {
     }
     PushClip { rect: crimson.core.Rect }
     PopClip
+    FillMultiGradient {
+        rect: crimson.core.Rect
+        kind: crimson.css.GradientKind
+        angle_deg: f32
+        cx_frac: f32
+        cy_frac: f32
+        rx_px: f32
+        ry_px: f32
+        stops: Vec<crimson.css.GradientStop>
+        radius: f32
+    }
+    DrawDashedBorder {
+        rect: crimson.core.Rect
+        top: f32
+        right: f32
+        bottom: f32
+        left: f32
+        color: crimson.core.Color
+        style: crimson.css.BorderStyle
+        radius: f32
+    }
+    DrawInsetShadow {
+        rect: crimson.core.Rect
+        dx: f32
+        dy: f32
+        blur: f32
+        color: crimson.core.Color
+        radius: f32
+    }
+    ApplyFilterRect {
+        rect: crimson.core.Rect
+        blur_px: f32
+        grayscale: f32
+        brightness: f32
+        opacity: f32
+        radius: f32
+    }
+    DrawFormControl {
+        rect: crimson.core.Rect
+        kind: FormControlKind
+        accent: crimson.core.Color
+        border_color: crimson.core.Color
+        bg_color: crimson.core.Color
+    }
+    PushRoundedClip {
+        rect: crimson.core.Rect
+        radius: f32
+    }
 }
 
 pub struct DisplayList {
@@ -126,6 +174,54 @@ pub fn Framebuffer.new(width: u32, height: u32, clear: crimson.core.Color) -> Fr
     let fb = Framebuffer.empty()
     fb.reset(width, height, clear, false)
     fb
+}
+
+/// Shift framebuffer rows vertically in-place by `dy_phys` physical pixels with zero heap allocations.
+/// Positive `dy_phys` shifts pixels upward (page scrolled down), negative shifts downward (page scrolled up).
+/// Caller then re-rasterizes only the newly exposed strip using `rasterize_dirty_rect`.
+pub fn Framebuffer.scroll_shift_y(mut fb: Framebuffer, dy_phys: i64) {
+    if dy_phys == 0 || fb.width == 0u32 || fb.height == 0u32 { return }
+    let h = fb.height.to_i64()
+    let stride = fb.width.to_u64() * 4u64
+    if fb.rgba.len() < fb.height.to_u64() * stride { return }
+    if dy_phys >= h || dy_phys <= -h { return }
+    if dy_phys > 0 {
+        let dst_y: i64 = 0
+        let lim = h - dy_phys
+        while dst_y < lim {
+            let src_y = dst_y + dy_phys
+            fb.rgba.copy_within(dst_y.to_u64() * stride, src_y.to_u64() * stride, stride)
+            dst_y += 1
+        }
+    } else {
+        let shift = -dy_phys
+        let dst_y = h - 1
+        while dst_y >= shift {
+            let src_y = dst_y - shift
+            fb.rgba.copy_within(dst_y.to_u64() * stride, src_y.to_u64() * stride, stride)
+            dst_y -= 1
+        }
+    }
+}
+
+/// Clear only the physical sub-rectangle `[x0..x1) x [y0..y1)` of `fb` in-place (0 heap allocs).
+priv fn clear_subrect(mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, clear: crimson.core.Color) {
+    if x1 <= x0 || y1 <= y0 { return }
+    let c0 = if fb.bgra_order { clear.b } else { clear.r }
+    let c1 = clear.g
+    let c2 = if fb.bgra_order { clear.r } else { clear.b }
+    let c3 = clear.a
+    let stride = fb.width.to_u64() * 4u64
+    let x0_b = x0.to_u64() * 4u64
+    let rw_b = (x1 - x0).to_u64() * 4u64
+    let first_off = y0.to_u64() * stride + x0_b
+    fill_span_4(mut fb, first_off, first_off + rw_b, c0, c1, c2, c3)
+    let y = y0 + 1
+    while y < y1 {
+        let row_off = y.to_u64() * stride + x0_b
+        fb.rgba.copy_within(row_off, first_off, rw_b)
+        y += 1
+    }
 }
 
 /// Convert `fb` into tightly packed BGRA8 for `pkg/ui` `PixelOrder.Bgra8` uploads.
@@ -1142,6 +1238,92 @@ priv fn draw_image_rect(
     }
 }
 
+/// Rounded-clip-aware image blitter used only when a `DrawImage` touches a `PushRoundedClip` corner.
+priv fn draw_image_rect_rclipped(
+    mut fb: Framebuffer
+    sr: crimson.core.Rect
+    img: DecodedImage
+    clip: crimson.core.Rect
+    rc: RoundedClipState
+) {
+    if img.w == 0u32 || img.h == 0u32 || sr.is_empty() { return }
+    let iw = img.w.to_u64()
+    let ih = img.h.to_u64()
+    if img.rgba.len() < iw * ih * 4u64 { return }
+    let vis = crimson.core.Rect.intersect(sr, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let s0_off: u64 = if fb.bgra_order { 2u64 } else { 0u64 }
+    let s2_off: u64 = if fb.bgra_order { 0u64 } else { 2u64 }
+    let src_stride = iw * 4u64
+    let dst_stride = fb.width.to_u64() * 4u64
+    let src_bytes = img.rgba.view_of()
+    let iw_f = img.w.to_f32()
+    let ih_f = img.h.to_f32()
+    let inv_sw = iw_f / sr.w
+    let inv_sh = ih_f / sr.h
+    let max_sx = iw_f - 1.0
+    let max_sy = ih_f - 1.0
+    let max_ix = iw - 1u64
+    let max_iy = ih - 1u64
+
+    let y = y0
+    while y < y1 {
+        let fy_px = y.to_f32() + 0.5
+        let raw_sy = (fy_px - sr.y) * inv_sh - 0.5
+        let clamped_sy = crimson.core.clamp_f32(raw_sy, 0.0, max_sy)
+        let iy0 = clamped_sy.to_u64()
+        let iy1 = if iy0 < max_iy { iy0 + 1u64 } else { max_iy }
+        let fy = ((clamped_sy - iy0.to_f32()) * 256.0 + 0.5).to_u64()
+        let fy_c = if fy > 256u64 { 256u64 } else { fy }
+        let ify = 256u64 - fy_c
+        let row0 = iy0 * src_stride
+        let row1 = iy1 * src_stride
+        let d_row = y.to_u64() * dst_stride
+
+        let x = x0
+        while x < x1 {
+            let fx_px = x.to_f32() + 0.5
+            let ccov = rclip_coverage(rc, fx_px, fy_px)
+            if ccov > 0.0 {
+                let raw_sx = (fx_px - sr.x) * inv_sw - 0.5
+                let clamped_sx = crimson.core.clamp_f32(raw_sx, 0.0, max_sx)
+                let ix0 = clamped_sx.to_u64()
+                let ix1 = if ix0 < max_ix { ix0 + 1u64 } else { max_ix }
+                let fx = ((clamped_sx - ix0.to_f32()) * 256.0 + 0.5).to_u64()
+                let fx_c = if fx > 256u64 { 256u64 } else { fx }
+                let ifx = 256u64 - fx_c
+                let w00 = ifx * ify
+                let w10 = fx_c * ify
+                let w01 = ifx * fy_c
+                let w11 = fx_c * fy_c
+                let o00 = row0 + ix0 * 4u64
+                let o10 = row0 + ix1 * 4u64
+                let o01 = row1 + ix0 * 4u64
+                let o11 = row1 + ix1 * 4u64
+                let a00 = src_bytes[o00 + 3u64].to_u64()
+                let a10 = src_bytes[o10 + 3u64].to_u64()
+                let a01 = src_bytes[o01 + 3u64].to_u64()
+                let a11 = src_bytes[o11 + 3u64].to_u64()
+                let sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768u64) >> 16u64
+                if sa > 0u64 {
+                    let r0 = (src_bytes[o00 + s0_off].to_u64() * w00 + src_bytes[o10 + s0_off].to_u64() * w10 + src_bytes[o01 + s0_off].to_u64() * w01 + src_bytes[o11 + s0_off].to_u64() * w11 + 32768u64) >> 16u64
+                    let r1 = (src_bytes[o00 + 1u64].to_u64() * w00 + src_bytes[o10 + 1u64].to_u64() * w10 + src_bytes[o01 + 1u64].to_u64() * w01 + src_bytes[o11 + 1u64].to_u64() * w11 + 32768u64) >> 16u64
+                    let r2 = (src_bytes[o00 + s2_off].to_u64() * w00 + src_bytes[o10 + s2_off].to_u64() * w10 + src_bytes[o01 + s2_off].to_u64() * w01 + src_bytes[o11 + s2_off].to_u64() * w11 + 32768u64) >> 16u64
+                    let ea = mul_alpha_cov(if sa > 255u64 { 255u8 } else { sa.to_u8() }, ccov)
+                    if ea > 0u8 {
+                        blend_swizzled_at(mut fb, d_row + x.to_u64() * 4u64, r0.to_u8(), r1.to_u8(), r2.to_u8(), ea)
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
 priv fn draw_ttf_text_run(
     mut fb: Framebuffer
     text: str
@@ -1155,6 +1337,7 @@ priv fn draw_ttf_text_run(
     underline: bool
     strike: bool
     clip: crimson.core.Rect
+    rc: RoundedClipState
     mut fonts: crimson.font.FontSet
 ) {
     if color.a == 0u8 || text.is_empty() { return }
@@ -1167,6 +1350,7 @@ priv fn draw_ttf_text_run(
     let eff_x1 = if clip_r > fw { fw } else { clip_r }
     let eff_y1 = if clip_b > fh { fh } else { clip_b }
     if eff_x1 <= eff_x0 || eff_y1 <= eff_y0 { return }
+    let has_rclip = rc.depth > 0u64
 
     let phys_size = (if font.size_px < 4.0 { 4.0 } else { font.size_px }) * scale
     let asc = fonts.ascent_px(font) * scale
@@ -1215,36 +1399,63 @@ priv fn draw_ttf_text_run(
 
                     if dy_start < dy_end && dx_start < dx_end {
                         let alpha_buf = fonts.cache_vals[cache_idx].alpha.view_of()
-                        let dy = dy_start
-                        while dy < dy_end {
-                            let dst_row = (gy0 + dy).to_u64() * stride
-                            let src_row = (dy * gw).to_u64()
-                            let dx = dx_start
-                            while dx < dx_end {
-                                let cov = alpha_buf[src_row + dx.to_u64()]
-                                if cov > 0u8 {
-                                    let sa = if color_opaque {
-                                        cov.to_u64()
-                                    } else {
-                                        div255_round(cov.to_u64() * color_a_u).to_u64()
+                        if !has_rclip {
+                            let dy = dy_start
+                            while dy < dy_end {
+                                let dst_row = (gy0 + dy).to_u64() * stride
+                                let src_row = (dy * gw).to_u64()
+                                let dx = dx_start
+                                while dx < dx_end {
+                                    let cov = alpha_buf[src_row + dx.to_u64()]
+                                    if cov > 0u8 {
+                                        let sa = if color_opaque {
+                                            cov.to_u64()
+                                        } else {
+                                            div255_round(cov.to_u64() * color_a_u).to_u64()
+                                        }
+                                        let off = dst_row + (gx0 + dx).to_u64() * 4u64
+                                        if sa >= 255u64 {
+                                            fb.rgba[off] = c0
+                                            fb.rgba[off + 1u64] = c1
+                                            fb.rgba[off + 2u64] = c2
+                                            fb.rgba[off + 3u64] = 255u8
+                                        } else if sa > 0u64 {
+                                            let inv = 255u64 - sa
+                                            fb.rgba[off] = div255_round(c0_u * sa + fb.rgba[off].to_u64() * inv)
+                                            fb.rgba[off + 1u64] = div255_round(c1_u * sa + fb.rgba[off + 1u64].to_u64() * inv)
+                                            fb.rgba[off + 2u64] = div255_round(c2_u * sa + fb.rgba[off + 2u64].to_u64() * inv)
+                                            fb.rgba[off + 3u64] = 255u8
+                                        }
                                     }
-                                    let off = dst_row + (gx0 + dx).to_u64() * 4u64
-                                    if sa >= 255u64 {
-                                        fb.rgba[off] = c0
-                                        fb.rgba[off + 1u64] = c1
-                                        fb.rgba[off + 2u64] = c2
-                                        fb.rgba[off + 3u64] = 255u8
-                                    } else if sa > 0u64 {
-                                        let inv = 255u64 - sa
-                                        fb.rgba[off] = div255_round(c0_u * sa + fb.rgba[off].to_u64() * inv)
-                                        fb.rgba[off + 1u64] = div255_round(c1_u * sa + fb.rgba[off + 1u64].to_u64() * inv)
-                                        fb.rgba[off + 2u64] = div255_round(c2_u * sa + fb.rgba[off + 2u64].to_u64() * inv)
-                                        fb.rgba[off + 3u64] = 255u8
-                                    }
+                                    dx += 1
                                 }
-                                dx += 1
+                                dy += 1
                             }
-                            dy += 1
+                        } else {
+                            let dy = dy_start
+                            while dy < dy_end {
+                                let py_i = gy0 + dy
+                                let fy_p = py_i.to_f32() + 0.5
+                                let dst_row = py_i.to_u64() * stride
+                                let src_row = (dy * gw).to_u64()
+                                let dx = dx_start
+                                while dx < dx_end {
+                                    let cov = alpha_buf[src_row + dx.to_u64()]
+                                    if cov > 0u8 {
+                                        let px_i = gx0 + dx
+                                        let ccov = rclip_coverage(rc, px_i.to_f32() + 0.5, fy_p)
+                                        if ccov > 0.0 {
+                                            let base_sa = if color_opaque { cov } else { div255_round(cov.to_u64() * color_a_u) }
+                                            let ea = mul_alpha_cov(base_sa, ccov)
+                                            if ea > 0u8 {
+                                                blend_swizzled_at(mut fb, dst_row + px_i.to_u64() * 4u64, c0, c1, c2, ea)
+                                            }
+                                        }
+                                    }
+                                    dx += 1
+                                }
+                                dy += 1
+                            }
                         }
                     }
                 }
@@ -1274,8 +1485,10 @@ priv fn draw_text_run(
     underline: bool
     strike: bool
     clip: crimson.core.Rect
+    rc: RoundedClipState
 ) {
     if color.a == 0u8 || text.is_empty() { return }
+    let has_rclip = rc.depth > 0u64
     let size = if font.size_px < 4.0 { 4.0 } else { font.size_px }
     let glyph_h = size * 0.82
     let top_y = y + (h - glyph_h) * 0.45
@@ -1313,9 +1526,22 @@ priv fn draw_text_run(
                         if bit != 0u64 {
                             let gx = px0 + dx + italic_shift
                             let gy = py0 + dy
-                            blend_pixel(mut fb, gx, gy, color, clip)
-                            if font.bold {
-                                blend_pixel(mut fb, gx + 1, gy, color, clip)
+                            if !has_rclip {
+                                blend_pixel(mut fb, gx, gy, color, clip)
+                                if font.bold {
+                                    blend_pixel(mut fb, gx + 1, gy, color, clip)
+                                }
+                            } else {
+                                let ccov = rclip_coverage(rc, gx.to_f32() + 0.5, gy.to_f32() + 0.5)
+                                if ccov > 0.0 {
+                                    blend_pixel(mut fb, gx, gy, color.with_alpha(mul_alpha_cov(color.a, ccov)), clip)
+                                }
+                                if font.bold {
+                                    let bcov = rclip_coverage(rc, (gx + 1).to_f32() + 0.5, gy.to_f32() + 0.5)
+                                    if bcov > 0.0 {
+                                        blend_pixel(mut fb, gx + 1, gy, color.with_alpha(mul_alpha_cov(color.a, bcov)), clip)
+                                    }
+                                }
                             }
                         }
                         dx += 1
@@ -1337,6 +1563,208 @@ priv fn draw_text_run(
     }
 }
 
+priv fn emit_box_borders(br: crimson.core.Rect, st: crimson.css.ComputedStyle, eff_op: f32, mut cmds: Vec<DisplayCommand>) {
+    if st.border_style is .None { return }
+    if st.border_top <= 0.0 && st.border_right <= 0.0 && st.border_bottom <= 0.0 && st.border_left <= 0.0 {
+        return
+    }
+    let uniform_border_color = st.border_top_color == st.border_right_color
+        && st.border_top_color == st.border_bottom_color
+        && st.border_top_color == st.border_left_color
+    let is_fancy_style = st.border_style is .Dashed || st.border_style is .Dotted || st.border_style is .Double
+    if uniform_border_color || is_fancy_style {
+        let raw_bcol = if !st.border_top_color.is_transparent() { st.border_top_color } else { st.border_color }
+        let bcol = if eff_op < 0.999 {
+            raw_bcol.with_alpha((raw_bcol.a.to_f32() * eff_op + 0.5).to_u8())
+        } else {
+            raw_bcol
+        }
+        if is_fancy_style {
+            cmds.push(.DrawDashedBorder {
+                rect: br
+                top: st.border_top
+                right: st.border_right
+                bottom: st.border_bottom
+                left: st.border_left
+                color: bcol
+                style: st.border_style
+                radius: st.border_radius
+            })
+        } else if st.border_radius > 0.5 {
+            cmds.push(.RoundedBorderRect {
+                rect: br
+                top: st.border_top
+                right: st.border_right
+                bottom: st.border_bottom
+                left: st.border_left
+                color: bcol
+                radius: st.border_radius
+            })
+        } else {
+            cmds.push(.BorderRect {
+                rect: br
+                top: st.border_top
+                right: st.border_right
+                bottom: st.border_bottom
+                left: st.border_left
+                color: bcol
+            })
+        }
+    } else {
+        // Distinct per-side border colors (e.g., accent border-left callouts)
+        if st.border_top > 0.0 && !st.border_top_color.is_transparent() {
+            cmds.push(.FillRect { rect: crimson.core.Rect.new(br.x, br.y, br.w, st.border_top), color: st.border_top_color, radius: 0.0 })
+        }
+        if st.border_bottom > 0.0 && !st.border_bottom_color.is_transparent() {
+            cmds.push(.FillRect { rect: crimson.core.Rect.new(br.x, br.bottom() - st.border_bottom, br.w, st.border_bottom), color: st.border_bottom_color, radius: 0.0 })
+        }
+        if st.border_left > 0.0 && !st.border_left_color.is_transparent() {
+            cmds.push(.FillRect { rect: crimson.core.Rect.new(br.x, br.y, st.border_left, br.h), color: st.border_left_color, radius: 0.0 })
+        }
+        if st.border_right > 0.0 && !st.border_right_color.is_transparent() {
+            cmds.push(.FillRect { rect: crimson.core.Rect.new(br.right() - st.border_right, br.y, st.border_right, br.h), color: st.border_right_color, radius: 0.0 })
+        }
+    }
+}
+
+priv fn emit_form_widget_from_box(b: crimson.layout.LayoutBox, br: crimson.core.Rect, st: crimson.css.ComputedStyle, mut cmds: Vec<DisplayCommand>) {
+    let default_accent = crimson.core.Color.rgb(37u8, 99u8, 235u8)
+    let default_border = crimson.core.Color.rgb(161u8, 161u8, 170u8)
+    let border_c = if !st.border_top_color.is_transparent() { st.border_top_color } else { default_border }
+    let bg_c = if !st.bg_color.is_transparent() { st.bg_color } else { crimson.core.Color.white() }
+
+    if b.tag == "input" {
+        let is_toggle_sz = b.text_runs.is_empty() && br.w >= 6.0 && br.h >= 6.0 && br.w <= 28.0 && br.h <= 28.0 && abs_f32(br.w - br.h) <= 6.0
+        if is_toggle_sz {
+            let is_radio = st.border_radius >= crimson.core.min_f32(br.w, br.h) * 0.45
+            let kind: FormControlKind = if is_radio { .Radio } else { .Checkbox }
+            cmds.push(.DrawFormControl {
+                rect: br
+                kind
+                accent: default_accent
+                border_color: border_c
+                bg_color: bg_c
+            })
+        } else if st.outline_width > 0.0 && br.h > 8.0 {
+            let caret_x = if !b.text_runs.is_empty() {
+                let last = b.text_runs[b.text_runs.len() - 1u64]
+                crimson.core.min_f32(br.right() - 4.0, last.x + last.w + 1.0)
+            } else {
+                br.x + st.border_left + st.padding_left + 1.0
+            }
+            let caret_h = crimson.core.max_f32(8.0, br.h - st.border_top - st.border_bottom - 6.0)
+            let caret_y = br.y + (br.h - caret_h) * 0.5
+            cmds.push(.DrawFormControl {
+                rect: crimson.core.Rect.new(caret_x, caret_y, 1.5, caret_h)
+                kind: .TextCaret
+                accent: st.color
+                border_color: border_c
+                bg_color: bg_c
+            })
+        }
+    } else if b.tag == "select" && br.w >= 20.0 && br.h >= 10.0 {
+        let chev_w = crimson.core.min_f32(14.0, br.w * 0.25)
+        let chev_r = crimson.core.Rect.new(br.right() - chev_w - 3.0, br.y, chev_w, br.h)
+        cmds.push(.DrawFormControl {
+            rect: chev_r
+            kind: .SelectChevron
+            accent: st.color
+            border_color: border_c
+            bg_color: bg_c
+        })
+    } else if b.tag == "textarea" && st.outline_width > 0.0 && br.h > 10.0 {
+        let caret_x = br.x + st.border_left + st.padding_left + 1.0
+        let caret_y = br.y + st.border_top + st.padding_top + 1.0
+        let caret_h = crimson.core.min_f32(st.font_size * 1.15, br.h - 6.0)
+        if caret_h > 4.0 {
+            cmds.push(.DrawFormControl {
+                rect: crimson.core.Rect.new(caret_x, caret_y, 1.5, caret_h)
+                kind: .TextCaret
+                accent: st.color
+                border_color: border_c
+                bg_color: bg_c
+            })
+        }
+    }
+}
+
+priv fn emit_form_widget_with_doc(
+    b: crimson.layout.LayoutBox
+    br: crimson.core.Rect
+    st: crimson.css.ComputedStyle
+    doc: crimson.dom.Document
+    mut cmds: Vec<DisplayCommand>
+) {
+    let default_accent = crimson.core.Color.rgb(37u8, 99u8, 235u8)
+    let default_border = crimson.core.Color.rgb(161u8, 161u8, 170u8)
+    let border_c = if !st.border_top_color.is_transparent() { st.border_top_color } else { default_border }
+    let bg_c = if !st.bg_color.is_transparent() { st.bg_color } else { crimson.core.Color.white() }
+    let valid_node = doc.is_valid(b.node)
+
+    if b.tag == "input" && valid_node {
+        let itype = crimson.core.ascii_lower((doc.get_attr(b.node, "type") ?? "text").trim())
+        let is_checked = if doc.nodes[b.node.index()].live_checked is .Some(ck) {
+            ck
+        } else {
+            doc.has_attribute(b.node, "checked")
+        }
+        if itype == "checkbox" {
+            let kind: FormControlKind = if is_checked { .CheckboxChecked } else { .Checkbox }
+            cmds.push(.DrawFormControl { rect: br, kind, accent: default_accent, border_color: border_c, bg_color: bg_c })
+            return
+        }
+        if itype == "radio" {
+            let kind: FormControlKind = if is_checked { .RadioChecked } else { .Radio }
+            cmds.push(.DrawFormControl { rect: br, kind, accent: default_accent, border_color: border_c, bg_color: bg_c })
+            return
+        }
+        if itype == "range" {
+            cmds.push(.DrawFormControl { rect: br, kind: .RangeSlider, accent: default_accent, border_color: border_c, bg_color: bg_c })
+            return
+        }
+        if itype == "color" {
+            let swatch = crimson.css.parse_color(doc.input_value(b.node)) ?? default_accent
+            cmds.push(.DrawFormControl { rect: br, kind: .ColorSwatch, accent: swatch, border_color: border_c, bg_color: bg_c })
+            return
+        }
+        if (doc.is_focused(b.node) || st.outline_width > 0.0) && itype != "submit" && itype != "button" && itype != "reset" && itype != "hidden" {
+            let caret_x = if !b.text_runs.is_empty() {
+                let last = b.text_runs[b.text_runs.len() - 1u64]
+                crimson.core.min_f32(br.right() - 4.0, last.x + last.w + 1.0)
+            } else {
+                br.x + st.border_left + st.padding_left + 1.0
+            }
+            let caret_h = crimson.core.max_f32(8.0, br.h - st.border_top - st.border_bottom - 6.0)
+            let caret_y = br.y + (br.h - caret_h) * 0.5
+            cmds.push(.DrawFormControl {
+                rect: crimson.core.Rect.new(caret_x, caret_y, 1.5, caret_h)
+                kind: .TextCaret
+                accent: st.color
+                border_color: border_c
+                bg_color: bg_c
+            })
+            return
+        }
+        return
+    }
+    if b.tag == "textarea" && valid_node && (doc.is_focused(b.node) || st.outline_width > 0.0) && br.h > 10.0 {
+        let caret_x = br.x + st.border_left + st.padding_left + 1.0
+        let caret_y = br.y + st.border_top + st.padding_top + 1.0
+        let caret_h = crimson.core.min_f32(st.font_size * 1.15, br.h - 6.0)
+        if caret_h > 4.0 {
+            cmds.push(.DrawFormControl {
+                rect: crimson.core.Rect.new(caret_x, caret_y, 1.5, caret_h)
+                kind: .TextCaret
+                accent: st.color
+                border_color: border_c
+                bg_color: bg_c
+            })
+        }
+        return
+    }
+    emit_form_widget_from_box(b, br, st, mut cmds)
+}
+
 priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll_y: f32, mut cmds: Vec<DisplayCommand>) {
     if id.is_none() || id.index() >= tree.boxes.len() { return }
     let b = tree.boxes[id.index()]
@@ -1354,9 +1782,22 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
         scroll_y
     }
     let br = b.border_rect.offset(0.0, -eff_scroll)
+    let eff_op = crimson.core.clamp_f32(st.opacity * st.filter_opacity, 0.0, 1.0)
+    let is_form_toggle = b.tag == "input" && b.text_runs.is_empty() && br.w >= 6.0 && br.h >= 6.0 && br.w <= 28.0 && br.h <= 28.0 && abs_f32(br.w - br.h) <= 6.0
 
     if !st.visibility_hidden {
-        if !st.shadow_color.is_transparent() {
+        if st.backdrop_blur_px >= 0.5 {
+            cmds.push(.ApplyFilterRect {
+                rect: br
+                blur_px: st.backdrop_blur_px
+                grayscale: 0.0
+                brightness: 1.0
+                opacity: 1.0
+                radius: st.border_radius
+            })
+        }
+
+        if !st.shadow_color.is_transparent() && !st.shadow_inset {
             cmds.push(.DrawShadow {
                 rect: br
                 dx: st.shadow_dx
@@ -1367,21 +1808,34 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
             })
         }
 
-        if !st.grad_start.is_transparent() || !st.grad_end.is_transparent() {
-            cmds.push(.FillGradient {
+        if !is_form_toggle {
+            if !st.grad_start.is_transparent() || !st.grad_end.is_transparent() {
+                cmds.push(.FillGradient {
+                    rect: br
+                    start: st.grad_start
+                    end: st.grad_end
+                    horiz: st.grad_horiz
+                    radius: st.border_radius
+                })
+            } else if !st.bg_color.is_transparent() {
+                let bg = if eff_op < 0.999 {
+                    st.bg_color.with_alpha((st.bg_color.a.to_f32() * eff_op).to_u8())
+                } else {
+                    st.bg_color
+                }
+                cmds.push(.FillRect { rect: br, color: bg, radius: st.border_radius })
+            }
+        }
+
+        if !st.shadow_color.is_transparent() && st.shadow_inset {
+            cmds.push(.DrawInsetShadow {
                 rect: br
-                start: st.grad_start
-                end: st.grad_end
-                horiz: st.grad_horiz
+                dx: st.shadow_dx
+                dy: st.shadow_dy
+                blur: st.shadow_blur
+                color: st.shadow_color
                 radius: st.border_radius
             })
-        } else if !st.bg_color.is_transparent() {
-            let bg = if st.opacity < 0.999 {
-                st.bg_color.with_alpha((st.bg_color.a.to_f32() * st.opacity).to_u8())
-            } else {
-                st.bg_color
-            }
-            cmds.push(.FillRect { rect: br, color: bg, radius: st.border_radius })
         }
 
         if !b.img_src.is_empty() {
@@ -1396,47 +1850,12 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
             })
         }
 
-        if st.border_top > 0.0 || st.border_right > 0.0 || st.border_bottom > 0.0 || st.border_left > 0.0 {
-            let uniform_border_color = st.border_top_color == st.border_right_color
-                && st.border_top_color == st.border_bottom_color
-                && st.border_top_color == st.border_left_color
-            if uniform_border_color {
-                let bcol = if !st.border_top_color.is_transparent() { st.border_top_color } else { st.border_color }
-                if st.border_radius > 0.5 {
-                    cmds.push(.RoundedBorderRect {
-                        rect: br
-                        top: st.border_top
-                        right: st.border_right
-                        bottom: st.border_bottom
-                        left: st.border_left
-                        color: bcol
-                        radius: st.border_radius
-                    })
-                } else {
-                    cmds.push(.BorderRect {
-                        rect: br
-                        top: st.border_top
-                        right: st.border_right
-                        bottom: st.border_bottom
-                        left: st.border_left
-                        color: bcol
-                    })
-                }
-            } else {
-                // Distinct per-side border colors (e.g., accent border-left callouts)
-                if st.border_top > 0.0 && !st.border_top_color.is_transparent() {
-                    cmds.push(.FillRect { rect: crimson.core.Rect.new(br.x, br.y, br.w, st.border_top), color: st.border_top_color, radius: 0.0 })
-                }
-                if st.border_bottom > 0.0 && !st.border_bottom_color.is_transparent() {
-                    cmds.push(.FillRect { rect: crimson.core.Rect.new(br.x, br.bottom() - st.border_bottom, br.w, st.border_bottom), color: st.border_bottom_color, radius: 0.0 })
-                }
-                if st.border_left > 0.0 && !st.border_left_color.is_transparent() {
-                    cmds.push(.FillRect { rect: crimson.core.Rect.new(br.x, br.y, st.border_left, br.h), color: st.border_left_color, radius: 0.0 })
-                }
-                if st.border_right > 0.0 && !st.border_right_color.is_transparent() {
-                    cmds.push(.FillRect { rect: crimson.core.Rect.new(br.right() - st.border_right, br.y, st.border_right, br.h), color: st.border_right_color, radius: 0.0 })
-                }
-            }
+        if !is_form_toggle {
+            emit_box_borders(br, st, eff_op, mut cmds)
+        }
+
+        if b.tag == "input" || b.tag == "select" || b.tag == "textarea" {
+            emit_form_widget_from_box(b, br, st, mut cmds)
         }
 
         if st.outline_width > 0.0 && !st.outline_color.is_transparent() {
@@ -1455,18 +1874,30 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
 
     let clip_pushed = st.overflow is .Hidden || st.overflow is .Scroll
     if clip_pushed {
-        cmds.push(.PushClip { rect: b.padding_rect.offset(0.0, -eff_scroll) })
+        let clip_r = b.padding_rect.offset(0.0, -eff_scroll)
+        let max_b = crimson.core.max_f32(crimson.core.max_f32(st.border_top, st.border_bottom), crimson.core.max_f32(st.border_left, st.border_right))
+        let inner_rad = crimson.core.max_f32(0.0, st.border_radius - max_b)
+        if inner_rad > 0.5 {
+            cmds.push(.PushRoundedClip { rect: clip_r, radius: inner_rad })
+        } else {
+            cmds.push(.PushClip { rect: clip_r })
+        }
     }
 
     if !st.visibility_hidden {
         for run in b.text_runs {
+            let run_col = if eff_op < 0.999 {
+                run.color.with_alpha((run.color.a.to_f32() * eff_op + 0.5).to_u8())
+            } else {
+                run.color
+            }
             cmds.push(.DrawText {
                 text: run.text.clone()
                 x: run.x
                 y: run.y - eff_scroll
                 w: run.w
                 h: run.h
-                color: run.color
+                color: run_col
                 font: run.font
                 underline: run.underline
                 strike: run.strike
@@ -1510,6 +1941,235 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
     if clip_pushed {
         cmds.push(.PopClip)
     }
+
+    let has_elem_filter = st.filter_blur_px >= 0.5
+        || st.filter_grayscale > 0.001
+        || abs_f32(st.filter_brightness - 1.0) > 0.001
+    if !st.visibility_hidden && has_elem_filter {
+        cmds.push(.ApplyFilterRect {
+            rect: br
+            blur_px: st.filter_blur_px
+            grayscale: st.filter_grayscale
+            brightness: st.filter_brightness
+            opacity: 1.0
+            radius: st.border_radius
+        })
+    }
+}
+
+priv fn emit_box_with_doc(
+    tree: crimson.layout.LayoutTree
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    id: crimson.core.BoxId
+    scroll_y: f32
+    mut cmds: Vec<DisplayCommand>
+) {
+    if id.is_none() || id.index() >= tree.boxes.len() { return }
+    let b = tree.boxes[id.index()]
+    let st = b.style
+    let eff_scroll: f32 = if st.position is .Fixed {
+        0.0
+    } else if st.position is .Sticky {
+        let sticky_top = match st.top {
+            .Px { v } => v
+            _ => 0.0
+        }
+        let shifted = b.border_rect.y - scroll_y
+        if shifted < sticky_top { b.border_rect.y - sticky_top } else { scroll_y }
+    } else {
+        scroll_y
+    }
+    let br = b.border_rect.offset(0.0, -eff_scroll)
+    let eff_op = crimson.core.clamp_f32(st.opacity * st.filter_opacity, 0.0, 1.0)
+    let is_custom_widget = if b.tag == "input" && doc.is_valid(b.node) {
+        let it = crimson.core.ascii_lower((doc.get_attr(b.node, "type") ?? "text").trim())
+        it == "checkbox" || it == "radio" || it == "range"
+    } else {
+        false
+    }
+
+    if !st.visibility_hidden {
+        if st.backdrop_blur_px >= 0.5 {
+            cmds.push(.ApplyFilterRect {
+                rect: br
+                blur_px: st.backdrop_blur_px
+                grayscale: 0.0
+                brightness: 1.0
+                opacity: 1.0
+                radius: st.border_radius
+            })
+        }
+
+        if !st.shadow_color.is_transparent() && !st.shadow_inset {
+            cmds.push(.DrawShadow {
+                rect: br
+                dx: st.shadow_dx
+                dy: st.shadow_dy
+                blur: st.shadow_blur
+                color: st.shadow_color
+                radius: st.border_radius
+            })
+        }
+
+        if !is_custom_widget {
+            if st.gradient_id > 0u32 && styles.gradient(st.gradient_id) is .Some(gdef) {
+                cmds.push(.FillMultiGradient {
+                    rect: br
+                    kind: gdef.kind
+                    angle_deg: gdef.angle_deg
+                    cx_frac: 0.5
+                    cy_frac: 0.5
+                    rx_px: 0.0
+                    ry_px: 0.0
+                    stops: move gdef.stops
+                    radius: st.border_radius
+                })
+            } else if !st.grad_start.is_transparent() || !st.grad_end.is_transparent() {
+                cmds.push(.FillGradient {
+                    rect: br
+                    start: st.grad_start
+                    end: st.grad_end
+                    horiz: st.grad_horiz
+                    radius: st.border_radius
+                })
+            } else if !st.bg_color.is_transparent() {
+                let bg = if eff_op < 0.999 {
+                    st.bg_color.with_alpha((st.bg_color.a.to_f32() * eff_op).to_u8())
+                } else {
+                    st.bg_color
+                }
+                cmds.push(.FillRect { rect: br, color: bg, radius: st.border_radius })
+            }
+        }
+
+        if !st.shadow_color.is_transparent() && st.shadow_inset {
+            cmds.push(.DrawInsetShadow {
+                rect: br
+                dx: st.shadow_dx
+                dy: st.shadow_dy
+                blur: st.shadow_blur
+                color: st.shadow_color
+                radius: st.border_radius
+            })
+        }
+
+        if !b.img_src.is_empty() {
+            cmds.push(.DrawImage {
+                rect: b.content_rect.offset(0.0, -eff_scroll)
+                key: b.img_src.clone()
+            })
+        } else if !b.svg_markup.is_empty() {
+            cmds.push(.DrawImage {
+                rect: b.content_rect.offset(0.0, -eff_scroll)
+                key: "svg:${b.id.raw}"
+            })
+        }
+
+        if !is_custom_widget {
+            emit_box_borders(br, st, eff_op, mut cmds)
+        }
+
+        if b.tag == "input" || b.tag == "select" || b.tag == "textarea" {
+            emit_form_widget_with_doc(b, br, st, doc, mut cmds)
+        }
+
+        if st.outline_width > 0.0 && !st.outline_color.is_transparent() {
+            let expand = st.outline_offset + st.outline_width
+            let or = crimson.core.Rect.new(br.x - expand, br.y - expand, br.w + expand * 2.0, br.h + expand * 2.0)
+            cmds.push(.BorderRect {
+                rect: or
+                top: st.outline_width
+                right: st.outline_width
+                bottom: st.outline_width
+                left: st.outline_width
+                color: st.outline_color
+            })
+        }
+    }
+
+    let clip_pushed = st.overflow is .Hidden || st.overflow is .Scroll
+    if clip_pushed {
+        let clip_r = b.padding_rect.offset(0.0, -eff_scroll)
+        let max_b = crimson.core.max_f32(crimson.core.max_f32(st.border_top, st.border_bottom), crimson.core.max_f32(st.border_left, st.border_right))
+        let inner_rad = crimson.core.max_f32(0.0, st.border_radius - max_b)
+        if inner_rad > 0.5 {
+            cmds.push(.PushRoundedClip { rect: clip_r, radius: inner_rad })
+        } else {
+            cmds.push(.PushClip { rect: clip_r })
+        }
+    }
+
+    if !st.visibility_hidden {
+        for run in b.text_runs {
+            let run_col = if eff_op < 0.999 {
+                run.color.with_alpha((run.color.a.to_f32() * eff_op + 0.5).to_u8())
+            } else {
+                run.color
+            }
+            cmds.push(.DrawText {
+                text: run.text.clone()
+                x: run.x
+                y: run.y - eff_scroll
+                w: run.w
+                h: run.h
+                color: run_col
+                font: run.font
+                underline: run.underline
+                strike: run.strike
+            })
+        }
+    }
+
+    let any_z = for k in b.children {
+        if k.is_some() && k.index() < tree.boxes.len() && tree.boxes[k.index()].style.z_index != 0 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_z {
+        for k in b.children {
+            emit_box_with_doc(tree, doc, styles, k, eff_scroll, mut cmds)
+        }
+    } else {
+        let ordered = b.children.clone()
+        let cn = ordered.len()
+        for i in 1..cn {
+            let key_id = ordered[i]
+            let key_z = if key_id.is_some() && key_id.index() < tree.boxes.len() { tree.boxes[key_id.index()].style.z_index } else { 0 }
+            let j = i
+            while j > 0u64 {
+                let prev_id = ordered[j - 1u64]
+                let prev_z = if prev_id.is_some() && prev_id.index() < tree.boxes.len() { tree.boxes[prev_id.index()].style.z_index } else { 0 }
+                if prev_z <= key_z { break }
+                ordered[j] = prev_id
+                j -= 1u64
+            }
+            ordered[j] = key_id
+        }
+        for k in ordered {
+            emit_box_with_doc(tree, doc, styles, k, eff_scroll, mut cmds)
+        }
+    }
+
+    if clip_pushed {
+        cmds.push(.PopClip)
+    }
+
+    let has_elem_filter = st.filter_blur_px >= 0.5
+        || st.filter_grayscale > 0.001
+        || abs_f32(st.filter_brightness - 1.0) > 0.001
+    if !st.visibility_hidden && has_elem_filter {
+        cmds.push(.ApplyFilterRect {
+            rect: br
+            blur_px: st.filter_blur_px
+            grayscale: st.filter_grayscale
+            brightness: st.filter_brightness
+            opacity: 1.0
+            radius: st.border_radius
+        })
+    }
 }
 
 /// Build an ordered `DisplayList` from `tree` scrolled vertically by `scroll_y`.
@@ -1521,37 +2181,41 @@ pub fn build_display_list(tree: crimson.layout.LayoutTree, scroll_y: f32) -> Dis
     DisplayList { commands: move cmds }
 }
 
+/// Build an ordered `DisplayList` with full DOM form-control state (`checked`, `type`, `focused`)
+/// and CSS `StyleTable` multi-stop linear/radial gradient resolution.
+pub fn build_display_list_with_doc(
+    tree: crimson.layout.LayoutTree
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    scroll_y: f32
+) -> DisplayList {
+    let cmds: Vec<DisplayCommand> = []
+    if tree.root.is_some() {
+        emit_box_with_doc(tree, doc, styles, tree.root, scroll_y, mut cmds)
+    }
+    DisplayList { commands: move cmds }
+}
+
 @inline
 priv fn scale_rect(r: crimson.core.Rect, s: f32) -> crimson.core.Rect {
     crimson.core.Rect.new(r.x * s, r.y * s, r.w * s, r.h * s)
 }
 
-/// Rasterize `dl` directly into reusable `fb` in either RGBA8 (`bgra == false`) or native BGRA8
-/// (`bgra == true`), with viewport/clip culling, O(1) TrueType glyph blitting, gradients, soft
-/// shadows, rounded borders, and `ImageBank` raster/SVG blitting. Zero heap allocations once
-/// `fb` and `fonts` are warmed up!
-pub fn rasterize_into_with_images(
+/// Shared zero-allocation command rasterizer restricted strictly to `root_clip`.
+priv fn rasterize_commands_clipped(
     dl: DisplayList
-    logical_w: u32
-    logical_h: u32
-    scale: f32
-    clear: crimson.core.Color
-    bgra: bool
+    s: f32
+    root_clip: crimson.core.Rect
     mut fonts: crimson.font.FontSet
     images: ImageBank
     mut fb: Framebuffer
 ) {
-    let s = if scale < 1.0 { 1.0 } else { scale }
-    let pw = (logical_w.to_f32() * s + 0.5).to_u32()
-    let ph = (logical_h.to_f32() * s + 0.5).to_u32()
-    fb.reset(pw, ph, clear, bgra)
-    if pw == 0u32 || ph == 0u32 { return }
-
-    let full_clip = crimson.core.Rect.new(0.0, 0.0, pw.to_f32(), ph.to_f32())
-    // Fixed-size stack clip buffer avoids any per-frame heap allocation
-    let clip_stack: [crimson.core.Rect; 64] = [full_clip; 64]
+    // Fixed-size stack clip buffers avoid any per-frame heap allocation
+    let clip_stack: [crimson.core.Rect; 64] = [root_clip; 64]
+    let clip_is_round: [bool; 64] = [false; 64]
     let clip_depth: u64 = 1u64
     let clip_overflow: u64 = 0u64
+    let rclip = rclip_empty()
     let use_ttf = fonts.has_fonts()
 
     let n_cmds = dl.commands.len()
@@ -1562,19 +2226,34 @@ pub fn rasterize_into_with_images(
             .FillRect { rect, color, radius } => {
                 let sr = scale_rect(rect, s)
                 if !rect_culled(sr, cur_clip) {
-                    fill_rect(mut fb, sr, color, radius * s, cur_clip)
+                    let vis = crimson.core.Rect.intersect(sr, cur_clip)
+                    if rclip_touches_corners(rclip, vis) {
+                        fill_rect_rclipped(mut fb, sr, color, radius * s, cur_clip, rclip)
+                    } else {
+                        fill_rect(mut fb, sr, color, radius * s, cur_clip)
+                    }
                 }
             }
             .BorderRect { rect, top, right, bottom, left, color } => {
                 let sr = scale_rect(rect, s)
                 if !rect_culled(sr, cur_clip) {
-                    draw_border_rect(mut fb, sr, top * s, right * s, bottom * s, left * s, color, 0.0, cur_clip)
+                    let vis = crimson.core.Rect.intersect(sr, cur_clip)
+                    if rclip_touches_corners(rclip, vis) {
+                        draw_border_rect_rclipped(mut fb, sr, top * s, right * s, bottom * s, left * s, color, 0.0, cur_clip, rclip)
+                    } else {
+                        draw_border_rect(mut fb, sr, top * s, right * s, bottom * s, left * s, color, 0.0, cur_clip)
+                    }
                 }
             }
             .RoundedBorderRect { rect, top, right, bottom, left, color, radius } => {
                 let sr = scale_rect(rect, s)
                 if !rect_culled(sr, cur_clip) {
-                    draw_border_rect(mut fb, sr, top * s, right * s, bottom * s, left * s, color, radius * s, cur_clip)
+                    let vis = crimson.core.Rect.intersect(sr, cur_clip)
+                    if rclip_touches_corners(rclip, vis) {
+                        draw_border_rect_rclipped(mut fb, sr, top * s, right * s, bottom * s, left * s, color, radius * s, cur_clip, rclip)
+                    } else {
+                        draw_border_rect(mut fb, sr, top * s, right * s, bottom * s, left * s, color, radius * s, cur_clip)
+                    }
                 }
             }
             .DrawText { text, x, y, w, h, color, font, underline, strike } => {
@@ -1586,7 +2265,7 @@ pub fn rasterize_into_with_images(
                 let culled_h = tx0 >= cur_clip.x + cur_clip.w || (w > 0.0 && (x + w) * s + phys_size <= cur_clip.x)
                 if !culled_v && !culled_h && cur_clip.w > 0.0 && cur_clip.h > 0.0 {
                     if use_ttf {
-                        draw_ttf_text_run(mut fb, text, x, y, w, h, s, color, font, underline, strike, cur_clip, mut fonts)
+                        draw_ttf_text_run(mut fb, text, x, y, w, h, s, color, font, underline, strike, cur_clip, rclip, mut fonts)
                     } else {
                         let scaled_font = crimson.core.FontSpec {
                             size_px: font.size_px * s
@@ -1594,14 +2273,19 @@ pub fn rasterize_into_with_images(
                             italic: font.italic
                             monospace: font.monospace
                         }
-                        draw_text_run(mut fb, text, x * s, y * s, w * s, h * s, color, scaled_font, underline, strike, cur_clip)
+                        draw_text_run(mut fb, text, x * s, y * s, w * s, h * s, color, scaled_font, underline, strike, cur_clip, rclip)
                     }
                 }
             }
             .FillGradient { rect, start, end, horiz, radius } => {
                 let sr = scale_rect(rect, s)
                 if !rect_culled(sr, cur_clip) {
-                    fill_gradient(mut fb, sr, start, end, horiz, radius * s, cur_clip)
+                    let vis = crimson.core.Rect.intersect(sr, cur_clip)
+                    if rclip_touches_corners(rclip, vis) {
+                        fill_gradient_rclipped(mut fb, sr, start, end, horiz, radius * s, cur_clip, rclip)
+                    } else {
+                        fill_gradient(mut fb, sr, start, end, horiz, radius * s, cur_clip)
+                    }
                 }
             }
             .DrawShadow { rect, dx, dy, blur, color, radius } => {
@@ -1635,7 +2319,12 @@ pub fn rasterize_into_with_images(
                 if !rect_culled(sr, cur_clip) {
                     if images.get_index(key) is .Some(img_idx) {
                         if img_idx < images.images.len() {
-                            draw_image_rect(mut fb, sr, images.images[img_idx], cur_clip)
+                            let vis = crimson.core.Rect.intersect(sr, cur_clip)
+                            if rclip_touches_corners(rclip, vis) {
+                                draw_image_rect_rclipped(mut fb, sr, images.images[img_idx], cur_clip, rclip)
+                            } else {
+                                draw_image_rect(mut fb, sr, images.images[img_idx], cur_clip)
+                            }
                         }
                     }
                 }
@@ -1644,6 +2333,25 @@ pub fn rasterize_into_with_images(
                 let next_clip = crimson.core.Rect.intersect(cur_clip, scale_rect(rect, s))
                 if clip_depth < 64u64 {
                     clip_stack[clip_depth] = next_clip
+                    clip_is_round[clip_depth] = false
+                    clip_depth += 1u64
+                } else {
+                    clip_overflow += 1u64
+                }
+            }
+            .PushRoundedClip { rect, radius } => {
+                let srect = scale_rect(rect, s)
+                let next_clip = crimson.core.Rect.intersect(cur_clip, srect)
+                if clip_depth < 64u64 {
+                    clip_stack[clip_depth] = next_clip
+                    let srad = crimson.core.min_f32(radius * s, crimson.core.min_f32(srect.w * 0.5, srect.h * 0.5))
+                    if srad > 0.5 && rclip.depth < 16u64 {
+                        rclip.entries[rclip.depth] = RoundedClip { rect: srect, radius: srad }
+                        rclip.depth += 1u64
+                        clip_is_round[clip_depth] = true
+                    } else {
+                        clip_is_round[clip_depth] = false
+                    }
                     clip_depth += 1u64
                 } else {
                     clip_overflow += 1u64
@@ -1654,11 +2362,109 @@ pub fn rasterize_into_with_images(
                     clip_overflow -= 1u64
                 } else if clip_depth > 1u64 {
                     clip_depth -= 1u64
+                    if clip_is_round[clip_depth] && rclip.depth > 0u64 {
+                        rclip.depth -= 1u64
+                    }
+                    clip_is_round[clip_depth] = false
+                }
+            }
+            .FillMultiGradient { rect, kind, angle_deg, cx_frac, cy_frac, rx_px, ry_px, stops, radius } => {
+                let sr = scale_rect(rect, s)
+                if !rect_culled(sr, cur_clip) {
+                    fill_multi_gradient(mut fb, sr, kind, angle_deg, cx_frac, cy_frac, rx_px * s, ry_px * s, stops, radius * s, cur_clip, rclip)
+                }
+            }
+            .DrawDashedBorder { rect, top, right, bottom, left, color, style, radius } => {
+                let sr = scale_rect(rect, s)
+                if !rect_culled(sr, cur_clip) {
+                    draw_dashed_border(mut fb, sr, top * s, right * s, bottom * s, left * s, color, style, radius * s, cur_clip, rclip)
+                }
+            }
+            .DrawInsetShadow { rect, dx, dy, blur, color, radius } => {
+                let sr = scale_rect(rect, s)
+                if !rect_culled(sr, cur_clip) {
+                    draw_inset_shadow(mut fb, sr, dx * s, dy * s, blur * s, color, radius * s, cur_clip, rclip)
+                }
+            }
+            .ApplyFilterRect { rect, blur_px, grayscale, brightness, opacity, radius } => {
+                let sr = scale_rect(rect, s)
+                if !rect_culled(sr, cur_clip) {
+                    apply_filter_rect(mut fb, sr, blur_px * s, grayscale, brightness, opacity, radius * s, cur_clip, rclip)
+                }
+            }
+            .DrawFormControl { rect, kind, accent, border_color, bg_color } => {
+                let sr = scale_rect(rect, s)
+                if !rect_culled(sr, cur_clip) {
+                    draw_form_control(mut fb, sr, kind, accent, border_color, bg_color, s, cur_clip, rclip)
                 }
             }
         }
         ci += 1u64
     }
+}
+
+/// Rasterize `dl` directly into reusable `fb` in either RGBA8 (`bgra == false`) or native BGRA8
+/// (`bgra == true`), with viewport/clip culling, O(1) TrueType glyph blitting, multi-stop gradients,
+/// soft outset/inset shadows, dashed/rounded borders, filters, form widgets, and `ImageBank` blitting.
+/// Zero heap allocations once `fb` and `fonts` are warmed up!
+pub fn rasterize_into_with_images(
+    dl: DisplayList
+    logical_w: u32
+    logical_h: u32
+    scale: f32
+    clear: crimson.core.Color
+    bgra: bool
+    mut fonts: crimson.font.FontSet
+    images: ImageBank
+    mut fb: Framebuffer
+) {
+    let s = if scale < 1.0 { 1.0 } else { scale }
+    let pw = (logical_w.to_f32() * s + 0.5).to_u32()
+    let ph = (logical_h.to_f32() * s + 0.5).to_u32()
+    fb.reset(pw, ph, clear, bgra)
+    if pw == 0u32 || ph == 0u32 { return }
+    let full_clip = crimson.core.Rect.new(0.0, 0.0, pw.to_f32(), ph.to_f32())
+    rasterize_commands_clipped(dl, s, full_clip, mut fonts, images, mut fb)
+}
+
+/// Rasterize ONLY the damaged logical sub-rectangle `dirty` in-place into an existing `fb`,
+/// clearing & clipping strictly to `dirty` and culling all commands outside `dirty`.
+/// Enables sub-millisecond hover highlights, caret blinks, and tiled scroll updates with ZERO heap allocations!
+pub fn rasterize_dirty_rect(
+    dl: DisplayList
+    dirty: crimson.core.Rect
+    scale: f32
+    clear: crimson.core.Color
+    mut fonts: crimson.font.FontSet
+    images: ImageBank
+    mut fb: Framebuffer
+) {
+    if fb.width == 0u32 || fb.height == 0u32 || dirty.is_empty() { return }
+    let needed = fb.width.to_u64() * fb.height.to_u64() * 4u64
+    if fb.rgba.len() < needed { return }
+    let s = if scale < 1.0 { 1.0 } else { scale }
+    let full = crimson.core.Rect.new(0.0, 0.0, fb.width.to_f32(), fb.height.to_f32())
+    let phys_dirty = crimson.core.Rect.intersect(scale_rect(dirty, s), full)
+    if phys_dirty.is_empty() { return }
+
+    let dx0 = std.f64.floor(phys_dirty.x.to_f64()).to_i64()
+    let dy0 = std.f64.floor(phys_dirty.y.to_f64()).to_i64()
+    let dx1 = std.f64.ceil(phys_dirty.right().to_f64()).to_i64()
+    let dy1 = std.f64.ceil(phys_dirty.bottom().to_f64()).to_i64()
+    let cx0 = if dx0 < 0 { 0 } else if dx0 > fb.width.to_i64() { fb.width.to_i64() } else { dx0 }
+    let cy0 = if dy0 < 0 { 0 } else if dy0 > fb.height.to_i64() { fb.height.to_i64() } else { dy0 }
+    let cx1 = if dx1 < cx0 { cx0 } else if dx1 > fb.width.to_i64() { fb.width.to_i64() } else { dx1 }
+    let cy1 = if dy1 < cy0 { cy0 } else if dy1 > fb.height.to_i64() { fb.height.to_i64() } else { dy1 }
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+
+    clear_subrect(mut fb, cx0, cy0, cx1, cy1, clear)
+    let dirty_clip = crimson.core.Rect.new(
+        cx0.to_f32()
+        cy0.to_f32()
+        (cx1 - cx0).to_f32()
+        (cy1 - cy0).to_f32()
+    )
+    rasterize_commands_clipped(dl, s, dirty_clip, mut fonts, images, mut fb)
 }
 
 /// Rasterize `dl` directly into reusable `fb` in RGBA8 or native BGRA8 with zero reallocation.
