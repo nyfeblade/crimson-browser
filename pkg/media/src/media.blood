@@ -1,5 +1,12 @@
-/// Pure-Blood media container sniffer and animation timeline model (`crimson.media`).
+/// Pure-Blood media container sniffer, binary helpers, data-URI/SVG utilities,
+/// and unified media metadata/demux interfaces (`crimson.media`).
+/// Zero capabilities (`caps: []`), zero unsafe.
 namespace crimson.media
+
+priv const MAX_IMAGE_DIM: u32 = 16384u32
+priv const MAX_IMAGE_PIXELS: u64 = 16777216u64
+priv const MAX_GIF_FRAMES: u64 = 4096u64
+priv const MAX_DEMUX_SAMPLES: u64 = 1000000u64
 
 @derive(Copy, Eq, Show)
 pub enum MediaKind {
@@ -9,6 +16,7 @@ pub enum MediaKind {
     Gif
     WebP
     Ico
+    Bmp
     Svg
     Mp4
     WebM
@@ -17,6 +25,7 @@ pub enum MediaKind {
     Wav
 }
 
+/// Single decoded straight RGBA8 animation frame with display duration in milliseconds.
 pub struct AnimationFrame {
     pub width: u32
     pub height: u32
@@ -24,10 +33,108 @@ pub struct AnimationFrame {
     pub rgba: Vec<u8>
 }
 
+/// Multi-frame decoded animation (`loop_count == 0` means infinite looping).
 pub struct AnimatedMedia {
     pub kind: MediaKind
     pub frames: Vec<AnimationFrame>
     pub loop_count: u32 = 0u32
+}
+
+/// Single decoded still RGBA8 raster image.
+pub struct DecodedImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+/// Unified container and stream metadata extracted by demuxers or image decoders.
+@derive(Eq, Show)
+pub struct MediaMetadata {
+    pub kind: MediaKind = .Unknown
+    pub duration_ms: u64 = 0u64
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub video_codec: str = ""
+    pub audio_codec: str = ""
+    pub sample_rate: u32 = 0u32
+    pub channels: u16 = 0u16
+    pub bits_per_sample: u16 = 0u16
+    pub track_count: u32 = 0u32
+}
+
+/// Indexed media packet/sample from a container demuxer (MP4, WebM, WAV, Ogg).
+@derive(Copy, Eq, Show)
+pub struct MediaSample {
+    pub track_index: u32 = 0u32
+    pub offset: u64 = 0u64
+    pub size: u32 = 0u32
+    pub pts_ms: u64 = 0u64
+    pub duration_ms: u32 = 0u32
+    pub is_keyframe: bool = false
+}
+
+/// Full container demux output containing stream metadata and sample index.
+pub struct DemuxResult {
+    pub metadata: MediaMetadata
+    pub samples: Vec<MediaSample>
+}
+
+/// Decoded `data:` URI payload and normalized MIME type.
+pub struct DecodedDataUri {
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+pub fn MediaMetadata.empty(kind: MediaKind) -> MediaMetadata {
+    MediaMetadata { kind }
+}
+
+pub fn AnimatedMedia.frame_count(media: AnimatedMedia) -> u64 {
+    media.frames.len()
+}
+
+pub fn normalized_frame_delay(delay_ms: u32) -> u32 {
+    if delay_ms == 0u32 { 100u32 } else { delay_ms }
+}
+
+pub fn AnimatedMedia.total_duration_ms(media: AnimatedMedia) -> u64 {
+    let total: u64 = 0u64
+    let n = media.frames.len()
+    for i in 0..n {
+        total += normalized_frame_delay(media.frames[i].delay_ms).to_u64()
+    }
+    total
+}
+
+/// Select the frame index to display at `elapsed_ms`, respecting `loop_count` (`0` = infinite).
+pub fn AnimatedMedia.frame_index_at(media: AnimatedMedia, elapsed_ms: u64) -> Option<u64> {
+    let n = media.frames.len()
+    if n == 0u64 { return .None }
+    if n == 1u64 { return .Some(0u64) }
+    let total = media.total_duration_ms()
+    if total == 0u64 { return .Some(0u64) }
+    let local_ms: u64 = if media.loop_count == 0u32 {
+        elapsed_ms % total
+    } else {
+        let loops = media.loop_count.to_u64()
+        let max_loops = 0xFFFFFFFFFFFFFFFFu64 / total
+        if loops <= max_loops {
+            let limit = total * loops
+            if elapsed_ms >= limit {
+                return .Some(n - 1u64)
+            }
+        }
+        elapsed_ms % total
+    }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let d = normalized_frame_delay(media.frames[i].delay_ms).to_u64()
+        acc += d
+        if local_ms < acc {
+            return .Some(i)
+        }
+    }
+    .Some(n - 1u64)
 }
 
 /// Sniff media container format from magic bytes without trusting server `Content-Type`.
@@ -46,8 +153,11 @@ pub fn sniff_media(bytes: [u8]) -> MediaKind {
         if bytes[8u64] == 0x57u8 && bytes[9u64] == 0x45u8 && bytes[10u64] == 0x42u8 && bytes[11u64] == 0x50u8 { return .WebP }
         if bytes[8u64] == 0x57u8 && bytes[9u64] == 0x41u8 && bytes[10u64] == 0x56u8 && bytes[11u64] == 0x45u8 { return .Wav }
     }
-    if n >= 4u64 && bytes[0u64] == 0x00u8 && bytes[1u64] == 0x00u8 && bytes[2u64] == 0x01u8 && bytes[3u64] == 0x00u8 {
+    if n >= 4u64 && bytes[0u64] == 0x00u8 && bytes[1u64] == 0x00u8 && (bytes[2u64] == 0x01u8 || bytes[2u64] == 0x02u8) && bytes[3u64] == 0x00u8 {
         return .Ico
+    }
+    if n >= 14u64 && bytes[0u64] == 0x42u8 && bytes[1u64] == 0x4Du8 {
+        return .Bmp
     }
     if n >= 4u64 && bytes[0u64] == 0x1Au8 && bytes[1u64] == 0x45u8 && bytes[2u64] == 0xDFu8 && bytes[3u64] == 0xA3u8 {
         return .WebM
@@ -61,14 +171,380 @@ pub fn sniff_media(bytes: [u8]) -> MediaKind {
     if n >= 3u64 && bytes[0u64] == 0x49u8 && bytes[1u64] == 0x44u8 && bytes[2u64] == 0x33u8 {
         return .Mp3
     }
+    if n >= 2u64 && bytes[0u64] == 0xFFu8 && (bytes[1u64] == 0xFBu8 || bytes[1u64] == 0xF3u8 || bytes[1u64] == 0xF2u8) {
+        return .Mp3
+    }
+    if is_svg_bytes(bytes) {
+        return .Svg
+    }
     .Unknown
 }
 
-test "sniff_media accurately identifies PNG, WebM, MP4, GIF, and WAV containers" {
-    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
-    let webm: Vec<u8> = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]
-    let mp4: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8]
-    assert sniff_media(png.view_of()) == .Png
-    assert sniff_media(webm.view_of()) == .WebM
-    assert sniff_media(mp4.view_of()) == .Mp4
+/// Detect SVG documents starting with optional UTF-8 BOM, whitespace, XML prolog, or `<svg`.
+pub fn is_svg_bytes(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 4u64 { return false }
+    let pos: u64 = 0u64
+    if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+    while pos < n && crimson.core.is_ascii_whitespace(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos + 4u64 > n { return false }
+    if matches_ascii_ci(bytes, pos, "<svg") {
+        return true
+    }
+    if !matches_ascii_ci(bytes, pos, "<?xml") && !matches_ascii_ci(bytes, pos, "<!doctype") && !matches_ascii_ci(bytes, pos, "<!--") {
+        return false
+    }
+    let limit = if n > 1024u64 { 1024u64 } else { n }
+    while pos + 4u64 <= limit {
+        if bytes[pos] == 0x3Cu8 && matches_ascii_ci(bytes, pos, "<svg") {
+            return true
+        }
+        pos += 1u64
+    }
+    false
+}
+
+/// Decode standard or URL-safe Base64 (ignoring ASCII whitespace, tolerant of missing `=`).
+pub fn decode_base64(input: str) -> Option<Vec<u8>> {
+    let n = input.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>((n * 3u64) / 4u64 + 4u64)
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    let saw_pad = false
+    for i in 0..n {
+        let b = input.byte(i)
+        if crimson.core.is_ascii_whitespace(b) {
+            continue
+        }
+        if b == 61u8 {
+            saw_pad = true
+            continue
+        }
+        if saw_pad {
+            return .None
+        }
+        let val = base64_sextet(b)
+        if val == 255u8 {
+            return .None
+        }
+        buf = (buf << 6u32) | val.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    .Some(move out)
+}
+
+/// Decode a `data:[<mediatype>][;base64],<data>` URI into its MIME type and raw bytes.
+pub fn decode_data_uri(uri: str) -> Option<DecodedDataUri> {
+    let n = uri.len()
+    if n < 5u64 { return .None }
+    if crimson.core.ascii_lower_byte(uri.byte(0u64)) != 100u8
+        || crimson.core.ascii_lower_byte(uri.byte(1u64)) != 97u8
+        || crimson.core.ascii_lower_byte(uri.byte(2u64)) != 116u8
+        || crimson.core.ascii_lower_byte(uri.byte(3u64)) != 97u8
+        || uri.byte(4u64) != 58u8 {
+        return .None
+    }
+    let comma_opt = find_byte_from(uri, 5u64, 44u8)
+    let .Some(comma) = comma_opt else { return .None }
+    let meta = slice_ascii(uri, 5u64, comma)
+    let payload = slice_ascii(uri, comma + 1u64, n)
+    let is_b64 = false
+    let mime_raw = meta.clone()
+    let semi_opt = find_last_byte(meta, 59u8)
+    if semi_opt is .Some(semi) {
+        let tail = crimson.core.ascii_lower(slice_ascii(meta, semi + 1u64, meta.len()).trim())
+        if tail == "base64" {
+            is_b64 = true
+            mime_raw = slice_ascii(meta, 0u64, semi)
+        }
+    } else if crimson.core.ascii_lower(meta.trim()) == "base64" {
+        is_b64 = true
+        mime_raw = ""
+    }
+    let trimmed_mime = crimson.core.ascii_lower(mime_raw.trim())
+    let mime = if trimmed_mime.is_empty() { "text/plain;charset=us-ascii" } else { trimmed_mime }
+    if is_b64 {
+        let .Some(decoded) = decode_base64(payload) else { return .None }
+        return .Some(DecodedDataUri { mime, bytes: move decoded })
+    }
+    let decoded_pct = percent_decode_bytes(payload)
+    .Some(DecodedDataUri { mime, bytes: move decoded_pct })
+}
+
+/// Demux any supported container format (MP4, WebM, WAV, Ogg).
+pub fn demux_media(bytes: [u8]) -> Option<DemuxResult> {
+    let kind = sniff_media(bytes)
+    match kind {
+        .Mp4 => demux_mp4(bytes)
+        .WebM => demux_webm(bytes)
+        .Wav => demux_wav(bytes)
+        .Ogg => demux_ogg(bytes)
+        _ => .None
+    }
+}
+
+/// Probe any supported image or audio/video container to extract `MediaMetadata`.
+pub fn probe_media(bytes: [u8]) -> MediaMetadata {
+    let kind = sniff_media(bytes)
+    match kind {
+        .Mp4 => {
+            if demux_mp4(bytes) is .Some(res) { return res.metadata }
+            MediaMetadata.empty(.Mp4)
+        }
+        .WebM => {
+            if demux_webm(bytes) is .Some(res) { return res.metadata }
+            MediaMetadata.empty(.WebM)
+        }
+        .Wav => {
+            if demux_wav(bytes) is .Some(res) { return res.metadata }
+            MediaMetadata.empty(.Wav)
+        }
+        .Ogg => {
+            if demux_ogg(bytes) is .Some(res) { return res.metadata }
+            MediaMetadata.empty(.Ogg)
+        }
+        .Gif => {
+            if decode_gif(bytes) is .Some(anim) {
+                let w: u32 = if !anim.frames.is_empty() { anim.frames[0u64].width } else { 0u32 }
+                let h: u32 = if !anim.frames.is_empty() { anim.frames[0u64].height } else { 0u32 }
+                return MediaMetadata {
+                    kind: .Gif
+                    duration_ms: anim.total_duration_ms()
+                    width: w
+                    height: h
+                    video_codec: "gif"
+                    track_count: 1u32
+                }
+            }
+            MediaMetadata.empty(.Gif)
+        }
+        .Bmp => {
+            if decode_bmp(bytes) is .Some(img) {
+                return MediaMetadata {
+                    kind: .Bmp
+                    width: img.width
+                    height: img.height
+                    video_codec: "bmp"
+                    track_count: 1u32
+                }
+            }
+            MediaMetadata.empty(.Bmp)
+        }
+        .Ico => {
+            if decode_ico(bytes) is .Some(img) {
+                return MediaMetadata {
+                    kind: .Ico
+                    width: img.width
+                    height: img.height
+                    video_codec: "ico"
+                    track_count: 1u32
+                }
+            }
+            MediaMetadata.empty(.Ico)
+        }
+        .Png => {
+            if parse_apng(bytes) is .Some(apng) {
+                return MediaMetadata {
+                    kind: .Png
+                    duration_ms: apng.total_duration_ms
+                    width: apng.width
+                    height: apng.height
+                    video_codec: if apng.is_animated { "apng" } else { "png" }
+                    track_count: 1u32
+                }
+            }
+            MediaMetadata.empty(.Png)
+        }
+        _ => MediaMetadata.empty(kind)
+    }
+}
+
+priv fn base64_sextet(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b - 65u8 }
+    if b >= 97u8 && b <= 122u8 { return b - 97u8 + 26u8 }
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 + 52u8 }
+    if b == 43u8 || b == 45u8 { return 62u8 }
+    if b == 47u8 || b == 95u8 { return 63u8 }
+    255u8
+}
+
+priv fn find_byte_from(s: str, start: u64, needle: u8) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == needle { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_last_byte(s: str, needle: u8) -> Option<u64> {
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn slice_ascii(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let e = if end > n { n } else { end }
+    if start >= e { return "" }
+    let out = std.bytes.Bytes.with_capacity(e - start)
+    let i = start
+    while i < e {
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn percent_decode_bytes(s: str) -> Vec<u8> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let h1 = s.byte(i + 1u64)
+            let h2 = s.byte(i + 2u64)
+            if crimson.core.is_ascii_hex(h1) && crimson.core.is_ascii_hex(h2) {
+                let decoded = (crimson.core.hex_val(h1) << 4u8) | crimson.core.hex_val(h2)
+                out.push(decoded)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn matches_ascii_ci(bytes: [u8], pos: u64, pat: str) -> bool {
+    let pn = pat.len()
+    if pos + pn > bytes.len() { return false }
+    for i in 0..pn {
+        if crimson.core.ascii_lower_byte(bytes[pos + i]) != crimson.core.ascii_lower_byte(pat.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mul_div_u64(a: u64, num: u64, den: u64) -> u64 {
+    if den == 0u64 || a == 0u64 || num == 0u64 { return 0u64 }
+    let max_a = 0xFFFFFFFFFFFFFFFFu64 / num
+    if a <= max_a {
+        return (a * num) / den
+    }
+    let q = a / den
+    if q > max_a { return 0xFFFFFFFFFFFFFFFFu64 }
+    q * num
+}
+
+priv fn checked_rgba_len(w: u32, h: u32) -> Option<u64> {
+    if w == 0u32 || h == 0u32 { return .None }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM { return .None }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels == 0u64 || pixels > MAX_IMAGE_PIXELS { return .None }
+    .Some(pixels * 4u64)
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > b.len() { return .None }
+    let v = b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+    .Some(v)
+}
+
+priv fn read_u16_be(b: [u8], off: u64) -> Option<u16> {
+    if off + 2u64 > b.len() { return .None }
+    let v = (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+    .Some(v)
+}
+
+priv fn read_i16_be(b: [u8], off: u64) -> Option<i16> {
+    let .Some(u) = read_u16_be(b, off) else { return .None }
+    .Some(u.to_i16())
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > b.len() { return .None }
+    let v = b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+    .Some(v)
+}
+
+priv fn read_i32_le(b: [u8], off: u64) -> Option<i32> {
+    let .Some(u) = read_u32_le(b, off) else { return .None }
+    .Some(u.to_i32())
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> Option<u32> {
+    if off + 4u64 > b.len() { return .None }
+    let v = (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+    .Some(v)
+}
+
+priv fn read_u64_be(b: [u8], off: u64) -> Option<u64> {
+    if off + 8u64 > b.len() { return .None }
+    let hi = (b[off].to_u64() << 56u64)
+        | (b[off + 1u64].to_u64() << 48u64)
+        | (b[off + 2u64].to_u64() << 40u64)
+        | (b[off + 3u64].to_u64() << 32u64)
+    let lo = (b[off + 4u64].to_u64() << 24u64)
+        | (b[off + 5u64].to_u64() << 16u64)
+        | (b[off + 6u64].to_u64() << 8u64)
+        | b[off + 7u64].to_u64()
+    .Some(hi | lo)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> Option<u64> {
+    if off + 8u64 > b.len() { return .None }
+    let lo = b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+    let hi = (b[off + 4u64].to_u64() << 32u64)
+        | (b[off + 5u64].to_u64() << 40u64)
+        | (b[off + 6u64].to_u64() << 48u64)
+        | (b[off + 7u64].to_u64() << 56u64)
+    .Some(lo | hi)
+}
+
+priv fn read_fourcc(b: [u8], off: u64) -> str {
+    read_ascii(b, off, 4u64)
+}
+
+priv fn read_ascii(b: [u8], off: u64, count: u64) -> str {
+    if off >= b.len() || count == 0u64 { return "" }
+    let avail = b.len() - off
+    let take = if count > avail { avail } else { count }
+    let out = std.bytes.Bytes.with_capacity(take)
+    for i in 0..take {
+        let ch = b[off + i]
+        if ch == 0u8 { break }
+        if ch >= 32u8 && ch <= 126u8 {
+            out.push_byte(ch)
+        } else {
+            out.push_byte(63u8)
+        }
+    }
+    out.to_str() ?? ""
 }

@@ -1,0 +1,723 @@
+/// Pure-Blood ICO/CUR favicon decoder, standalone Windows BMP decoder,
+/// and APNG (`acTL`/`fcTL`/`fdAT`) metadata & frame extractor (`crimson.media`).
+/// Zero capabilities (`caps: []`), zero unsafe.
+namespace crimson.media
+
+@derive(Copy, Eq, Show)
+pub enum IconType {
+    Icon
+    Cursor
+}
+
+@derive(Copy, Eq, Show)
+pub struct IcoEntryInfo {
+    pub width: u32
+    pub height: u32
+    pub color_count: u8
+    pub planes_or_hotspot_x: u16
+    pub bpp_or_hotspot_y: u16
+    pub data_size: u32
+    pub data_offset: u32
+    pub is_png: bool
+}
+
+pub struct IcoDirectory {
+    pub icon_type: IconType
+    pub entries: Vec<IcoEntryInfo>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ApngFrameControl {
+    pub sequence_number: u32
+    pub width: u32
+    pub height: u32
+    pub x_offset: u32
+    pub y_offset: u32
+    pub delay_num: u16
+    pub delay_den: u16
+    pub delay_ms: u32
+    pub dispose_op: u8
+    pub blend_op: u8
+    pub data_size: u64
+}
+
+pub struct ApngInfo {
+    pub width: u32
+    pub height: u32
+    pub is_animated: bool
+    pub num_frames: u32
+    pub num_plays: u32
+    pub default_image_is_frame: bool
+    pub total_duration_ms: u64
+    pub frames: Vec<ApngFrameControl>
+}
+
+@derive(Copy, Eq, Show)
+priv enum RowOrder {
+    BottomUp
+    TopDown
+}
+
+@derive(Copy, Eq, Show)
+priv enum AndMaskMode {
+    NoMask
+    ApplyMask
+}
+
+@derive(Copy, Eq, Show)
+priv struct DibDecodeConfig {
+    pal_off: u64
+    pixel_off: u64
+    width: u32
+    height: u32
+    bpp: u16
+    colors_used: u32
+    row_order: RowOrder
+    and_mask_mode: AndMaskMode
+}
+
+/// Decode a standalone Windows BMP (`BM`) file (1/4/8/24/32-bit, top-down or bottom-up) into straight RGBA8.
+pub fn decode_bmp(bytes: [u8]) -> Option<DecodedImage> {
+    let n = bytes.len()
+    if n < 54u64 { return .None }
+    if bytes[0u64] != 0x42u8 || bytes[1u64] != 0x4Du8 { return .None }
+
+    let .Some(pixel_offset32) = read_u32_le(bytes, 10u64) else { return .None }
+    let .Some(dib_size32) = read_u32_le(bytes, 14u64) else { return .None }
+    let pixel_off = pixel_offset32.to_u64()
+    let dib_size = dib_size32.to_u64()
+    if dib_size < 40u64 || dib_size > n - 14u64 || pixel_off >= n {
+        return .None
+    }
+
+    let .Some(w_i32) = read_i32_le(bytes, 18u64) else { return .None }
+    let .Some(h_i32) = read_i32_le(bytes, 22u64) else { return .None }
+    if w_i32 <= 0i32 || h_i32 == 0i32 { return .None }
+
+    let h_i64 = h_i32.to_i64()
+    let row_order: RowOrder = if h_i64 < 0i64 { .TopDown } else { .BottomUp }
+    let abs_h_u64: u64 = if h_i64 < 0i64 { (-h_i64).to_u64() } else { h_i64.to_u64() }
+    if abs_h_u64 > MAX_IMAGE_DIM.to_u64() { return .None }
+
+    let width = w_i32.to_u32()
+    let height = abs_h_u64.to_u32()
+    let .Some(_) = checked_rgba_len(width, height) else { return .None }
+
+    let .Some(planes) = read_u16_le(bytes, 26u64) else { return .None }
+    let .Some(bpp) = read_u16_le(bytes, 28u64) else { return .None }
+    let .Some(compression) = read_u32_le(bytes, 30u64) else { return .None }
+    let .Some(colors_used) = read_u32_le(bytes, 46u64) else { return .None }
+    if planes != 1u16 { return .None }
+    if compression != 0u32 && !(compression == 3u32 && bpp == 32u16) {
+        return .None
+    }
+
+    let cfg = DibDecodeConfig {
+        pal_off: 14u64 + dib_size
+        pixel_off
+        width
+        height
+        bpp
+        colors_used
+        row_order
+        and_mask_mode: .NoMask
+    }
+    let .Some(rgba) = decode_dib_pixels(bytes, cfg) else { return .None }
+    .Some(DecodedImage { width, height, rgba: move rgba })
+}
+
+/// Parse an ICO (type 1) or CUR (type 2) directory header and all entry descriptors.
+pub fn parse_ico_directory(bytes: [u8]) -> Option<IcoDirectory> {
+    let n = bytes.len()
+    if n < 6u64 { return .None }
+    let .Some(reserved) = read_u16_le(bytes, 0u64) else { return .None }
+    let .Some(type_code) = read_u16_le(bytes, 2u64) else { return .None }
+    let .Some(count) = read_u16_le(bytes, 4u64) else { return .None }
+    if reserved != 0u16 || (type_code != 1u16 && type_code != 2u16) || count == 0u16 || count > 256u16 {
+        return .None
+    }
+
+    let icon_type: IconType = if type_code == 2u16 { .Cursor } else { .Icon }
+    let dir_end = 6u64 + count.to_u64() * 16u64
+    if dir_end > n { return .None }
+
+    let entries: Vec<IcoEntryInfo> = Vec.with_capacity<IcoEntryInfo>(count.to_u64())
+    for i in 0..count.to_u64() {
+        let off = 6u64 + i * 16u64
+        let raw_w = bytes[off]
+        let raw_h = bytes[off + 1u64]
+        let color_count = bytes[off + 2u64]
+        let .Some(planes_or_hx) = read_u16_le(bytes, off + 4u64) else { return .None }
+        let .Some(bpp_or_hy) = read_u16_le(bytes, off + 6u64) else { return .None }
+        let .Some(data_size) = read_u32_le(bytes, off + 8u64) else { return .None }
+        let .Some(data_offset) = read_u32_le(bytes, off + 12u64) else { return .None }
+
+        let d_off = data_offset.to_u64()
+        let d_sz = data_size.to_u64()
+        if d_sz == 0u64 || d_off > n || d_sz > n - d_off {
+            continue
+        }
+
+        let is_png = d_sz >= 8u64
+            && bytes[d_off] == 0x89u8
+            && bytes[d_off + 1u64] == 0x50u8
+            && bytes[d_off + 2u64] == 0x4Eu8
+            && bytes[d_off + 3u64] == 0x47u8
+            && bytes[d_off + 4u64] == 0x0Du8
+            && bytes[d_off + 5u64] == 0x0Au8
+            && bytes[d_off + 6u64] == 0x1Au8
+            && bytes[d_off + 7u64] == 0x0Au8
+
+        entries.push(IcoEntryInfo {
+            width: if raw_w == 0u8 { 256u32 } else { raw_w.to_u32() }
+            height: if raw_h == 0u8 { 256u32 } else { raw_h.to_u32() }
+            color_count
+            planes_or_hotspot_x: planes_or_hx
+            bpp_or_hotspot_y: bpp_or_hy
+            data_size
+            data_offset
+            is_png
+        })
+    }
+
+    if entries.is_empty() { return .None }
+    .Some(IcoDirectory { icon_type, entries: move entries })
+}
+
+/// Decode the highest-resolution entry from an ICO/CUR container into straight RGBA8.
+pub fn decode_ico(bytes: [u8]) -> Option<DecodedImage> {
+    decode_ico_best(bytes, 0u32)
+}
+
+/// Decode the ICO/CUR entry closest to `preferred_size` (or highest resolution when `0`).
+pub fn decode_ico_best(bytes: [u8], preferred_size: u32) -> Option<DecodedImage> {
+    let .Some(dir) = parse_ico_directory(bytes) else { return .None }
+    let best_idx = select_ico_entry(dir.entries.view_of(), preferred_size)
+    let entry = dir.entries[best_idx]
+    let payload = copy_byte_range(bytes, entry.data_offset.to_u64(), entry.data_size.to_u64())
+    if entry.is_png {
+        return decode_embedded_png(payload.view_of())
+    }
+    decode_ico_dib(payload.view_of(), entry.width, entry.height)
+}
+
+/// Return `true` if `bytes` is a valid PNG containing an `acTL` animation control chunk.
+pub fn is_apng(bytes: [u8]) -> bool {
+    if parse_apng(bytes) is .Some(info) {
+        return info.is_animated
+    }
+    false
+}
+
+/// Parse PNG/APNG chunks (`IHDR`, `acTL`, `fcTL`, `IDAT`, `fdAT`) into structured animation metadata.
+pub fn parse_apng(bytes: [u8]) -> Option<ApngInfo> {
+    let n = bytes.len()
+    if n < 33u64 { return .None }
+    if bytes[0u64] != 0x89u8 || bytes[1u64] != 0x50u8 || bytes[2u64] != 0x4Eu8 || bytes[3u64] != 0x47u8
+        || bytes[4u64] != 0x0Du8 || bytes[5u64] != 0x0Au8 || bytes[6u64] != 0x1Au8 || bytes[7u64] != 0x0Au8 {
+        return .None
+    }
+
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let saw_ihdr = false
+    let is_animated = false
+    let num_frames: u32 = 0u32
+    let num_plays: u32 = 0u32
+    let saw_idat = false
+    let default_is_frame = false
+    let frames: Vec<ApngFrameControl> = []
+    let pos: u64 = 8u64
+
+    while pos + 12u64 <= n {
+        let .Some(chunk_len32) = read_u32_be(bytes, pos) else { break }
+        let chunk_len = chunk_len32.to_u64()
+        let chunk_type = read_fourcc(bytes, pos + 4u64)
+        let data_off = pos + 8u64
+        if chunk_len > n - data_off || n - data_off - chunk_len < 4u64 { break }
+
+        if chunk_type == "IHDR" && chunk_len >= 13u64 {
+            width = read_u32_be(bytes, data_off) ?? 0u32
+            height = read_u32_be(bytes, data_off + 4u64) ?? 0u32
+            saw_ihdr = width > 0u32 && height > 0u32
+        } else if chunk_type == "acTL" && chunk_len >= 8u64 {
+            num_frames = read_u32_be(bytes, data_off) ?? 0u32
+            num_plays = read_u32_be(bytes, data_off + 4u64) ?? 0u32
+            is_animated = num_frames > 0u32
+        } else if chunk_type == "fcTL" && chunk_len >= 26u64 {
+            if !saw_idat && frames.is_empty() {
+                default_is_frame = true
+            }
+            let seq = read_u32_be(bytes, data_off) ?? 0u32
+            let fw = read_u32_be(bytes, data_off + 4u64) ?? 0u32
+            let fh = read_u32_be(bytes, data_off + 8u64) ?? 0u32
+            let fx = read_u32_be(bytes, data_off + 12u64) ?? 0u32
+            let fy = read_u32_be(bytes, data_off + 16u64) ?? 0u32
+            let d_num = read_u16_be(bytes, data_off + 20u64) ?? 0u16
+            let d_den = read_u16_be(bytes, data_off + 22u64) ?? 100u16
+            let dispose_op = bytes[data_off + 24u64]
+            let blend_op = bytes[data_off + 25u64]
+            let eff_den: u64 = if d_den == 0u16 { 100u64 } else { d_den.to_u64() }
+            let delay_ms: u32 = ((d_num.to_u64() * 1000u64) / eff_den).to_u32()
+            frames.push(ApngFrameControl {
+                sequence_number: seq
+                width: fw
+                height: fh
+                x_offset: fx
+                y_offset: fy
+                delay_num: d_num
+                delay_den: d_den
+                delay_ms
+                dispose_op
+                blend_op
+                data_size: 0u64
+            })
+        } else if chunk_type == "IDAT" {
+            saw_idat = true
+            if default_is_frame && !frames.is_empty() {
+                let last_idx = frames.len() - 1u64
+                frames[last_idx].data_size += chunk_len
+            }
+        } else if chunk_type == "fdAT" && chunk_len >= 4u64 {
+            if !frames.is_empty() {
+                let last_idx = frames.len() - 1u64
+                frames[last_idx].data_size += chunk_len - 4u64
+            }
+        } else if chunk_type == "IEND" {
+            break
+        }
+
+        pos = data_off + chunk_len + 4u64
+    }
+
+    if !saw_ihdr { return .None }
+    let total_ms: u64 = 0u64
+    for i in 0..frames.len() {
+        total_ms += normalized_frame_delay(frames[i].delay_ms).to_u64()
+    }
+    .Some(ApngInfo {
+        width
+        height
+        is_animated
+        num_frames
+        num_plays
+        default_image_is_frame: default_is_frame
+        total_duration_ms: total_ms
+        frames: move frames
+    })
+}
+
+/// Decode an APNG (or static PNG) into composed straight RGBA8 `AnimatedMedia` frames.
+pub fn decode_apng(bytes: [u8]) -> Option<AnimatedMedia> {
+    let .Some(info) = parse_apng(bytes) else { return .None }
+    if !info.is_animated || info.frames.is_empty() {
+        let .Some(still) = decode_embedded_png(bytes) else { return .None }
+        let single: Vec<AnimationFrame> = [AnimationFrame {
+            width: still.width
+            height: still.height
+            delay_ms: 0u32
+            rgba: move still.rgba
+        }]
+        return .Some(AnimatedMedia { kind: .Png, frames: move single, loop_count: 1u32 })
+    }
+
+    let .Some(canvas_len) = checked_rgba_len(info.width, info.height) else { return .None }
+    let ihdr_tail: Vec<u8> = []
+    let shared_chunks: Vec<u8> = []
+    let frame_idat_chunks: Vec<Vec<u8>> = []
+    let cur_frame_idx: Option<u64> = .None
+    let saw_idat = false
+    let n = bytes.len()
+    let pos: u64 = 8u64
+
+    while pos + 12u64 <= n {
+        let .Some(chunk_len32) = read_u32_be(bytes, pos) else { break }
+        let chunk_len = chunk_len32.to_u64()
+        let chunk_type = read_fourcc(bytes, pos + 4u64)
+        let data_off = pos + 8u64
+        if chunk_len > n - data_off || n - data_off - chunk_len < 4u64 { break }
+
+        if chunk_type == "IHDR" && chunk_len >= 13u64 {
+            ihdr_tail = copy_byte_range(bytes, data_off + 8u64, 5u64)
+        } else if chunk_type == "PLTE" || chunk_type == "tRNS" {
+            let full_chunk = copy_byte_range(bytes, pos, chunk_len + 12u64)
+            append_vec(mut shared_chunks, full_chunk.view_of())
+        } else if chunk_type == "fcTL" && chunk_len >= 26u64 {
+            let next_idx = frame_idat_chunks.len()
+            frame_idat_chunks.push([])
+            cur_frame_idx = .Some(next_idx)
+        } else if chunk_type == "IDAT" {
+            saw_idat = true
+            if info.default_image_is_frame {
+                if cur_frame_idx is .Some(fi) {
+                    let raw_idat = copy_byte_range(bytes, data_off, chunk_len)
+                    append_png_chunk(mut frame_idat_chunks[fi], "IDAT", raw_idat.view_of())
+                }
+            }
+        } else if chunk_type == "fdAT" && chunk_len >= 4u64 {
+            if cur_frame_idx is .Some(fi) {
+                let raw_fdat = copy_byte_range(bytes, data_off + 4u64, chunk_len - 4u64)
+                append_png_chunk(mut frame_idat_chunks[fi], "IDAT", raw_fdat.view_of())
+            }
+        } else if chunk_type == "IEND" {
+            break
+        }
+        pos = data_off + chunk_len + 4u64
+    }
+
+    if ihdr_tail.len() < 5u64 || !saw_idat { return .None }
+    let canvas: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let prev_canvas: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let out_frames: Vec<AnimationFrame> = []
+    let count = if info.frames.len() < frame_idat_chunks.len() { info.frames.len() } else { frame_idat_chunks.len() }
+
+    for i in 0..count {
+        let fc = info.frames[i]
+        if frame_idat_chunks[i].is_empty() { continue }
+        let synth_png = build_single_frame_png(
+            fc.width,
+            fc.height,
+            ihdr_tail.view_of(),
+            shared_chunks.view_of(),
+            frame_idat_chunks[i].view_of()
+        )
+        let .Some(decoded_frame) = decode_embedded_png(synth_png.view_of()) else { continue }
+
+        if fc.dispose_op == 2u8 {
+            prev_canvas = canvas.clone()
+        }
+        composite_apng_frame(
+            mut canvas,
+            info.width,
+            info.height,
+            fc,
+            decoded_frame.rgba.view_of()
+        )
+        out_frames.push(AnimationFrame {
+            width: info.width
+            height: info.height
+            delay_ms: fc.delay_ms
+            rgba: canvas.clone()
+        })
+        if fc.dispose_op == 1u8 {
+            clear_canvas_rect(mut canvas, info.width, info.height, fc.x_offset, fc.y_offset, fc.width, fc.height)
+        } else if fc.dispose_op == 2u8 {
+            canvas = prev_canvas.clone()
+        }
+    }
+
+    if out_frames.is_empty() { return .None }
+    .Some(AnimatedMedia {
+        kind: .Png
+        frames: move out_frames
+        loop_count: info.num_plays
+    })
+}
+
+priv fn select_ico_entry(entries: [IcoEntryInfo], preferred_size: u32) -> u64 {
+    let best_idx: u64 = 0u64
+    let n = entries.len()
+    for i in 1..n {
+        if is_better_ico_entry(entries[i], entries[best_idx], preferred_size) {
+            best_idx = i
+        }
+    }
+    best_idx
+}
+
+priv fn is_better_ico_entry(cand: IcoEntryInfo, curr: IcoEntryInfo, preferred_size: u32) -> bool {
+    if preferred_size == 0u32 {
+        let cand_area = cand.width.to_u64() * cand.height.to_u64()
+        let curr_area = curr.width.to_u64() * curr.height.to_u64()
+        if cand_area != curr_area { return cand_area > curr_area }
+        if cand.is_png != curr.is_png { return cand.is_png }
+        return cand.bpp_or_hotspot_y > curr.bpp_or_hotspot_y
+    }
+    let cand_dist = abs_diff_u32(cand.width, preferred_size) + abs_diff_u32(cand.height, preferred_size)
+    let curr_dist = abs_diff_u32(curr.width, preferred_size) + abs_diff_u32(curr.height, preferred_size)
+    if cand_dist != curr_dist { return cand_dist < curr_dist }
+    let cand_area = cand.width.to_u64() * cand.height.to_u64()
+    let curr_area = curr.width.to_u64() * curr.height.to_u64()
+    if cand_area != curr_area { return cand_area > curr_area }
+    if cand.is_png != curr.is_png { return cand.is_png }
+    cand.bpp_or_hotspot_y > curr.bpp_or_hotspot_y
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u64 {
+    if a >= b { (a - b).to_u64() } else { (b - a).to_u64() }
+}
+
+priv fn decode_embedded_png(png_bytes: [u8]) -> Option<DecodedImage> {
+    let caps = image.Caps.default()
+    let decoded = try { image.decode(png_bytes, caps)? }
+    match move decoded {
+        .Ok(img) => {
+            let .Some(needed) = checked_rgba_len(img.w, img.h) else { return .None }
+            if img.pixels.len() < needed { return .None }
+            .Some(DecodedImage { width: img.w, height: img.h, rgba: move img.pixels })
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn decode_ico_dib(dib_bytes: [u8], dir_w: u32, dir_h: u32) -> Option<DecodedImage> {
+    let n = dib_bytes.len()
+    if n < 40u64 { return .None }
+    let .Some(dib_size32) = read_u32_le(dib_bytes, 0u64) else { return .None }
+    let dib_size = dib_size32.to_u64()
+    if dib_size < 40u64 || dib_size > n { return .None }
+
+    let .Some(w_i32) = read_i32_le(dib_bytes, 4u64) else { return .None }
+    let .Some(h_i32) = read_i32_le(dib_bytes, 8u64) else { return .None }
+    if w_i32 <= 0i32 || h_i32 == 0i32 { return .None }
+
+    let h_i64 = h_i32.to_i64()
+    let row_order: RowOrder = if h_i64 < 0i64 { .TopDown } else { .BottomUp }
+    let abs_h: u64 = if h_i64 < 0i64 { (-h_i64).to_u64() } else { h_i64.to_u64() }
+    let width = if w_i32.to_u32() > 0u32 { w_i32.to_u32() } else { dir_w }
+    // ICO DIB biHeight is twice the icon height (XOR image + 1-bpp AND mask).
+    let height: u32 = if abs_h == dir_h.to_u64() * 2u64 {
+        dir_h
+    } else if abs_h >= 2u64 && (abs_h % 2u64) == 0u64 {
+        (abs_h / 2u64).to_u32()
+    } else {
+        abs_h.to_u32()
+    }
+    let .Some(_) = checked_rgba_len(width, height) else { return .None }
+
+    let .Some(bpp) = read_u16_le(dib_bytes, 14u64) else { return .None }
+    let .Some(compression) = read_u32_le(dib_bytes, 16u64) else { return .None }
+    let .Some(colors_used) = read_u32_le(dib_bytes, 32u64) else { return .None }
+    if compression != 0u32 && !(compression == 3u32 && bpp == 32u16) {
+        return .None
+    }
+
+    let pal_entries = palette_entry_count(bpp, colors_used)
+    let pixel_off = dib_size + pal_entries * 4u64
+    if pixel_off >= n { return .None }
+
+    let cfg = DibDecodeConfig {
+        pal_off: dib_size
+        pixel_off
+        width
+        height
+        bpp
+        colors_used
+        row_order
+        and_mask_mode: .ApplyMask
+    }
+    let .Some(rgba) = decode_dib_pixels(dib_bytes, cfg) else { return .None }
+    .Some(DecodedImage { width, height, rgba: move rgba })
+}
+
+priv fn palette_entry_count(bpp: u16, colors_used: u32) -> u64 {
+    if bpp == 1u16 || bpp == 4u16 || bpp == 8u16 {
+        if colors_used > 0u32 && colors_used <= 256u32 {
+            return colors_used.to_u64()
+        }
+        return 1u64 << bpp.to_u64()
+    }
+    0u64
+}
+
+priv fn decode_dib_pixels(bytes: [u8], cfg: DibDecodeConfig) -> Option<Vec<u8>> {
+    if cfg.bpp != 1u16 && cfg.bpp != 4u16 && cfg.bpp != 8u16 && cfg.bpp != 24u16 && cfg.bpp != 32u16 {
+        return .None
+    }
+    let .Some(out_len) = checked_rgba_len(cfg.width, cfg.height) else { return .None }
+    let w64 = cfg.width.to_u64()
+    let h64 = cfg.height.to_u64()
+    let row_bits = w64 * cfg.bpp.to_u64()
+    let stride = ((row_bits + 31u64) / 32u64) * 4u64
+    let xor_bytes = stride * h64
+    if cfg.pixel_off > bytes.len() || xor_bytes > bytes.len() - cfg.pixel_off { return .None }
+
+    let pal_entries = palette_entry_count(cfg.bpp, cfg.colors_used)
+    let pal_bytes = pal_entries * 4u64
+    if pal_entries > 0u64 && (cfg.pal_off > bytes.len() || pal_bytes > bytes.len() - cfg.pal_off) {
+        return .None
+    }
+
+    let rgba: Vec<u8> = Vec.filled<u8>(out_len, 0u8)
+    let has_nonzero_alpha = false
+
+    for row in 0..h64 {
+        let dst_y = match cfg.row_order {
+            .TopDown => row
+            .BottomUp => h64 - 1u64 - row
+        }
+        let src_row = cfg.pixel_off + row * stride
+        let dst_row = dst_y * w64 * 4u64
+        for col in 0..w64 {
+            let dst = dst_row + col * 4u64
+            if cfg.bpp == 32u16 {
+                let s = src_row + col * 4u64
+                let a = bytes[s + 3u64]
+                if a != 0u8 { has_nonzero_alpha = true }
+                rgba[dst] = bytes[s + 2u64]
+                rgba[dst + 1u64] = bytes[s + 1u64]
+                rgba[dst + 2u64] = bytes[s]
+                rgba[dst + 3u64] = a
+            } else if cfg.bpp == 24u16 {
+                let s = src_row + col * 3u64
+                rgba[dst] = bytes[s + 2u64]
+                rgba[dst + 1u64] = bytes[s + 1u64]
+                rgba[dst + 2u64] = bytes[s]
+                rgba[dst + 3u64] = 255u8
+            } else {
+                let idx: u64 = if cfg.bpp == 8u16 {
+                    bytes[src_row + col].to_u64()
+                } else if cfg.bpp == 4u16 {
+                    let b = bytes[src_row + (col / 2u64)]
+                    if (col & 1u64) == 0u64 { ((b >> 4u8) & 0x0Fu8).to_u64() } else { (b & 0x0Fu8).to_u64() }
+                } else {
+                    let b = bytes[src_row + (col / 8u64)]
+                    let shift = (7u64 - (col & 7u64)).to_u8()
+                    ((b >> shift) & 1u8).to_u64()
+                }
+                if idx < pal_entries {
+                    let p = cfg.pal_off + idx * 4u64
+                    rgba[dst] = bytes[p + 2u64]
+                    rgba[dst + 1u64] = bytes[p + 1u64]
+                    rgba[dst + 2u64] = bytes[p]
+                    rgba[dst + 3u64] = 255u8
+                } else {
+                    rgba[dst + 3u64] = 255u8
+                }
+            }
+        }
+    }
+
+    // Apply 1-bpp AND transparency mask for ICO DIBs (unless 32-bit DIB already has alpha).
+    if cfg.and_mask_mode == .ApplyMask && (cfg.bpp != 32u16 || !has_nonzero_alpha) {
+        let and_off = cfg.pixel_off + xor_bytes
+        let and_stride = ((w64 + 31u64) / 32u64) * 4u64
+        if and_off + and_stride * h64 <= bytes.len() {
+            for row in 0..h64 {
+                let dst_y = match cfg.row_order {
+                    .TopDown => row
+                    .BottomUp => h64 - 1u64 - row
+                }
+                let mask_row = and_off + row * and_stride
+                let dst_row = dst_y * w64 * 4u64
+                for col in 0..w64 {
+                    let b = bytes[mask_row + (col / 8u64)]
+                    let shift = (7u64 - (col & 7u64)).to_u8()
+                    let transparent = ((b >> shift) & 1u8) != 0u8
+                    rgba[dst_row + col * 4u64 + 3u64] = if transparent { 0u8 } else { 255u8 }
+                }
+            }
+        }
+    }
+
+    .Some(move rgba)
+}
+
+priv fn composite_apng_frame(
+    mut canvas: Vec<u8>,
+    canvas_w: u32,
+    canvas_h: u32,
+    fc: ApngFrameControl,
+    frame_rgba: [u8]
+) {
+    let fw = fc.width.to_u64()
+    let fh = fc.height.to_u64()
+    let cw = canvas_w.to_u64()
+    let ch = canvas_h.to_u64()
+    let fx = fc.x_offset.to_u64()
+    let fy = fc.y_offset.to_u64()
+
+    for y in 0..fh {
+        let dy = fy + y
+        if dy >= ch { continue }
+        for x in 0..fw {
+            let dx = fx + x
+            if dx >= cw { continue }
+            let src_i = (y * fw + x) * 4u64
+            if src_i + 3u64 >= frame_rgba.len() { return }
+            let dst_i = (dy * cw + dx) * 4u64
+            let src_c = crimson.core.Color.rgba(
+                frame_rgba[src_i],
+                frame_rgba[src_i + 1u64],
+                frame_rgba[src_i + 2u64],
+                frame_rgba[src_i + 3u64]
+            )
+            let out_c = if fc.blend_op == 1u8 {
+                let dst_c = crimson.core.Color.rgba(
+                    canvas[dst_i],
+                    canvas[dst_i + 1u64],
+                    canvas[dst_i + 2u64],
+                    canvas[dst_i + 3u64]
+                )
+                src_c.blend_over(dst_c)
+            } else {
+                src_c
+            }
+            canvas[dst_i] = out_c.r
+            canvas[dst_i + 1u64] = out_c.g
+            canvas[dst_i + 2u64] = out_c.b
+            canvas[dst_i + 3u64] = out_c.a
+        }
+    }
+}
+
+priv fn build_single_frame_png(
+    w: u32,
+    h: u32,
+    ihdr_tail: [u8],
+    shared_chunks: [u8],
+    idat_chunks: [u8]
+) -> Vec<u8> {
+    let out: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let ihdr_data: Vec<u8> = []
+    push_u32_be(mut ihdr_data, w)
+    push_u32_be(mut ihdr_data, h)
+    for i in 0..5u64 {
+        ihdr_data.push(ihdr_tail[i])
+    }
+    append_png_chunk(mut out, "IHDR", ihdr_data.view_of())
+    append_vec(mut out, shared_chunks)
+    append_vec(mut out, idat_chunks)
+    let empty: Vec<u8> = []
+    append_png_chunk(mut out, "IEND", empty.view_of())
+    out
+}
+
+priv fn append_png_chunk(mut out: Vec<u8>, chunk_type: str, data: [u8]) {
+    push_u32_be(mut out, data.len().to_u32())
+    let crc_start = out.len()
+    for i in 0..4u64 {
+        out.push(chunk_type.byte(i))
+    }
+    append_vec(mut out, data)
+    let crc = ieee_crc32_slice(out.view_of(), crc_start, out.len() - crc_start)
+    push_u32_be(mut out, crc)
+}
+
+priv fn ieee_crc32_slice(bytes: [u8], start: u64, count: u64) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    for i in 0..count {
+        crc = crc ^ bytes[start + i].to_u32()
+        for _ in 0..8u64 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+        }
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn append_vec(mut dst: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        dst.push(src[i])
+    }
+}

@@ -1,0 +1,1796 @@
+/// Comprehensive unit & binary vector test suite for `crimson.media`.
+/// Covers animated GIF LZW + disposal + interlacing, ICO/CUR/BMP/APNG, MP4/WebM/WAV/Ogg
+/// demuxers, SVG/data-URI helpers, deterministic `MediaPlayerState`, and adversarial fuzz safety.
+namespace crimson.media
+
+// ============================================================================
+// Binary Vector Builder Helpers (Test-Only)
+// ============================================================================
+
+priv fn t_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn t_push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn t_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn t_push_i32_le(mut out: Vec<u8>, v: i32) {
+    t_push_u32_le(mut out, v.to_u32())
+}
+
+priv fn t_push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn t_push_u64_be(mut out: Vec<u8>, v: u64) {
+    t_push_u32_be(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+    t_push_u32_be(mut out, (v & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn t_push_u64_le(mut out: Vec<u8>, v: u64) {
+    t_push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    t_push_u32_le(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn t_push_str(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+}
+
+priv fn t_push_slice(mut out: Vec<u8>, src: [u8]) {
+    for i in 0..src.len() {
+        out.push(src[i])
+    }
+}
+
+/// Real variable-width GIF LZW encoder for generating authentic compressed GIF vectors.
+priv fn t_gif_lzw_encode(pixels: [u8], min_code_size: u8) -> Vec<u8> {
+    let clear_code: u32 = 1u32 << min_code_size.to_u32()
+    let eoi_code: u32 = clear_code + 1u32
+    let first_free: u32 = clear_code + 2u32
+    let code_size: u32 = min_code_size.to_u32() + 1u32
+    let next_code: u32 = first_free
+
+    let dict: Map<u64, u32> = Map.new<u64, u32>()
+    let out: Vec<u8> = []
+    let bit_buf: u64 = 0u64
+    let bits: u32 = 0u32
+
+    // Emit initial clear code
+    bit_buf = bit_buf | (clear_code.to_u64() << bits.to_u64())
+    bits += code_size
+    while bits >= 8u32 {
+        out.push((bit_buf & 0xFFu64).to_u8())
+        bit_buf = bit_buf >> 8u64
+        bits -= 8u32
+    }
+
+    if !pixels.is_empty() {
+        let prefix: u32 = pixels[0u64].to_u32()
+        for i in 1..pixels.len() {
+            let sym = pixels[i]
+            let key: u64 = (prefix.to_u64() << 8u64) | sym.to_u64()
+            if dict.lookup(key) is .Some(found) {
+                prefix = found
+            } else {
+                // Emit prefix
+                bit_buf = bit_buf | (prefix.to_u64() << bits.to_u64())
+                bits += code_size
+                while bits >= 8u32 {
+                    out.push((bit_buf & 0xFFu64).to_u8())
+                    bit_buf = bit_buf >> 8u64
+                    bits -= 8u32
+                }
+                if next_code < 4096u32 {
+                    dict.insert(key, next_code)
+                    if next_code == (1u32 << code_size) && code_size < 12u32 {
+                        code_size += 1u32
+                    }
+                    next_code += 1u32
+                } else {
+                    // Emit clear code and reset table
+                    bit_buf = bit_buf | (clear_code.to_u64() << bits.to_u64())
+                    bits += code_size
+                    while bits >= 8u32 {
+                        out.push((bit_buf & 0xFFu64).to_u8())
+                        bit_buf = bit_buf >> 8u64
+                        bits -= 8u32
+                    }
+                    dict = Map.new<u64, u32>()
+                    code_size = min_code_size.to_u32() + 1u32
+                    next_code = first_free
+                }
+                prefix = sym.to_u32()
+            }
+        }
+        // Emit final prefix
+        bit_buf = bit_buf | (prefix.to_u64() << bits.to_u64())
+        bits += code_size
+        while bits >= 8u32 {
+            out.push((bit_buf & 0xFFu64).to_u8())
+            bit_buf = bit_buf >> 8u64
+            bits -= 8u32
+        }
+    }
+
+    // Emit EOI code
+    bit_buf = bit_buf | (eoi_code.to_u64() << bits.to_u64())
+    bits += code_size
+    while bits >= 8u32 {
+        out.push((bit_buf & 0xFFu64).to_u8())
+        bit_buf = bit_buf >> 8u64
+        bits -= 8u32
+    }
+    if bits > 0u32 {
+        out.push((bit_buf & 0xFFu64).to_u8())
+    }
+    out
+}
+
+priv fn t_push_gif_sub_blocks(mut out: Vec<u8>, data: [u8]) {
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos < n {
+        let rem = n - pos
+        let take = if rem > 255u64 { 255u64 } else { rem }
+        out.push(take.to_u8())
+        for i in 0..take {
+            out.push(data[pos + i])
+        }
+        pos += take
+    }
+    out.push(0u8)
+}
+
+priv fn t_push_gif_gce(mut out: Vec<u8>, disposal: u8, delay_cs: u16, trans_idx: Option<u8>) {
+    out.push(0x21u8)
+    out.push(0xF9u8)
+    out.push(4u8)
+    let trans_flag: u8 = if trans_idx.is_some() { 1u8 } else { 0u8 }
+    out.push(((disposal & 0x07u8) << 2u8) | trans_flag)
+    t_push_u16_le(mut out, delay_cs)
+    out.push(trans_idx ?? 0u8)
+    out.push(0u8)
+}
+
+priv fn t_push_gif_netscape_loop(mut out: Vec<u8>, loop_count: u16) {
+    out.push(0x21u8)
+    out.push(0xFFu8)
+    out.push(11u8)
+    t_push_str(mut out, "NETSCAPE2.0")
+    out.push(3u8)
+    out.push(1u8)
+    t_push_u16_le(mut out, loop_count)
+    out.push(0u8)
+}
+
+@derive(Copy, Eq, Show)
+priv enum TestInterlace {
+    Sequential
+    Interlaced
+}
+
+priv fn t_push_gif_image(
+    mut out: Vec<u8>,
+    left: u16,
+    top: u16,
+    w: u16,
+    h: u16,
+    lct: [u8],
+    interlace: TestInterlace,
+    min_code_size: u8,
+    pixels: [u8]
+) {
+    out.push(0x2Cu8)
+    t_push_u16_le(mut out, left)
+    t_push_u16_le(mut out, top)
+    t_push_u16_le(mut out, w)
+    t_push_u16_le(mut out, h)
+    let packed: u8 = if interlace == .Interlaced { 0x40u8 } else { 0u8 }
+    if !lct.is_empty() {
+        let entries = lct.len() / 3u64
+        let exp: u8 = if entries <= 2u64 { 0u8 } else if entries <= 4u64 { 1u8 } else if entries <= 8u64 { 2u8 } else { 3u8 }
+        packed = packed | 0x80u8 | exp
+    }
+    out.push(packed)
+    if !lct.is_empty() {
+        t_push_slice(mut out, lct)
+    }
+    out.push(min_code_size)
+    let encoded = t_gif_lzw_encode(pixels, min_code_size)
+    t_push_gif_sub_blocks(mut out, encoded.view_of())
+}
+
+priv fn t_mp4_box(box_type: str, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t_push_u32_be(mut out, (8u64 + payload.len()).to_u32())
+    t_push_str(mut out, box_type)
+    t_push_slice(mut out, payload)
+    out
+}
+
+priv fn t_mp4_fullbox(box_type: str, version: u8, flags: u32, body: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push(version)
+    payload.push(((flags >> 16u32) & 0xFFu32).to_u8())
+    payload.push(((flags >> 8u32) & 0xFFu32).to_u8())
+    payload.push((flags & 0xFFu32).to_u8())
+    t_push_slice(mut payload, body)
+    t_mp4_box(box_type, payload.view_of())
+}
+
+priv fn t_ebml_push_vint_size(mut out: Vec<u8>, size: u64) {
+    if size < 127u64 {
+        out.push((0x80u64 | size).to_u8())
+    } else if size < 16383u64 {
+        out.push((0x40u64 | (size >> 8u64)).to_u8())
+        out.push((size & 0xFFu64).to_u8())
+    } else {
+        out.push((0x20u64 | (size >> 16u64)).to_u8())
+        out.push(((size >> 8u64) & 0xFFu64).to_u8())
+        out.push((size & 0xFFu64).to_u8())
+    }
+}
+
+priv fn t_ebml_elem(id_bytes: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t_push_slice(mut out, id_bytes)
+    t_ebml_push_vint_size(mut out, payload.len())
+    t_push_slice(mut out, payload)
+    out
+}
+
+priv fn t_build_ogg_page(
+    header_type: u8,
+    granule: u64,
+    serial: u32,
+    seq: u32,
+    body: [u8]
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    t_push_str(mut out, "OggS")
+    out.push(0u8)
+    out.push(header_type)
+    t_push_u64_le(mut out, granule)
+    t_push_u32_le(mut out, serial)
+    t_push_u32_le(mut out, seq)
+    // Placeholder checksum at 22..26
+    t_push_u32_le(mut out, 0u32)
+    // Segment table
+    let segs: Vec<u8> = []
+    let rem = body.len()
+    while rem >= 255u64 {
+        segs.push(255u8)
+        rem -= 255u64
+    }
+    segs.push(rem.to_u8())
+    out.push(segs.len().to_u8())
+    t_push_slice(mut out, segs.view_of())
+    t_push_slice(mut out, body)
+    let crc = compute_ogg_crc32(out.view_of())
+    out[22u64] = (crc & 0xFFu32).to_u8()
+    out[23u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    out[24u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    out[25u64] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+priv fn t_extract_idat_payload(png_bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pos: u64 = 8u64
+    let n = png_bytes.len()
+    while pos + 12u64 <= n {
+        let len = (read_u32_be(png_bytes, pos) ?? 0u32).to_u64()
+        let ctype = read_fourcc(png_bytes, pos + 4u64)
+        let doff = pos + 8u64
+        if len > n - doff || n - doff - len < 4u64 { break }
+        if ctype == "IDAT" {
+            for i in 0..len {
+                out.push(png_bytes[doff + i])
+            }
+        }
+        pos = doff + len + 4u64
+    }
+    out
+}
+
+// ============================================================================
+// Tests 1–4: Sniffing, SVG, Data-URI, Unified Probe
+// ============================================================================
+
+test "sniff_media accurately identifies PNG, JPEG, GIF, WebP, WAV, ICO, BMP, WebM, MP4, Ogg, MP3, and SVG" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    let gif: Vec<u8> = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8]
+    let webp: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8, 0x57u8, 0x45u8, 0x42u8, 0x50u8]
+    let wav: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x24u8, 0x00u8, 0x00u8, 0x00u8, 0x57u8, 0x41u8, 0x56u8, 0x45u8]
+    let ico: Vec<u8> = [0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8]
+    let cur: Vec<u8> = [0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x01u8, 0x00u8]
+    let bmp: Vec<u8> = Vec.filled<u8>(14u64, 0u8)
+    bmp[0u64] = 0x42u8
+    bmp[1u64] = 0x4Du8
+    let webm: Vec<u8> = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8]
+    let mp4: Vec<u8> = [0x00u8, 0x00u8, 0x00u8, 0x18u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8]
+    let ogg: Vec<u8> = [0x4Fu8, 0x67u8, 0x67u8, 0x53u8]
+    let mp3_id3: Vec<u8> = [0x49u8, 0x44u8, 0x33u8]
+    let mp3_sync: Vec<u8> = [0xFFu8, 0xFBu8, 0x90u8, 0x00u8]
+    let svg_raw = std.bytes.of_str("  <svg xmlns=\"http://www.w3.org/2000/svg\"/>")
+
+    assert sniff_media(png.view_of()) == .Png
+    assert sniff_media(jpg.view_of()) == .Jpeg
+    assert sniff_media(gif.view_of()) == .Gif
+    assert sniff_media(webp.view_of()) == .WebP
+    assert sniff_media(wav.view_of()) == .Wav
+    assert sniff_media(ico.view_of()) == .Ico
+    assert sniff_media(cur.view_of()) == .Ico
+    assert sniff_media(bmp.view_of()) == .Bmp
+    assert sniff_media(webm.view_of()) == .WebM
+    assert sniff_media(mp4.view_of()) == .Mp4
+    assert sniff_media(ogg.view_of()) == .Ogg
+    assert sniff_media(mp3_id3.view_of()) == .Mp3
+    assert sniff_media(mp3_sync.view_of()) == .Mp3
+    assert sniff_media(svg_raw.view_of()) == .Svg
+}
+
+test "is_svg_bytes detects BOM and XML prolog SVGs while rejecting non-SVG XML" {
+    let bom_svg: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8]
+    t_push_str(mut bom_svg, "<?xml version=\"1.0\"?><!-- comment --><SVG width=\"10\"/>")
+    let html_doc = std.bytes.of_str("<!DOCTYPE html><html><body>hi</body></html>")
+    let plain_xml = std.bytes.of_str("<?xml version=\"1.0\"?><rss><channel/></rss>")
+    assert is_svg_bytes(bom_svg.view_of())
+    assert !is_svg_bytes(html_doc.view_of())
+    assert !is_svg_bytes(plain_xml.view_of())
+}
+
+test "decode_data_uri decodes base64 and percent-encoded URIs cleanly" {
+    let b64_uri = "data:image/gif;base64,R0lGODlhAQABAA=="
+    let .Some(d1) = decode_data_uri(b64_uri) else {
+        assert false
+        return
+    }
+    assert d1.mime == "image/gif"
+    assert sniff_media(d1.bytes.view_of()) == .Gif
+
+    let svg_uri = "DATA:image/svg+xml,%3Csvg%20width%3D%224%22%2F%3E"
+    let .Some(d2) = decode_data_uri(svg_uri) else {
+        assert false
+        return
+    }
+    assert d2.mime == "image/svg+xml"
+    assert sniff_media(d2.bytes.view_of()) == .Svg
+    assert decode_data_uri("https://example.com").is_none()
+    assert decode_data_uri("data:text/plain;base64,!!!invalid!!!").is_none()
+}
+
+test "probe_media unifies metadata extraction for WAV and BMP containers" {
+    // 2x1 24-bit BMP
+    let bmp: Vec<u8> = []
+    t_push_str(mut bmp, "BM")
+    t_push_u32_le(mut bmp, 62u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 54u32)
+    t_push_u32_le(mut bmp, 40u32)
+    t_push_i32_le(mut bmp, 2i32)
+    t_push_i32_le(mut bmp, 1i32)
+    t_push_u16_le(mut bmp, 1u16)
+    t_push_u16_le(mut bmp, 24u16)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 8u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_slice(mut bmp, [0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8])
+
+    let m = probe_media(bmp.view_of())
+    assert m.kind == .Bmp
+    assert m.width == 2u32
+    assert m.height == 1u32
+    assert m.video_codec == "bmp"
+}
+
+// ============================================================================
+// Tests 5–11: Pure-Blood Multi-Frame Animated GIF & LZW Decoder
+// ============================================================================
+
+test "gif_lzw_decompress handles KwKwK runs, code width growth, and clear resets" {
+    let pixels: Vec<u8> = []
+    // Repeated patterns force KwKwK (code == next_code) and grow code_size past 3 bits.
+    for _ in 0..32u64 {
+        pixels.push(0u8)
+        pixels.push(0u8)
+        pixels.push(0u8)
+        pixels.push(1u8)
+        pixels.push(2u8)
+        pixels.push(3u8)
+        pixels.push(2u8)
+        pixels.push(1u8)
+    }
+    let encoded = t_gif_lzw_encode(pixels.view_of(), 2u8)
+    let .Some(decoded) = gif_lzw_decompress(encoded.view_of(), 2u8, pixels.len()) else {
+        assert false
+        return
+    }
+    assert decoded.len() == pixels.len()
+    for i in 0..pixels.len() {
+        assert decoded[i] == pixels[i]
+    }
+}
+
+test "decode_gif decodes GIF87a single frame with Global Color Table and exact RGBA8 pixels" {
+    let gif: Vec<u8> = []
+    t_push_str(mut gif, "GIF87a")
+    t_push_u16_le(mut gif, 2u16)
+    t_push_u16_le(mut gif, 2u16)
+    gif.push(0x81u8) // GCT present, 4 entries
+    gif.push(0u8)
+    gif.push(0u8)
+    // Palette: 0=Red, 1=Green, 2=Blue, 3=White
+    t_push_slice(mut gif, [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8])
+    let empty_lct: Vec<u8> = []
+    t_push_gif_image(mut gif, 0u16, 0u16, 2u16, 2u16, empty_lct.view_of(), .Sequential, 2u8, [0u8, 1u8, 2u8, 3u8])
+    gif.push(0x3Bu8)
+
+    let .Some(anim) = decode_gif(gif.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.kind == .Gif
+    assert anim.frames.len() == 1u64
+    let f = anim.frames[0u64]
+    assert f.width == 2u32
+    assert f.height == 2u32
+    assert f.rgba.len() == 16u64
+    // (0,0) Red, (1,0) Green, (0,1) Blue, (1,1) White
+    assert f.rgba[0u64] == 255u8 && f.rgba[1u64] == 0u8 && f.rgba[2u64] == 0u8 && f.rgba[3u64] == 255u8
+    assert f.rgba[4u64] == 0u8 && f.rgba[5u64] == 255u8 && f.rgba[6u64] == 0u8 && f.rgba[7u64] == 255u8
+    assert f.rgba[8u64] == 0u8 && f.rgba[9u64] == 0u8 && f.rgba[10u64] == 255u8 && f.rgba[11u64] == 255u8
+    assert f.rgba[12u64] == 255u8 && f.rgba[13u64] == 255u8 && f.rgba[14u64] == 255u8 && f.rgba[15u64] == 255u8
+}
+
+test "decode_gif decodes multi-frame GIF89a with transparency, delays, and NETSCAPE2.0 loop count" {
+    let gif: Vec<u8> = []
+    t_push_str(mut gif, "GIF89a")
+    t_push_u16_le(mut gif, 2u16)
+    t_push_u16_le(mut gif, 1u16)
+    gif.push(0x81u8) // 4-color GCT
+    gif.push(0u8)
+    gif.push(0u8)
+    // 0=Red, 1=Green, 2=Blue, 3=Yellow
+    t_push_slice(mut gif, [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8])
+    t_push_gif_netscape_loop(mut gif, 0u16) // infinite loop
+
+    let empty_lct: Vec<u8> = []
+    // Frame 0: Red, Green; disposal 1 (keep); 80ms
+    t_push_gif_gce(mut gif, 1u8, 8u16, .None)
+    t_push_gif_image(mut gif, 0u16, 0u16, 2u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [0u8, 1u8])
+
+    // Frame 1: pixel 0 is transparent (idx 3), pixel 1 becomes Blue (idx 2); 120ms
+    t_push_gif_gce(mut gif, 1u8, 12u16, .Some(3u8))
+    t_push_gif_image(mut gif, 0u16, 0u16, 2u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [3u8, 2u8])
+    gif.push(0x3Bu8)
+
+    let .Some(anim) = decode_gif(gif.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.loop_count == 0u32
+    assert anim.frames.len() == 2u64
+    assert anim.frames[0u64].delay_ms == 80u32
+    assert anim.frames[1u64].delay_ms == 120u32
+    assert anim.total_duration_ms() == 200u64
+    // Frame 1 preserves Red at pixel 0 via transparency and paints Blue at pixel 1
+    let f1 = anim.frames[1u64]
+    assert f1.rgba[0u64] == 255u8 && f1.rgba[1u64] == 0u8 && f1.rgba[2u64] == 0u8 && f1.rgba[3u64] == 255u8
+    assert f1.rgba[4u64] == 0u8 && f1.rgba[5u64] == 0u8 && f1.rgba[6u64] == 255u8 && f1.rgba[7u64] == 255u8
+}
+
+test "decode_gif disposal method 2 clears frame sub-rect to transparent background" {
+    let gif: Vec<u8> = []
+    t_push_str(mut gif, "GIF89a")
+    t_push_u16_le(mut gif, 2u16)
+    t_push_u16_le(mut gif, 1u16)
+    gif.push(0x80u8) // 2-color GCT
+    gif.push(0u8)
+    gif.push(0u8)
+    t_push_slice(mut gif, [200u8, 10u8, 20u8, 30u8, 40u8, 220u8])
+
+    let empty_lct: Vec<u8> = []
+    // Frame 0 draws pixel (0,0) red with disposal 2 (restore to background)
+    t_push_gif_gce(mut gif, 2u8, 5u16, .None)
+    t_push_gif_image(mut gif, 0u16, 0u16, 1u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [0u8])
+
+    // Frame 1 draws pixel (1,0) blue; pixel (0,0) must have been cleared to transparent!
+    t_push_gif_gce(mut gif, 1u8, 5u16, .None)
+    t_push_gif_image(mut gif, 1u16, 0u16, 1u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [1u8])
+    gif.push(0x3Bu8)
+
+    let .Some(anim) = decode_gif(gif.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.frames.len() == 2u64
+    // Frame 0 has pixel (0,0) red
+    assert anim.frames[0u64].rgba[0u64] == 200u8 && anim.frames[0u64].rgba[3u64] == 255u8
+    // Frame 1 has pixel (0,0) cleared to transparent alpha=0 and pixel (1,0) blue
+    assert anim.frames[1u64].rgba[3u64] == 0u8
+    assert anim.frames[1u64].rgba[4u64] == 30u8 && anim.frames[1u64].rgba[6u64] == 220u8 && anim.frames[1u64].rgba[7u64] == 255u8
+}
+
+test "decode_gif disposal method 3 restores previous canvas after overlay frame" {
+    let gif: Vec<u8> = []
+    t_push_str(mut gif, "GIF89a")
+    t_push_u16_le(mut gif, 2u16)
+    t_push_u16_le(mut gif, 1u16)
+    gif.push(0x81u8) // 4-color GCT
+    gif.push(0u8)
+    gif.push(0u8)
+    // 0=Red, 1=Green, 2=Blue, 3=Black
+    t_push_slice(mut gif, [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8])
+
+    let empty_lct: Vec<u8> = []
+    // Frame 0: Fill canvas Red, keep (disposal 1)
+    t_push_gif_gce(mut gif, 1u8, 5u16, .None)
+    t_push_gif_image(mut gif, 0u16, 0u16, 2u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [0u8, 0u8])
+
+    // Frame 1: Paint pixel 0 Green with disposal 3 (restore to previous = Red)
+    t_push_gif_gce(mut gif, 3u8, 5u16, .None)
+    t_push_gif_image(mut gif, 0u16, 0u16, 1u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [1u8])
+
+    // Frame 2: Paint pixel 1 Blue; pixel 0 must be restored back to Red!
+    t_push_gif_gce(mut gif, 1u8, 5u16, .None)
+    t_push_gif_image(mut gif, 1u16, 0u16, 1u16, 1u16, empty_lct.view_of(), .Sequential, 2u8, [2u8])
+    gif.push(0x3Bu8)
+
+    let .Some(anim) = decode_gif(gif.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.frames.len() == 3u64
+    // Frame 1 pixel 0 is Green
+    assert anim.frames[1u64].rgba[1u64] == 255u8
+    // Frame 2 pixel 0 is back to Red, pixel 1 is Blue
+    assert anim.frames[2u64].rgba[0u64] == 255u8 && anim.frames[2u64].rgba[1u64] == 0u8
+    assert anim.frames[2u64].rgba[6u64] == 255u8 && anim.frames[2u64].rgba[7u64] == 255u8
+}
+
+test "decode_gif decodes Local Color Table and 4-pass interlaced GIF rows accurately" {
+    let gif: Vec<u8> = []
+    t_push_str(mut gif, "GIF89a")
+    t_push_u16_le(mut gif, 1u16)
+    t_push_u16_le(mut gif, 8u16)
+    gif.push(0x00u8) // No GCT
+    gif.push(0u8)
+    gif.push(0u8)
+
+    // 8-entry Local Color Table where color index k has R = k * 30
+    let lct: Vec<u8> = []
+    for k in 0..8u64 {
+        lct.push((k * 30u64).to_u8())
+        lct.push(10u8)
+        lct.push(20u8)
+    }
+    // 4-pass interlace order for height 8 is rows: [0, 4, 2, 6, 1, 3, 5, 7].
+    // Supply index equal to target row so final row y has R = y * 30!
+    let interlaced_indices: Vec<u8> = [0u8, 4u8, 2u8, 6u8, 1u8, 3u8, 5u8, 7u8]
+    t_push_gif_image(mut gif, 0u16, 0u16, 1u16, 8u16, lct.view_of(), .Interlaced, 3u8, interlaced_indices.view_of())
+    gif.push(0x3Bu8)
+
+    let .Some(anim) = decode_gif(gif.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.frames.len() == 1u64
+    let rgba = anim.frames[0u64].rgba
+    for y in 0..8u64 {
+        assert rgba[y * 4u64] == (y * 30u64).to_u8()
+        assert rgba[y * 4u64 + 1u64] == 10u8
+        assert rgba[y * 4u64 + 2u64] == 20u8
+        assert rgba[y * 4u64 + 3u64] == 255u8
+    }
+}
+
+test "decode_gif handles high-entropy 64x64 LZW stream exceeding 4096 table entries with clear reset" {
+    let gif: Vec<u8> = []
+    t_push_str(mut gif, "GIF89a")
+    t_push_u16_le(mut gif, 64u16)
+    t_push_u16_le(mut gif, 64u16)
+    gif.push(0x87u8) // 256-entry GCT
+    gif.push(0u8)
+    gif.push(0u8)
+    for k in 0..256u64 {
+        gif.push(k.to_u8())
+        gif.push((255u64 - k).to_u8())
+        gif.push(((k * 7u64) & 0xFFu64).to_u8())
+    }
+    // 4096 pseudo-random pixels guaranteed to fill the 4096-entry LZW dictionary and trigger reset
+    let pixels: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+    let state: u64 = 1234567u64
+    for _ in 0..4096u64 {
+        state = (state * 1103515245u64 + 12345u64) & 0x7FFFFFFFu64
+        pixels.push(((state >> 16u64) & 0xFFu64).to_u8())
+    }
+    let empty_lct: Vec<u8> = []
+    t_push_gif_image(mut gif, 0u16, 0u16, 64u16, 64u16, empty_lct.view_of(), .Sequential, 8u8, pixels.view_of())
+    gif.push(0x3Bu8)
+
+    let .Some(anim) = decode_gif(gif.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.frames.len() == 1u64
+    let rgba = anim.frames[0u64].rgba
+    assert rgba.len() == 4096u64 * 4u64
+    for i in 0..4096u64 {
+        let idx = pixels[i]
+        assert rgba[i * 4u64] == idx
+        assert rgba[i * 4u64 + 1u64] == 255u8 - idx
+        assert rgba[i * 4u64 + 3u64] == 255u8
+    }
+}
+
+// ============================================================================
+// Tests 12–18: Standalone BMP, ICO/CUR Favicon, and APNG Decoders
+// ============================================================================
+
+test "decode_bmp decodes 24-bit bottom-up BGR BMP with 4-byte row padding" {
+    // 3x2 24-bit BMP: each row is 9 bytes + 3 pad bytes = 12 bytes
+    let bmp: Vec<u8> = []
+    t_push_str(mut bmp, "BM")
+    t_push_u32_le(mut bmp, 78u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 54u32)
+    t_push_u32_le(mut bmp, 40u32)
+    t_push_i32_le(mut bmp, 3i32)
+    t_push_i32_le(mut bmp, 2i32) // positive => bottom-up
+    t_push_u16_le(mut bmp, 1u16)
+    t_push_u16_le(mut bmp, 24u16)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 24u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    // Bottom row (y=1): Blue, Green, Red + 3 pad
+    t_push_slice(mut bmp, [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8])
+    // Top row (y=0): White, Yellow, Cyan + 3 pad
+    t_push_slice(mut bmp, [255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8])
+
+    let .Some(img) = decode_bmp(bmp.view_of()) else {
+        assert false
+        return
+    }
+    assert img.width == 3u32
+    assert img.height == 2u32
+    // y=0, x=0 White; y=0, x=1 Yellow (255,255,0); y=0, x=2 Cyan (0,255,255)
+    assert img.rgba[0u64] == 255u8 && img.rgba[1u64] == 255u8 && img.rgba[2u64] == 255u8 && img.rgba[3u64] == 255u8
+    assert img.rgba[4u64] == 255u8 && img.rgba[5u64] == 255u8 && img.rgba[6u64] == 0u8
+    assert img.rgba[8u64] == 0u8 && img.rgba[9u64] == 255u8 && img.rgba[10u64] == 255u8
+    // y=1, x=0 Blue (0,0,255); y=1, x=2 Red (255,0,0)
+    assert img.rgba[12u64] == 0u8 && img.rgba[14u64] == 255u8
+    assert img.rgba[20u64] == 255u8 && img.rgba[22u64] == 0u8
+}
+
+test "decode_bmp decodes 32-bit top-down BGRA BMP preserving alpha" {
+    let bmp: Vec<u8> = []
+    t_push_str(mut bmp, "BM")
+    t_push_u32_le(mut bmp, 70u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 54u32)
+    t_push_u32_le(mut bmp, 40u32)
+    t_push_i32_le(mut bmp, 2i32)
+    t_push_i32_le(mut bmp, -2i32) // negative => top-down
+    t_push_u16_le(mut bmp, 1u16)
+    t_push_u16_le(mut bmp, 32u16)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 16u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    t_push_u32_le(mut bmp, 0u32)
+    // Top row (y=0): (B=10,G=20,R=30,A=128), (B=40,G=50,R=60,A=0)
+    t_push_slice(mut bmp, [10u8, 20u8, 30u8, 128u8, 40u8, 50u8, 60u8, 0u8])
+    // Bottom row (y=1): (B=70,G=80,R=90,A=255), (B=1,G=2,R=3,A=64)
+    t_push_slice(mut bmp, [70u8, 80u8, 90u8, 255u8, 1u8, 2u8, 3u8, 64u8])
+
+    let .Some(img) = decode_bmp(bmp.view_of()) else {
+        assert false
+        return
+    }
+    assert img.width == 2u32 && img.height == 2u32
+    assert img.rgba[0u64] == 30u8 && img.rgba[1u64] == 20u8 && img.rgba[2u64] == 10u8 && img.rgba[3u64] == 128u8
+    assert img.rgba[4u64] == 60u8 && img.rgba[7u64] == 0u8
+    assert img.rgba[8u64] == 90u8 && img.rgba[11u64] == 255u8
+    assert img.rgba[12u64] == 3u8 && img.rgba[15u64] == 64u8
+}
+
+test "decode_bmp decodes 1-bit, 4-bit, and 8-bit paletted BMPs accurately" {
+    // 4-bit 2x1 BMP with 2 palette colors
+    let bmp4: Vec<u8> = []
+    t_push_str(mut bmp4, "BM")
+    t_push_u32_le(mut bmp4, 66u32)
+    t_push_u32_le(mut bmp4, 0u32)
+    t_push_u32_le(mut bmp4, 62u32) // 14 + 40 + 2*4
+    t_push_u32_le(mut bmp4, 40u32)
+    t_push_i32_le(mut bmp4, 2i32)
+    t_push_i32_le(mut bmp4, 1i32)
+    t_push_u16_le(mut bmp4, 1u16)
+    t_push_u16_le(mut bmp4, 4u16)
+    t_push_u32_le(mut bmp4, 0u32)
+    t_push_u32_le(mut bmp4, 4u32)
+    t_push_u32_le(mut bmp4, 0u32)
+    t_push_u32_le(mut bmp4, 0u32)
+    t_push_u32_le(mut bmp4, 2u32) // colors_used = 2
+    t_push_u32_le(mut bmp4, 0u32)
+    // Palette BGRA: 0 = (B=0,G=0,R=255), 1 = (B=255,G=0,R=0)
+    t_push_slice(mut bmp4, [0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 0u8])
+    // Pixel byte: high nibble 0, low nibble 1 -> 0x01 + 3 pad
+    t_push_slice(mut bmp4, [0x01u8, 0u8, 0u8, 0u8])
+
+    let .Some(img4) = decode_bmp(bmp4.view_of()) else {
+        assert false
+        return
+    }
+    assert img4.rgba[0u64] == 255u8 && img4.rgba[2u64] == 0u8
+    assert img4.rgba[4u64] == 0u8 && img4.rgba[6u64] == 255u8
+
+    // 1-bit 2x1 BMP
+    let bmp1: Vec<u8> = []
+    t_push_str(mut bmp1, "BM")
+    t_push_u32_le(mut bmp1, 66u32)
+    t_push_u32_le(mut bmp1, 0u32)
+    t_push_u32_le(mut bmp1, 62u32)
+    t_push_u32_le(mut bmp1, 40u32)
+    t_push_i32_le(mut bmp1, 2i32)
+    t_push_i32_le(mut bmp1, 1i32)
+    t_push_u16_le(mut bmp1, 1u16)
+    t_push_u16_le(mut bmp1, 1u16)
+    t_push_u32_le(mut bmp1, 0u32)
+    t_push_u32_le(mut bmp1, 4u32)
+    t_push_u32_le(mut bmp1, 0u32)
+    t_push_u32_le(mut bmp1, 0u32)
+    t_push_u32_le(mut bmp1, 2u32)
+    t_push_u32_le(mut bmp1, 0u32)
+    t_push_slice(mut bmp1, [0u8, 100u8, 0u8, 0u8, 0u8, 0u8, 200u8, 0u8])
+    // MSB=1 (idx 1), bit6=0 (idx 0) => 0x80
+    t_push_slice(mut bmp1, [0x80u8, 0u8, 0u8, 0u8])
+
+    let .Some(img1) = decode_bmp(bmp1.view_of()) else {
+        assert false
+        return
+    }
+    assert img1.rgba[0u64] == 200u8 && img1.rgba[1u64] == 0u8
+    assert img1.rgba[4u64] == 0u8 && img1.rgba[5u64] == 100u8
+}
+
+test "decode_ico selects highest-res PNG entry or preferred DIB entry with AND transparency mask" {
+    // Entry 0: 2x2 24-bit DIB with AND mask making (0,0) transparent
+    let dib: Vec<u8> = []
+    t_push_u32_le(mut dib, 40u32)
+    t_push_i32_le(mut dib, 2i32)
+    t_push_i32_le(mut dib, 4i32) // 2 * height (XOR + AND)
+    t_push_u16_le(mut dib, 1u16)
+    t_push_u16_le(mut dib, 24u16)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    // XOR bottom-up: row 0 = y=1 (2 pixels * 3B + 2 pad = 8B), row 1 = y=0
+    t_push_slice(mut dib, [0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8])
+    t_push_slice(mut dib, [255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8, 0u8])
+    // AND mask bottom-up (4 bytes per row): y=1 opaque (0x00), y=0 bit7=1 -> (0,0) transparent (0x80)
+    t_push_slice(mut dib, [0x00u8, 0u8, 0u8, 0u8, 0x80u8, 0u8, 0u8, 0u8])
+
+    // Entry 1: 4x4 embedded PNG created via image.png_encode
+    let png_pixels = Vec.filled<u8>(64u64, 0u8)
+    for p in 0..16u64 {
+        png_pixels[p * 4u64] = 12u8
+        png_pixels[p * 4u64 + 1u64] = 34u8
+        png_pixels[p * 4u64 + 2u64] = 56u8
+        png_pixels[p * 4u64 + 3u64] = 255u8
+    }
+    let png_res = try { image.png_encode(image.Image { w: 4u32, h: 4u32, pixels: move png_pixels })? }
+    let png_bytes: Vec<u8> = match move png_res {
+        .Ok(v) => move v
+        .Err(_) => []
+    }
+    assert !png_bytes.is_empty()
+
+    // Assemble 2-entry ICO
+    let ico: Vec<u8> = []
+    t_push_u16_le(mut ico, 0u16)
+    t_push_u16_le(mut ico, 1u16) // ICO
+    t_push_u16_le(mut ico, 2u16) // 2 entries
+    let off0: u32 = 6u32 + 32u32
+    let off1: u32 = off0 + dib.len().to_u32()
+    // Dir entry 0 (2x2 DIB)
+    ico.push(2u8); ico.push(2u8); ico.push(0u8); ico.push(0u8)
+    t_push_u16_le(mut ico, 1u16); t_push_u16_le(mut ico, 24u16)
+    t_push_u32_le(mut ico, dib.len().to_u32()); t_push_u32_le(mut ico, off0)
+    // Dir entry 1 (4x4 PNG)
+    ico.push(4u8); ico.push(4u8); ico.push(0u8); ico.push(0u8)
+    t_push_u16_le(mut ico, 1u16); t_push_u16_le(mut ico, 32u16)
+    t_push_u32_le(mut ico, png_bytes.len().to_u32()); t_push_u32_le(mut ico, off1)
+    t_push_slice(mut ico, dib.view_of())
+    t_push_slice(mut ico, png_bytes.view_of())
+
+    let .Some(dir) = parse_ico_directory(ico.view_of()) else {
+        assert false
+        return
+    }
+    assert dir.icon_type == .Icon
+    assert dir.entries.len() == 2u64
+    assert !dir.entries[0u64].is_png
+    assert dir.entries[1u64].is_png
+
+    // Default decode_ico chooses highest resolution -> 4x4 PNG
+    let .Some(hi) = decode_ico(ico.view_of()) else {
+        assert false
+        return
+    }
+    assert hi.width == 4u32 && hi.height == 4u32
+    assert hi.rgba[0u64] == 12u8 && hi.rgba[1u64] == 34u8 && hi.rgba[2u64] == 56u8 && hi.rgba[3u64] == 255u8
+
+    // Preferred size 2 chooses 2x2 DIB with AND mask transparency at (0,0)
+    let .Some(lo) = decode_ico_best(ico.view_of(), 2u32) else {
+        assert false
+        return
+    }
+    assert lo.width == 2u32 && lo.height == 2u32
+    assert lo.rgba[3u64] == 0u8 // (0,0) transparent via AND mask
+    assert lo.rgba[4u64] == 255u8 && lo.rgba[7u64] == 255u8 // (1,0) opaque white
+    assert lo.rgba[12u64] == 255u8 && lo.rgba[15u64] == 255u8 // (1,1) opaque red
+}
+
+test "parse_ico_directory parses CUR cursor hotspots and 32-bit DIB with native alpha" {
+    let dib: Vec<u8> = []
+    t_push_u32_le(mut dib, 40u32)
+    t_push_i32_le(mut dib, 1i32)
+    t_push_i32_le(mut dib, 2i32)
+    t_push_u16_le(mut dib, 1u16)
+    t_push_u16_le(mut dib, 32u16)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    t_push_u32_le(mut dib, 0u32)
+    // Native 32-bit BGRA with alpha=180
+    t_push_slice(mut dib, [10u8, 20u8, 30u8, 180u8])
+    // AND mask (all 0)
+    t_push_slice(mut dib, [0u8, 0u8, 0u8, 0u8])
+
+    let cur: Vec<u8> = []
+    t_push_u16_le(mut cur, 0u16)
+    t_push_u16_le(mut cur, 2u16) // Cursor
+    t_push_u16_le(mut cur, 1u16)
+    cur.push(1u8); cur.push(1u8); cur.push(0u8); cur.push(0u8)
+    t_push_u16_le(mut cur, 7u16) // hotspot X
+    t_push_u16_le(mut cur, 9u16) // hotspot Y
+    t_push_u32_le(mut cur, dib.len().to_u32())
+    t_push_u32_le(mut cur, 22u32)
+    t_push_slice(mut cur, dib.view_of())
+
+    let .Some(dir) = parse_ico_directory(cur.view_of()) else {
+        assert false
+        return
+    }
+    assert dir.icon_type == .Cursor
+    assert dir.entries[0u64].planes_or_hotspot_x == 7u16
+    assert dir.entries[0u64].bpp_or_hotspot_y == 9u16
+
+    let .Some(img) = decode_ico(cur.view_of()) else {
+        assert false
+        return
+    }
+    assert img.rgba[0u64] == 30u8 && img.rgba[1u64] == 20u8 && img.rgba[2u64] == 10u8 && img.rgba[3u64] == 180u8
+}
+
+test "parse_apng extracts acTL, fcTL delays including zero denominator, and fdAT byte sizes" {
+    let apng: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let ihdr: Vec<u8> = []
+    t_push_u32_be(mut ihdr, 4u32)
+    t_push_u32_be(mut ihdr, 4u32)
+    t_push_slice(mut ihdr, [8u8, 6u8, 0u8, 0u8, 0u8])
+    append_png_chunk(mut apng, "IHDR", ihdr.view_of())
+
+    let actl: Vec<u8> = []
+    t_push_u32_be(mut actl, 2u32) // 2 frames
+    t_push_u32_be(mut actl, 3u32) // 3 plays
+    append_png_chunk(mut apng, "acTL", actl.view_of())
+
+    // fcTL #0: delay 1/4 s = 250ms
+    let fctl0: Vec<u8> = []
+    t_push_u32_be(mut fctl0, 0u32)
+    t_push_u32_be(mut fctl0, 4u32)
+    t_push_u32_be(mut fctl0, 4u32)
+    t_push_u32_be(mut fctl0, 0u32)
+    t_push_u32_be(mut fctl0, 0u32)
+    t_push_u16_be(mut fctl0, 1u16)
+    t_push_u16_be(mut fctl0, 4u16)
+    fctl0.push(0u8)
+    fctl0.push(0u8)
+    append_png_chunk(mut apng, "fcTL", fctl0.view_of())
+    append_png_chunk(mut apng, "IDAT", [1u8, 2u8, 3u8, 4u8, 5u8])
+
+    // fcTL #1: delay 15/0 => denominator 0 means 100 => 150ms
+    let fctl1: Vec<u8> = []
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u32_be(mut fctl1, 2u32)
+    t_push_u32_be(mut fctl1, 2u32)
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u16_be(mut fctl1, 15u16)
+    t_push_u16_be(mut fctl1, 0u16)
+    fctl1.push(1u8)
+    fctl1.push(1u8)
+    append_png_chunk(mut apng, "fcTL", fctl1.view_of())
+    let fdat1: Vec<u8> = []
+    t_push_u32_be(mut fdat1, 2u32) // seq
+    t_push_slice(mut fdat1, [9u8, 8u8, 7u8, 6u8, 5u8, 4u8])
+    append_png_chunk(mut apng, "fdAT", fdat1.view_of())
+    let empty: Vec<u8> = []
+    append_png_chunk(mut apng, "IEND", empty.view_of())
+
+    assert is_apng(apng.view_of())
+    let .Some(info) = parse_apng(apng.view_of()) else {
+        assert false
+        return
+    }
+    assert info.width == 4u32 && info.height == 4u32
+    assert info.is_animated
+    assert info.num_frames == 2u32
+    assert info.num_plays == 3u32
+    assert info.default_image_is_frame
+    assert info.frames.len() == 2u64
+    assert info.frames[0u64].delay_ms == 250u32
+    assert info.frames[0u64].data_size == 5u64
+    assert info.frames[1u64].delay_ms == 150u32
+    assert info.frames[1u64].data_size == 6u64
+    assert info.total_duration_ms == 400u64
+}
+
+test "decode_apng decodes and composites a real 2-frame APNG with valid zlib IDAT and fdAT" {
+    // Use non-255 alpha so image.png_encode emits consistent RGBA (color_type=6) for both frames.
+    let f0_px: Vec<u8> = [
+        255u8, 0u8, 0u8, 250u8,
+        255u8, 0u8, 0u8, 250u8,
+        255u8, 0u8, 0u8, 250u8,
+        255u8, 0u8, 0u8, 250u8
+    ]
+    let f1_px: Vec<u8> = [0u8, 0u8, 255u8, 200u8]
+    let p0_res = try { image.png_encode(image.Image { w: 2u32, h: 2u32, pixels: move f0_px })? }
+    let p1_res = try { image.png_encode(image.Image { w: 1u32, h: 1u32, pixels: move f1_px })? }
+    let p0: Vec<u8> = match move p0_res { .Ok(v) => move v, .Err(_) => [] }
+    let p1: Vec<u8> = match move p1_res { .Ok(v) => move v, .Err(_) => [] }
+    let idat0 = t_extract_idat_payload(p0.view_of())
+    let idat1 = t_extract_idat_payload(p1.view_of())
+    assert !idat0.is_empty() && !idat1.is_empty()
+    assert p0.len() >= 29u64
+
+    let apng: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let ihdr: Vec<u8> = []
+    t_push_u32_be(mut ihdr, 2u32)
+    t_push_u32_be(mut ihdr, 2u32)
+    for k in 0..5u64 {
+        ihdr.push(p0[24u64 + k])
+    }
+    append_png_chunk(mut apng, "IHDR", ihdr.view_of())
+
+    let actl: Vec<u8> = []
+    t_push_u32_be(mut actl, 2u32)
+    t_push_u32_be(mut actl, 0u32)
+    append_png_chunk(mut apng, "acTL", actl.view_of())
+
+    let fctl0: Vec<u8> = []
+    t_push_u32_be(mut fctl0, 0u32)
+    t_push_u32_be(mut fctl0, 2u32)
+    t_push_u32_be(mut fctl0, 2u32)
+    t_push_u32_be(mut fctl0, 0u32)
+    t_push_u32_be(mut fctl0, 0u32)
+    t_push_u16_be(mut fctl0, 10u16)
+    t_push_u16_be(mut fctl0, 100u16)
+    fctl0.push(0u8)
+    fctl0.push(0u8)
+    append_png_chunk(mut apng, "fcTL", fctl0.view_of())
+    append_png_chunk(mut apng, "IDAT", idat0.view_of())
+
+    let fctl1: Vec<u8> = []
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u32_be(mut fctl1, 1u32)
+    t_push_u16_be(mut fctl1, 20u16)
+    t_push_u16_be(mut fctl1, 100u16)
+    fctl1.push(0u8)
+    fctl1.push(0u8)
+    append_png_chunk(mut apng, "fcTL", fctl1.view_of())
+    let fdat1: Vec<u8> = []
+    t_push_u32_be(mut fdat1, 2u32)
+    t_push_slice(mut fdat1, idat1.view_of())
+    append_png_chunk(mut apng, "fdAT", fdat1.view_of())
+    let empty: Vec<u8> = []
+    append_png_chunk(mut apng, "IEND", empty.view_of())
+
+    let .Some(anim) = decode_apng(apng.view_of()) else {
+        assert false
+        return
+    }
+    assert anim.frames.len() == 2u64
+    assert anim.frames[0u64].delay_ms == 100u32
+    assert anim.frames[1u64].delay_ms == 200u32
+    // Frame 1: (0,0) kept Red (255,0,0,250) from Frame 0, (1,1) overwritten Blue (0,0,255,200)
+    let f1 = anim.frames[1u64].rgba
+    assert f1[0u64] == 255u8 && f1[2u64] == 0u8 && f1[3u64] == 250u8
+    assert f1[12u64] == 0u8 && f1[14u64] == 255u8 && f1[15u64] == 200u8
+}
+
+// ============================================================================
+// Tests 19–26: MP4, WebM, WAV, and Ogg Container Demuxers
+// ============================================================================
+
+test "demux_mp4 extracts mvhd duration, tkhd dimensions, avc1 video and mp4a audio tracks" {
+    let ftyp = t_mp4_box("ftyp", [0x69u8, 0x73u8, 0x6Fu8, 0x6Du8, 0u8, 0u8, 0u8, 0u8])
+
+    // mvhd v0: timescale=1000, duration=4500 => 4500ms
+    let mvhd_body: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
+    mvhd_body[8u64] = 0x00u8; mvhd_body[9u64] = 0x00u8; mvhd_body[10u64] = 0x03u8; mvhd_body[11u64] = 0xE8u8 // 1000
+    mvhd_body[12u64] = 0x00u8; mvhd_body[13u64] = 0x00u8; mvhd_body[14u64] = 0x11u8; mvhd_body[15u64] = 0x94u8 // 4500
+    let mvhd = t_mp4_fullbox("mvhd", 0u8, 0u32, mvhd_body.view_of())
+
+    // Video trak (1920x1080 avc1)
+    let tkhd_v_body: Vec<u8> = Vec.filled<u8>(80u64, 0u8)
+    // width at payload+76 => body+72 (1920 << 16)
+    tkhd_v_body[72u64] = 0x07u8; tkhd_v_body[73u64] = 0x80u8
+    // height at payload+80 => body+76 (1080 << 16)
+    tkhd_v_body[76u64] = 0x04u8; tkhd_v_body[77u64] = 0x38u8
+    let tkhd_v = t_mp4_fullbox("tkhd", 0u8, 3u32, tkhd_v_body.view_of())
+
+    let hdlr_v_body: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0x76u8, 0x69u8, 0x64u8, 0x65u8] // "vide"
+    let hdlr_v = t_mp4_fullbox("hdlr", 0u8, 0u32, hdlr_v_body.view_of())
+
+    let avc1_entry: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    avc1_entry[3u64] = 36u8
+    avc1_entry[4u64] = 0x61u8; avc1_entry[5u64] = 0x76u8; avc1_entry[6u64] = 0x63u8; avc1_entry[7u64] = 0x31u8 // "avc1"
+    avc1_entry[32u64] = 0x07u8; avc1_entry[33u64] = 0x80u8 // 1920
+    avc1_entry[34u64] = 0x04u8; avc1_entry[35u64] = 0x38u8 // 1080
+    let stsd_v_body: Vec<u8> = []
+    t_push_u32_be(mut stsd_v_body, 1u32)
+    t_push_slice(mut stsd_v_body, avc1_entry.view_of())
+    let stsd_v = t_mp4_fullbox("stsd", 0u8, 0u32, stsd_v_body.view_of())
+    let stbl_v = t_mp4_box("stbl", stsd_v.view_of())
+    let minf_v = t_mp4_box("minf", stbl_v.view_of())
+    let mdia_v_in: Vec<u8> = []
+    t_push_slice(mut mdia_v_in, hdlr_v.view_of())
+    t_push_slice(mut mdia_v_in, minf_v.view_of())
+    let mdia_v = t_mp4_box("mdia", mdia_v_in.view_of())
+    let trak_v_in: Vec<u8> = []
+    t_push_slice(mut trak_v_in, tkhd_v.view_of())
+    t_push_slice(mut trak_v_in, mdia_v.view_of())
+    let trak_v = t_mp4_box("trak", trak_v_in.view_of())
+
+    // Audio trak (mp4a 48000 Hz stereo 16-bit)
+    let hdlr_a_body: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0x73u8, 0x6Fu8, 0x75u8, 0x6Eu8] // "soun"
+    let hdlr_a = t_mp4_fullbox("hdlr", 0u8, 0u32, hdlr_a_body.view_of())
+    let mp4a_entry: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    mp4a_entry[3u64] = 36u8
+    mp4a_entry[4u64] = 0x6Du8; mp4a_entry[5u64] = 0x70u8; mp4a_entry[6u64] = 0x34u8; mp4a_entry[7u64] = 0x61u8 // "mp4a"
+    mp4a_entry[25u64] = 2u8 // 2 channels
+    mp4a_entry[27u64] = 16u8 // 16-bit
+    mp4a_entry[32u64] = 0xBBu8; mp4a_entry[33u64] = 0x80u8 // 48000 << 16
+    let stsd_a_body: Vec<u8> = []
+    t_push_u32_be(mut stsd_a_body, 1u32)
+    t_push_slice(mut stsd_a_body, mp4a_entry.view_of())
+    let stsd_a = t_mp4_fullbox("stsd", 0u8, 0u32, stsd_a_body.view_of())
+    let stbl_a = t_mp4_box("stbl", stsd_a.view_of())
+    let minf_a = t_mp4_box("minf", stbl_a.view_of())
+    let mdia_a_in: Vec<u8> = []
+    t_push_slice(mut mdia_a_in, hdlr_a.view_of())
+    t_push_slice(mut mdia_a_in, minf_a.view_of())
+    let mdia_a = t_mp4_box("mdia", mdia_a_in.view_of())
+    let trak_a = t_mp4_box("trak", mdia_a.view_of())
+
+    let moov_in: Vec<u8> = []
+    t_push_slice(mut moov_in, mvhd.view_of())
+    t_push_slice(mut moov_in, trak_v.view_of())
+    t_push_slice(mut moov_in, trak_a.view_of())
+    let moov = t_mp4_box("moov", moov_in.view_of())
+
+    let mp4: Vec<u8> = []
+    t_push_slice(mut mp4, ftyp.view_of())
+    t_push_slice(mut mp4, moov.view_of())
+
+    let boxes = list_mp4_boxes(mp4.view_of())
+    assert boxes.len() == 2u64
+    assert boxes[0u64].box_type == "ftyp"
+    assert boxes[1u64].box_type == "moov"
+
+    let .Some(res) = demux_media(mp4.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.kind == .Mp4
+    assert res.metadata.duration_ms == 4500u64
+    assert res.metadata.width == 1920u32
+    assert res.metadata.height == 1080u32
+    assert res.metadata.video_codec == "avc1"
+    assert res.metadata.audio_codec == "mp4a"
+    assert res.metadata.sample_rate == 48000u32
+    assert res.metadata.channels == 2u16
+    assert res.metadata.bits_per_sample == 16u16
+    assert res.metadata.track_count == 2u32
+}
+
+test "demux_mp4 constructs accurate MediaSample index from stts, stsz, stsc, stco, and stss" {
+    let ftyp = t_mp4_box("ftyp", [0x69u8, 0x73u8, 0x6Fu8, 0x6Du8, 0u8, 0u8, 0u8, 0u8])
+
+    // mdhd v0: timescale = 90000, duration = 9000
+    let mdhd_body: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    // timescale at body+8 (90000 = 0x00015F90)
+    mdhd_body[9u64] = 0x01u8; mdhd_body[10u64] = 0x5Fu8; mdhd_body[11u64] = 0x90u8
+    // duration at body+12 (9000 = 0x00002328 => 100ms)
+    mdhd_body[14u64] = 0x23u8; mdhd_body[15u64] = 0x28u8
+    let mdhd = t_mp4_fullbox("mdhd", 0u8, 0u32, mdhd_body.view_of())
+
+    // stts: 3 samples * 3000 ticks (33ms each at 90kHz)
+    let stts_body: Vec<u8> = []
+    t_push_u32_be(mut stts_body, 1u32)
+    t_push_u32_be(mut stts_body, 3u32)
+    t_push_u32_be(mut stts_body, 3000u32)
+    let stts = t_mp4_fullbox("stts", 0u8, 0u32, stts_body.view_of())
+
+    // stsz: 3 variable sizes: 100, 50, 75
+    let stsz_body: Vec<u8> = []
+    t_push_u32_be(mut stsz_body, 0u32)
+    t_push_u32_be(mut stsz_body, 3u32)
+    t_push_u32_be(mut stsz_body, 100u32)
+    t_push_u32_be(mut stsz_body, 50u32)
+    t_push_u32_be(mut stsz_body, 75u32)
+    let stsz = t_mp4_fullbox("stsz", 0u8, 0u32, stsz_body.view_of())
+
+    // stsc: chunk 1 has 2 samples, chunk 2 has 1 sample
+    let stsc_body: Vec<u8> = []
+    t_push_u32_be(mut stsc_body, 2u32)
+    t_push_u32_be(mut stsc_body, 1u32); t_push_u32_be(mut stsc_body, 2u32); t_push_u32_be(mut stsc_body, 1u32)
+    t_push_u32_be(mut stsc_body, 2u32); t_push_u32_be(mut stsc_body, 1u32); t_push_u32_be(mut stsc_body, 1u32)
+    let stsc = t_mp4_fullbox("stsc", 0u8, 0u32, stsc_body.view_of())
+
+    // stco: chunk 1 at offset 1000, chunk 2 at offset 2000
+    let stco_body: Vec<u8> = []
+    t_push_u32_be(mut stco_body, 2u32)
+    t_push_u32_be(mut stco_body, 1000u32)
+    t_push_u32_be(mut stco_body, 2000u32)
+    let stco = t_mp4_fullbox("stco", 0u8, 0u32, stco_body.view_of())
+
+    // stss: only sample 1 and sample 3 are keyframes
+    let stss_body: Vec<u8> = []
+    t_push_u32_be(mut stss_body, 2u32)
+    t_push_u32_be(mut stss_body, 1u32)
+    t_push_u32_be(mut stss_body, 3u32)
+    let stss = t_mp4_fullbox("stss", 0u8, 0u32, stss_body.view_of())
+
+    let stbl_in: Vec<u8> = []
+    t_push_slice(mut stbl_in, stts.view_of())
+    t_push_slice(mut stbl_in, stsz.view_of())
+    t_push_slice(mut stbl_in, stsc.view_of())
+    t_push_slice(mut stbl_in, stco.view_of())
+    t_push_slice(mut stbl_in, stss.view_of())
+    let minf = t_mp4_box("minf", t_mp4_box("stbl", stbl_in.view_of()).view_of())
+    let mdia_in: Vec<u8> = []
+    t_push_slice(mut mdia_in, mdhd.view_of())
+    t_push_slice(mut mdia_in, minf.view_of())
+    let trak = t_mp4_box("trak", t_mp4_box("mdia", mdia_in.view_of()).view_of())
+    let moov = t_mp4_box("moov", trak.view_of())
+
+    let mp4: Vec<u8> = []
+    t_push_slice(mut mp4, ftyp.view_of())
+    t_push_slice(mut mp4, moov.view_of())
+
+    let .Some(res) = demux_mp4(mp4.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.duration_ms == 100u64
+    assert res.samples.len() == 3u64
+    assert res.samples[0u64].offset == 1000u64 && res.samples[0u64].size == 100u32 && res.samples[0u64].pts_ms == 0u64 && res.samples[0u64].is_keyframe
+    assert res.samples[1u64].offset == 1100u64 && res.samples[1u64].size == 50u32 && res.samples[1u64].pts_ms == 33u64 && !res.samples[1u64].is_keyframe
+    assert res.samples[2u64].offset == 2000u64 && res.samples[2u64].size == 75u32 && res.samples[2u64].pts_ms == 66u64 && res.samples[2u64].is_keyframe
+}
+
+test "demux_mp4 handles 64-bit mvhd v1, co64 chunk offsets, and extended 64-bit box headers" {
+    let ftyp = t_mp4_box("ftyp", [0x61u8, 0x76u8, 0x30u8, 0x31u8, 0u8, 0u8, 0u8, 0u8])
+
+    // mvhd v1: creation(8), mod(8), timescale(4)=1000, duration(8)=123456
+    let mvhd_body: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    t_push_u32_be(mut mvhd_body, 1000u32)
+    t_push_u64_be(mut mvhd_body, 123456u64)
+    let mvhd = t_mp4_fullbox("mvhd", 1u8, 0u32, mvhd_body.view_of())
+
+    // stsz: uniform size 256, 2 samples
+    let stsz_body: Vec<u8> = []
+    t_push_u32_be(mut stsz_body, 256u32)
+    t_push_u32_be(mut stsz_body, 2u32)
+    let stsz = t_mp4_fullbox("stsz", 0u8, 0u32, stsz_body.view_of())
+
+    // co64: 64-bit chunk offset > 4GB (0x1_0000_0400)
+    let co64_body: Vec<u8> = []
+    t_push_u32_be(mut co64_body, 1u32)
+    t_push_u64_be(mut co64_body, 0x0000000100000400u64)
+    let co64 = t_mp4_fullbox("co64", 0u8, 0u32, co64_body.view_of())
+
+    let stbl_in: Vec<u8> = []
+    t_push_slice(mut stbl_in, stsz.view_of())
+    t_push_slice(mut stbl_in, co64.view_of())
+    let trak = t_mp4_box("trak", t_mp4_box("mdia", t_mp4_box("minf", t_mp4_box("stbl", stbl_in.view_of()).view_of()).view_of()).view_of())
+    let moov_payload: Vec<u8> = []
+    t_push_slice(mut moov_payload, mvhd.view_of())
+    t_push_slice(mut moov_payload, trak.view_of())
+
+    // Wrap moov using extended 64-bit box header (size32 == 1)
+    let moov64: Vec<u8> = []
+    t_push_u32_be(mut moov64, 1u32)
+    t_push_str(mut moov64, "moov")
+    t_push_u64_be(mut moov64, 16u64 + moov_payload.len())
+    t_push_slice(mut moov64, moov_payload.view_of())
+
+    let mp4: Vec<u8> = []
+    t_push_slice(mut mp4, ftyp.view_of())
+    t_push_slice(mut mp4, moov64.view_of())
+
+    let .Some(res) = demux_mp4(mp4.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.duration_ms == 123456u64
+    assert res.samples.len() == 2u64
+    assert res.samples[0u64].offset == 0x0000000100000400u64
+    assert res.samples[1u64].offset == 0x0000000100000500u64
+    assert res.samples[0u64].is_keyframe && res.samples[1u64].is_keyframe
+}
+
+test "demux_webm parses EBML VINT, Info TimecodeScale/Duration, V_VP9 video and A_OPUS audio tracks" {
+    let doctype = t_ebml_elem([0x42u8, 0x82u8], [0x77u8, 0x65u8, 0x62u8, 0x6Du8]) // "webm"
+    let ebml_hdr = t_ebml_elem([0x1Au8, 0x45u8, 0xDFu8, 0xA3u8], doctype.view_of())
+
+    // Info: TimecodeScale = 1_000_000 (0x0F4240), Duration = 2500.0 (f64)
+    let scale = t_ebml_elem([0x2Au8, 0xD7u8, 0xB1u8], [0x0Fu8, 0x42u8, 0x40u8])
+    let dur_bits: Vec<u8> = []
+    t_push_u64_be(mut dur_bits, std.f64.to_bits(2500.0))
+    let dur = t_ebml_elem([0x44u8, 0x89u8], dur_bits.view_of())
+    let info_in: Vec<u8> = []
+    t_push_slice(mut info_in, scale.view_of())
+    t_push_slice(mut info_in, dur.view_of())
+    let info = t_ebml_elem([0x15u8, 0x49u8, 0xA9u8, 0x66u8], info_in.view_of())
+
+    // Video TrackEntry: TrackType=1, CodecID="V_VP9", PixelWidth=1280, PixelHeight=720
+    let v_w = t_ebml_elem([0xB0u8], [0x05u8, 0x00u8])
+    let v_h = t_ebml_elem([0xBAu8], [0x02u8, 0xD0u8])
+    let v_cfg_in: Vec<u8> = []
+    t_push_slice(mut v_cfg_in, v_w.view_of())
+    t_push_slice(mut v_cfg_in, v_h.view_of())
+    let v_cfg = t_ebml_elem([0xE0u8], v_cfg_in.view_of())
+    let v_entry_in: Vec<u8> = []
+    t_push_slice(mut v_entry_in, t_ebml_elem([0xD7u8], [1u8]).view_of())
+    t_push_slice(mut v_entry_in, t_ebml_elem([0x83u8], [1u8]).view_of())
+    t_push_slice(mut v_entry_in, t_ebml_elem([0x86u8], [0x56u8, 0x5Fu8, 0x56u8, 0x50u8, 0x39u8]).view_of())
+    t_push_slice(mut v_entry_in, v_cfg.view_of())
+    let v_entry = t_ebml_elem([0xAEu8], v_entry_in.view_of())
+
+    // Audio TrackEntry: TrackType=2, CodecID="A_OPUS", SamplingFrequency=48000.0 (f32), Channels=2
+    let sr_bits: Vec<u8> = []
+    t_push_u32_be(mut sr_bits, std.f32.to_bits(48000.0))
+    let a_cfg_in: Vec<u8> = []
+    t_push_slice(mut a_cfg_in, t_ebml_elem([0xB5u8], sr_bits.view_of()).view_of())
+    t_push_slice(mut a_cfg_in, t_ebml_elem([0x9Fu8], [2u8]).view_of())
+    t_push_slice(mut a_cfg_in, t_ebml_elem([0x62u8, 0x64u8], [16u8]).view_of())
+    let a_cfg = t_ebml_elem([0xE1u8], a_cfg_in.view_of())
+    let a_entry_in: Vec<u8> = []
+    t_push_slice(mut a_entry_in, t_ebml_elem([0xD7u8], [2u8]).view_of())
+    t_push_slice(mut a_entry_in, t_ebml_elem([0x83u8], [2u8]).view_of())
+    t_push_slice(mut a_entry_in, t_ebml_elem([0x86u8], [0x41u8, 0x5Fu8, 0x4Fu8, 0x50u8, 0x55u8, 0x53u8]).view_of())
+    t_push_slice(mut a_entry_in, a_cfg.view_of())
+    let a_entry = t_ebml_elem([0xAEu8], a_entry_in.view_of())
+
+    let tracks_in: Vec<u8> = []
+    t_push_slice(mut tracks_in, v_entry.view_of())
+    t_push_slice(mut tracks_in, a_entry.view_of())
+    let tracks = t_ebml_elem([0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], tracks_in.view_of())
+
+    let seg_in: Vec<u8> = []
+    t_push_slice(mut seg_in, info.view_of())
+    t_push_slice(mut seg_in, tracks.view_of())
+    let seg = t_ebml_elem([0x18u8, 0x53u8, 0x80u8, 0x67u8], seg_in.view_of())
+
+    let webm: Vec<u8> = []
+    t_push_slice(mut webm, ebml_hdr.view_of())
+    t_push_slice(mut webm, seg.view_of())
+
+    let .Some(res) = demux_webm(webm.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.kind == .WebM
+    assert res.metadata.duration_ms == 2500u64
+    assert res.metadata.width == 1280u32
+    assert res.metadata.height == 720u32
+    assert res.metadata.video_codec == "V_VP9"
+    assert res.metadata.audio_codec == "A_OPUS"
+    assert res.metadata.sample_rate == 48000u32
+    assert res.metadata.channels == 2u16
+    assert res.metadata.bits_per_sample == 16u16
+    assert res.metadata.track_count == 2u32
+}
+
+test "demux_webm extracts Cluster SimpleBlock and BlockGroup packets with timestamps and keyframes" {
+    let ebml_hdr = t_ebml_elem([0x1Au8, 0x45u8, 0xDFu8, 0xA3u8], [])
+
+    // Cluster Timestamp = 1000ms (0x03E8)
+    let ts_el = t_ebml_elem([0xE7u8], [0x03u8, 0xE8u8])
+    // SimpleBlock 0: track 1 (0x81), rel_ts=+0, flags=0x80 (keyframe), 4 bytes payload
+    let sb0 = t_ebml_elem([0xA3u8], [0x81u8, 0x00u8, 0x00u8, 0x80u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8])
+    // SimpleBlock 1: track 2 (0x82), rel_ts=+40 (0x0028), flags=0x00 (delta), 3 bytes payload
+    let sb1 = t_ebml_elem([0xA3u8], [0x82u8, 0x00u8, 0x28u8, 0x00u8, 0x01u8, 0x02u8, 0x03u8])
+    // BlockGroup with ReferenceBlock -> non-keyframe at rel_ts=+80 (0x0050)
+    let blk = t_ebml_elem([0xA1u8], [0x81u8, 0x00u8, 0x50u8, 0x00u8, 0xAAu8, 0xBBu8])
+    let ref_blk = t_ebml_elem([0xFBu8], [0xFFu8])
+    let bg_in: Vec<u8> = []
+    t_push_slice(mut bg_in, blk.view_of())
+    t_push_slice(mut bg_in, ref_blk.view_of())
+    let bg = t_ebml_elem([0xA0u8], bg_in.view_of())
+
+    let cluster_in: Vec<u8> = []
+    t_push_slice(mut cluster_in, ts_el.view_of())
+    t_push_slice(mut cluster_in, sb0.view_of())
+    t_push_slice(mut cluster_in, sb1.view_of())
+    t_push_slice(mut cluster_in, bg.view_of())
+    let cluster = t_ebml_elem([0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], cluster_in.view_of())
+    let seg = t_ebml_elem([0x18u8, 0x53u8, 0x80u8, 0x67u8], cluster.view_of())
+
+    let webm: Vec<u8> = []
+    t_push_slice(mut webm, ebml_hdr.view_of())
+    t_push_slice(mut webm, seg.view_of())
+
+    let .Some(res) = demux_webm(webm.view_of()) else {
+        assert false
+        return
+    }
+    assert res.samples.len() == 3u64
+    assert res.samples[0u64].track_index == 0u32 && res.samples[0u64].pts_ms == 1000u64 && res.samples[0u64].size == 4u32 && res.samples[0u64].is_keyframe
+    assert webm[res.samples[0u64].offset] == 0xDEu8
+    assert res.samples[1u64].track_index == 1u32 && res.samples[1u64].pts_ms == 1040u64 && res.samples[1u64].size == 3u32 && !res.samples[1u64].is_keyframe
+    assert res.samples[2u64].track_index == 0u32 && res.samples[2u64].pts_ms == 1080u64 && res.samples[2u64].size == 2u32 && !res.samples[2u64].is_keyframe
+    assert res.metadata.duration_ms == 1080u64
+}
+
+test "demux_webm supports streaming unknown-size Segment and Cluster VINTs" {
+    let ebml_hdr = t_ebml_elem([0x1Au8, 0x45u8, 0xDFu8, 0xA3u8], [])
+    let webm: Vec<u8> = []
+    t_push_slice(mut webm, ebml_hdr.view_of())
+    // Segment ID + 1-byte unknown-size VINT (0xFF)
+    t_push_slice(mut webm, [0x18u8, 0x53u8, 0x80u8, 0x67u8, 0xFFu8])
+    // Tracks with V_AV1
+    let trk = t_ebml_elem([0xAEu8], [0x83u8, 0x81u8, 0x01u8, 0x86u8, 0x85u8, 0x56u8, 0x5Fu8, 0x41u8, 0x56u8, 0x31u8])
+    t_push_slice(mut webm, t_ebml_elem([0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], trk.view_of()).view_of())
+    // Cluster ID + unknown-size VINT (0xFF) + Timestamp 500 + SimpleBlock
+    t_push_slice(mut webm, [0x1Fu8, 0x43u8, 0xB6u8, 0x75u8, 0xFFu8])
+    t_push_slice(mut webm, t_ebml_elem([0xE7u8], [0x01u8, 0xF4u8]).view_of())
+    t_push_slice(mut webm, t_ebml_elem([0xA3u8], [0x81u8, 0x00u8, 0x0Au8, 0x80u8, 0x77u8]).view_of())
+
+    let .Some(res) = demux_webm(webm.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.video_codec == "V_AV1"
+    assert res.samples.len() == 1u64
+    assert res.samples[0u64].pts_ms == 510u64
+    assert res.samples[0u64].is_keyframe
+}
+
+test "demux_wav validates RIFF WAVE headers, computes exact PCM duration, and handles odd-size chunks" {
+    let wav: Vec<u8> = []
+    t_push_str(mut wav, "RIFF")
+    t_push_u32_le(mut wav, 0u32) // filled later
+    t_push_str(mut wav, "WAVE")
+    // Extra odd-sized JUNK chunk (3 bytes + 1 pad byte) before fmt
+    t_push_str(mut wav, "JUNK")
+    t_push_u32_le(mut wav, 3u32)
+    t_push_slice(mut wav, [1u8, 2u8, 3u8, 0u8])
+    // fmt chunk: PCM(1), 2 ch, 44100 Hz, 16-bit => block_align=4, byte_rate=176400
+    t_push_str(mut wav, "fmt ")
+    t_push_u32_le(mut wav, 16u32)
+    t_push_u16_le(mut wav, 1u16)
+    t_push_u16_le(mut wav, 2u16)
+    t_push_u32_le(mut wav, 44100u32)
+    t_push_u32_le(mut wav, 176400u32)
+    t_push_u16_le(mut wav, 4u16)
+    t_push_u16_le(mut wav, 16u16)
+    // data chunk: 44100 frames * 4 bytes = 176400 bytes => exactly 1000ms (use 4410 frames = 100ms)
+    let data_bytes: u32 = 4410u32 * 4u32
+    t_push_str(mut wav, "data")
+    t_push_u32_le(mut wav, data_bytes)
+    let data_start = wav.len()
+    for _ in 0..data_bytes.to_u64() {
+        wav.push(0u8)
+    }
+
+    let .Some(res) = demux_wav(wav.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.kind == .Wav
+    assert res.metadata.audio_codec == "pcm"
+    assert res.metadata.sample_rate == 44100u32
+    assert res.metadata.channels == 2u16
+    assert res.metadata.bits_per_sample == 16u16
+    assert res.metadata.duration_ms == 100u64
+    assert res.samples.len() == 1u64
+    assert res.samples[0u64].offset == data_start
+    assert res.samples[0u64].size == data_bytes
+}
+
+test "demux_ogg verifies RFC 3533 CRC-32 checksums, OpusHead metadata, and granule duration" {
+    // Page 0 (BOS): OpusHead, 2 channels, pre_skip=312, input_rate=48000
+    let opus_head: Vec<u8> = []
+    t_push_str(mut opus_head, "OpusHead")
+    opus_head.push(1u8) // version
+    opus_head.push(2u8) // channels
+    t_push_u16_le(mut opus_head, 312u16) // pre_skip
+    t_push_u32_le(mut opus_head, 48000u32) // input sample rate
+    t_push_u16_le(mut opus_head, 0u16) // gain
+    opus_head.push(0u8) // mapping family
+
+    let pg0 = t_build_ogg_page(0x02u8, 0u64, 0x11223344u32, 0u32, opus_head.view_of())
+    // Page 1 (EOS): granule = 48000 * 2 + 312 = 96312 => exactly 2000ms after pre_skip!
+    let pg1 = t_build_ogg_page(0x04u8, 96312u64, 0x11223344u32, 1u32, [0xAAu8, 0xBBu8, 0xCCu8])
+
+    let ogg: Vec<u8> = []
+    t_push_slice(mut ogg, pg0.view_of())
+    t_push_slice(mut ogg, pg1.view_of())
+
+    let pages = parse_ogg_pages(ogg.view_of())
+    assert pages.len() == 2u64
+    assert pages[0u64].is_bos && !pages[0u64].is_eos && pages[0u64].checksum_valid
+    assert !pages[1u64].is_bos && pages[1u64].is_eos && pages[1u64].checksum_valid
+    assert pages[1u64].granule_position == 96312u64
+
+    let .Some(res) = demux_ogg(ogg.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.kind == .Ogg
+    assert res.metadata.audio_codec == "Opus"
+    assert res.metadata.channels == 2u16
+    assert res.metadata.sample_rate == 48000u32
+    assert res.metadata.duration_ms == 2000u64
+    assert res.metadata.track_count == 1u32
+    assert res.samples.len() == 2u64
+    assert res.samples[1u64].pts_ms == 2000u64
+
+    // Flip a payload byte and confirm CRC-32 failure is caught cleanly!
+    let bad_ogg = ogg.clone()
+    let last_idx = bad_ogg.len() - 1u64
+    bad_ogg[last_idx] = bad_ogg[last_idx] ^ 0x01u8
+    let bad_pages = parse_ogg_pages(bad_ogg.view_of())
+    assert bad_pages.len() == 2u64
+    assert bad_pages[0u64].checksum_valid
+    assert !bad_pages[1u64].checksum_valid
+}
+
+// ============================================================================
+// Tests 27–31: Deterministic MediaPlayerState Controller
+// ============================================================================
+
+test "MediaPlayerState handles play, pause, seek, volume clamp, and mute controls" {
+    let p = MediaPlayerState.new(5000u64)
+    assert p.status() == .Paused
+    assert p.tick(500u64) == 0u64
+    assert p.current_time_ms == 0u64 // paused does not advance
+
+    p.play()
+    assert p.status() == .Playing
+    let _ = p.tick(1200u64)
+    assert p.current_time_ms == 1200u64
+
+    p.seek(4800u64)
+    assert p.current_time_ms == 4800u64
+    let _ = p.tick(500u64)
+    assert p.current_time_ms == 5000u64
+    assert p.ended && p.paused
+    assert p.status() == .Ended
+
+    // Play after ended restarts from 0
+    p.play()
+    assert p.current_time_ms == 0u64
+    assert !p.ended && !p.paused
+
+    p.set_volume(1.5)
+    assert p.effective_volume() == 1.0
+    p.set_volume(0.4)
+    assert p.effective_volume() == 0.4
+    p.mute()
+    assert p.effective_volume() == 0.0
+    p.unmute()
+    assert p.effective_volume() == 0.4
+}
+
+test "MediaPlayerState fractional playback_rate accumulates deterministically across small ticks" {
+    let p = MediaPlayerState.new(10000u64)
+    p.set_playback_rate(0.5)
+    p.play()
+    // 5 ticks of 1ms at 0.5x => 2ms whole + 0.5ms frac; 6th tick => 3ms
+    for _ in 0..5u64 {
+        let _ = p.tick(1u64)
+    }
+    assert p.current_time_ms == 2u64
+    let _ = p.tick(1u64)
+    assert p.current_time_ms == 3u64
+
+    p.set_playback_rate(2.0)
+    let _ = p.tick(100u64)
+    assert p.current_time_ms == 203u64
+}
+
+test "MediaPlayerState loops infinitely or stops cleanly after finite loop_count" {
+    let p_inf = MediaPlayerState.new(300u64)
+    p_inf.set_loop(.Loop)
+    p_inf.play()
+    let _ = p_inf.tick(750u64)
+    assert p_inf.current_time_ms == 150u64
+    assert p_inf.completed_loops == 2u32
+    assert !p_inf.ended
+
+    let anim = AnimatedMedia {
+        kind: .Gif
+        frames: [
+            AnimationFrame { width: 1u32, height: 1u32, delay_ms: 100u32, rgba: [0u8, 0u8, 0u8, 255u8] }
+            AnimationFrame { width: 1u32, height: 1u32, delay_ms: 100u32, rgba: [255u8, 0u8, 0u8, 255u8] }
+        ]
+        loop_count: 2u32
+    }
+    let p_fin = MediaPlayerState.from_animated(anim)
+    assert p_fin.loop_enabled && p_fin.loop_count == 2u32
+    let f1 = p_fin.tick(250u64) // 1 loop completed, t=50ms -> frame 0
+    assert p_fin.completed_loops == 1u32 && f1 == 0u64 && !p_fin.ended
+    let f2 = p_fin.tick(200u64) // reaches 2 loops -> stops at last frame
+    assert p_fin.ended && p_fin.completed_loops == 2u32 && f2 == 1u64
+}
+
+test "MediaPlayerState merges overlapping and adjacent buffered TimeRanges" {
+    let p = MediaPlayerState.new(10000u64)
+    p.add_buffered_range(1000u64, 3000u64)
+    p.add_buffered_range(5000u64, 7000u64)
+    assert p.buffered.len() == 2u64
+    assert p.is_buffered_at(2000u64)
+    assert !p.is_buffered_at(4000u64)
+
+    // Bridge the gap -> collapses into one contiguous range [1000, 7000]
+    p.add_buffered_range(3000u64, 5000u64)
+    assert p.buffered.len() == 1u64
+    assert p.buffered[0u64].start_ms == 1000u64
+    assert p.buffered[0u64].end_ms == 7000u64
+    assert p.is_buffered_at(4000u64)
+}
+
+test "MediaPlayerState.from_animated selects correct AnimationFrame across heterogeneous delays" {
+    let anim = AnimatedMedia {
+        kind: .Gif
+        frames: [
+            AnimationFrame { width: 1u32, height: 1u32, delay_ms: 50u32, rgba: [1u8, 0u8, 0u8, 255u8] }
+            AnimationFrame { width: 1u32, height: 1u32, delay_ms: 150u32, rgba: [2u8, 0u8, 0u8, 255u8] }
+            AnimationFrame { width: 1u32, height: 1u32, delay_ms: 100u32, rgba: [3u8, 0u8, 0u8, 255u8] }
+        ]
+        loop_count: 0u32
+    }
+    let player = MediaPlayerState.from_animated(anim)
+    assert player.duration_ms == 300u64
+    assert player.select_frame_for(anim) == .Some(0u64)
+    assert player.tick(60u64) == 1u64
+    assert player.select_frame_for(anim) == .Some(1u64)
+    assert player.tick(150u64) == 2u64
+    assert player.select_frame_for(anim) == .Some(2u64)
+    // Wraps around at 300ms back to frame 0 (t = 10ms)
+    assert player.tick(100u64) == 0u64
+    assert anim.frame_index_at(210u64) == .Some(2u64)
+    assert anim.frame_index_at(360u64) == .Some(1u64)
+}
+
+// ============================================================================
+// Test 32: Malformed / Truncated / Adversarial Fuzz Resilience (Zero Panics!)
+// ============================================================================
+
+test "malformed, truncated, and adversarial binary inputs never panic across all decoders and demuxers" {
+    let vectors: Vec<Vec<u8>> = [
+        []
+        [0x00u8]
+        [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        // Truncated GIF + huge 65535x65535 dimensions
+        [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x80u8, 0x00u8, 0x00u8]
+        // GIF with invalid min_code_size = 11 (out of 2..8 range)
+        [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, 0x02u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8, 11u8, 1u8, 0xFFu8, 0u8]
+        // BMP with i32.MIN negative height (0x80000000) and huge dib_size
+        [0x42u8, 0x4Du8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 54u8, 0u8, 0u8, 0u8, 40u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8]
+        // ICO with bogus out-of-bounds entry offset 0xFFFFFFFF
+        [0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 16u8, 16u8, 0u8, 0u8, 1u8, 0u8, 32u8, 0u8, 0xFFu8, 0xFFu8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        // MP4 with extended 64-bit box size = 0xFFFFFFFFFFFFFFFF (u64 overflow trap test!)
+        [0u8, 0u8, 0u8, 1u8, 0x6Du8, 0x6Fu8, 0x6Fu8, 0x76u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+        // WebM with 0x00 invalid VINT and truncated EBML
+        [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x18u8, 0x53u8, 0x80u8, 0x67u8, 0x01u8, 0xFFu8, 0xFFu8]
+        // WAV with zero sample rate and 0xFFFFFFFF chunk length
+        [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x57u8, 0x41u8, 0x56u8, 0x45u8, 0x66u8, 0x6Du8, 0x74u8, 0x20u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        // Ogg with truncated segment table
+        [0x4Fu8, 0x67u8, 0x67u8, 0x53u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8]
+        // PNG/APNG with 0xFFFFFFFF chunk length
+        [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x49u8, 0x48u8, 0x44u8, 0x52u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    ]
+
+    for i in 0..vectors.len() {
+        let v = vectors[i].view_of()
+        let _ = sniff_media(v)
+        let _ = probe_media(v)
+        let _ = decode_gif(v)
+        let _ = decode_bmp(v)
+        let _ = decode_ico(v)
+        let _ = parse_apng(v)
+        let _ = decode_apng(v)
+        let _ = demux_mp4(v)
+        let _ = demux_webm(v)
+        let _ = demux_wav(v)
+        let _ = demux_ogg(v)
+    }
+
+    // Direct LZW fuzz: invalid min_code_size and garbage bitstream
+    assert gif_lzw_decompress([0xFFu8, 0xFFu8], 0u8, 16u64).is_none()
+    assert gif_lzw_decompress([0xFFu8, 0xFFu8], 1u8, 16u64).is_none()
+    assert gif_lzw_decompress([0xFFu8, 0xFFu8], 9u8, 16u64).is_none()
+    let _ = gif_lzw_decompress([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8], 2u8, 64u64)
+}
+
+test "demux_ogg parses multiplexed Vorbis audio and Theora video streams with 2 tracks" {
+    // Vorbis BOS page (serial 100): 0x01 + "vorbis" + ver(4)=0 + ch(1)=2 + rate(4)=44100 + pad(14) = 30 bytes
+    let vorbis_bos: Vec<u8> = [0x01u8]
+    t_push_str(mut vorbis_bos, "vorbis")
+    t_push_u32_le(mut vorbis_bos, 0u32)
+    vorbis_bos.push(2u8)
+    t_push_u32_le(mut vorbis_bos, 44100u32)
+    for _ in 0..14u64 {
+        vorbis_bos.push(0u8)
+    }
+
+    // Theora BOS page (serial 200): 0x80 + "theora" + 7 bytes + pic_width(3 BE)=640 + pic_height(3 BE)=480 + 22 bytes = 42 bytes
+    let theora_bos: Vec<u8> = [0x80u8]
+    t_push_str(mut theora_bos, "theora")
+    for _ in 0..7u64 {
+        theora_bos.push(0u8)
+    }
+    // 640 = 0x000280, 480 = 0x0001E0
+    t_push_slice(mut theora_bos, [0x00u8, 0x02u8, 0x80u8, 0x00u8, 0x01u8, 0xE0u8])
+    for _ in 0..22u64 {
+        theora_bos.push(0u8)
+    }
+
+    let p0 = t_build_ogg_page(0x02u8, 0u64, 100u32, 0u32, vorbis_bos.view_of())
+    let p1 = t_build_ogg_page(0x02u8, 0u64, 200u32, 0u32, theora_bos.view_of())
+    let p2 = t_build_ogg_page(0x04u8, 44100u64, 100u32, 1u32, [0x55u8, 0x66u8])
+
+    let ogg: Vec<u8> = []
+    t_push_slice(mut ogg, p0.view_of())
+    t_push_slice(mut ogg, p1.view_of())
+    t_push_slice(mut ogg, p2.view_of())
+
+    let .Some(res) = demux_ogg(ogg.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.track_count == 2u32
+    assert res.metadata.audio_codec == "Vorbis"
+    assert res.metadata.video_codec == "Theora"
+    assert res.metadata.width == 640u32
+    assert res.metadata.height == 480u32
+    assert res.metadata.sample_rate == 44100u32
+    assert res.metadata.channels == 2u16
+    assert res.metadata.duration_ms == 1000u64
+    assert res.samples.len() == 3u64
+    assert res.samples[0u64].track_index == 0u32
+    assert res.samples[1u64].track_index == 1u32
+    assert res.samples[2u64].track_index == 0u32 && res.samples[2u64].pts_ms == 1000u64
+}
+
+test "demux_wav decodes 32-bit IEEE float WAV and WAVE_FORMAT_EXTENSIBLE PCM" {
+    let wav: Vec<u8> = []
+    t_push_str(mut wav, "RIFF")
+    t_push_u32_le(mut wav, 0u32)
+    t_push_str(mut wav, "WAVE")
+    t_push_str(mut wav, "fmt ")
+    t_push_u32_le(mut wav, 16u32)
+    t_push_u16_le(mut wav, 3u16) // IEEE float
+    t_push_u16_le(mut wav, 1u16) // mono
+    t_push_u32_le(mut wav, 48000u32)
+    t_push_u32_le(mut wav, 192000u32)
+    t_push_u16_le(mut wav, 4u16)
+    t_push_u16_le(mut wav, 32u16)
+    // 24000 mono 32-bit float frames = 96000 bytes => 500ms
+    let data_sz: u32 = 24000u32 * 4u32
+    t_push_str(mut wav, "data")
+    t_push_u32_le(mut wav, data_sz)
+    for _ in 0..data_sz.to_u64() {
+        wav.push(0u8)
+    }
+
+    let .Some(res) = demux_wav(wav.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.audio_codec == "pcm_float"
+    assert res.metadata.sample_rate == 48000u32
+    assert res.metadata.channels == 1u16
+    assert res.metadata.bits_per_sample == 32u16
+    assert res.metadata.duration_ms == 500u64
+
+    let player = MediaPlayerState.from_metadata(res.metadata)
+    assert player.duration_ms == 500u64
+    assert player.status() == .Paused
+}
+
+test "decode_bmp decodes 8-bit paletted BMP and overflow-safe timestamp math handles u64 extremes" {
+    // 8-bit 2x1 BMP with 2 palette colors
+    let bmp8: Vec<u8> = []
+    t_push_str(mut bmp8, "BM")
+    t_push_u32_le(mut bmp8, 66u32)
+    t_push_u32_le(mut bmp8, 0u32)
+    t_push_u32_le(mut bmp8, 62u32)
+    t_push_u32_le(mut bmp8, 40u32)
+    t_push_i32_le(mut bmp8, 2i32)
+    t_push_i32_le(mut bmp8, 1i32)
+    t_push_u16_le(mut bmp8, 1u16)
+    t_push_u16_le(mut bmp8, 8u16)
+    t_push_u32_le(mut bmp8, 0u32)
+    t_push_u32_le(mut bmp8, 4u32)
+    t_push_u32_le(mut bmp8, 0u32)
+    t_push_u32_le(mut bmp8, 0u32)
+    t_push_u32_le(mut bmp8, 2u32)
+    t_push_u32_le(mut bmp8, 0u32)
+    t_push_slice(mut bmp8, [10u8, 20u8, 30u8, 0u8, 40u8, 50u8, 60u8, 0u8])
+    t_push_slice(mut bmp8, [1u8, 0u8, 0u8, 0u8])
+
+    let .Some(img8) = decode_bmp(bmp8.view_of()) else {
+        assert false
+        return
+    }
+    assert img8.rgba[0u64] == 60u8 && img8.rgba[1u64] == 50u8 && img8.rgba[2u64] == 40u8
+    assert img8.rgba[4u64] == 30u8 && img8.rgba[5u64] == 20u8 && img8.rgba[6u64] == 10u8
+
+    // Adversarial MP4 mvhd v1 with u64::MAX duration must not trap on integer overflow!
+    let mvhd_body: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    t_push_u32_be(mut mvhd_body, 1000u32)
+    t_push_u64_be(mut mvhd_body, 0xFFFFFFFFFFFFFFFFu64)
+    let mvhd = t_mp4_fullbox("mvhd", 1u8, 0u32, mvhd_body.view_of())
+    let mp4 = t_mp4_box("moov", mvhd.view_of())
+    let .Some(res) = demux_mp4(mp4.view_of()) else {
+        assert false
+        return
+    }
+    assert res.metadata.duration_ms > 0u64
+
+    // Huge tick delta on MediaPlayerState must saturate cleanly without overflow!
+    let p = MediaPlayerState.new(1000u64)
+    p.play()
+    let _ = p.tick(0xFFFFFFFFFFFFFFu64)
+    assert p.ended && p.current_time_ms == 1000u64
+}

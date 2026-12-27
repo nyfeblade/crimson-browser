@@ -1,0 +1,473 @@
+/// Pure-Blood multi-frame animated GIF87a / GIF89a decoder (`crimson.media`).
+/// Supports Global & Local Color Tables, Graphic Control Extensions (delay, transparency,
+/// disposal methods 0/1/2/3), NETSCAPE2.0/ANIMEXTS1.0 loop count, 4-pass interlacing,
+/// and full variable-width LZW decompression (min code size 2..8, 4096-entry cap).
+namespace crimson.media
+
+priv const LZW_MAX_TABLE: u64 = 4096u64
+priv const LZW_NO_CODE: u16 = 0xFFFFu16
+
+@derive(Copy, Eq, Show)
+priv struct GifGce {
+    disposal: u8 = 0u8
+    delay_ms: u32 = 100u32
+    has_transparency: bool = false
+    transparent_index: u8 = 0u8
+}
+
+priv fn GifGce.default() -> GifGce {
+    GifGce {}
+}
+
+priv struct GifSubBlocks {
+    data: Vec<u8>
+    next_pos: u64
+}
+
+/// Decode a GIF87a or GIF89a byte stream into composed straight RGBA8 frames.
+pub fn decode_gif(bytes: [u8]) -> Option<AnimatedMedia> {
+    let n = bytes.len()
+    if n < 13u64 { return .None }
+    if bytes[0u64] != 0x47u8 || bytes[1u64] != 0x49u8 || bytes[2u64] != 0x46u8 || bytes[3u64] != 0x38u8 {
+        return .None
+    }
+    let ver = bytes[4u64]
+    if (ver != 0x37u8 && ver != 0x39u8) || bytes[5u64] != 0x61u8 {
+        return .None
+    }
+
+    let .Some(canvas_w16) = read_u16_le(bytes, 6u64) else { return .None }
+    let .Some(canvas_h16) = read_u16_le(bytes, 8u64) else { return .None }
+    let canvas_w = canvas_w16.to_u32()
+    let canvas_h = canvas_h16.to_u32()
+    let .Some(canvas_rgba_len) = checked_rgba_len(canvas_w, canvas_h) else { return .None }
+
+    let lsd_packed = bytes[10u64]
+    let has_gct = (lsd_packed & 0x80u8) != 0u8
+    let gct_bits = (lsd_packed & 0x07u8).to_u32()
+    let gct_entries: u64 = 1u64 << (gct_bits + 1u32).to_u64()
+    let pos: u64 = 13u64
+
+    let gct: Vec<u8> = []
+    if has_gct {
+        let gct_bytes = gct_entries * 3u64
+        if pos + gct_bytes > n { return .None }
+        gct = copy_byte_range(bytes, pos, gct_bytes)
+        pos += gct_bytes
+    }
+
+    let canvas: Vec<u8> = Vec.filled<u8>(canvas_rgba_len, 0u8)
+    let prev_canvas: Vec<u8> = Vec.filled<u8>(canvas_rgba_len, 0u8)
+    let frames: Vec<AnimationFrame> = []
+    let gce = GifGce.default()
+    let loop_count: u32 = 1u32
+
+    while pos < n {
+        let introducer = bytes[pos]
+        pos += 1u64
+
+        if introducer == 0x3Bu8 {
+            // GIF Trailer
+            break
+        }
+
+        if introducer == 0x21u8 {
+            // Extension block
+            if pos >= n { break }
+            let label = bytes[pos]
+            pos += 1u64
+            if label == 0xF9u8 {
+                // Graphic Control Extension
+                if pos >= n { break }
+                let blk_size = bytes[pos].to_u64()
+                pos += 1u64
+                if blk_size >= 4u64 && pos + blk_size <= n {
+                    let gce_packed = bytes[pos]
+                    let disposal = (gce_packed >> 2u8) & 0x07u8
+                    let has_trans = (gce_packed & 0x01u8) != 0u8
+                    let delay_cs = (read_u16_le(bytes, pos + 1u64) ?? 0u16).to_u32()
+                    let trans_idx = bytes[pos + 3u64]
+                    gce = GifGce {
+                        disposal
+                        delay_ms: if delay_cs == 0u32 { 100u32 } else { delay_cs * 10u32 }
+                        has_transparency: has_trans
+                        transparent_index: trans_idx
+                    }
+                    pos += blk_size
+                    pos = skip_gif_sub_blocks(bytes, pos)
+                } else {
+                    break
+                }
+            } else if label == 0xFFu8 {
+                // Application Extension (NETSCAPE2.0 / ANIMEXTS1.0 loop count)
+                if pos >= n { break }
+                let app_len = bytes[pos].to_u64()
+                pos += 1u64
+                if pos + app_len > n { break }
+                let app_name = read_ascii(bytes, pos, app_len)
+                pos += app_len
+                let sub = collect_gif_sub_blocks(bytes, pos)
+                pos = sub.next_pos
+                if (app_name == "NETSCAPE2.0" || app_name == "ANIMEXTS1.0") && sub.data.len() >= 3u64 {
+                    if sub.data[0u64] == 0x01u8 {
+                        let lc = read_u16_le(sub.data.view_of(), 1u64) ?? 0u16
+                        loop_count = lc.to_u32()
+                    }
+                }
+            } else {
+                pos = skip_gif_sub_blocks(bytes, pos)
+            }
+            continue
+        }
+
+        if introducer == 0x2Cu8 {
+            // Image Descriptor
+            if frames.len() >= MAX_GIF_FRAMES { break }
+            if pos + 9u64 > n { break }
+            let .Some(left16) = read_u16_le(bytes, pos) else { break }
+            let .Some(top16) = read_u16_le(bytes, pos + 2u64) else { break }
+            let .Some(img_w16) = read_u16_le(bytes, pos + 4u64) else { break }
+            let .Some(img_h16) = read_u16_le(bytes, pos + 6u64) else { break }
+            let img_packed = bytes[pos + 8u64]
+            pos += 9u64
+
+            let left = left16.to_u32()
+            let top = top16.to_u32()
+            let img_w = img_w16.to_u32()
+            let img_h = img_h16.to_u32()
+            let has_lct = (img_packed & 0x80u8) != 0u8
+            let interlaced = (img_packed & 0x40u8) != 0u8
+            let lct_bits = (img_packed & 0x07u8).to_u32()
+            let lct_entries: u64 = 1u64 << (lct_bits + 1u32).to_u64()
+
+            let lct: Vec<u8> = []
+            if has_lct {
+                let lct_bytes = lct_entries * 3u64
+                if pos + lct_bytes > n { break }
+                lct = copy_byte_range(bytes, pos, lct_bytes)
+                pos += lct_bytes
+            }
+
+            if pos >= n { break }
+            let min_code_size = bytes[pos]
+            pos += 1u64
+            if min_code_size < 2u8 || min_code_size > 8u8 {
+                break
+            }
+
+            let sub = collect_gif_sub_blocks(bytes, pos)
+            pos = sub.next_pos
+
+            let expected_pixels = img_w.to_u64() * img_h.to_u64()
+            if expected_pixels == 0u64 || expected_pixels > MAX_IMAGE_PIXELS {
+                gce = GifGce.default()
+                continue
+            }
+
+            let .Some(indices) = gif_lzw_decompress(sub.data.view_of(), min_code_size, expected_pixels) else {
+                break
+            }
+
+            // Save canvas before drawing if Disposal Method 3 (Restore to Previous) is active.
+            if gce.disposal == 3u8 {
+                prev_canvas = canvas.clone()
+            }
+
+            let palette = if has_lct { lct.view_of() } else { gct.view_of() }
+            let interlace_map = if interlaced {
+                build_interlace_rows(img_h)
+            } else {
+                []
+            }
+
+            blit_gif_frame(
+                mut canvas,
+                canvas_w,
+                canvas_h,
+                left,
+                top,
+                img_w,
+                img_h,
+                indices.view_of(),
+                palette,
+                gce,
+                interlace_map.view_of()
+            )
+
+            frames.push(AnimationFrame {
+                width: canvas_w
+                height: canvas_h
+                delay_ms: gce.delay_ms
+                rgba: canvas.clone()
+            })
+
+            // Apply post-frame disposal for subsequent frames.
+            if gce.disposal == 2u8 {
+                clear_canvas_rect(mut canvas, canvas_w, canvas_h, left, top, img_w, img_h)
+            } else if gce.disposal == 3u8 {
+                canvas = prev_canvas.clone()
+            }
+
+            gce = GifGce.default()
+            continue
+        }
+
+        // Unknown block introducer: stop gracefully rather than spinning.
+        break
+    }
+
+    if frames.is_empty() { return .None }
+    .Some(AnimatedMedia {
+        kind: .Gif
+        frames: move frames
+        loop_count
+    })
+}
+
+/// Decompress GIF variable-width LZW byte stream (min_code_size in 2..=8, table cap 4096).
+pub fn gif_lzw_decompress(compressed: [u8], min_code_size: u8, expected_pixels: u64) -> Option<Vec<u8>> {
+    if min_code_size < 2u8 || min_code_size > 8u8 { return .None }
+    if expected_pixels > MAX_IMAGE_PIXELS { return .None }
+
+    let clear_code: u32 = 1u32 << min_code_size.to_u32()
+    let eoi_code: u32 = clear_code + 1u32
+    let first_free: u32 = clear_code + 2u32
+
+    let prefix: Vec<u16> = Vec.filled<u16>(LZW_MAX_TABLE, LZW_NO_CODE)
+    let suffix: Vec<u8> = Vec.filled<u8>(LZW_MAX_TABLE, 0u8)
+    for c in 0..clear_code.to_u64() {
+        suffix[c] = c.to_u8()
+    }
+
+    let stack: Vec<u8> = Vec.filled<u8>(LZW_MAX_TABLE, 0u8)
+    let out: Vec<u8> = Vec.with_capacity<u8>(expected_pixels)
+
+    let code_size: u32 = min_code_size.to_u32() + 1u32
+    let next_code: u32 = first_free
+    let prev_code: u32 = LZW_NO_CODE.to_u32()
+    let prev_first: u8 = 0u8
+
+    let bit_buf: u64 = 0u64
+    let bits_in_buf: u32 = 0u32
+    let byte_pos: u64 = 0u64
+    let src_len = compressed.len()
+
+    while out.len() < expected_pixels {
+        while bits_in_buf < code_size && byte_pos < src_len {
+            bit_buf = bit_buf | (compressed[byte_pos].to_u64() << bits_in_buf.to_u64())
+            bits_in_buf += 8u32
+            byte_pos += 1u64
+        }
+        if bits_in_buf < code_size {
+            break
+        }
+        let mask: u64 = (1u64 << code_size.to_u64()) - 1u64
+        let code: u32 = (bit_buf & mask).to_u32()
+        bit_buf = bit_buf >> code_size.to_u64()
+        bits_in_buf -= code_size
+
+        if code == clear_code {
+            code_size = min_code_size.to_u32() + 1u32
+            next_code = first_free
+            prev_code = LZW_NO_CODE.to_u32()
+            continue
+        }
+        if code == eoi_code {
+            break
+        }
+
+        let sp: u64 = 0u64
+        let walk: u32 = 0u32
+        if code < next_code {
+            walk = code
+        } else if code == next_code {
+            if prev_code == LZW_NO_CODE.to_u32() {
+                break
+            }
+            stack[sp] = prev_first
+            sp += 1u64
+            walk = prev_code
+        } else {
+            // Out-of-range LZW code in malformed input
+            break
+        }
+
+        // Unwind prefix chain safely (bounded by LZW_MAX_TABLE to prevent cycles).
+        let guard: u64 = 0u64
+        let first_byte: u8 = 0u8
+        while walk < LZW_MAX_TABLE.to_u32() && sp < LZW_MAX_TABLE && guard < LZW_MAX_TABLE {
+            let w_idx = walk.to_u64()
+            let ch = suffix[w_idx]
+            stack[sp] = ch
+            sp += 1u64
+            first_byte = ch
+            let p = prefix[w_idx]
+            if p == LZW_NO_CODE {
+                break
+            }
+            walk = p.to_u32()
+            guard += 1u64
+        }
+
+        // Emit decoded bytes in forward order.
+        while sp > 0u64 && out.len() < expected_pixels {
+            sp -= 1u64
+            out.push(stack[sp])
+        }
+
+        if prev_code != LZW_NO_CODE.to_u32() && next_code < LZW_MAX_TABLE.to_u32() {
+            let n_idx = next_code.to_u64()
+            prefix[n_idx] = prev_code.to_u16()
+            suffix[n_idx] = first_byte
+            next_code += 1u32
+            if next_code == (1u32 << code_size) && code_size < 12u32 {
+                code_size += 1u32
+            }
+        }
+
+        prev_code = code
+        prev_first = first_byte
+    }
+
+    .Some(move out)
+}
+
+priv fn build_interlace_rows(img_h: u32) -> Vec<u32> {
+    let rows: Vec<u32> = Vec.with_capacity<u32>(img_h.to_u64())
+    let y: u32 = 0u32
+    while y < img_h {
+        rows.push(y)
+        y += 8u32
+    }
+    y = 4u32
+    while y < img_h {
+        rows.push(y)
+        y += 8u32
+    }
+    y = 2u32
+    while y < img_h {
+        rows.push(y)
+        y += 4u32
+    }
+    y = 1u32
+    while y < img_h {
+        rows.push(y)
+        y += 2u32
+    }
+    rows
+}
+
+priv fn blit_gif_frame(
+    mut canvas: Vec<u8>,
+    canvas_w: u32,
+    canvas_h: u32,
+    left: u32,
+    top: u32,
+    img_w: u32,
+    img_h: u32,
+    indices: [u8],
+    palette: [u8],
+    gce: GifGce,
+    interlace_map: [u32]
+) {
+    let idx_len = indices.len()
+    let pal_len = palette.len()
+    let use_interlace = interlace_map.len() == img_h.to_u64()
+    for row in 0..img_h.to_u64() {
+        let local_y = if use_interlace { interlace_map[row] } else { row.to_u32() }
+        let dst_y = top + local_y
+        if dst_y >= canvas_h { continue }
+        let row_src_base = row * img_w.to_u64()
+        let row_dst_base = dst_y.to_u64() * canvas_w.to_u64()
+        for col in 0..img_w.to_u64() {
+            let src_i = row_src_base + col
+            if src_i >= idx_len { return }
+            let dst_x = left + col.to_u32()
+            if dst_x >= canvas_w { continue }
+            let color_idx = indices[src_i]
+            if gce.has_transparency && color_idx == gce.transparent_index {
+                continue
+            }
+            let p_off = color_idx.to_u64() * 3u64
+            let dst_off = (row_dst_base + dst_x.to_u64()) * 4u64
+            if p_off + 2u64 < pal_len {
+                canvas[dst_off] = palette[p_off]
+                canvas[dst_off + 1u64] = palette[p_off + 1u64]
+                canvas[dst_off + 2u64] = palette[p_off + 2u64]
+                canvas[dst_off + 3u64] = 255u8
+            } else {
+                canvas[dst_off] = 0u8
+                canvas[dst_off + 1u64] = 0u8
+                canvas[dst_off + 2u64] = 0u8
+                canvas[dst_off + 3u64] = 255u8
+            }
+        }
+    }
+}
+
+priv fn clear_canvas_rect(mut canvas: Vec<u8>, canvas_w: u32, canvas_h: u32, left: u32, top: u32, w: u32, h: u32) {
+    let x_end = if left + w > canvas_w { canvas_w } else { left + w }
+    let y_end = if top + h > canvas_h { canvas_h } else { top + h }
+    let y = top
+    while y < y_end {
+        let row_base = y.to_u64() * canvas_w.to_u64()
+        let x = left
+        while x < x_end {
+            let off = (row_base + x.to_u64()) * 4u64
+            canvas[off] = 0u8
+            canvas[off + 1u64] = 0u8
+            canvas[off + 2u64] = 0u8
+            canvas[off + 3u64] = 0u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn copy_byte_range(bytes: [u8], start: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    for i in 0..count {
+        out.push(bytes[start + i])
+    }
+    out
+}
+
+priv fn skip_gif_sub_blocks(bytes: [u8], start: u64) -> u64 {
+    let n = bytes.len()
+    let pos = start
+    while pos < n {
+        let sub_len = bytes[pos].to_u64()
+        pos += 1u64
+        if sub_len == 0u64 {
+            return pos
+        }
+        if pos + sub_len > n {
+            return n
+        }
+        pos += sub_len
+    }
+    n
+}
+
+priv fn collect_gif_sub_blocks(bytes: [u8], start: u64) -> GifSubBlocks {
+    let n = bytes.len()
+    let pos = start
+    let out: Vec<u8> = []
+    while pos < n {
+        let sub_len = bytes[pos].to_u64()
+        pos += 1u64
+        if sub_len == 0u64 {
+            return GifSubBlocks { data: move out, next_pos: pos }
+        }
+        let avail = n - pos
+        let take = if sub_len > avail { avail } else { sub_len }
+        for i in 0..take {
+            out.push(bytes[pos + i])
+        }
+        pos += take
+        if take < sub_len {
+            return GifSubBlocks { data: move out, next_pos: n }
+        }
+    }
+    GifSubBlocks { data: move out, next_pos: n }
+}
