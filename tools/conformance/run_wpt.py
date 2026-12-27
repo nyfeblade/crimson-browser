@@ -644,6 +644,661 @@ def build_wpt_cases() -> list[tuple[str, str, int, int, Callable[[dict], tuple[b
         ),
     )
 
+    # --- Phase 8D WPT Expansion (36..78) ---
+
+    # 36. display: contents in Flex container
+    add(
+        "display_contents_in_flex",
+        page(
+            "<div style='display:flex;width:400px;'>"
+            "<div style='display:contents;'>"
+            "<section style='width:100px;height:30px;'></section>"
+            "<article style='width:120px;height:30px;'></article>"
+            "</div></div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 0)
+            and approx(by_tag(t, "article")[0]["x"], 100)
+            and approx(by_tag(t, "section")[0]["y"], by_tag(t, "article")[0]["y"]),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 37. display: contents in CSS Grid container
+    add(
+        "display_contents_in_grid",
+        page(
+            "<div style='display:grid;grid-template-columns:100px 150px;width:250px;'>"
+            "<div style='display:contents;'>"
+            "<section style='height:30px;'></section>"
+            "<article style='height:30px;'></article>"
+            "</div></div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 0)
+            and approx(by_tag(t, "section")[0]["w"], 100)
+            and approx(by_tag(t, "article")[0]["x"], 100)
+            and approx(by_tag(t, "article")[0]["w"], 150),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 38. CSS Grid named lines [content-start] .. [content-end]
+    add(
+        "grid_named_lines_placement",
+        page(
+            "<div style='display:grid;grid-template-columns:[full-start] 80px [content-start] 1fr [content-end] 80px [full-end];width:400px;'>"
+            "<section style='grid-column:content-start / content-end;height:40px;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 80)
+            and approx(by_tag(t, "section")[0]["w"], 240),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 39. CSS Grid named lines multiple items
+    add(
+        "grid_named_lines_two_columns",
+        page(
+            "<div style='display:grid;grid-template-columns:[nav-start] 120px [nav-end main-start] 1fr [main-end];width:520px;'>"
+            "<nav style='grid-column:nav-start / nav-end;height:50px;'></nav>"
+            "<main style='grid-column:main-start / main-end;height:50px;'></main>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "nav")[0]["x"], 0)
+            and approx(by_tag(t, "nav")[0]["w"], 120)
+            and approx(by_tag(t, "main")[0]["x"], 120)
+            and approx(by_tag(t, "main")[0]["w"], 400),
+            f"nav={by_tag(t, 'nav')[0]} main={by_tag(t, 'main')[0]}",
+        ),
+    )
+
+    # 40. CSS Grid minmax(min, fr) floor enforcement
+    add(
+        "grid_minmax_min_fr_floor",
+        page(
+            "<div style='display:grid;grid-template-columns:minmax(220px, 1fr) 1fr;width:300px;'>"
+            "<section style='height:30px;'></section>"
+            "<article style='height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 220)
+            and approx(by_tag(t, "article")[0]["x"], 220),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 41. CSS Grid explicit grid-row and grid-column placement
+    add(
+        "grid_explicit_row_col_coords",
+        page(
+            "<div style='display:grid;grid-template-columns:100px 100px;grid-template-rows:40px 50px;width:200px;'>"
+            "<section style='grid-column:2;grid-row:2;height:50px;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 100)
+            and approx(by_tag(t, "section")[0]["y"], 40)
+            and approx(by_tag(t, "section")[0]["w"], 100),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 42. Flexbox §4.5 column automatic min-height
+    add(
+        "flex_column_auto_min_height",
+        page(
+            "<div style='display:flex;flex-direction:column;height:100px;width:200px;'>"
+            "<section style='flex-shrink:1;'><div style='height:80px;'></div></section>"
+            "<article style='flex-shrink:1;height:60px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["h"], 80)
+            and approx(by_tag(t, "article")[0]["y"], 80),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 43. Flexbox §8.1 margin-left: auto pushes item to end
+    add(
+        "flex_margin_left_auto",
+        page(
+            "<div style='display:flex;width:400px;'>"
+            "<section style='width:100px;height:30px;'></section>"
+            "<article style='width:80px;height:30px;margin-left:auto;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 0)
+            and approx(by_tag(t, "article")[0]["x"], 320),
+            f"sec.x={by_tag(t, 'section')[0]['x']} art.x={by_tag(t, 'article')[0]['x']}",
+        ),
+    )
+
+    # 44. Flexbox §8.1 margin: 0 auto centers single flex item
+    add(
+        "flex_margin_auto_center_item",
+        page(
+            "<div style='display:flex;width:400px;'>"
+            "<section style='width:120px;height:30px;margin-left:auto;margin-right:auto;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 140)
+            and approx(by_tag(t, "section")[0]["w"], 120),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 45. Flexbox flex-direction: row-reverse
+    add(
+        "flex_direction_row_reverse",
+        page(
+            "<div style='display:flex;flex-direction:row-reverse;width:400px;'>"
+            "<section style='width:100px;height:30px;'></section>"
+            "<article style='width:80px;height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 300)
+            and approx(by_tag(t, "article")[0]["x"], 220),
+            f"sec.x={by_tag(t, 'section')[0]['x']} art.x={by_tag(t, 'article')[0]['x']}",
+        ),
+    )
+
+    # 46. Flexbox flex-direction: column-reverse
+    add(
+        "flex_direction_column_reverse",
+        page(
+            "<div style='display:flex;flex-direction:column-reverse;height:200px;width:200px;'>"
+            "<section style='height:40px;'></section>"
+            "<article style='height:60px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["y"], 160)
+            and approx(by_tag(t, "article")[0]["y"], 100),
+            f"sec.y={by_tag(t, 'section')[0]['y']} art.y={by_tag(t, 'article')[0]['y']}",
+        ),
+    )
+
+    # 47. Flexbox align-self overrides align-items (flex-end & center)
+    add(
+        "flex_align_self_override",
+        page(
+            "<div style='display:flex;align-items:flex-start;width:300px;'>"
+            "<aside style='width:60px;height:120px;'></aside>"
+            "<section style='width:80px;height:40px;align-self:flex-end;'></section>"
+            "<article style='width:80px;height:40px;align-self:center;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "aside")[0]["y"], 0)
+            and approx(by_tag(t, "section")[0]["y"], 80)
+            and approx(by_tag(t, "article")[0]["y"], 40),
+            f"ys={[by_tag(t, tag)[0]['y'] for tag in ('aside', 'section', 'article')]}",
+        ),
+    )
+
+    # 48. Flexbox justify-content: space-around
+    add(
+        "flex_justify_space_around",
+        page(
+            "<div style='display:flex;justify-content:space-around;width:400px;'>"
+            "<section style='width:100px;height:30px;'></section>"
+            "<article style='width:100px;height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 50)
+            and approx(by_tag(t, "article")[0]["x"], 250),
+            f"sec.x={by_tag(t, 'section')[0]['x']} art.x={by_tag(t, 'article')[0]['x']}",
+        ),
+    )
+
+    # 49. Flexbox justify-content: space-evenly
+    add(
+        "flex_justify_space_evenly",
+        page(
+            "<div style='display:flex;justify-content:space-evenly;width:350px;'>"
+            "<section style='width:100px;height:30px;'></section>"
+            "<article style='width:100px;height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 50)
+            and approx(by_tag(t, "article")[0]["x"], 200),
+            f"sec.x={by_tag(t, 'section')[0]['x']} art.x={by_tag(t, 'article')[0]['x']}",
+        ),
+    )
+
+    # 50. Flexbox flex-basis overrides width
+    add(
+        "flex_basis_overrides_width",
+        page(
+            "<div style='display:flex;width:400px;'>"
+            "<section style='width:80px;flex-basis:180px;height:30px;'></section>"
+            "<article style='flex-basis:120px;height:30px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 180)
+            and approx(by_tag(t, "article")[0]["x"], 180)
+            and approx(by_tag(t, "article")[0]["w"], 120),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 51. position: sticky preserves in-flow geometry and containing block bounds
+    add(
+        "position_sticky_flow_bounds",
+        page(
+            "<div style='height:400px;width:300px;'>"
+            "<section style='position:sticky;top:20px;width:100px;height:40px;'></section>"
+            "<article style='height:200px;'></article>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 100)
+            and approx(by_tag(t, "section")[0]["h"], 40)
+            and approx(by_tag(t, "article")[0]["y"], 40),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 52. position: fixed anchors to viewport
+    add(
+        "position_fixed_viewport_anchor",
+        page(
+            "<div style='margin-top:100px;margin-left:100px;'>"
+            "<section style='position:fixed;top:15px;left:25px;width:90px;height:35px;'></section>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["x"], 25)
+            and approx(by_tag(t, "section")[0]["y"], 15)
+            and approx(by_tag(t, "section")[0]["w"], 90),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 53. <canvas> default intrinsic size (300x150)
+    add(
+        "canvas_default_intrinsic_size",
+        page("<canvas></canvas>"),
+        lambda t: (
+            approx(by_tag(t, "canvas")[0]["w"], 300)
+            and approx(by_tag(t, "canvas")[0]["h"], 150),
+            f"canvas={by_tag(t, 'canvas')[0]}",
+        ),
+    )
+
+    # 54. <canvas> HTML width/height attribute sizing vs CSS override
+    add(
+        "canvas_attr_and_css_sizing",
+        page(
+            "<canvas width='420' height='210'></canvas>"
+            "<canvas width='420' height='210' style='width:150px;height:75px;'></canvas>"
+        ),
+        lambda t: (
+            len(by_tag(t, "canvas")) == 2
+            and approx(by_tag(t, "canvas")[0]["w"], 420)
+            and approx(by_tag(t, "canvas")[0]["h"], 210)
+            and approx(by_tag(t, "canvas")[1]["w"], 150)
+            and approx(by_tag(t, "canvas")[1]["h"], 75),
+            f"canvases={[(c['w'], c['h']) for c in by_tag(t, 'canvas')]}",
+        ),
+    )
+
+    # 55. object-fit box sizing on replaced <img>
+    add(
+        "object_fit_box_sizing",
+        page(
+            "<img width='100' height='50' style='width:200px;height:150px;object-fit:contain;'>"
+            "<img width='100' height='50' style='width:120px;height:120px;object-fit:cover;'>"
+        ),
+        lambda t: (
+            len(by_tag(t, "img")) == 2
+            and approx(by_tag(t, "img")[0]["w"], 200)
+            and approx(by_tag(t, "img")[0]["h"], 150)
+            and approx(by_tag(t, "img")[1]["w"], 120)
+            and approx(by_tag(t, "img")[1]["h"], 120),
+            f"imgs={[(c['w'], c['h']) for c in by_tag(t, 'img')]}",
+        ),
+    )
+
+    # 56. CSS counters + ::before layout without crashing or collapsing
+    add(
+        "css_counters_before_layout",
+        page(
+            "<ul><li>Alpha</li><li>Beta</li><li>Gamma</li></ul>",
+            css="ul{counter-reset:item;margin:0;padding:0;list-style:none;} li::before{counter-increment:item;content:counter(item) '. ';} li{margin:0;padding:0;width:240px;height:24px;}",
+        ),
+        lambda t: (
+            len(by_tag(t, "li")) == 3
+            and approx(by_tag(t, "li")[0]["w"], 240)
+            and approx(by_tag(t, "li")[1]["y"], 24)
+            and approx(by_tag(t, "li")[2]["y"], 48),
+            f"lis={[(b['y'], b['w'], b['h']) for b in by_tag(t, 'li')]}",
+        ),
+    )
+
+    # 57. Media Queries Level 4: range syntax (a <= width <= b) match
+    mq_range_html = page(
+        "<section style='height:25px;'></section>",
+        css="section{width:100px;} @media (400px <= width <= 900px){section{width:275px;}}",
+    )
+    add(
+        "mq_l4_range_between_match",
+        mq_range_html,
+        lambda t: (approx(by_tag(t, "section")[0]["w"], 275), f"w={by_tag(t, 'section')[0]['w']}"),
+        w=700,
+        h=600,
+    )
+
+    # 58. Media Queries Level 4: range syntax outside bounds
+    add(
+        "mq_l4_range_between_miss",
+        mq_range_html,
+        lambda t: (approx(by_tag(t, "section")[0]["w"], 100), f"w={by_tag(t, 'section')[0]['w']}"),
+        w=350,
+        h=600,
+    )
+
+    # 59. Media Queries Level 4: `or` combinator
+    add(
+        "mq_l4_or_combinator",
+        page(
+            "<section style='height:20px;'></section>",
+            css="section{width:100px;} @media (max-width: 200px) or (min-width: 700px){section{width:444px;}}",
+        ),
+        lambda t: (approx(by_tag(t, "section")[0]["w"], 444), f"w={by_tag(t, 'section')[0]['w']}"),
+        w=800,
+        h=600,
+    )
+
+    # 60. Media Queries Level 4: `calc()` inside media feature
+    add(
+        "mq_l4_calc_feature",
+        page(
+            "<section style='height:20px;'></section>",
+            css="section{width:100px;} @media (min-width: calc(400px + 200px)){section{width:222px;}}",
+        ),
+        lambda t: (approx(by_tag(t, "section")[0]["w"], 222), f"w={by_tag(t, 'section')[0]['w']}"),
+        w=800,
+        h=600,
+    )
+
+    # 61. Media Queries Level 4: `<=` and `>=` comparisons
+    add(
+        "mq_l4_le_ge_operators",
+        page(
+            "<section style='height:20px;'></section><article style='height:20px;'></article>",
+            css="section,article{width:50px;} @media (width >= 600px){section{width:320px;}} @media (height <= 600px){article{width:260px;}}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 320)
+            and approx(by_tag(t, "article")[0]["w"], 260),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+        w=800,
+        h=600,
+    )
+
+    # 62. :root custom properties + var(--x, fallback)
+    add(
+        "css_root_vars_and_fallback",
+        page(
+            "<section style='height:20px;'></section><article style='height:20px;'></article>",
+            css=":root{--panel-w:250px;} section{width:var(--panel-w);} article{width:var(--undef, 175px);}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 250)
+            and approx(by_tag(t, "article")[0]["w"], 175),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 63. CSS custom property inheritance and local override
+    add(
+        "css_var_inheritance_override",
+        page(
+            "<div class='outer'><section style='height:20px;'></section>"
+            "<div class='inner'><article style='height:20px;'></article></div></div>",
+            css=".outer{--sz:200px;} .inner{--sz:125px;} section,article{width:var(--sz);}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 200)
+            and approx(by_tag(t, "article")[0]["w"], 125),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 64. :is() selector list matching
+    add(
+        "selector_is_list",
+        page(
+            "<article style='height:20px;'></article><nav style='height:20px;'></nav><aside style='width:80px;height:20px;'></aside>",
+            css=":is(article, nav){width:140px;}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "article")[0]["w"], 140)
+            and approx(by_tag(t, "nav")[0]["w"], 140)
+            and approx(by_tag(t, "aside")[0]["w"], 80),
+            f"ws={[by_tag(t, tag)[0]['w'] for tag in ('article', 'nav', 'aside')]}",
+        ),
+    )
+
+    # 65. :where() zero specificity overridden by simple type selector
+    add(
+        "selector_where_zero_specificity",
+        page(
+            "<footer id='f' class='x' style='height:20px;'></footer>",
+            css=":where(#f.x){width:99px;} footer{width:210px;}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "footer")[0]["w"], 210),
+            f"footer.w={by_tag(t, 'footer')[0]['w']} (expected 210)",
+        ),
+    )
+
+    # 66. :has() relational parent selector
+    add(
+        "selector_has_child_match",
+        page(
+            "<section style='height:20px;'><span>hit</span></section>"
+            "<section style='height:20px;'><em>miss</em></section>",
+            css="section{width:100px;} section:has(> span){width:320px;}",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 320)
+            and approx(by_tag(t, "section")[1]["w"], 100),
+            f"secs={[s['w'] for s in by_tag(t, 'section')]}",
+        ),
+    )
+
+    # 67. :nth-child(2n+1) vs :nth-child(2n) zebra sizing
+    add(
+        "selector_nth_child_odd_even",
+        page(
+            "<ul><li>1</li><li>2</li><li>3</li><li>4</li></ul>",
+            css="ul{margin:0;padding:0;list-style:none;} li{height:20px;} li:nth-child(2n+1){width:200px;} li:nth-child(2n){width:300px;}",
+        ),
+        lambda t: (
+            [round(b["w"]) for b in by_tag(t, "li")] == [200, 300, 200, 300],
+            f"li widths={[b['w'] for b in by_tag(t, 'li')]}",
+        ),
+    )
+
+    # 68. @layer explicit cascade order overrides source order
+    add(
+        "css_cascade_layer_precedence",
+        page(
+            "<aside style='height:20px;'></aside>",
+            css="@layer base, theme; @layer theme { aside { width: 310px; } } @layer base { aside { width: 90px; } }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "aside")[0]["w"], 310),
+            f"aside.w={by_tag(t, 'aside')[0]['w']} (expected 310)",
+        ),
+    )
+
+    # 69. Unlayered styles beat @layer declarations
+    add(
+        "css_unlayered_beats_layer",
+        page(
+            "<aside id='box' style='height:20px;'></aside>",
+            css="@layer high { #box { width: 90px; } } aside { width: 270px; }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "aside")[0]["w"], 270),
+            f"aside.w={by_tag(t, 'aside')[0]['w']} (expected 270)",
+        ),
+    )
+
+    # 70. CSS Nesting with `&` child combinator
+    add(
+        "css_nesting_ampersand_child",
+        page(
+            "<div class='card'><section style='height:25px;'></section></div><section style='height:25px;'></section>",
+            css="section{width:90px;} .card { width: 400px; & > section { width: 180px; } }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 180)
+            and approx(by_tag(t, "section")[1]["w"], 90),
+            f"secs={[s['w'] for s in by_tag(t, 'section')]}",
+        ),
+    )
+
+    # 71. CSS Nesting with `&` compound class selector
+    add(
+        "css_nesting_ampersand_compound",
+        page(
+            "<section class='btn'></section><section class='btn primary'></section>",
+            css=".btn { width: 100px; height: 25px; &.primary { width: 240px; } }",
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 100)
+            and approx(by_tag(t, "section")[1]["w"], 240),
+            f"secs={[s['w'] for s in by_tag(t, 'section')]}",
+        ),
+    )
+
+    # 72. border-radius per-corner syntax preserves box geometry
+    add(
+        "border_radius_per_corner_box",
+        page(
+            "<section style='width:120px;height:80px;border:4px solid #333;border-radius:10px 20px 30px 40px;box-sizing:border-box;'></section>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 120)
+            and approx(by_tag(t, "section")[0]["h"], 80),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+    )
+
+    # 73. box-sizing: border-box with asymmetric padding & border
+    add(
+        "box_sizing_asymmetric_padding_border",
+        page(
+            "<section style='box-sizing:border-box;width:200px;height:100px;padding:10px 20px 30px 40px;border:5px solid #000;'>"
+            "<article style='width:100%;height:20px;'></article>"
+            "</section>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 200)
+            and approx(by_tag(t, "section")[0]["h"], 100)
+            and approx(by_tag(t, "article")[0]["w"], 130)
+            and approx(by_tag(t, "article")[0]["x"], 45),
+            f"sec={by_tag(t, 'section')[0]} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
+    # 74. HTML Table border-collapse: collapse vs separate spacing
+    add(
+        "table_border_collapse_vs_separate",
+        page(
+            "<table style='width:200px;border-collapse:collapse;'>"
+            "<tr><td style='width:100px;height:30px;border:2px solid #000;'>A</td><td style='width:100px;height:30px;border:2px solid #000;'>B</td></tr>"
+            "</table>"
+            "<table style='width:200px;border-collapse:separate;border-spacing:10px;'>"
+            "<tr><td style='height:30px;'>C</td><td style='height:30px;'>D</td></tr>"
+            "</table>"
+        ),
+        lambda t: (
+            len(by_tag(t, "table")) == 2
+            and len(by_tag(t, "td")) == 4
+            and approx(by_tag(t, "td")[1]["x"], by_tag(t, "td")[0]["x"] + by_tag(t, "td")[0]["w"], eps=4.0)
+            and by_tag(t, "td")[3]["x"] > by_tag(t, "td")[2]["x"],
+            f"tds={[(c['x'], c['w']) for c in by_tag(t, 'td')]}",
+        ),
+    )
+
+    # 75. CSS min() and max() math functions
+    add(
+        "css_min_max_functions",
+        page(
+            "<section style='width:min(300px, 50%);height:25px;'></section>"
+            "<article style='width:max(250px, 20%);height:25px;'></article>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 300)
+            and approx(by_tag(t, "article")[0]["w"], 250),
+            f"sec.w={by_tag(t, 'section')[0]['w']} art.w={by_tag(t, 'article')[0]['w']}",
+        ),
+    )
+
+    # 76. Viewport units (vw / vh) sizing
+    add(
+        "css_viewport_units_vw_vh",
+        page("<section style='width:50vw;height:25vh;'></section>"),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["w"], 400)
+            and approx(by_tag(t, "section")[0]["h"], 150),
+            f"sec={by_tag(t, 'section')[0]}",
+        ),
+        w=800,
+        h=600,
+    )
+
+    # 77. CSS Grid auto-fill / repeat with fixed tracks and row gap
+    add(
+        "grid_explicit_rows_and_column_gap",
+        page(
+            "<div style='display:grid;grid-template-columns:100px 100px;column-gap:30px;row-gap:15px;width:230px;'>"
+            "<section style='height:40px;'></section>"
+            "<article style='height:40px;'></article>"
+            "<aside style='height:40px;'></aside>"
+            "</div>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "article")[0]["x"], 130)
+            and approx(by_tag(t, "aside")[0]["x"], 0)
+            and approx(by_tag(t, "aside")[0]["y"], 55),
+            f"art={by_tag(t, 'article')[0]} aside={by_tag(t, 'aside')[0]}",
+        ),
+    )
+
+    # 78. min-height / max-height clamping on block boxes
+    add(
+        "min_max_height_clamp",
+        page(
+            "<section style='width:100px;height:20px;min-height:90px;'></section>"
+            "<article style='width:100px;height:200px;max-height:60px;'></article>"
+        ),
+        lambda t: (
+            approx(by_tag(t, "section")[0]["h"], 90)
+            and approx(by_tag(t, "article")[0]["h"], 60)
+            and approx(by_tag(t, "article")[0]["y"], 90),
+            f"sec.h={by_tag(t, 'section')[0]['h']} art={by_tag(t, 'article')[0]}",
+        ),
+    )
+
     return cases
 
 

@@ -4,6 +4,7 @@ Crimson Engineering Scorecard — tracks LOC, security invariants, binary sizes,
 """
 from __future__ import annotations
 
+import argparse
 import os
 import re
 import subprocess
@@ -60,7 +61,45 @@ def fmt_mb(p: Path) -> str:
     return f"{p.stat().st_size / (1024 * 1024):.2f} MB"
 
 
+def run_conformance_summary(cli_arg: str) -> bool:
+    suites = [
+        ("Test262", ROOT / "tools" / "conformance" / "run_test262.py"),
+        ("html5lib", ROOT / "tools" / "conformance" / "run_html5lib.py"),
+        ("WPT Layout", ROOT / "tools" / "conformance" / "run_wpt.py"),
+        ("Wasm 1.0", ROOT / "tools" / "conformance" / "run_wasm_spec.py"),
+    ]
+    print("\nConformance Self-Checks:")
+    all_ok = True
+    total_passed = 0
+    total_cases = 0
+    for label, script in suites:
+        cmd = [sys.executable, str(script), "--self-check"]
+        if cli_arg:
+            cmd.extend(["--cli", cli_arg])
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        m = re.search(r"(\d+)/(\d+)\s+passed", res.stdout)
+        if m:
+            p, t = int(m.group(1)), int(m.group(2))
+            total_passed += p
+            total_cases += t
+            status = "PASS" if (res.returncode == 0 and p == t) else "FAIL"
+            print(f"  [{status}] {label:12s}: {p}/{t} passed")
+        else:
+            status = "PASS" if res.returncode == 0 else "FAIL"
+            print(f"  [{status}] {label:12s}: rc={res.returncode}")
+        if res.returncode != 0:
+            all_ok = False
+    if total_cases:
+        print(f"  Total        : {total_passed}/{total_cases} passed ({100.0 * total_passed / total_cases:.1f}%)")
+    return all_ok
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Crimson Engineering Scorecard")
+    ap.add_argument("--conformance", action="store_true", help="Also run Test262, html5lib, WPT, and Wasm 1.0 self-checks")
+    ap.add_argument("--cli", default="", help="Optional path to crimson-cli binary")
+    args = ap.parse_args()
+
     total_loc, total_files, per_pkg = count_loc()
     unsafe_hits, cap_violations = audit_security()
 
@@ -77,14 +116,18 @@ def main() -> int:
     for pkg, loc in sorted(per_pkg.items(), key=lambda kv: -kv[1])[:12]:
         print(f"  {pkg:24s} {loc:8,d} LOC")
 
-    cli = ROOT / "bin" / "crimson-cli"
-    if cli.exists():
+    cli = Path(args.cli) if args.cli else (ROOT / "bin" / "crimson-cli")
+    if cli.exists() and not args.conformance:
         print("\nLive Single-Core Benchmark (about:crimson, 50 iters):")
         b = subprocess.run([str(cli), "bench", "about:crimson", "50"], capture_output=True, text=True)
         for line in b.stdout.splitlines():
             print("  " + line)
 
-    return 0 if (unsafe_hits == 0 and not cap_violations) else 1
+    conf_ok = True
+    if args.conformance:
+        conf_ok = run_conformance_summary(args.cli)
+
+    return 0 if (unsafe_hits == 0 and not cap_violations and conf_ok) else 1
 
 
 if __name__ == "__main__":

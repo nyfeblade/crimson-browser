@@ -101,6 +101,67 @@ SELF_CHECK_VECTORS = [
     ("adoption_agency_formatting", "<b><i>hi</b> there</i>", ["<b>", "<i>", "hi", "there"], []),
     ("deeply_nested_tags", ("<div>" * 24) + "<span id='leaf'>deep</span>" + ("</div>" * 24), ["id=\"leaf\"", "deep"], []),
     ("implicit_html_head_body", "<span>bare fragment</span>", ["<html>", "<head>", "<body>", "<span>", "bare fragment"], []),
+
+    # --- Phase 8D Expansion: Foster Parenting, RCDATA, Adoption Agency, Semantic/Media/Foreign HTML5 ---
+    # Foster parenting inside tables
+    ("foster_parent_div_in_table", "<table><div>fostered</div><tr><td>cell</td></tr></table>", ["<div>", "fostered", "<table>", "<tbody>", "<td>", "cell"], []),
+    ("foster_parent_text_in_table", "<table>stray text<tr><td>ok</td></tr></table>", ["stray text", "<table>", "<tbody>", "<td>", "ok"], []),
+    ("foster_parent_p_in_tbody", "<table><tbody><p>escaped</p><tr><td>v</td></tr></tbody></table>", ["<p>", "escaped", "<table>", "<tbody>", "<td>"], []),
+
+    # Misnested formatting / adoption agency edge cases
+    ("adoption_agency_b_i_u", "<b>1<i>2<u>3</b>4</i>5</u>", ["<b>", "<i>", "<u>", "1", "2", "3", "4", "5"], []),
+    ("adoption_agency_nested_links", "<a href='/1'>one<a href='/2'>two</a></a>", ["href=\"/1\"", "href=\"/2\"", "one", "two"], []),
+    ("adoption_agency_strong_em", "<strong>alpha<em>beta</strong>gamma</em>", ["<strong>", "<em>", "alpha", "beta", "gamma"], []),
+
+    # Form controls: <select>, <option>, <optgroup>, <fieldset>, <legend>, <datalist>
+    ("select_optgroup_options", "<select name='s'><optgroup label='G1'><option value='1'>One<option value='2'>Two</optgroup><optgroup label='G2'><option value='3'>Three</optgroup></select>", ["<select", "<optgroup", "label=\"G1\"", "label=\"G2\"", "<option", "One", "Two", "Three"], []),
+    ("select_selected_disabled_opts", "<select><option disabled>Pick<option selected value='ok'>Ready</select>", ["<select>", "<option", "disabled", "selected", "Ready"], []),
+    ("fieldset_legend_label", "<form><fieldset><legend>Account</legend><label for='u'>User</label><input id='u' required></fieldset></form>", ["<fieldset>", "<legend>", "Account", "<label", "for=\"u\"", "required"], []),
+
+    # RCDATA: <textarea> and <title>
+    ("textarea_rcdata_entities_tags", "<textarea name='bio'><b>not bold</b> &amp; &lt;safe&gt;</textarea><p>after</p>", ["<textarea", "<b>not bold</b> & <safe>", "<p>", "after"], ["<b>"]),
+    ("title_rcdata_entities_tags", "<!DOCTYPE html><html><head><title><span>Crimson</span> &amp; V8</title></head><body><p>ok</p></body></html>", ["<title>", "<span>Crimson</span> & V8", "<p>"], ["<span>"]),
+    ("textarea_closing_tag_case", "<textarea>hello</TEXTAREA><div>done</div>", ["<textarea>", "hello", "<div>", "done"], []),
+
+    # Table sections: <colgroup>, <col>, <thead>, <tbody>, <tfoot>
+    ("table_colgroup_span_cols", "<table><colgroup span='2'></colgroup><colgroup><col class='a'><col class='b'></colgroup><tbody><tr><td>1</td><td>2</td></tr></tbody></table>", ["<colgroup", "span=\"2\"", "<col", "class=\"a\"", "class=\"b\"", "<tbody>"], []),
+    ("table_thead_tbody_tfoot_order", "<table><thead><tr><th>H</th></tr></thead><tfoot><tr><td>F</td></tr></tfoot><tbody><tr><td>B</td></tr></tbody></table>", ["<thead>", "<th>", "<tfoot>", "<tbody>", "<td>"], []),
+    ("table_implicit_td_tr_in_tfoot", "<table><tfoot><tr><td>Sum<td>42</table>", ["<tfoot>", "<tr>", "<td>", "Sum", "42"], []),
+
+    # Description lists, figures & semantic landmarks
+    ("dl_dt_dd_multiple", "<dl><dt>HTML<dd>Markup<dd>Hypertext<dt>CSS<dd>Styles</dl>", ["<dl>", "<dt>", "<dd>", "HTML", "Markup", "Hypertext", "CSS", "Styles"], []),
+    ("figure_figcaption", "<figure><img src='chart.png' alt='Perf'><figcaption>Fig 1: Latency</figcaption></figure>", ["<figure>", "<img", "<figcaption>", "Fig 1: Latency"], []),
+    ("semantic_landmarks_layout", "<header><nav><a href='/'>Home</a></nav></header><main><article><section><h1>News</h1></section></article><aside>Side</aside></main><footer>End</footer>", ["<header>", "<nav>", "<main>", "<article>", "<section>", "<aside>", "<footer>", "News"], []),
+
+    # Media & Canvas elements
+    ("canvas_with_fallback", "<canvas id='gl' width='640' height='480'>No canvas</canvas>", ["<canvas", "id=\"gl\"", "width=\"640\"", "height=\"480\"", "No canvas"], []),
+    ("video_audio_multi_source", "<video controls width='320'><source src='v.mp4' type='video/mp4'><source src='v.webm' type='video/webm'><track kind='captions' src='en.vtt'></video><audio controls><source src='a.ogg' type='audio/ogg'></audio>", ["<video", "<source", "video/mp4", "video/webm", "<track", "<audio", "audio/ogg"], []),
+
+    # SVG & MathML foreign elements
+    ("svg_text_defs_lineargradient", "<svg viewBox='0 0 200 100'><defs><linearGradient id='g'><stop offset='0%'/></linearGradient></defs><text x='10' y='20'>Hi</text></svg>", ["<svg", "<defs>", "<linearGradient", "<stop", "<text", "Hi"], []),
+    ("svg_polyline_polygon_line", "<svg><line x1='0' y1='0' x2='10' y2='10'/><polygon points='0,0 10,0 5,10'/></svg>", ["<svg>", "<line", "<polygon"], []),
+    ("mathml_mrow_msup_msqrt", "<math><mrow><msup><mi>x</mi><mn>2</mn></msup><mo>+</mo><msqrt><mi>y</mi></msqrt></mrow></math>", ["<math>", "<mrow>", "<msup>", "<msqrt>", "<mi>", "<mn>", "<mo>"], []),
+
+    # Tricky named, decimal & hex character references
+    ("entities_nbsp_ndash_hellip_euro", "<p>&nbsp;&ndash;&hellip;&euro;&trade;</p>", ["\u00a0", "–", "…", "€", "™"], []),
+    ("entities_math_arrows", "<p>&le; &ge; &ne; &larr; &rarr; &times; &divide;</p>", ["≤", "≥", "≠", "←", "→", "×", "÷"], []),
+    ("entities_numeric_zero_and_upper_hex", "<p>&#x2605; &#X2713; &#8364;</p>", ["★", "✓", "€"], []),
+    ("entities_unknown_preserved", "<p>&zzzzunknown; &amp; ok</p>", ["&zzzzunknown; & ok"], []),
+    ("entities_legacy_not_prefix", "<p>&notarealentity;</p>", ["¬arealentity;"], []),
+
+    # Comments edge cases
+    ("comments_abrupt_closing", "<div><!--><!---><p>survived</p></div>", ["<div>", "<!--", "<p>", "survived"], []),
+    ("comments_double_dash_inside", "<div><!-- a -- b --><p>after</p></div>", ["<div>", "<!--", "<p>", "after"], []),
+    ("comments_before_doctype_and_after", "<!-- pre --><!DOCTYPE html><html><body><p>mid</p></body></html><!-- post -->", ["<!--", "<html>", "<body>", "<p>", "mid"], []),
+
+    # Malformed end tags & recovery
+    ("malformed_stray_end_tags", "</p></div></span><section>recovered</section></footer>", ["<section>", "recovered"], []),
+    ("malformed_mismatched_end_tags", "<div><span>alpha</div></span><p>beta</p>", ["<div>", "<span>", "alpha", "<p>", "beta"], []),
+    ("malformed_unclosed_tags_eof", "<article><div class='wrap'><p>unclosed text", ["<article>", "<div", "class=\"wrap\"", "<p>", "unclosed text"], []),
+
+    # Head metadata: <base>, <meta>, <link>, <noscript>
+    ("head_base_and_security_meta", "<!DOCTYPE html><html><head><base href='https://example.org/docs/'><meta http-equiv='Content-Security-Policy' content=\"default-src 'self'\"><meta name='referrer' content='no-referrer'><link rel='canonical' href='https://example.org/docs/home'></head><body>ok</body></html>", ["<base", "href=\"https://example.org/docs/\"", "http-equiv=\"Content-Security-Policy\"", "name=\"referrer\"", "rel=\"canonical\""], []),
+    ("head_style_and_script_module", "<!DOCTYPE html><html><head><script type='module' src='/app.mjs'></script><noscript><p>no js</p></noscript></head><body><main>hi</main></body></html>", ["<script", "type=\"module\"", "<noscript>", "<main>", "hi"], []),
 ]
 
 

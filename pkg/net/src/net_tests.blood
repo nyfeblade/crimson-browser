@@ -1695,3 +1695,395 @@ test "fetch_method returns HTTP 4xx/5xx responses as Ok with status and decompre
         assert r_def.status == 200u16 && r_def.body_text() == msg
     }
 }
+
+// ============================================================================
+// Phase 8D: Live Transport Security (HSTS, Mixed-Content L2, CSP L3, COOP/COEP)
+// ============================================================================
+
+test "fetch_with_options and fetch_method populate security headers on FetchResponse" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let hdrs = make_stub_headers([
+            HeaderPair { name: "Content-Type", value: "text/html" }
+            HeaderPair { name: "Content-Security-Policy", value: "default-src 'self'; script-src https://cdn.example" }
+            HeaderPair { name: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" }
+            HeaderPair { name: "Cross-Origin-Opener-Policy", value: "same-origin" }
+            HeaderPair { name: "Cross-Origin-Embedder-Policy", value: "require-corp" }
+            HeaderPair { name: "Cross-Origin-Resource-Policy", value: "same-origin" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/secure-page" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move hdrs, body: std.bytes.of_str("<h1>Secure</h1>") }
+        })
+
+        let resp = fetch_with_options("https://app.example/secure-page", RequestOptions.default(), mut jar)
+        assert resp.status == 200u16
+        assert resp.csp_header == "default-src 'self'; script-src https://cdn.example"
+        assert resp.hsts_header == "max-age=31536000; includeSubDomains"
+        assert resp.coop_header == "same-origin"
+        assert resp.coep_header == "require-corp"
+        assert resp.corp_header == "same-origin"
+        assert is_cross_origin_isolated(resp)
+
+        let .Ok(resp2) = fetch_method("GET", "https://app.example/secure-page", RequestBody.empty(), mut jar) else {
+            assert false
+            return
+        }
+        assert resp2.csp_header == "default-src 'self'; script-src https://cdn.example"
+        assert resp2.hsts_header == "max-age=31536000; includeSubDomains"
+        assert resp2.coop_header == "same-origin"
+        assert resp2.coep_header == "require-corp"
+        assert resp2.corp_header == "same-origin"
+    }
+}
+
+test "FetchResponse.clone_resp and ResourceCache preserve security headers" {
+    let orig = FetchResponse {
+        url: "https://site.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: std.bytes.of_str("ok")
+        error: .None
+        csp_header: "default-src 'none'"
+        hsts_header: "max-age=86400"
+        coop_header: "same-origin"
+        coep_header: "credentialless"
+        corp_header: "same-site"
+    }
+    let cloned = orig.clone_resp()
+    assert cloned.csp_header == "default-src 'none'"
+    assert cloned.hsts_header == "max-age=86400"
+    assert cloned.coop_header == "same-origin"
+    assert cloned.coep_header == "credentialless"
+    assert cloned.corp_header == "same-site"
+
+    let cache = ResourceCache.default()
+    cache.put("https://site.example/", orig)
+    let .Some(hit) = cache.get("https://site.example/") else {
+        assert false
+        return
+    }
+    assert hit.from_cache
+    assert hit.csp_header == "default-src 'none'"
+    assert hit.hsts_header == "max-age=86400"
+    assert hit.coop_header == "same-origin"
+    assert hit.coep_header == "credentialless"
+    assert hit.corp_header == "same-site"
+}
+
+test "fetch_cached_conditional preserves and refreshes security headers on 304" {
+    provide { http.Client.Stub(.empty()) } {
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        cache.put("https://sec.example/page", FetchResponse {
+            url: "https://sec.example/page"
+            status: 200u16
+            content_type: "text/html"
+            body: std.bytes.of_str("cached-body")
+            error: .None
+            etag: "\"v1\""
+            csp_header: "default-src 'self'"
+            coop_header: "same-origin"
+            coep_header: "require-corp"
+        })
+        let hdrs304 = make_stub_headers([
+            HeaderPair { name: "ETag", value: "\"v1\"" }
+            HeaderPair { name: "Strict-Transport-Security", value: "max-age=7200" }
+            HeaderPair { name: "Cross-Origin-Resource-Policy", value: "same-origin" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/page" }
+            reply: http.StubReply.Ok { status: 304u16, headers: move hdrs304, body: [] }
+        })
+
+        let resp = fetch_cached_conditional("https://sec.example/page", mut cache, mut jar)
+        assert resp.not_modified && resp.from_cache
+        assert resp.body_text() == "cached-body"
+        assert resp.csp_header == "default-src 'self'"
+        assert resp.hsts_header == "max-age=7200"
+        assert resp.coop_header == "same-origin"
+        assert resp.coep_header == "require-corp"
+        assert resp.corp_header == "same-origin"
+    }
+}
+
+test "SecurityContext.new upgrades preloaded HSTS hosts for http and ws" {
+    let ctx = SecurityContext.new("https://github.com/crimson")
+    let .Ok(u1) = ctx.prepare_request_url("http://github.com/crimson/engine", .Fetch) else {
+        assert false
+        return
+    }
+    assert u1 == "https://github.com/crimson/engine"
+
+    let .Ok(u2) = ctx.prepare_request_url("http://api.google.com:80/v1/query", .Fetch) else {
+        assert false
+        return
+    }
+    assert u2 == "https://api.google.com/v1/query"
+
+    let .Ok(u3) = ctx.prepare_request_url("ws://github.com/ws", .WebSocket) else {
+        assert false
+        return
+    }
+    assert u3 == "wss://github.com/ws"
+}
+
+test "SecurityContext.ingest_response_headers stores HTTPS HSTS and ignores insecure HTTP HSTS" {
+    let ctx = SecurityContext.empty("https://bank.example/home")
+    let https_resp = FetchResponse {
+        url: "https://bank.example/home"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        hsts_header: "max-age=31536000; includeSubDomains"
+    }
+    ctx.ingest_response_headers("https://bank.example/home", https_resp, 1700000000000u64)
+
+    let .Ok(up_root) = ctx.prepare_request_url("http://bank.example/api", .Fetch) else {
+        assert false
+        return
+    }
+    assert up_root == "https://bank.example/api"
+
+    let .Ok(up_sub) = ctx.prepare_request_url("http://pay.bank.example/tx", .Fetch) else {
+        assert false
+        return
+    }
+    assert up_sub == "https://pay.bank.example/tx"
+
+    // HTTP-delivered HSTS MUST be ignored per RFC 6797 §8.1
+    let http_ctx = SecurityContext.empty("http://plain.example/")
+    let http_resp = FetchResponse {
+        url: "http://plain.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        hsts_header: "max-age=31536000"
+    }
+    http_ctx.ingest_response_headers("http://plain.example/", http_resp, 1700000000000u64)
+    let .Ok(stay_http) = http_ctx.prepare_request_url("http://plain.example/asset.js", .Script) else {
+        assert false
+        return
+    }
+    assert stay_http == "http://plain.example/asset.js"
+}
+
+test "SecurityContext.ingest_response_headers honors max-age=0 removal and expiry pruning" {
+    let ctx = SecurityContext.empty("http://portal.example/")
+    let set_resp = FetchResponse {
+        url: "https://short.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        hsts_header: "max-age=60"
+    }
+    ctx.ingest_response_headers("https://short.example/", set_resp, 1000000u64)
+    let .Ok(u_active) = ctx.prepare_request_url("http://short.example/x", .Image) else {
+        assert false
+        return
+    }
+    assert u_active == "https://short.example/x"
+
+    // Later timestamp past 1000s + 60s prunes expired dynamic entry
+    let later_resp = FetchResponse {
+        url: "https://other.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+    }
+    ctx.ingest_response_headers("https://other.example/", later_resp, 2000000u64)
+    let .Ok(u_expired) = ctx.prepare_request_url("http://short.example/x", .Image) else {
+        assert false
+        return
+    }
+    assert u_expired == "http://short.example/x"
+
+    // Re-add and explicitly remove with max-age=0
+    ctx.ingest_response_headers("https://short.example/", set_resp, 2000000u64)
+    let clear_resp = FetchResponse {
+        url: "https://short.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        hsts_header: "max-age=0"
+    }
+    ctx.ingest_response_headers("https://short.example/", clear_resp, 2001000u64)
+    let .Ok(u_removed) = ctx.prepare_request_url("http://short.example/x", .Image) else {
+        assert false
+        return
+    }
+    assert u_removed == "http://short.example/x"
+}
+
+test "SecurityContext.prepare_request_url blocks active mixed content on HTTPS pages" {
+    let ctx = SecurityContext.empty("https://secure.example/app")
+    assert ctx.prepare_request_url("http://cdn.example/app.js", .Script).is_err()
+    assert ctx.prepare_request_url("http://cdn.example/site.css", .Stylesheet).is_err()
+    assert ctx.prepare_request_url("http://api.example/data", .Fetch).is_err()
+    assert ctx.prepare_request_url("http://api.example/xhr", .Xhr).is_err()
+    assert ctx.prepare_request_url("http://embed.example/frame", .Iframe).is_err()
+    assert ctx.prepare_request_url("ws://rt.example/sock", .WebSocket).is_err()
+    assert ctx.prepare_request_url("http://fonts.example/a.woff2", .Font).is_err()
+    assert ctx.prepare_request_url("http://cdn.example/worker.js", .Worker).is_err()
+
+    // HTTPS and loopback targets remain allowed
+    assert ctx.prepare_request_url("https://cdn.example/app.js", .Script) == .Ok("https://cdn.example/app.js")
+    assert ctx.prepare_request_url("http://localhost:8080/dev.js", .Script) == .Ok("http://localhost:8080/dev.js")
+}
+
+test "SecurityContext.prepare_request_url auto-upgrades passive mixed content" {
+    let ctx = SecurityContext.empty("https://secure.example/gallery")
+    assert ctx.prepare_request_url("http://media.example/photo.png", .Image) == .Ok("https://media.example/photo.png")
+    assert ctx.prepare_request_url("http://media.example/track.mp3", .Audio) == .Ok("https://media.example/track.mp3")
+    assert ctx.prepare_request_url("http://media.example/clip.mp4", .Video) == .Ok("https://media.example/clip.mp4")
+}
+
+test "SecurityContext.prepare_request_url blocks passive mixed content under CSP block-all-mixed-content" {
+    let ctx = SecurityContext.empty("https://strict.example/")
+    let resp = FetchResponse {
+        url: "https://strict.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        csp_header: "block-all-mixed-content"
+    }
+    ctx.ingest_response_headers("https://strict.example/", resp, 1000u64)
+    assert ctx.prepare_request_url("http://img.example/a.jpg", .Image).is_err()
+    assert ctx.prepare_request_url("http://img.example/a.mp4", .Video).is_err()
+    assert ctx.prepare_request_url("https://img.example/a.jpg", .Image) == .Ok("https://img.example/a.jpg")
+}
+
+test "SecurityContext.prepare_request_url applies CSP upgrade-insecure-requests before mixed content" {
+    let ctx = SecurityContext.empty("https://upgraded.example/")
+    let resp = FetchResponse {
+        url: "https://upgraded.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        csp_header: "upgrade-insecure-requests; script-src https://cdn.example"
+    }
+    ctx.ingest_response_headers("https://upgraded.example/", resp, 1000u64)
+
+    let .Ok(up_script) = ctx.prepare_request_url("http://cdn.example/bundle.js", .Script) else {
+        assert false
+        return
+    }
+    assert up_script == "https://cdn.example/bundle.js"
+    assert ctx.prepare_request_url("http://evil.example/bad.js", .Script).is_err()
+}
+
+test "SecurityContext.prepare_request_url enforces CSP Level 3 directives per ResourceContext" {
+    let ctx = SecurityContext.empty("https://app.example/dashboard")
+    let resp = FetchResponse {
+        url: "https://app.example/dashboard"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        csp_header: "default-src 'self'; script-src https://scripts.example; img-src https: data:"
+    }
+    ctx.ingest_response_headers("https://app.example/dashboard", resp, 1000u64)
+
+    assert ctx.prepare_request_url("https://scripts.example/main.js", .Script) == .Ok("https://scripts.example/main.js")
+    assert ctx.prepare_request_url("https://other.example/evil.js", .Script).is_err()
+    assert ctx.prepare_request_url("https://app.example/api/v1", .Fetch) == .Ok("https://app.example/api/v1")
+    assert ctx.prepare_request_url("https://thirdparty.example/api", .Fetch).is_err()
+    assert ctx.prepare_request_url("https://any-cdn.example/pic.webp", .Image) == .Ok("https://any-cdn.example/pic.webp")
+    assert ctx.prepare_request_url("data:image/png;base64,AA==", .Image) == .Ok("data:image/png;base64,AA==")
+    assert ctx.prepare_request_url("https://other.example/a.css", .Stylesheet).is_err()
+}
+
+test "SecurityContext.prepare_request_url resolves relative and protocol-relative URLs" {
+    let ctx = SecurityContext.empty("https://app.example/docs/index.html")
+    let resp = FetchResponse {
+        url: "https://app.example/docs/index.html"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        csp_header: "default-src 'self' https://cdn.example"
+    }
+    ctx.ingest_response_headers("https://app.example/docs/index.html", resp, 1000u64)
+
+    assert ctx.prepare_request_url("/static/app.js", .Script) == .Ok("https://app.example/static/app.js")
+    assert ctx.prepare_request_url("//cdn.example/lib.js", .Script) == .Ok("https://cdn.example/lib.js")
+    assert ctx.prepare_request_url("//blocked.example/x.js", .Script).is_err()
+}
+
+test "SecurityContext.prepare_request_url allows HTTP subresources on plain HTTP pages without HSTS" {
+    let ctx = SecurityContext.empty("http://legacy.example/index.html")
+    assert ctx.prepare_request_url("http://legacy.example/app.js", .Script) == .Ok("http://legacy.example/app.js")
+    assert ctx.prepare_request_url("http://assets.example/logo.png", .Image) == .Ok("http://assets.example/logo.png")
+}
+
+test "SecurityContext.prepare_request_url rejects empty URLs and honors default-src none" {
+    let ctx = SecurityContext.empty("https://locked.example/")
+    assert ctx.prepare_request_url("   ", .Fetch).is_err()
+    let resp = FetchResponse {
+        url: "https://locked.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+        csp_header: "default-src 'none'"
+    }
+    ctx.ingest_response_headers("https://locked.example/", resp, 1000u64)
+    assert ctx.prepare_request_url("https://locked.example/a.js", .Script).is_err()
+    assert ctx.prepare_request_url("https://locked.example/a.png", .Image).is_err()
+}
+
+test "is_cross_origin_isolated validates COOP and COEP header combinations" {
+    let base = FetchResponse {
+        url: "https://iso.example/"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        error: .None
+    }
+    assert !is_cross_origin_isolated(base)
+
+    let r1 = base.clone_resp()
+    r1.coop_header = "same-origin"
+    r1.coep_header = "require-corp"
+    assert is_cross_origin_isolated(r1)
+
+    let r2 = base.clone_resp()
+    r2.coop_header = "SAME-ORIGIN; report-to=\"coop-ep\""
+    r2.coep_header = "credentialless; report-to=\"coep-ep\""
+    assert is_cross_origin_isolated(r2)
+
+    let r3 = base.clone_resp()
+    r3.coop_header = "same-origin-allow-popups"
+    r3.coep_header = "require-corp"
+    assert !is_cross_origin_isolated(r3)
+
+    let r4 = base.clone_resp()
+    r4.coop_header = "same-origin"
+    r4.coep_header = "unsafe-none"
+    assert !is_cross_origin_isolated(r4)
+}
+
+test "resource_context_to_csp_directive maps all ResourceContext variants" {
+    assert resource_context_to_csp_directive(.Script) == .ScriptSrc
+    assert resource_context_to_csp_directive(.Worker) == .ScriptSrc
+    assert resource_context_to_csp_directive(.Stylesheet) == .StyleSrc
+    assert resource_context_to_csp_directive(.Image) == .ImgSrc
+    assert resource_context_to_csp_directive(.Audio) == .MediaSrc
+    assert resource_context_to_csp_directive(.Video) == .MediaSrc
+    assert resource_context_to_csp_directive(.Xhr) == .ConnectSrc
+    assert resource_context_to_csp_directive(.Fetch) == .ConnectSrc
+    assert resource_context_to_csp_directive(.WebSocket) == .ConnectSrc
+    assert resource_context_to_csp_directive(.Iframe) == .FrameSrc
+    assert resource_context_to_csp_directive(.Object) == .ObjectSrc
+    assert resource_context_to_csp_directive(.Font) == .FontSrc
+    assert resource_context_to_csp_directive(.FormAction) == .DefaultSrc
+}
