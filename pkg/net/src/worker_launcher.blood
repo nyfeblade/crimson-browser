@@ -1,0 +1,151 @@
+/// Host Multi-Process Sandboxed Worker Launcher & Stdin/Stdout Pipe Bridge (`crimson.net`).
+/// Converts a pure `crimson.sandbox.SandboxSpawnSpec` into a scrubbed `std.sys.Command`,
+/// spawns the child process with piped stdin/stdout via `std.sys.spawn_stdin`, and exchanges
+/// CRC32-verified `crimson.ipc.WorkerRequest` / `WorkerResponse` packets with strict role validation.
+namespace crimson.net
+
+/// Convert a validated `crimson.sandbox.SandboxSpawnSpec` into a `std.sys.Command` with
+/// strictly scrubbed environment (`env: .Some(...)`, never inheriting parent secrets).
+pub fn command_from_spawn_spec(
+    spec: crimson.sandbox.SandboxSpawnSpec
+) -> Result<std.sys.Command, str> {
+    if crimson.sandbox.validate_spawn_spec(spec) is .Err(err) {
+        return .Err(err)
+    }
+    let cmd = std.sys.command(spec.program)
+    for a in spec.args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(spec.env_strings())
+    .Ok(move cmd)
+}
+
+/// Live host handle to a spawned sandboxed renderer worker communicating over stdin/stdout pipes.
+pub linear struct SandboxedWorkerProcess {
+    priv child: std.sys.PipeChild
+    priv decoder: crimson.ipc.WorkerStreamDecoder
+    priv origin: str
+    priv read_timeout_ns: u64
+}
+
+pub fn SandboxedWorkerProcess.origin(proc: SandboxedWorkerProcess) -> str {
+    proc.origin.clone()
+}
+
+/// Spawn a sandboxed child worker process from `spec` using `std.sys.spawn_stdin`.
+pub fn SandboxedWorkerProcess.spawn(
+    spec: crimson.sandbox.SandboxSpawnSpec
+    read_timeout_ms: u64
+) -> Result<SandboxedWorkerProcess, str> needs { std.sys.Process } {
+    let cmd = match command_from_spawn_spec(spec) {
+        .Ok(c) => c
+        .Err(err) => return .Err(err)
+    }
+    let spawned = try { std.sys.spawn_stdin(cmd)? }
+    match move spawned {
+        .Err(io_err) => .Err("failed to spawn sandboxed worker: $io_err")
+        .Ok(child) => {
+            let eff_ms = if read_timeout_ms == 0u64 { 10000u64 } else { read_timeout_ms }
+            .Ok(SandboxedWorkerProcess {
+                child: move child
+                decoder: crimson.ipc.WorkerStreamDecoder.new()
+                origin: spec.origin.clone()
+                read_timeout_ns: eff_ms * 1_000_000u64
+            })
+        }
+    }
+}
+
+/// Spawn a raw `std.sys.Command` wrapped in the framed worker IPC pipe (useful for test harnesses).
+pub fn SandboxedWorkerProcess.spawn_command(
+    cmd: std.sys.Command
+    origin: str
+    read_timeout_ms: u64
+) -> Result<SandboxedWorkerProcess, str> needs { std.sys.Process } {
+    let spawned = try { std.sys.spawn_stdin(cmd)? }
+    match move spawned {
+        .Err(io_err) => .Err("failed to spawn worker command: $io_err")
+        .Ok(child) => {
+            let eff_ms = if read_timeout_ms == 0u64 { 10000u64 } else { read_timeout_ms }
+            .Ok(SandboxedWorkerProcess {
+                child: move child
+                decoder: crimson.ipc.WorkerStreamDecoder.new()
+                origin: origin.clone()
+                read_timeout_ns: eff_ms * 1_000_000u64
+            })
+        }
+    }
+}
+
+/// Send a CRC32-framed `WorkerRequest` to the worker's stdin pipe.
+pub fn SandboxedWorkerProcess.send_request(
+    mut proc: SandboxedWorkerProcess
+    req: crimson.ipc.WorkerRequest
+) -> Result<(), str> needs { std.sys.Process } {
+    let wire = crimson.ipc.encode_worker_request(req)
+    let wr = try { proc.child.write_all(wire.view_of())? }
+    match wr {
+        .Ok(()) => .Ok(())
+        .Err(io_err) => .Err("worker stdin write failed: $io_err")
+    }
+}
+
+/// Read the next CRC32-verified, Worker-privilege-checked `WorkerResponse` from stdout.
+pub fn SandboxedWorkerProcess.recv_response(
+    mut proc: SandboxedWorkerProcess
+) -> Result<crimson.ipc.WorkerResponse, str> needs { std.sys.Process } {
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        match proc.decoder.next_packet_for(.Worker) {
+            .Packet { packet: .Response(resp), .. } => return .Ok(resp)
+            .Packet { packet: .Request(_), .. } => {
+                return .Err("privilege escalation: worker emitted WorkerRequest")
+            }
+            .Error(err) => return .Err(err)
+            .NeedMore => ()
+        }
+        tmp.clear()
+        let rd = try { proc.child.read_within(mut tmp, proc.read_timeout_ns)? }
+        match move rd {
+            .Err(io_err) => return .Err("worker stdout read failed: $io_err")
+            .Ok(nread) => {
+                if nread == 0u64 {
+                    return .Err("worker stdout closed unexpectedly (EOF)")
+                }
+                proc.decoder.push(tmp.view_of())
+            }
+        }
+    }
+}
+
+/// Send a single `WorkerRequest` and wait for its corresponding `WorkerResponse`.
+pub fn SandboxedWorkerProcess.round_trip(
+    mut proc: SandboxedWorkerProcess
+    req: crimson.ipc.WorkerRequest
+) -> Result<crimson.ipc.WorkerResponse, str> needs { std.sys.Process } {
+    if proc.send_request(req) is .Err(e) {
+        return .Err(e)
+    }
+    proc.recv_response()
+}
+
+/// Close stdin and wait for clean worker exit.
+pub fn SandboxedWorkerProcess.close(
+    move proc: SandboxedWorkerProcess
+) -> Result<std.sys.Exit, str> needs { std.sys.Process } {
+    let SandboxedWorkerProcess { child, .. } = proc
+    child.close_stdin()
+    let ex = try { child.close_exit()? }
+    match ex {
+        .Ok(exit) => .Ok(exit)
+        .Err(io_err) => .Err("worker exit failed: $io_err")
+    }
+}
+
+/// Immediately terminate the worker child process and close its pipes.
+pub fn SandboxedWorkerProcess.abort(
+    move proc: SandboxedWorkerProcess
+) needs { std.sys.Process } {
+    let SandboxedWorkerProcess { child, .. } = proc
+    child.abort()
+}

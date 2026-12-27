@@ -1,0 +1,126 @@
+/// Unit tests for `crimson.ipc` multi-process renderer worker binary protocol (`worker_protocol.blood`).
+namespace crimson.ipc
+
+test "worker protocol round-trips every WorkerRequest and WorkerResponse variant" {
+    let reqs: Vec<WorkerRequest> = [
+        .Ping(0x1122334455667788u64)
+        .Navigate {
+            url: "https://docs.python.org/3/"
+            html: "<!doctype html><h1>Python</h1>"
+            css: "body { color: #111; }"
+            viewport_w: 1280u32
+            viewport_h: 800u32
+            dpr: 2.0f32
+        }
+        .EvalJs { expr: "1 + 2 * 3" }
+        .RenderPng { width: 1280u32, height: 800u32 }
+        .ExtractMarkdown
+        .Shutdown
+    ]
+    for r in reqs {
+        let wire = encode_worker_request(r)
+        let decoded = decode_worker_request(wire.view_of())
+        match decoded {
+            .Ok(got) => assert got == r
+            .Err(_) => assert false
+        }
+    }
+
+    let resps: Vec<WorkerResponse> = [
+        .Pong(99u64)
+        .Navigated { title: "Python Docs", node_count: 142u32, box_count: 98u32, elapsed_us: 1850u64 }
+        .JsResult { value: "7", is_error: false }
+        .JsResult { value: "ReferenceError: x is not defined", is_error: true }
+        .Rendered { width: 1280u32, height: 800u32, byte_len: 48120u64, hash_hex: "deadbeef01234567" }
+        .Markdown { text: "# Python\n\nWelcome." }
+        .Error { code: 500u32, message: "layout failed" }
+        .AckShutdown
+    ]
+    for resp in resps {
+        let wire = encode_worker_response(resp)
+        let decoded = decode_worker_response(wire.view_of())
+        match decoded {
+            .Ok(got) => assert got == resp
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "worker protocol detects CRC32 tampering, bad magic, and 16 MB cap" {
+    let wire = encode_worker_request(.EvalJs { expr: "document.title" })
+    // Flip a bit in the payload -> CRC32 must catch it immediately.
+    let corrupted = wire.clone()
+    let last = corrupted.len() - 1u64
+    corrupted[last] = corrupted[last] ^ 0x01u8
+    assert decode_worker_packet(corrupted.view_of()) is .Error(_)
+
+    // Corrupt magic bytes -> rejected before reading payload.
+    let bad_magic = wire.clone()
+    bad_magic[0u64] = 0xFFu8
+    assert decode_worker_packet(bad_magic.view_of()) is .Error(_)
+
+    // Craft header advertising 16 MB + 1 byte -> rejected without allocating payload.
+    let oversized: Vec<u8> = []
+    push_u32_le(mut oversized, WORKER_PACKET_MAGIC)
+    push_u32_le(mut oversized, (WORKER_MAX_FRAME_BYTES + 1u64).to_u32())
+    push_u32_le(mut oversized, 0u32)
+    assert decode_worker_packet(oversized.view_of()) is .Error(_)
+}
+
+test "worker protocol enforces strict Broker vs Worker privilege separation" {
+    // Sandboxed Worker MUST NOT send WorkerRequest frames (privilege escalation).
+    let esc_req = WorkerPacket.Request(.Navigate {
+        url: "https://evil.test/"
+        html: ""
+        css: ""
+        viewport_w: 800u32
+        viewport_h: 600u32
+        dpr: 1.0f32
+    })
+    assert validate_worker_packet_privilege(.Worker, esc_req) is .Err(_)
+    assert validate_worker_packet_privilege(.Worker, .Request(.Shutdown)) is .Err(_)
+    assert validate_worker_packet_privilege(.Broker, .Response(.AckShutdown)) is .Err(_)
+
+    // Oversized or zero viewport dimensions rejected.
+    let bad_vp = WorkerPacket.Request(.RenderPng { width: 0u32, height: 600u32 })
+    assert validate_worker_packet_privilege(.Broker, bad_vp) is .Err(_)
+    let huge_vp = WorkerPacket.Request(.RenderPng { width: 32000u32, height: 600u32 })
+    assert validate_worker_packet_privilege(.Broker, huge_vp) is .Err(_)
+
+    // Stream decoder with Worker role poisons stream on forged request.
+    let dec = WorkerStreamDecoder.new()
+    let forged = encode_worker_request(.EvalJs { expr: "steal()" })
+    dec.push(forged.view_of())
+    assert dec.next_packet_for(.Worker) is .Error(_)
+    assert dec.is_poisoned()
+}
+
+test "worker stream decoder handles 1-byte trickle reads and coalesced packets" {
+    let p1 = encode_worker_request(.Ping(1u64))
+    let p2 = encode_worker_request(.ExtractMarkdown)
+    let p3 = encode_worker_request(.Shutdown)
+
+    let combined: Vec<u8> = []
+    combined.push_bytes(p1.view_of())
+    combined.push_bytes(p2.view_of())
+    combined.push_bytes(p3.view_of())
+
+    let dec = WorkerStreamDecoder.new()
+    let got: Vec<WorkerPacket> = []
+    for i in 0..combined.len() {
+        dec.push(combined.view_of()[i..i + 1u64])
+        while true {
+            match dec.next_packet_for(.Broker) {
+                .Packet { packet, .. } => got.push(move packet)
+                .NeedMore => break
+                .Error(_) => assert false
+            }
+        }
+    }
+    assert got.len() == 3u64
+    assert got[0u64] == .Request(.Ping(1u64))
+    assert got[1u64] == .Request(.ExtractMarkdown)
+    assert got[2u64] == .Request(.Shutdown)
+    assert dec.packets_decoded() == 3u64
+    assert dec.buffered_bytes() == 0u64
+}

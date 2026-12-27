@@ -1,0 +1,581 @@
+/// Phase 9 unit & integration tests for `crimson.net`:
+/// - Recursive CSS `@import` parser & fetcher (`css_imports.blood`)
+/// - Live RFC 6455 WebSocket client & loopback TCP echo server (`websocket_client.blood`)
+/// - Disk-backed per-origin persistent storage (`storage_store.blood`)
+/// - Host sandboxed worker process pipe bridge (`worker_launcher.blood`)
+namespace crimson.net
+
+// ============================================================================
+// 1. CSS `@import` Parser & Recursive Fetcher Tests
+// ============================================================================
+
+test "extract_css_import_urls handles all CSS syntax forms, comments, layers, and stops at rules" {
+    let css = """
+@charset "UTF-8";
+@layer reset, base;
+/* @import url("commented-out.css"); */
+@import url("basic.css");
+@import url('single.css');
+@import url(unquoted.css);
+@import "bare-double.css";
+@import 'bare-single.css';
+@import "media-only.css" screen and (min-width: 600px);
+@import url("layered.css") layer(base);
+@import url("semi;in;url.css") supports(display: grid);
+body { color: #222; }
+@import "ignored-after-style.css";
+"""
+    let urls = extract_css_import_urls(css)
+    assert urls.len() == 8u64
+    assert urls[0u64] == "basic.css"
+    assert urls[1u64] == "single.css"
+    assert urls[2u64] == "unquoted.css"
+    assert urls[3u64] == "bare-double.css"
+    assert urls[4u64] == "bare-single.css"
+    assert urls[5u64] == "media-only.css"
+    assert urls[6u64] == "layered.css"
+    assert urls[7u64] == "semi;in;url.css"
+
+    // Block `@layer` must stop `@import` scanning per CSS Cascade 5.
+    let block_layer_css = """
+@layer base {
+  body { margin: 0; }
+}
+@import "after-layer-block.css";
+"""
+    assert extract_css_import_urls(block_layer_css).is_empty()
+}
+
+test "inline_css_imports_with preserves cascade order, resolves relative URLs, blocks cycles, SSRF, and depth > 4" {
+    // Cascade order + relative URL resolution (`docs.python.org/3/_static/classic.css` -> `basic.css` -> `reset.css`)
+    let classic = "@import url(\"basic.css\");\n.classic { color: blue; }"
+    let inlined = inline_css_imports_with(
+        "https://docs.python.org/3/_static/classic.css"
+        classic
+        4u64
+        { url =>
+            if url == "https://docs.python.org/3/_static/basic.css" {
+                .Ok("@import \"reset.css\";\n.basic { color: black; }")
+            } else if url == "https://docs.python.org/3/_static/reset.css" {
+                .Ok(".reset { margin: 0; }")
+            } else {
+                .Err("not found: $url")
+            }
+        }
+    )
+    let p_reset = try { inlined.find(".reset")? }
+    let p_basic = try { inlined.find(".basic")? }
+    let p_classic = try { inlined.find(".classic")? }
+    assert p_reset is .Ok(_)
+    assert p_basic is .Ok(_)
+    assert p_classic is .Ok(_)
+    if p_reset is .Ok(r_i) && p_basic is .Ok(b_i) && p_classic is .Ok(c_i) {
+        assert r_i < b_i
+        assert b_i < c_i
+    }
+
+    // Cycle detection (a -> b -> a and self-import) terminates cleanly.
+    let fetched_count: u64 = 0u64
+    let cyc_out = inline_css_imports_with(
+        "https://site.example/a.css"
+        "@import \"b.css\";\n.a {}"
+        4u64
+        { url =>
+            fetched_count += 1u64
+            if url == "https://site.example/b.css" {
+                .Ok("@import \"a.css\";\n@import \"b.css\";\n.b {}")
+            } else {
+                .Err("unexpected")
+            }
+        }
+    )
+    assert fetched_count == 1u64
+    assert cyc_out.contains(".b {}")
+    assert cyc_out.contains(".a {}")
+
+    // Strict max_depth <= 4 cap even when caller passes 10.
+    let depth_out = inline_css_imports_with(
+        "https://d.example/d0.css"
+        "@import \"d1.css\";\n.d0 {}"
+        10u64
+        { url =>
+            if url == "https://d.example/d1.css" {
+                .Ok("@import \"d2.css\";\n.d1 {}")
+            } else if url == "https://d.example/d2.css" {
+                .Ok("@import \"d3.css\";\n.d2 {}")
+            } else if url == "https://d.example/d3.css" {
+                .Ok("@import \"d4.css\";\n.d3 {}")
+            } else if url == "https://d.example/d4.css" {
+                .Ok("@import \"d5.css\";\n.d4 {}")
+            } else if url == "https://d.example/d5.css" {
+                .Ok(".d5-should-not-inline {}")
+            } else {
+                .Err("404")
+            }
+        }
+    )
+    assert depth_out.contains(".d4 {}")
+    assert !depth_out.contains(".d5-should-not-inline")
+
+    // SSRF guard blocks private/loopback/file targets before calling fetcher.
+    let ssrf_calls: u64 = 0u64
+    let ssrf_out = inline_css_imports_with(
+        "https://public.example/style.css"
+        "@import \"http://127.0.0.1:8080/internal.css\";\n@import \"http://[::1]/x.css\";\n@import \"file:///etc/passwd\";\n.safe {}"
+        4u64
+        { _ =>
+            ssrf_calls += 1u64
+            .Ok(".pwned {}")
+        }
+    )
+    assert ssrf_calls == 0u64
+    assert !ssrf_out.contains(".pwned")
+    assert ssrf_out.contains(".safe {}")
+}
+
+test "fetch_stylesheet_with_imports fetches via http.Client stub and caches recursively" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/3/_static/classic.css"
+            200u16
+            "@import url(\"basic.css\");\nbody { background: #11303d; }"
+        )
+        http.ClientStubCtrl.on_get(
+            "/3/_static/basic.css"
+            200u16
+            "div.body { max-width: 800px; }"
+        )
+        let cache = ResourceCache.default()
+        let res = fetch_stylesheet_with_imports("https://docs.python.org/3/_static/classic.css", 4u64, mut cache)
+        assert res is .Ok(_)
+        if res is .Ok(css) {
+            assert css.contains("div.body { max-width: 800px; }")
+            assert css.contains("body { background: #11303d; }")
+            let p1 = try { css.find("div.body")? }
+            let p2 = try { css.find("background: #11303d")? }
+            if p1 is .Ok(i1) && p2 is .Ok(i2) {
+                assert i1 < i2
+            }
+        }
+        // SSRF root target rejected with 0 extra requests.
+        let blocked = fetch_stylesheet_with_imports("http://127.0.0.1/secret.css", 4u64, mut cache)
+        assert blocked is .Err(_)
+    }
+}
+
+// ============================================================================
+// 2. RFC 6455 WebSocket Codec & Real Local Loopback TCP E2E Tests
+// ============================================================================
+
+test "websocket rfc6455 accept key, upgrade parser, extended lengths, masking, and fragmentation" {
+    // RFC 6455 §1.3 official test vector
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let accept = ws_compute_accept_key(key)
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ws_verify_accept_key(key, accept)
+    assert !ws_verify_accept_key(key, "wrongAcceptKeyValue0000000=")
+
+    // URL parser
+    let u1 = parse_ws_url("ws://127.0.0.1:9001/ws?room=1")
+    assert u1 is .Ok(_)
+    if u1 is .Ok(p) {
+        assert !p.is_tls
+        assert p.host == "127.0.0.1"
+        assert p.port == 9001u16
+        assert p.target == "/ws?room=1"
+    }
+    let u2 = parse_ws_url("wss://echo.example.com/socket")
+    if u2 is .Ok(p) {
+        assert p.is_tls
+        assert p.port == 443u16
+    }
+    assert parse_ws_url("http://example.com/").is_err()
+    assert parse_ws_url("ws://example.com/#frag").is_err()
+
+    // Handshake 101 validator
+    let ok_http = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: chat\r\n\r\n"
+    let ok_bytes = std.bytes.of_str(ok_http)
+    let rep = ws_parse_upgrade_response(ok_bytes.view_of(), key)
+    assert rep is .Ok(.Some(_))
+    if rep is .Ok(.Some(r)) {
+        assert r.status == 101u16
+        assert r.selected_protocol == .Some("chat")
+    }
+
+    let bad_http = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: tampered==\r\n\r\n"
+    let bad_bytes = std.bytes.of_str(bad_http)
+    assert ws_parse_upgrade_response(bad_bytes.view_of(), key) is .Err(_)
+
+    // 16-bit extended length (126) masked client frame round-trip (300 bytes)
+    let payload_300: Vec<u8> = Vec.filled<u8>(300u64, 65u8)
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let wire_300 = ws_encode_client_frame(true, WS_OP_BINARY, payload_300.view_of(), mask)
+    assert (wire_300[1u64] & 0x7Fu8) == 126u8
+    assert (wire_300[1u64] & 0x80u8) == 0x80u8
+    match ws_decode_frame(wire_300.view_of(), true, WS_DEFAULT_MAX_FRAME_BYTES) {
+        .Frame { frame, consumed } => {
+            assert consumed == wire_300.len()
+            assert frame.fin
+            assert frame.opcode == WS_OP_BINARY
+            assert frame.payload.len() == 300u64
+            assert frame.payload[299u64] == 65u8
+        }
+        _ => assert false
+    }
+
+    // 64-bit extended length (127) unmasked server frame round-trip (70000 bytes)
+    let payload_70k: Vec<u8> = Vec.filled<u8>(70000u64, 66u8)
+    let wire_70k = ws_encode_frame(true, WS_OP_BINARY, payload_70k.view_of(), .None)
+    assert (wire_70k[1u64] & 0x7Fu8) == 127u8
+    match ws_decode_frame(wire_70k.view_of(), false, WS_DEFAULT_MAX_FRAME_BYTES) {
+        .Frame { frame, consumed } => {
+            assert consumed == wire_70k.len()
+            assert frame.payload.len() == 70000u64
+            assert frame.payload[69999u64] == 66u8
+        }
+        _ => assert false
+    }
+
+    // Fragmented Text message with interleaved Ping control frame
+    let asm = WsMessageAssembler.new(65536u64)
+    let f1 = WsWireFrame { fin: false, opcode: WS_OP_TEXT, masked: false, payload: std.bytes.of_str("Hello, ") }
+    let fp = WsWireFrame { fin: true, opcode: WS_OP_PING, masked: false, payload: std.bytes.of_str("hb") }
+    let f2 = WsWireFrame { fin: true, opcode: WS_OP_CONTINUATION, masked: false, payload: std.bytes.of_str("World!") }
+    assert asm.push_frame(move f1) == .Ok(.None)
+    assert asm.push_frame(move fp) == .Ok(.Some(.Ping(std.bytes.of_str("hb"))))
+    assert asm.push_frame(move f2) == .Ok(.Some(.Text("Hello, World!")))
+}
+
+priv fn ws_test_extract_key_header(req_text: str) -> Option<str> {
+    for line in req_text.split("\r\n") {
+        if find_byte_in(line, 58u8) is .Some(ci) {
+            let name = crimson.core.ascii_lower(line[0..ci].trim())
+            if name == "sec-websocket-key" {
+                return .Some(line[ci + 1u64..line.len()].trim())
+            }
+        }
+    }
+    .None
+}
+
+priv fn run_loopback_ws_echo_server(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+    let acc = try { std.sys.Net.accept(listener)? }
+    let client_fd = match move acc {
+        .Ok(fd) => fd
+        .Err(_) => return false
+    }
+
+    // 1. Read HTTP/1.1 Upgrade request
+    let rx: Vec<u8> = []
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let header_end: u64 = 0u64
+    while header_end == 0u64 {
+        tmp.clear()
+        let rd = try { std.sys.Net.recv_upto(client_fd, mut tmp, 4096u64)? }
+        match move rd {
+            .Ok(n) => {
+                if n == 0u64 {
+                    std.sys.Net.close_quiet(move client_fd)
+                    return false
+                }
+                rx.push_bytes(tmp.view_of())
+                if ws_find_crlfcrlf(rx.view_of()) is .Some(hend) {
+                    header_end = hend
+                }
+            }
+            .Err(_) => {
+                std.sys.Net.close_quiet(move client_fd)
+                return false
+            }
+        }
+    }
+    let req_text = std.text.from_utf8_slice(rx.view_of()[0..header_end]) ?? ""
+    let .Some(client_key) = ws_test_extract_key_header(req_text) else {
+        std.sys.Net.close_quiet(move client_fd)
+        return false
+    }
+    let accept_key = ws_compute_accept_key(client_key)
+    let resp_str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_key}\r\n\r\n"
+    let resp_bytes = std.bytes.of_str(resp_str)
+    if ws_tcp_send_all(client_fd, resp_bytes.view_of()) is .Err(_) {
+        std.sys.Net.close_quiet(move client_fd)
+        return false
+    }
+
+    let frame_buf: Vec<u8> = []
+    if header_end < rx.len() {
+        frame_buf.push_bytes(rx.view_of()[header_end..rx.len()])
+    }
+    let fpos: u64 = 0u64
+
+    // 2. Echo masked client frames back as unmasked server frames until Close
+    let saw_close = false
+    while !saw_close {
+        if fpos < frame_buf.len() {
+            let unread = frame_buf.view_of()[fpos..frame_buf.len()]
+            match ws_decode_frame(unread, true, WS_DEFAULT_MAX_FRAME_BYTES) {
+                .Frame { frame, consumed } => {
+                    fpos += consumed
+                    if frame.opcode == WS_OP_TEXT {
+                        let txt = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                        if txt.starts_with("frag:") {
+                            let body = txt[5..txt.len()].clone()
+                            let mid = body.len() / 2u64
+                            let p1 = std.bytes.of_str(body[0..mid].clone())
+                            let p2 = std.bytes.of_str(body[mid..body.len()].clone())
+                            let w1 = ws_encode_frame(false, WS_OP_TEXT, p1.view_of(), .None)
+                            let w2 = ws_encode_frame(true, WS_OP_CONTINUATION, p2.view_of(), .None)
+                            let _ = ws_tcp_send_all(client_fd, w1.view_of())
+                            let _ = ws_tcp_send_all(client_fd, w2.view_of())
+                        } else {
+                            let w = ws_encode_frame(true, WS_OP_TEXT, frame.payload.view_of(), .None)
+                            let _ = ws_tcp_send_all(client_fd, w.view_of())
+                        }
+                    } else if frame.opcode == WS_OP_BINARY {
+                        let w = ws_encode_frame(true, WS_OP_BINARY, frame.payload.view_of(), .None)
+                        let _ = ws_tcp_send_all(client_fd, w.view_of())
+                    } else if frame.opcode == WS_OP_PING {
+                        let w = ws_encode_frame(true, WS_OP_PONG, frame.payload.view_of(), .None)
+                        let _ = ws_tcp_send_all(client_fd, w.view_of())
+                    } else if frame.opcode == WS_OP_CLOSE {
+                        let w = ws_encode_frame(true, WS_OP_CLOSE, frame.payload.view_of(), .None)
+                        let _ = ws_tcp_send_all(client_fd, w.view_of())
+                        saw_close = true
+                    }
+                    continue
+                }
+                .Error(_) => break
+                .Incomplete => ()
+            }
+        }
+        tmp.clear()
+        let rd = try { std.sys.Net.recv_upto(client_fd, mut tmp, 4096u64)? }
+        match move rd {
+            .Ok(0u64) | .Err(_) => break
+            .Ok(_) => frame_buf.push_bytes(tmp.view_of())
+        }
+    }
+
+    std.sys.Net.close_quiet(move client_fd)
+    saw_close
+}
+
+test "live websocket client performs real rfc6455 loopback handshake, text/binary/fragmented echo, ping, and close" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        // SSRF check must block loopback by default when allow_private_ips == false.
+        let blocked = LiveWebSocketClient.connect_ws("ws://127.0.0.1:9999/ws", [], .None, WsConnectOptions.default())
+        match move blocked {
+            .Err(msg) => assert msg.contains("Blocked")
+            .Ok(ws) => {
+                ws.abort()
+                assert false
+            }
+        }
+
+        // Bind a real local loopback TCP listener on ephemeral port `127.0.0.1:0`.
+        let listen_res = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        }
+        let listener = match move listen_res {
+            .Ok(fd) => fd
+            .Err(io_err) => {
+                // Gracefully skip if execution sandbox blocks loopback bind.
+                assert io_err.kind != .Invalid
+                return
+            }
+        }
+
+        let port_res = try { std.sys.Net.local_port(listener)? }
+        let port = match port_res {
+            .Ok(p) => p
+            .Err(_) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+
+        let server_saw_close = false
+        scope {
+            let srv = fork {
+                run_loopback_ws_echo_server(listener)
+            }
+
+            let opts = WsConnectOptions {
+                allow_private_ips: true
+                timeout_ms: 5000u64
+                max_frame_bytes: WS_DEFAULT_MAX_FRAME_BYTES
+                max_message_bytes: WS_DEFAULT_MAX_MESSAGE_BYTES
+                auto_pong: true
+            }
+            let conn = LiveWebSocketClient.connect_ws("ws://127.0.0.1:${port}/echo", [], .None, opts)
+            match move conn {
+                .Err(_) => assert false
+                .Ok(ws) => {
+                    assert ws.is_open()
+                    assert !ws.is_tls()
+
+                    // 1. Text echo
+                    assert ws.send_text("Hello RFC 6455!") is .Ok(())
+                    assert ws.recv_event() == .Ok(.Some(.Text("Hello RFC 6455!")))
+
+                    // 2. Fragmented multi-frame server Text reassembly
+                    assert ws.send_text("frag:streamed-crimson-frame") is .Ok(())
+                    assert ws.recv_event() == .Ok(.Some(.Text("streamed-crimson-frame")))
+
+                    // 3. Binary payload > 125 bytes (16-bit extended length 126)
+                    let big_bin: Vec<u8> = Vec.filled<u8>(260u64, 0x5Au8)
+                    assert ws.send_binary(big_bin.view_of()) is .Ok(())
+                    let bin_ev = ws.recv_event()
+                    assert bin_ev == .Ok(.Some(.Binary(move big_bin)))
+
+                    // 4. Ping -> Pong control frame
+                    let ping_bytes = std.bytes.of_str("ping42")
+                    assert ws.send_ping(ping_bytes.view_of()) is .Ok(())
+                    assert ws.recv_event() == .Ok(.Some(.Pong(move ping_bytes)))
+
+                    // 5. Clean Close frame
+                    assert ws.close(1000u16, "bye") is .Ok(())
+                }
+            }
+
+            server_saw_close = srv.join_ok()
+        }
+
+        std.sys.Net.close_quiet(move listener)
+        assert server_saw_close
+    }
+}
+
+// ============================================================================
+// 3. Disk-Backed Origin Persistent Storage Tests
+// ============================================================================
+
+test "origin_storage_filename prevents path traversal and hashes distinct origins uniquely" {
+    let f_evil = origin_storage_filename("../../etc/passwd")
+    assert !f_evil.contains("/")
+    assert !f_evil.contains("\\")
+    assert !f_evil.contains("..")
+    assert f_evil.starts_with("origin_")
+    assert f_evil.ends_with(".json")
+
+    let f_http = origin_storage_filename("http://example.com")
+    let f_https = origin_storage_filename("https://example.com")
+    let f_port = origin_storage_filename("https://example.com:8443")
+    assert f_http != f_https
+    assert f_https != f_port
+    assert f_https == origin_storage_filename("HTTPS://EXAMPLE.COM:443/")
+}
+
+test "OriginStorageStore persists localStorage, IndexedDB, and CookieJar atomically with quota enforcement" {
+    provide { std.sys.SystemFs } {
+        let tmp_res = try { std.r#test.TempDir.new_in("/tmp", "crimson-p9-storage")? }
+        let .Ok(tmp) = move tmp_res else {
+            assert false
+            return
+        }
+        let dir = tmp.path()
+        let store = OriginStorageStore.new(dir)
+        let origin = "https://app.example.com"
+
+        // 1. localStorage set, update, reload, remove
+        assert store.set_local_storage(origin, "theme", "dark") is .Ok(_)
+        assert store.set_local_storage(origin, "token", "abc-123") is .Ok(_)
+        assert store.set_local_storage(origin, "theme", "solarized") is .Ok(_)
+
+        let store2 = OriginStorageStore.new(dir)
+        assert store2.has_origin(origin)
+        assert store2.get_local_storage(origin, "theme") == .Ok(.Some("solarized"))
+        assert store2.get_local_storage(origin, "token") == .Ok(.Some("abc-123"))
+        assert store2.remove_local_storage(origin, "token") == .Ok(true)
+        assert store2.get_local_storage(origin, "token") == .Ok(.None)
+
+        // 2. IndexedDB serialized database save & reload
+        let idb_json = "{\"stores\":{\"notes\":[{\"id\":1,\"body\":\"hello\"}]}}"
+        assert store2.save_indexed_db(origin, "app_db", 3u64, idb_json) is .Ok(_)
+        let loaded_idb = store2.load_indexed_db(origin, "app_db")
+        assert loaded_idb == .Ok(.Some(PersistedIdbDatabase {
+            name: "app_db"
+            version: 3u64
+            payload_json: idb_json
+        }))
+
+        // 3. CookieJar round-trip save & reload
+        let jar1 = CookieJar.new()
+        jar1.store_set_cookie("https://app.example.com/dash", "sid=xyz987; Path=/; Secure; HttpOnly; SameSite=Strict")
+        jar1.store_set_cookie("https://app.example.com/dash", "pref=compact; Path=/")
+        assert store2.save_cookie_jar(origin, jar1) is .Ok(_)
+
+        let jar2 = CookieJar.new()
+        assert store2.load_cookie_jar(origin, mut jar2) == .Ok(2u64)
+        assert jar2.len() == 2u64
+        let hdr = jar2.cookie_header_for("https://app.example.com/dash")
+        assert hdr.contains("sid=xyz987")
+        assert hdr.contains("pref=compact")
+        // HttpOnly preserved across disk round-trip!
+        let js_hdr = jar2.cookie_header_for_script("https://app.example.com/dash")
+        assert !js_hdr.contains("sid=xyz987")
+        assert js_hdr.contains("pref=compact")
+
+        // 4. Atomic write leaves only clean origin_*.json files (zero .tmp leftovers)
+        let files_res = store2.list_origin_files()
+        assert files_res is .Ok(_)
+        if files_res is .Ok(files) {
+            assert files.len() == 1u64
+            assert files[0u64].ends_with(".json")
+        }
+
+        // 5. Quota enforcement rejects writes exceeding max_bytes_per_origin without corrupting disk
+        let tight = OriginStorageStore.with_quota(dir, 128u64)
+        let big_val = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        assert tight.set_local_storage("https://quota.example", "big", big_val) is .Err(_)
+        assert !tight.has_origin("https://quota.example")
+
+        // 6. Delete origin cleanly
+        assert store2.delete_origin(origin) == .Ok(true)
+        assert !store2.has_origin(origin)
+
+        std.r#test.TempDir.close_quiet(move tmp)
+    }
+}
+
+// ============================================================================
+// 4. Host Sandboxed Worker Launcher & Pipe Bridge Tests
+// ============================================================================
+
+test "command_from_spawn_spec scrubs env and SandboxedWorkerProcess pipes CRC32 worker packets" {
+    let mac_spec = crimson.sandbox.build_macos_worker_spec("/opt/crimson/crimson-cli", "https://example.com")
+    let cmd_res = command_from_spawn_spec(mac_spec)
+    assert cmd_res is .Ok(_)
+    if cmd_res is .Ok(cmd) {
+        assert cmd.program == "/usr/bin/sandbox-exec"
+        assert cmd.env is .Some(_)
+        if cmd.env is .Some(envs) {
+            assert envs.contains("CRIMSON_SANDBOX=1")
+            assert envs.contains("CRIMSON_ORIGIN=https://example.com")
+        }
+    }
+
+    // Real pipe round-trip using `/bin/cat` echoing a CRC32-verified WorkerResponse frame.
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let cat_exists = try { std.sys.Fs.exists("/bin/cat")? }
+        if cat_exists is .Ok(true) {
+            let cmd = std.sys.command("/bin/cat")
+            cmd.env = .Some(["CRIMSON_SANDBOX=1", "CRIMSON_ORIGIN=https://example.com"])
+            let proc_res = SandboxedWorkerProcess.spawn_command(cmd, "https://example.com", 5000u64)
+            match move proc_res {
+                .Err(_) => assert false
+                .Ok(proc) => {
+                    assert proc.origin() == "https://example.com"
+                    let wire = crimson.ipc.encode_worker_response(.Pong(777u64))
+                    let wr = try { proc.child.write_all(wire.view_of())? }
+                    assert wr is .Ok(())
+                    let resp = proc.recv_response()
+                    assert resp == .Ok(.Pong(777u64))
+                    let ex = proc.close()
+                    assert ex is .Ok(_)
+                }
+            }
+        }
+    }
+}

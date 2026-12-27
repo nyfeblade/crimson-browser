@@ -1,0 +1,584 @@
+/// Recursive CSS `@import` stylesheet parser & SSRF-safe fetcher (`crimson.net`).
+/// Implements CSS Syntax Level 3 / CSS Cascade Level 4-5 `@import` scanning (skipping `/* ... */`
+/// comments, allowing leading `@charset` and statement `@layer` rules, stopping as soon as any
+/// style rule or block at-rule starts), relative URL resolution, cycle detection via `visited`,
+/// strict depth capping (`<= 4`), SSRF protection, and cascade-order inlining.
+namespace crimson.net
+
+pub const MAX_CSS_IMPORT_DEPTH: u64 = 4u64
+
+@derive(Eq, Show)
+pub struct CssImportRule {
+    pub url: str
+    pub start: u64
+    pub end: u64
+    pub prelude: str
+}
+
+priv fn css_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn css_skip_ws_and_comments(css: str, start: u64) -> u64 {
+    let n = css.len()
+    let i = start
+    while i < n {
+        let b = css.byte(i)
+        if css_is_space(b) {
+            i += 1u64
+            continue
+        }
+        // CSS block comment: '/' '*' ... '*' '/'
+        if b == 47u8 && i + 1u64 < n && css.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            let closed = false
+            while i + 1u64 < n {
+                if css.byte(i) == 42u8 && css.byte(i + 1u64) == 47u8 {
+                    i += 2u64
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed {
+                return n
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+priv fn css_parse_quoted_string(css: str, start: u64) -> Option<(str, u64)> {
+    let n = css.len()
+    if start >= n {
+        return .None
+    }
+    let quote = css.byte(start)
+    if quote != 34u8 && quote != 39u8 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1u64
+    while i < n {
+        let b = css.byte(i)
+        if b == quote {
+            return .Some((out.to_str() ?? "", i + 1u64))
+        }
+        if b == 92u8 {
+            // Backslash escape inside CSS string
+            i += 1u64
+            if i >= n {
+                return .None
+            }
+            let esc = css.byte(i)
+            if esc == 10u8 {
+                // Escaped newline is line continuation
+                i += 1u64
+                continue
+            }
+            if esc == 13u8 {
+                if i + 1u64 < n && css.byte(i + 1u64) == 10u8 {
+                    i += 2u64
+                } else {
+                    i += 1u64
+                }
+                continue
+            }
+            out.push_byte(esc)
+            i += 1u64
+            continue
+        }
+        if b == 10u8 || b == 13u8 {
+            // Unescaped newline terminates malformed CSS string
+            return .None
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn css_starts_with_ci(css: str, start: u64, needle_lower: str) -> bool {
+    let m = needle_lower.len()
+    if start + m > css.len() {
+        return false
+    }
+    for k in 0..m {
+        if crimson.core.ascii_lower_byte(css.byte(start + k)) != needle_lower.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn css_parse_url_function(css: str, start: u64) -> Option<(str, u64)> {
+    let n = css.len()
+    if !css_starts_with_ci(css, start, "url(") {
+        return .None
+    }
+    let i = css_skip_ws_and_comments(css, start + 4u64)
+    if i >= n {
+        return .None
+    }
+    let b = css.byte(i)
+    if b == 34u8 || b == 39u8 {
+        let .Some((s, after_q)) = css_parse_quoted_string(css, i) else {
+            return .None
+        }
+        let j = css_skip_ws_and_comments(css, after_q)
+        if j < n && css.byte(j) == 41u8 {
+            return .Some((s.trim(), j + 1u64))
+        }
+        return .None
+    }
+    // Unquoted url(...) token
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let c = css.byte(i)
+        if c == 41u8 {
+            return .Some(((out.to_str() ?? "").trim(), i + 1u64))
+        }
+        if css_is_space(c) {
+            let j = css_skip_ws_and_comments(css, i)
+            if j < n && css.byte(j) == 41u8 {
+                return .Some(((out.to_str() ?? "").trim(), j + 1u64))
+            }
+            return .None
+        }
+        if c == 47u8 && i + 1u64 < n && css.byte(i + 1u64) == 42u8 {
+            let j = css_skip_ws_and_comments(css, i)
+            if j < n && css.byte(j) == 41u8 {
+                return .Some(((out.to_str() ?? "").trim(), j + 1u64))
+            }
+            return .None
+        }
+        if c == 34u8 || c == 39u8 || c == 40u8 {
+            return .None
+        }
+        if c == 92u8 {
+            i += 1u64
+            if i >= n {
+                return .None
+            }
+            out.push_byte(css.byte(i))
+            i += 1u64
+            continue
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    .None
+}
+
+/// Scan an at-rule prelude until `;` or `{` (respecting strings, nested parens, and CSS comments).
+/// Returns `(is_statement, next_pos, prelude_end)` where `is_statement == true` when terminated
+/// by `;` (or EOF without `{`), and `false` when `{` starts a block rule.
+priv fn css_scan_statement_end(css: str, start: u64) -> (bool, u64, u64) {
+    let n = css.len()
+    let i = start
+    let paren_depth: u64 = 0u64
+    while i < n {
+        let b = css.byte(i)
+        if b == 47u8 && i + 1u64 < n && css.byte(i + 1u64) == 42u8 {
+            i = css_skip_ws_and_comments(css, i)
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            if css_parse_quoted_string(css, i) is .Some((_, after_q)) {
+                i = after_q
+                continue
+            }
+            return (false, n, n)
+        }
+        if b == 40u8 {
+            paren_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if b == 41u8 {
+            if paren_depth > 0u64 {
+                paren_depth -= 1u64
+            }
+            i += 1u64
+            continue
+        }
+        if paren_depth == 0u64 {
+            if b == 59u8 {
+                return (true, i + 1u64, i)
+            }
+            if b == 123u8 {
+                return (false, i, i)
+            }
+        }
+        i += 1u64
+    }
+    (true, n, n)
+}
+
+priv fn css_is_ident_char(b: u8) -> bool {
+    crimson.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8
+}
+
+priv fn css_strip_comments_compact(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 47u8 && i + 1u64 < n && s.byte(i + 1u64) == 42u8 {
+            i = css_skip_ws_and_comments(s, i)
+            if !out.is_empty() {
+                out.push_byte(32u8)
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    (out.to_str() ?? "").trim()
+}
+
+/// Parse all spec-valid leading CSS `@import` rules from `css` along with their byte spans.
+/// Honors CSS Syntax / Cascade rules:
+/// - Skips leading UTF-8 BOM, ASCII whitespace, and `/* ... */` comments.
+/// - Permits preceding `@charset` and statement `@layer a, b;` rules.
+/// - Stops immediately upon encountering any style rule, block `@layer { ... }`, or other at-rule.
+pub fn parse_css_imports(css: str) -> Vec<CssImportRule> {
+    let out: Vec<CssImportRule> = []
+    let n = css.len()
+    let pos: u64 = 0u64
+    // Skip optional UTF-8 BOM (EF BB BF)
+    if n >= 3u64 && css.byte(0u64) == 0xEFu8 && css.byte(1u64) == 0xBBu8 && css.byte(2u64) == 0xBFu8 {
+        pos = 3u64
+    }
+
+    while pos < n {
+        pos = css_skip_ws_and_comments(css, pos)
+        if pos >= n {
+            break
+        }
+        // Skip HTML CDO/CDC tokens (`<!--` / `-->`) if present at stylesheet top level
+        if pos + 4u64 <= n && css[pos..pos + 4u64] == "<!--" {
+            pos += 4u64
+            continue
+        }
+        if pos + 3u64 <= n && css[pos..pos + 3u64] == "-->" {
+            pos += 3u64
+            continue
+        }
+        if css.byte(pos) != 64u8 {
+            // Non-at-rule (e.g. selector/style rule): no further `@import` rules are valid.
+            break
+        }
+        let rule_start = pos
+        let kw_start = pos + 1u64
+        let kw_end = kw_start
+        while kw_end < n && css_is_ident_char(css.byte(kw_end)) {
+            kw_end += 1u64
+        }
+        if kw_end == kw_start {
+            break
+        }
+        let kw = crimson.core.ascii_lower(css[kw_start..kw_end].clone())
+        if kw == "charset" {
+            let (is_stmt, next_pos, _) = css_scan_statement_end(css, kw_end)
+            if !is_stmt {
+                break
+            }
+            pos = next_pos
+            continue
+        }
+        if kw == "layer" {
+            let (is_stmt, next_pos, _) = css_scan_statement_end(css, kw_end)
+            if !is_stmt {
+                // Block `@layer foo { ... }` ends `@import` eligibility per CSS Cascade 5.
+                break
+            }
+            pos = next_pos
+            continue
+        }
+        if kw != "import" {
+            // Any other at-rule (`@media`, `@font-face`, `@namespace`, etc.) terminates `@import` scanning.
+            break
+        }
+
+        let after_kw = css_skip_ws_and_comments(css, kw_end)
+        let parsed_target: Option<(str, u64)> = if after_kw < n && (css.byte(after_kw) == 34u8 || css.byte(after_kw) == 39u8) {
+            css_parse_quoted_string(css, after_kw)
+        } else {
+            css_parse_url_function(css, after_kw)
+        }
+
+        if parsed_target is .Some((raw_url, after_url)) {
+            let (is_stmt, next_pos, prelude_end) = css_scan_statement_end(css, after_url)
+            if !is_stmt {
+                break
+            }
+            let clean_url = raw_url.trim()
+            let raw_prelude = if prelude_end > after_url {
+                css[after_url..prelude_end].clone()
+            } else {
+                ""
+            }
+            let prelude = css_strip_comments_compact(raw_prelude)
+            if !clean_url.is_empty() {
+                out.push(CssImportRule {
+                    url: clean_url
+                    start: rule_start
+                    end: next_pos
+                    prelude
+                })
+            }
+            pos = next_pos
+            continue
+        }
+
+        // Malformed `@import`: skip to end of statement if possible, otherwise stop cleanly.
+        let (is_stmt, next_pos, _) = css_scan_statement_end(css, after_kw)
+        if !is_stmt {
+            break
+        }
+        pos = next_pos
+    }
+
+    out
+}
+
+/// Extract all spec-valid CSS `@import` URLs in cascade order, handling `url("...")`, `url('...')`,
+/// `url(...)`, `"..."`, `'...'`, trailing media/layer/supports queries, and `/* ... */` comments,
+/// while stopping cleanly once non-`@import`/`@charset`/statement-`@layer` rules begin.
+pub fn extract_css_import_urls(css: str) -> Vec<str> {
+    let rules = parse_css_imports(css)
+    let urls: Vec<str> = Vec.with_capacity<str>(rules.len())
+    for r in rules {
+        urls.push(r.url.clone())
+    }
+    urls
+}
+
+/// Resolve an `@import` href against its parent stylesheet URL (e.g.
+/// `https://docs.python.org/3/_static/classic.css` + `basic.css` ->
+/// `https://docs.python.org/3/_static/basic.css`).
+pub fn resolve_css_import_url(base_url: str, import_href: str) -> str {
+    resolve_url(base_url, import_href)
+}
+
+priv fn css_strip_fragment(u: str) -> str {
+    let trimmed = u.trim()
+    if find_byte_in(trimmed, 35u8) is .Some(hash_idx) {
+        return trimmed[0..hash_idx].clone()
+    }
+    trimmed
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_allowed_import_target(resolved: str) -> bool {
+    if resolved.is_empty() {
+        return false
+    }
+    if has_data_scheme(resolved) {
+        return true
+    }
+    !is_private_target(resolved)
+}
+
+priv fn inline_css_recursive(
+    base_url: str
+    css: str
+    depth: u64
+    max_depth: u64
+    mut visited: Vec<str>
+    fetcher: str -> Result<str, str>
+) -> str {
+    let rules = parse_css_imports(css)
+    if rules.is_empty() {
+        return css.clone()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let cursor: u64 = 0u64
+
+    for r in rules {
+        if r.start > cursor {
+            out.push_str(css[cursor..r.start])
+        }
+        let resolved = resolve_css_import_url(base_url, r.url)
+        let norm_key = css_strip_fragment(resolved)
+
+        if depth < max_depth && is_allowed_import_target(resolved) && !vec_contains_str(visited.view_of(), norm_key) {
+            visited.push(norm_key)
+            let fetched: Result<str, str> = if has_data_scheme(resolved) {
+                let dresp = parse_data_url(resolved)
+                if dresp.error is .Some(err) {
+                    .Err(err.clone())
+                } else {
+                    .Ok(dresp.body_text())
+                }
+            } else {
+                fetcher(resolved)
+            }
+            if fetched is .Ok(child_css) {
+                let expanded = inline_css_recursive(resolved, child_css, depth + 1u64, max_depth, mut visited, fetcher)
+                if !expanded.is_empty() {
+                    out.push_str(expanded)
+                    if expanded.byte(expanded.len() - 1u64) != 10u8 {
+                        out.push_byte(10u8)
+                    }
+                }
+            }
+        }
+        cursor = r.end
+    }
+
+    if cursor < css.len() {
+        out.push_str(css[cursor..css.len()])
+    }
+    out.to_str() ?? css.clone()
+}
+
+/// Recursively resolve and inline CSS `@import` rules using a caller-supplied `fetcher` callback.
+/// Enforces `max_depth <= 4`, SSRF target blocking (`is_private_target`), cycle detection via
+/// `visited`, relative URL resolution, and exact CSS cascade ordering.
+pub fn inline_css_imports_with(
+    base_url: str
+    css: str
+    max_depth: u64
+    fetcher: str -> Result<str, str>
+) -> str {
+    let eff_max = if max_depth > MAX_CSS_IMPORT_DEPTH { MAX_CSS_IMPORT_DEPTH } else { max_depth }
+    let visited: Vec<str> = []
+    let base_key = css_strip_fragment(base_url)
+    if !base_key.is_empty() {
+        visited.push(base_key)
+    }
+    inline_css_recursive(base_url, css, 0u64, eff_max, mut visited, fetcher)
+}
+
+priv fn fetch_single_stylesheet_net(url: str, mut cache: ResourceCache) -> Result<str, str> needs { http.Client } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .Err("empty stylesheet URL")
+    }
+    if has_data_scheme(trimmed) {
+        let dresp = parse_data_url(trimmed)
+        if dresp.error is .Some(err) {
+            return .Err(err.clone())
+        }
+        return .Ok(dresp.body_text())
+    }
+    if is_private_target(trimmed) {
+        return .Err("Blocked private/SSRF stylesheet target: $trimmed")
+    }
+    if !cache.get_cache_control(trimmed).requires_revalidation() {
+        if cache.get(trimmed) is .Some(hit) {
+            return .Ok(hit.body_text())
+        }
+    }
+    let resp = fetch_safe(trimmed, 5u32)
+    if resp.error is .Some(err) {
+        return .Err(err.clone())
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err("HTTP ${resp.status} fetching stylesheet $trimmed")
+    }
+    cache.put(trimmed, resp)
+    if resp.url != trimmed && !resp.url.is_empty() {
+        cache.put(resp.url, resp)
+    }
+    .Ok(resp.body_text())
+}
+
+priv fn inline_css_net_recursive(
+    base_url: str
+    css: str
+    depth: u64
+    max_depth: u64
+    mut visited: Vec<str>
+    mut cache: ResourceCache
+) -> str needs { http.Client } {
+    let rules = parse_css_imports(css)
+    if rules.is_empty() {
+        return css.clone()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(css.len())
+    let cursor: u64 = 0u64
+
+    for r in rules {
+        if r.start > cursor {
+            out.push_str(css[cursor..r.start])
+        }
+        let resolved = resolve_css_import_url(base_url, r.url)
+        let norm_key = css_strip_fragment(resolved)
+
+        if depth < max_depth && is_allowed_import_target(resolved) && !vec_contains_str(visited.view_of(), norm_key) {
+            visited.push(norm_key)
+            if fetch_single_stylesheet_net(resolved, mut cache) is .Ok(child_css) {
+                let expanded = inline_css_net_recursive(resolved, child_css, depth + 1u64, max_depth, mut visited, mut cache)
+                if !expanded.is_empty() {
+                    out.push_str(expanded)
+                    if expanded.byte(expanded.len() - 1u64) != 10u8 {
+                        out.push_byte(10u8)
+                    }
+                }
+            }
+        }
+        cursor = r.end
+    }
+
+    if cursor < css.len() {
+        out.push_str(css[cursor..css.len()])
+    }
+    out.to_str() ?? css.clone()
+}
+
+/// Recursively fetch and inline all CSS `@import` rules found in `css` relative to `base_url`,
+/// backed by `cache` and `http.Client`, enforcing SSRF checks, cycle detection, and `max_depth <= 4`.
+pub fn inline_css_imports(
+    base_url: str
+    css: str
+    max_depth: u64
+    mut cache: ResourceCache
+) -> str needs { http.Client } {
+    let eff_max = if max_depth > MAX_CSS_IMPORT_DEPTH { MAX_CSS_IMPORT_DEPTH } else { max_depth }
+    let visited: Vec<str> = []
+    let base_key = css_strip_fragment(base_url)
+    if !base_key.is_empty() {
+        visited.push(base_key)
+    }
+    inline_css_net_recursive(base_url, css, 0u64, eff_max, mut visited, mut cache)
+}
+
+/// Fetch a stylesheet at `url` (enforcing SSRF & redirect checks) and recursively inline all
+/// `@import` rules up to `min(max_depth, 4)` in exact CSS cascade order.
+pub fn fetch_stylesheet_with_imports(
+    url: str
+    max_depth: u64
+    mut cache: ResourceCache
+) -> Result<str, str> needs { http.Client } {
+    let trimmed = url.trim()
+    let root_css = match fetch_single_stylesheet_net(trimmed, mut cache) {
+        .Ok(text) => text
+        .Err(err) => return .Err(err)
+    }
+    .Ok(inline_css_imports(trimmed, root_css, max_depth, mut cache))
+}
+
+/// Convenience wrapper for `fetch_stylesheet_with_imports` using an ephemeral `ResourceCache`.
+pub fn fetch_stylesheet_with_imports_uncached(
+    url: str
+    max_depth: u64
+) -> Result<str, str> needs { http.Client } {
+    let cache = ResourceCache.default()
+    fetch_stylesheet_with_imports(url, max_depth, mut cache)
+}
