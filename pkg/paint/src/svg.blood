@@ -1,0 +1,2567 @@
+/// Pure-Blood SVG 1.1 Preprocessor & Renderer Extensions (`crimson.paint`):
+/// - `currentColor` resolution across `fill`, `stroke`, `stop-color`, and inline `style`
+/// - `<use href="#id">` / `<use xlink:href="#id">` and `<symbol>` expansion
+/// - W3C SVG 1.1 Appendix F.6.5/F.6.6 `<path>` `A`/`a` elliptical arc -> cubic Bézier (`C`) conversion
+/// - `<defs>` + `<linearGradient>` (`fill="url(#id)"`) multi-stop anti-aliased shading in document paint order
+/// - `<text>` / `<tspan>` layout (`x`, `y`, `font-size`, `font-weight`, `fill`, `text-anchor`, `textLength`,
+///   `dominant-baseline`, `letter-spacing`, transforms, `viewBox`) with smooth SDF geometric vector glyphs
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.paint
+
+priv fn svg_hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn svg_color_to_hex(c: crimson.core.Color) -> str {
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(35u8)
+    out.push_byte(svg_hex_digit((c.r >> 4u8) & 0x0Fu8))
+    out.push_byte(svg_hex_digit(c.r & 0x0Fu8))
+    out.push_byte(svg_hex_digit((c.g >> 4u8) & 0x0Fu8))
+    out.push_byte(svg_hex_digit(c.g & 0x0Fu8))
+    out.push_byte(svg_hex_digit((c.b >> 4u8) & 0x0Fu8))
+    out.push_byte(svg_hex_digit(c.b & 0x0Fu8))
+    out.to_str() ?? "#000000"
+}
+
+priv fn svg_is_ident_byte(b: u8) -> bool {
+    crimson.core.is_ascii_alpha(b) || crimson.core.is_ascii_digit(b) || b == 95u8 || b == 45u8
+}
+
+priv fn svg_parse_num(raw: str) -> Option<f64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let has_digit = for i in 0..t.len() {
+        if crimson.core.is_ascii_digit(t.byte(i)) { break true }
+    } else {
+        false
+    }
+    if !has_digit { return .None }
+    let norm = if t.starts_with("+.") {
+        "0.${t[2..t.len()]}"
+    } else if t.starts_with("+") {
+        t[1..t.len()].clone()
+    } else if t.starts_with("-.") {
+        "-0.${t[2..t.len()]}"
+    } else if t.starts_with(".") {
+        "0$t"
+    } else {
+        t.clone()
+    }
+    let fixed = if norm.ends_with(".") { "${norm}0" } else { norm }
+    let parsed = try { std.num.parse_f64(fixed)? }
+    if parsed is .Ok(v) {
+        if std.f64.is_nan(v) || std.f64.is_infinite(v) { return .None }
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn svg_parse_len(raw: str, ref_val: f64) -> Option<f64> {
+    let s = crimson.core.ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s.ends_with("%") {
+        let .Some(v) = svg_parse_num(s[0..s.len() - 1u64]) else { return .None }
+        return .Some(v * ref_val / 100.0)
+    }
+    if s.ends_with("px") {
+        return svg_parse_num(s[0..s.len() - 2u64])
+    }
+    if s.ends_with("pt") {
+        let .Some(v) = svg_parse_num(s[0..s.len() - 2u64]) else { return .None }
+        return .Some(v * (4.0 / 3.0))
+    }
+    if s.ends_with("rem") {
+        let .Some(v) = svg_parse_num(s[0..s.len() - 3u64]) else { return .None }
+        return .Some(v * 16.0)
+    }
+    if s.ends_with("em") {
+        let .Some(v) = svg_parse_num(s[0..s.len() - 2u64]) else { return .None }
+        return .Some(v * 16.0)
+    }
+    svg_parse_num(s)
+}
+
+/// Format a finite `f64` as a compact decimal string safe for SVG path `d` attributes.
+priv fn fmt_svg_f64(v: f64) -> str {
+    if std.f64.is_nan(v) || std.f64.is_infinite(v) { return "0" }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    if av < 0.00005 { return "0" }
+    let scaled = std.f64.floor(av * 1000.0 + 0.5).to_u64()
+    let int_part = scaled / 1000u64
+    let frac_part = scaled % 1000u64
+    if frac_part == 0u64 {
+        return if neg { "-$int_part" } else { "$int_part" }
+    }
+    let d0 = frac_part / 100u64
+    let d1 = (frac_part / 10u64) % 10u64
+    let d2 = frac_part % 10u64
+    let prefix = if neg { "-$int_part." } else { "$int_part." }
+    if d2 != 0u64 {
+        "$prefix$d0$d1$d2"
+    } else if d1 != 0u64 {
+        "$prefix$d0$d1"
+    } else {
+        "$prefix$d0"
+    }
+}
+
+priv fn svg_unescape_xml(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 38u8 {
+            let semi: Option<u64> = .None
+            let lim = if i + 12u64 < n { i + 12u64 } else { n }
+            for j in (i + 1u64)..lim {
+                if s.byte(j) == 59u8 {
+                    semi = .Some(j)
+                    break
+                }
+            }
+            if semi is .Some(end_i) {
+                let ent = s[i + 1u64..end_i]
+                if ent == "amp" { out.push_byte(38u8); i = end_i + 1u64; continue }
+                if ent == "lt" { out.push_byte(60u8); i = end_i + 1u64; continue }
+                if ent == "gt" { out.push_byte(62u8); i = end_i + 1u64; continue }
+                if ent == "quot" { out.push_byte(34u8); i = end_i + 1u64; continue }
+                if ent == "apos" { out.push_byte(39u8); i = end_i + 1u64; continue }
+                if ent == "nbsp" { out.push_byte(32u8); i = end_i + 1u64; continue }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let cp: u64 = 0u64
+                    let ok = ent.len() > 2u64
+                    for k in 2..ent.len() {
+                        let b = ent.byte(k)
+                        if crimson.core.is_ascii_digit(b) {
+                            cp = cp * 16u64 + (b - 48u8).to_u64()
+                        } else if b >= 65u8 && b <= 70u8 {
+                            cp = cp * 16u64 + (b - 55u8).to_u64()
+                        } else if b >= 97u8 && b <= 102u8 {
+                            cp = cp * 16u64 + (b - 87u8).to_u64()
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok && cp >= 32u64 && cp < 127u64 {
+                        out.push_byte(cp.to_u8())
+                        i = end_i + 1u64
+                        continue
+                    }
+                } else if ent.starts_with("#") && ent.len() > 1u64 {
+                    let dec_str = ent[1..ent.len()].clone()
+                    let parsed_cp: Option<u64> = try { std.num.parse_u64(dec_str)? }
+                    if parsed_cp is .Some(cp) {
+                        if cp >= 32u64 && cp < 127u64 {
+                            out.push_byte(cp.to_u8())
+                            i = end_i + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn svg_find_tag_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start + 1u64
+    let q: u8 = 0u8
+    while i < n {
+        let b = s.byte(i)
+        if q != 0u8 {
+            if b == q { q = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            q = b
+        } else if b == 62u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn svg_tag_name(s: str, lt_pos: u64, gt_pos: u64) -> str {
+    let i = lt_pos + 1u64
+    if i < gt_pos && s.byte(i) == 47u8 { i += 1u64 }
+    while i < gt_pos && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+    let start = i
+    while i < gt_pos {
+        let b = s.byte(i)
+        if crimson.core.is_ascii_whitespace(b) || b == 47u8 || b == 62u8 { break }
+        i += 1u64
+    }
+    crimson.core.ascii_lower(s[start..i].clone())
+}
+
+priv fn svg_tag_is_self_closing(s: str, lt_pos: u64, gt_pos: u64) -> bool {
+    if gt_pos <= lt_pos + 1u64 { return false }
+    let j = gt_pos - 1u64
+    while j > lt_pos && crimson.core.is_ascii_whitespace(s.byte(j)) { j -= 1u64 }
+    s.byte(j) == 47u8
+}
+
+priv fn svg_get_attr(tag_slice: str, attr_name: str) -> Option<str> {
+    let want = crimson.core.ascii_lower(attr_name)
+    let n = tag_slice.len()
+    let i: u64 = 0u64
+    if i < n && tag_slice.byte(i) == 60u8 { i += 1u64 }
+    if i < n && tag_slice.byte(i) == 47u8 { return .None }
+    // Skip tag name
+    while i < n && !crimson.core.is_ascii_whitespace(tag_slice.byte(i)) && tag_slice.byte(i) != 62u8 && tag_slice.byte(i) != 47u8 {
+        i += 1u64
+    }
+    while i < n {
+        while i < n && (crimson.core.is_ascii_whitespace(tag_slice.byte(i)) || tag_slice.byte(i) == 47u8) {
+            i += 1u64
+        }
+        if i >= n || tag_slice.byte(i) == 62u8 { break }
+        let name_start = i
+        while i < n && !crimson.core.is_ascii_whitespace(tag_slice.byte(i)) && tag_slice.byte(i) != 61u8 && tag_slice.byte(i) != 62u8 && tag_slice.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let found_name = crimson.core.ascii_lower(tag_slice[name_start..i].clone())
+        while i < n && crimson.core.is_ascii_whitespace(tag_slice.byte(i)) { i += 1u64 }
+        let val = ""
+        let has_val = false
+        if i < n && tag_slice.byte(i) == 61u8 {
+            i += 1u64
+            while i < n && crimson.core.is_ascii_whitespace(tag_slice.byte(i)) { i += 1u64 }
+            if i < n && (tag_slice.byte(i) == 34u8 || tag_slice.byte(i) == 39u8) {
+                let q = tag_slice.byte(i)
+                i += 1u64
+                let vstart = i
+                while i < n && tag_slice.byte(i) != q { i += 1u64 }
+                val = tag_slice[vstart..i].clone()
+                has_val = true
+                if i < n { i += 1u64 }
+            } else {
+                let vstart = i
+                while i < n && !crimson.core.is_ascii_whitespace(tag_slice.byte(i)) && tag_slice.byte(i) != 62u8 {
+                    i += 1u64
+                }
+                val = tag_slice[vstart..i].clone()
+                has_val = true
+            }
+        }
+        if has_val && found_name == want {
+            return .Some(svg_unescape_xml(val))
+        }
+    }
+    .None
+}
+
+priv fn svg_get_style_prop(style_str: str, prop: str) -> Option<str> {
+    let want = crimson.core.ascii_lower(prop)
+    let res: Option<str> = .None
+    for part in style_str.split(";") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        if try { p.find(":")? } is .Ok(ci) {
+            let k = crimson.core.ascii_lower(p[0..ci].trim())
+            if k == want {
+                let v = p[ci + 1..p.len()].trim()
+                let lv = crimson.core.ascii_lower(v)
+                if lv.ends_with("!important") {
+                    v = v[0..v.len() - 10u64].trim()
+                }
+                res = .Some(v)
+            }
+        }
+    }
+    res
+}
+
+priv fn svg_get_prop(tag_slice: str, prop: str) -> Option<str> {
+    if svg_get_attr(tag_slice, "style") is .Some(st) {
+        if svg_get_style_prop(st, prop) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    svg_get_attr(tag_slice, prop)
+}
+
+/// Replace standalone case-insensitive `currentColor` inside XML tags with `#rrggbb`.
+priv fn resolve_svg_current_color(src: str, current_color: crimson.core.Color) -> str {
+    let hex = svg_color_to_hex(current_color)
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let in_tag = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == 60u8 {
+            in_tag = true
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == 62u8 {
+            in_tag = false
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if in_tag && i + 12u64 <= n && crimson.core.ascii_lower_byte(b) == 99u8 {
+            let cand = crimson.core.ascii_lower(src[i..i + 12u64].clone())
+            if cand == "currentcolor" {
+                let prev_ok = i == 0u64 || !svg_is_ident_byte(src.byte(i - 1u64))
+                let next_ok = i + 12u64 == n || !svg_is_ident_byte(src.byte(i + 12u64))
+                if prev_ok && next_ok {
+                    out.push_str(hex)
+                    i += 12u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? src.clone()
+}
+
+/// Find the end index (exclusive) of the element starting at `lt_pos` with tag name `tname`.
+priv fn svg_find_elem_end(src: str, lt_pos: u64, gt_pos: u64, tname: str) -> u64 {
+    let n = src.len()
+    if gt_pos >= n { return n }
+    if svg_tag_is_self_closing(src, lt_pos, gt_pos) {
+        return gt_pos + 1u64
+    }
+    let depth: i32 = 1
+    let i = gt_pos + 1u64
+    while i < n && depth > 0 {
+        if src.byte(i) == 60u8 {
+            if i + 3u64 < n && src[i..i + 4u64] == "<!--" {
+                let j = i + 4u64
+                while j + 2u64 < n && !(src.byte(j) == 45u8 && src.byte(j + 1u64) == 45u8 && src.byte(j + 2u64) == 62u8) {
+                    j += 1u64
+                }
+                i = if j + 2u64 < n { j + 3u64 } else { n }
+                continue
+            }
+            let eg = svg_find_tag_end(src, i)
+            let is_close = i + 1u64 < n && src.byte(i + 1u64) == 47u8
+            let tn = svg_tag_name(src, i, eg)
+            if tn == tname {
+                if is_close {
+                    depth -= 1
+                    if depth == 0 {
+                        return if eg < n { eg + 1u64 } else { n }
+                    }
+                } else if !svg_tag_is_self_closing(src, i, eg) {
+                    depth += 1
+                }
+            }
+            i = if eg < n { eg + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn strip_id_from_open_tag(elem_xml: str) -> str {
+    let n = elem_xml.len()
+    if n < 3u64 || elem_xml.byte(0u64) != 60u8 { return elem_xml.clone() }
+    let gt = svg_find_tag_end(elem_xml, 0u64)
+    if gt >= n { return elem_xml.clone() }
+    let tag_hdr = elem_xml[0..gt + 1u64]
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    // Copy `<tagname`
+    while i < tag_hdr.len() && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 62u8 && tag_hdr.byte(i) != 47u8 {
+        out.push_byte(tag_hdr.byte(i))
+        i += 1u64
+    }
+    while i < tag_hdr.len() {
+        let ws_start = i
+        while i < tag_hdr.len() && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+        if i >= tag_hdr.len() || tag_hdr.byte(i) == 62u8 || tag_hdr.byte(i) == 47u8 {
+            out.push_str(tag_hdr[ws_start..tag_hdr.len()])
+            break
+        }
+        let a_start = i
+        while i < tag_hdr.len() && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 61u8 && tag_hdr.byte(i) != 62u8 && tag_hdr.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let aname = crimson.core.ascii_lower(tag_hdr[a_start..i].clone())
+        while i < tag_hdr.len() && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+        if i < tag_hdr.len() && tag_hdr.byte(i) == 61u8 {
+            i += 1u64
+            while i < tag_hdr.len() && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+            if i < tag_hdr.len() && (tag_hdr.byte(i) == 34u8 || tag_hdr.byte(i) == 39u8) {
+                let q = tag_hdr.byte(i)
+                i += 1u64
+                while i < tag_hdr.len() && tag_hdr.byte(i) != q { i += 1u64 }
+                if i < tag_hdr.len() { i += 1u64 }
+            } else {
+                while i < tag_hdr.len() && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 62u8 {
+                    i += 1u64
+                }
+            }
+        }
+        if aname != "id" {
+            out.push_str(tag_hdr[ws_start..i])
+        }
+    }
+    out.push_str(elem_xml[gt + 1u64..n])
+    out.to_str() ?? elem_xml.clone()
+}
+
+priv fn collect_svg_id_elements(src: str) -> Map<str, str> {
+    let map = Map.new<str, str>()
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 60u8 {
+            if i + 3u64 < n && src[i..i + 4u64] == "<!--" {
+                let j = i + 4u64
+                while j + 2u64 < n && !(src.byte(j) == 45u8 && src.byte(j + 1u64) == 45u8 && src.byte(j + 2u64) == 62u8) {
+                    j += 1u64
+                }
+                i = if j + 2u64 < n { j + 3u64 } else { n }
+                continue
+            }
+            let gt = svg_find_tag_end(src, i)
+            if gt < n && i + 1u64 < n && src.byte(i + 1u64) != 47u8 && src.byte(i + 1u64) != 33u8 && src.byte(i + 1u64) != 63u8 {
+                let tag_hdr = src[i..gt + 1u64]
+                let tname = svg_tag_name(src, i, gt)
+                if tname != "svg" && tname != "lineargradient" && tname != "radialgradient" && tname != "defs" {
+                    if svg_get_attr(tag_hdr, "id") is .Some(id_val) {
+                        if !id_val.is_empty() {
+                            let end_pos = svg_find_elem_end(src, i, gt, tname)
+                            map.insert(id_val, src[i..end_pos].clone())
+                        }
+                    }
+                }
+            }
+            i = if gt < n { gt + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    map
+}
+
+priv fn expand_svg_uses_once(src: str, id_map: Map<str, str>) -> (str, bool) {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let changed = false
+    let expansions: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 60u8 && expansions < 64u64 {
+            let gt = svg_find_tag_end(src, i)
+            if gt < n && i + 1u64 < n && src.byte(i + 1u64) != 47u8 {
+                let tname = svg_tag_name(src, i, gt)
+                if tname == "use" {
+                    let tag_hdr = src[i..gt + 1u64]
+                    let end_pos = svg_find_elem_end(src, i, gt, "use")
+                    let href_opt = svg_get_attr(tag_hdr, "href")
+                    let href = if href_opt is .Some(h) { h } else { svg_get_attr(tag_hdr, "xlink:href") ?? "" }
+                    if href.starts_with("#") && href.len() > 1u64 {
+                        let target_id = href[1..href.len()].trim()
+                        if id_map.lookup(target_id) is .Some(target_xml) {
+                            let ux = svg_parse_num(svg_get_attr(tag_hdr, "x") ?? "0") ?? 0.0
+                            let uy = svg_parse_num(svg_get_attr(tag_hdr, "y") ?? "0") ?? 0.0
+                            let existing_tf = svg_get_attr(tag_hdr, "transform") ?? ""
+                            let tf_buf = std.bytes.Bytes.new()
+                            if ux != 0.0 || uy != 0.0 {
+                                tf_buf.push_str("translate(${fmt_svg_f64(ux)},${fmt_svg_f64(uy)})")
+                            }
+                            if !existing_tf.is_empty() {
+                                if tf_buf.len() > 0u64 { tf_buf.push_byte(32u8) }
+                                tf_buf.push_str(existing_tf)
+                            }
+
+                            let body = strip_id_from_open_tag(target_xml)
+                            // Convert <symbol viewBox="...">...</symbol> into scaled <g>...</g>
+                            if body.len() > 8u64 && crimson.core.ascii_lower(body[0..7u64].clone()) == "<symbol" {
+                                let sgt = svg_find_tag_end(body, 0u64)
+                                if sgt < body.len() {
+                                    let sym_hdr = body[0..sgt + 1u64]
+                                    let close_idx = body.len()
+                                    if body.len() >= 9u64 && crimson.core.ascii_lower(body[body.len() - 9u64..body.len()].clone()) == "</symbol>" {
+                                        close_idx = body.len() - 9u64
+                                    }
+                                    let inner = body[sgt + 1u64..close_idx]
+                                    let uw_opt = svg_parse_num(svg_get_attr(tag_hdr, "width") ?? "")
+                                    let uh_opt = svg_parse_num(svg_get_attr(tag_hdr, "height") ?? "")
+                                    if svg_get_attr(sym_hdr, "viewbox") is .Some(svb) {
+                                        let (vx, vy, vw, vh, ok_vb) = parse_viewbox_nums(svb)
+                                        if ok_vb && vw > 0.0 && vh > 0.0 {
+                                            if uw_opt is .Some(uw) {
+                                                let uh = uh_opt ?? (uw * vh / vw)
+                                                let scx = uw / vw
+                                                let scy = uh / vh
+                                                if tf_buf.len() > 0u64 { tf_buf.push_byte(32u8) }
+                                                tf_buf.push_str("scale(${fmt_svg_f64(scx)},${fmt_svg_f64(scy)})")
+                                                if vx != 0.0 || vy != 0.0 {
+                                                    tf_buf.push_str(" translate(${fmt_svg_f64(-vx)},${fmt_svg_f64(-vy)})")
+                                                }
+                                            }
+                                        }
+                                    }
+                                    body = inner.clone()
+                                }
+                            }
+
+                            out.push_str("<g")
+                            let tf_s = tf_buf.to_str() ?? ""
+                            if !tf_s.is_empty() { out.push_str(" transform=\"$tf_s\"") }
+                            if svg_get_attr(tag_hdr, "fill") is .Some(fv) { out.push_str(" fill=\"$fv\"") }
+                            if svg_get_attr(tag_hdr, "stroke") is .Some(sv) { out.push_str(" stroke=\"$sv\"") }
+                            if svg_get_attr(tag_hdr, "stroke-width") is .Some(sw) { out.push_str(" stroke-width=\"$sw\"") }
+                            if svg_get_attr(tag_hdr, "opacity") is .Some(op) { out.push_str(" opacity=\"$op\"") }
+                            if svg_get_attr(tag_hdr, "style") is .Some(st) { out.push_str(" style=\"$st\"") }
+                            out.push_str(">")
+                            out.push_str(body)
+                            out.push_str("</g>")
+                            changed = true
+                            expansions += 1u64
+                            i = end_pos
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(src.byte(i))
+        i += 1u64
+    }
+    (out.to_str() ?? src.clone(), changed)
+}
+
+priv fn expand_svg_uses(src: str) -> str {
+    let lower = crimson.core.ascii_lower(src)
+    if !lower.contains("<use") { return src.clone() }
+    let id_map = collect_svg_id_elements(src)
+    let cur = src.clone()
+    for _ in 0..4u64 {
+        if cur.len() > 1048576u64 { break }
+        let (next, changed) = expand_svg_uses_once(cur, id_map)
+        cur = next
+        if !changed { break }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// SVG <path> A/a Elliptical Arc -> Exact Cubic Bézier (C) Conversion
+// ---------------------------------------------------------------------------
+
+priv struct PathReader {
+    s: str
+    pos: u64
+}
+
+priv fn PathReader.skip_sep(mut r: PathReader) {
+    let n = r.s.len()
+    while r.pos < n {
+        let b = r.s.byte(r.pos)
+        if crimson.core.is_ascii_whitespace(b) || b == 44u8 {
+            r.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn PathReader.peek_is_num(mut r: PathReader) -> bool {
+    r.skip_sep()
+    if r.pos >= r.s.len() { return false }
+    let b = r.s.byte(r.pos)
+    crimson.core.is_ascii_digit(b) || b == 43u8 || b == 45u8 || b == 46u8
+}
+
+priv fn PathReader.read_num(mut r: PathReader) -> Option<f64> {
+    r.skip_sep()
+    let n = r.s.len()
+    if r.pos >= n { return .None }
+    let start = r.pos
+    let b0 = r.s.byte(r.pos)
+    if b0 == 43u8 || b0 == 45u8 { r.pos += 1u64 }
+    let has_digit = false
+    while r.pos < n && crimson.core.is_ascii_digit(r.s.byte(r.pos)) {
+        has_digit = true
+        r.pos += 1u64
+    }
+    if r.pos < n && r.s.byte(r.pos) == 46u8 {
+        r.pos += 1u64
+        while r.pos < n && crimson.core.is_ascii_digit(r.s.byte(r.pos)) {
+            has_digit = true
+            r.pos += 1u64
+        }
+    }
+    if !has_digit {
+        r.pos = start
+        return .None
+    }
+    if r.pos < n && (r.s.byte(r.pos) == 101u8 || r.s.byte(r.pos) == 69u8) {
+        let exp_pos = r.pos
+        r.pos += 1u64
+        if r.pos < n && (r.s.byte(r.pos) == 43u8 || r.s.byte(r.pos) == 45u8) {
+            r.pos += 1u64
+        }
+        let exp_digits = false
+        while r.pos < n && crimson.core.is_ascii_digit(r.s.byte(r.pos)) {
+            exp_digits = true
+            r.pos += 1u64
+        }
+        if !exp_digits { r.pos = exp_pos }
+    }
+    svg_parse_num(r.s[start..r.pos])
+}
+
+/// SVG 1.1 arc flag grammar: single `'0'` or `'1'` digit, possibly with zero separator before next arg.
+priv fn PathReader.read_flag(mut r: PathReader) -> Option<bool> {
+    r.skip_sep()
+    if r.pos >= r.s.len() { return .None }
+    let b = r.s.byte(r.pos)
+    if b == 48u8 {
+        r.pos += 1u64
+        return .Some(false)
+    }
+    if b == 49u8 {
+        r.pos += 1u64
+        return .Some(true)
+    }
+    .None
+}
+
+/// W3C SVG 1.1 Appendix F.6.5 & F.6.6 endpoint-to-center arc conversion + exact cubic Bézier segments.
+priv fn emit_arc_as_cubics(
+    mut out: std.bytes.Bytes
+    x1: f64
+    y1: f64
+    raw_rx: f64
+    raw_ry: f64
+    phi_deg: f64
+    large_arc: bool
+    sweep: bool
+    x2: f64
+    y2: f64
+) {
+    if std.f64.abs(x1 - x2) < 0.000001 && std.f64.abs(y1 - y2) < 0.000001 {
+        return
+    }
+    let rx = std.f64.abs(raw_rx)
+    let ry = std.f64.abs(raw_ry)
+    if rx < 0.000001 || ry < 0.000001 {
+        out.push_str(" L ${fmt_svg_f64(x2)} ${fmt_svg_f64(y2)}")
+        return
+    }
+
+    let phi = phi_deg * (std.f64.PI / 180.0)
+    let cos_p = std.f64.cos(phi)
+    let sin_p = std.f64.sin(phi)
+
+    let dx2 = (x1 - x2) * 0.5
+    let dy2 = (y1 - y2) * 0.5
+    let x1p = cos_p * dx2 + sin_p * dy2
+    let y1p = -sin_p * dx2 + cos_p * dy2
+
+    let x1p2 = x1p * x1p
+    let y1p2 = y1p * y1p
+    let lam = x1p2 / (rx * rx) + y1p2 / (ry * ry)
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx *= s
+        ry *= s
+    }
+
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let denom = rx2 * y1p2 + ry2 * x1p2
+    let numer = rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2
+    let factor = if numer <= 0.0 || denom <= 0.000000000001 { 0.0 } else { std.f64.sqrt(numer / denom) }
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 }
+    let cxp = sign * factor * (rx * y1p / ry)
+    let cyp = sign * factor * (-ry * x1p / rx)
+
+    let cx = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5
+    let cy = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+
+    let theta1 = std.f64.atan2(uy, ux)
+    let cross = ux * vy - uy * vx
+    let dot = ux * vx + uy * vy
+    let dtheta = std.f64.atan2(cross, dot)
+    let two_pi = std.f64.PI * 2.0
+    if !sweep && dtheta > 0.0 {
+        dtheta -= two_pi
+    } else if sweep && dtheta < 0.0 {
+        dtheta += two_pi
+    }
+
+    let raw_segs = std.f64.ceil(std.f64.abs(dtheta) / (std.f64.PI * 0.5)).to_u64()
+    let segs = if raw_segs < 1u64 { 1u64 } else if raw_segs > 16u64 { 16u64 } else { raw_segs }
+    let delta = dtheta / segs.to_f64()
+    let q_ang = delta * 0.25
+    let alpha = (4.0 / 3.0) * (std.f64.sin(q_ang) / std.f64.cos(q_ang))
+
+    for si in 0..segs {
+        let t1 = theta1 + si.to_f64() * delta
+        let t2 = t1 + delta
+        let c1 = std.f64.cos(t1)
+        let s1 = std.f64.sin(t1)
+        let c2 = std.f64.cos(t2)
+        let s2 = std.f64.sin(t2)
+
+        let q1x = c1 - alpha * s1
+        let q1y = s1 + alpha * c1
+        let q2x = c2 + alpha * s2
+        let q2y = s2 - alpha * c2
+
+        let cp1x = cx + cos_p * (rx * q1x) - sin_p * (ry * q1y)
+        let cp1y = cy + sin_p * (rx * q1x) + cos_p * (ry * q1y)
+        let cp2x = cx + cos_p * (rx * q2x) - sin_p * (ry * q2y)
+        let cp2y = cy + sin_p * (rx * q2x) + cos_p * (ry * q2y)
+        let ex = if si + 1u64 == segs { x2 } else { cx + cos_p * (rx * c2) - sin_p * (ry * s2) }
+        let ey = if si + 1u64 == segs { y2 } else { cy + sin_p * (rx * c2) + cos_p * (ry * s2) }
+
+        out.push_str(" C ${fmt_svg_f64(cp1x)} ${fmt_svg_f64(cp1y)} ${fmt_svg_f64(cp2x)} ${fmt_svg_f64(cp2y)} ${fmt_svg_f64(ex)} ${fmt_svg_f64(ey)}")
+    }
+}
+
+/// Convert all `A`/`a` elliptical arc commands inside an SVG `<path d="...">` string into exact cubic Béziers (`C`).
+pub fn expand_path_d_arcs(d: str) -> str {
+    let has_arc = for i in 0..d.len() {
+        let b = d.byte(i)
+        if b == 65u8 || b == 97u8 { break true }
+    } else {
+        false
+    }
+    if !has_arc { return d.clone() }
+
+    let r = PathReader { s: d.clone(), pos: 0u64 }
+    let out = std.bytes.Bytes.with_capacity(d.len() * 2u64 + 64u64)
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    let cmd: u8 = 0u8
+    let guard: u64 = 0u64
+
+    while guard < 100000u64 {
+        guard += 1u64
+        r.skip_sep()
+        if r.pos >= r.s.len() { break }
+        let b = r.s.byte(r.pos)
+        if crimson.core.is_ascii_alpha(b) {
+            cmd = b
+            r.pos += 1u64
+        } else if cmd == 0u8 {
+            break
+        }
+
+        if cmd == 77u8 || cmd == 109u8 {
+            // M / m
+            let is_rel = cmd == 109u8
+            let .Some(nx) = r.read_num() else { break }
+            let .Some(ny) = r.read_num() else { break }
+            cur_x = if is_rel { cur_x + nx } else { nx }
+            cur_y = if is_rel { cur_y + ny } else { ny }
+            start_x = cur_x
+            start_y = cur_y
+            out.push_str(" M ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+            // Subsequent coordinate pairs are implicit L / l
+            cmd = if is_rel { 108u8 } else { 76u8 }
+        } else if cmd == 76u8 || cmd == 108u8 {
+            // L / l
+            let is_rel = cmd == 108u8
+            let .Some(nx) = r.read_num() else { break }
+            let .Some(ny) = r.read_num() else { break }
+            cur_x = if is_rel { cur_x + nx } else { nx }
+            cur_y = if is_rel { cur_y + ny } else { ny }
+            out.push_str(" L ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 72u8 || cmd == 104u8 {
+            // H / h
+            let is_rel = cmd == 104u8
+            let .Some(nx) = r.read_num() else { break }
+            cur_x = if is_rel { cur_x + nx } else { nx }
+            out.push_str(" L ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 86u8 || cmd == 118u8 {
+            // V / v
+            let is_rel = cmd == 118u8
+            let .Some(ny) = r.read_num() else { break }
+            cur_y = if is_rel { cur_y + ny } else { ny }
+            out.push_str(" L ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 67u8 || cmd == 99u8 {
+            // C / c
+            let is_rel = cmd == 99u8
+            let .Some(x1) = r.read_num() else { break }
+            let .Some(y1) = r.read_num() else { break }
+            let .Some(x2) = r.read_num() else { break }
+            let .Some(y2) = r.read_num() else { break }
+            let .Some(x) = r.read_num() else { break }
+            let .Some(y) = r.read_num() else { break }
+            let ax1 = if is_rel { cur_x + x1 } else { x1 }
+            let ay1 = if is_rel { cur_y + y1 } else { y1 }
+            let ax2 = if is_rel { cur_x + x2 } else { x2 }
+            let ay2 = if is_rel { cur_y + y2 } else { y2 }
+            cur_x = if is_rel { cur_x + x } else { x }
+            cur_y = if is_rel { cur_y + y } else { y }
+            out.push_str(" C ${fmt_svg_f64(ax1)} ${fmt_svg_f64(ay1)} ${fmt_svg_f64(ax2)} ${fmt_svg_f64(ay2)} ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 83u8 || cmd == 115u8 {
+            // S / s
+            let is_rel = cmd == 115u8
+            let .Some(x2) = r.read_num() else { break }
+            let .Some(y2) = r.read_num() else { break }
+            let .Some(x) = r.read_num() else { break }
+            let .Some(y) = r.read_num() else { break }
+            let ax2 = if is_rel { cur_x + x2 } else { x2 }
+            let ay2 = if is_rel { cur_y + y2 } else { y2 }
+            cur_x = if is_rel { cur_x + x } else { x }
+            cur_y = if is_rel { cur_y + y } else { y }
+            out.push_str(" S ${fmt_svg_f64(ax2)} ${fmt_svg_f64(ay2)} ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 81u8 || cmd == 113u8 {
+            // Q / q
+            let is_rel = cmd == 113u8
+            let .Some(x1) = r.read_num() else { break }
+            let .Some(y1) = r.read_num() else { break }
+            let .Some(x) = r.read_num() else { break }
+            let .Some(y) = r.read_num() else { break }
+            let ax1 = if is_rel { cur_x + x1 } else { x1 }
+            let ay1 = if is_rel { cur_y + y1 } else { y1 }
+            cur_x = if is_rel { cur_x + x } else { x }
+            cur_y = if is_rel { cur_y + y } else { y }
+            out.push_str(" Q ${fmt_svg_f64(ax1)} ${fmt_svg_f64(ay1)} ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 84u8 || cmd == 116u8 {
+            // T / t
+            let is_rel = cmd == 116u8
+            let .Some(x) = r.read_num() else { break }
+            let .Some(y) = r.read_num() else { break }
+            cur_x = if is_rel { cur_x + x } else { x }
+            cur_y = if is_rel { cur_y + y } else { y }
+            out.push_str(" T ${fmt_svg_f64(cur_x)} ${fmt_svg_f64(cur_y)}")
+        } else if cmd == 65u8 || cmd == 97u8 {
+            // A / a elliptical arc
+            let is_rel = cmd == 97u8
+            let .Some(rx) = r.read_num() else { break }
+            let .Some(ry) = r.read_num() else { break }
+            let .Some(xrot) = r.read_num() else { break }
+            let .Some(large_arc) = r.read_flag() else { break }
+            let .Some(sweep) = r.read_flag() else { break }
+            let .Some(ex_raw) = r.read_num() else { break }
+            let .Some(ey_raw) = r.read_num() else { break }
+            let ex = if is_rel { cur_x + ex_raw } else { ex_raw }
+            let ey = if is_rel { cur_y + ey_raw } else { ey_raw }
+            emit_arc_as_cubics(mut out, cur_x, cur_y, rx, ry, xrot, large_arc, sweep, ex, ey)
+            cur_x = ex
+            cur_y = ey
+        } else if cmd == 90u8 || cmd == 122u8 {
+            // Z / z
+            out.push_str(" Z")
+            cur_x = start_x
+            cur_y = start_y
+            cmd = 0u8
+        } else {
+            break
+        }
+    }
+    (out.to_str() ?? d.clone()).trim()
+}
+
+priv fn rewrite_path_tag_d_attr(tag_hdr: str) -> str {
+    let n = tag_hdr.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    // Copy `<path`
+    while i < n && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 62u8 && tag_hdr.byte(i) != 47u8 {
+        out.push_byte(tag_hdr.byte(i))
+        i += 1u64
+    }
+    while i < n {
+        let ws_start = i
+        while i < n && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+        if i >= n || tag_hdr.byte(i) == 62u8 || tag_hdr.byte(i) == 47u8 {
+            out.push_str(tag_hdr[ws_start..n])
+            break
+        }
+        let a_start = i
+        while i < n && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 61u8 && tag_hdr.byte(i) != 62u8 && tag_hdr.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let aname = crimson.core.ascii_lower(tag_hdr[a_start..i].clone())
+        while i < n && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+        if i < n && tag_hdr.byte(i) == 61u8 {
+            i += 1u64
+            while i < n && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+            if i < n && (tag_hdr.byte(i) == 34u8 || tag_hdr.byte(i) == 39u8) {
+                let q = tag_hdr.byte(i)
+                i += 1u64
+                let vstart = i
+                while i < n && tag_hdr.byte(i) != q { i += 1u64 }
+                let vend = i
+                if i < n { i += 1u64 }
+                if aname == "d" {
+                    let raw_d = tag_hdr[vstart..vend].clone()
+                    let expanded = expand_path_d_arcs(raw_d)
+                    out.push_str(tag_hdr[ws_start..a_start])
+                    out.push_str("d=\"$expanded\"")
+                } else {
+                    out.push_str(tag_hdr[ws_start..i])
+                }
+            } else {
+                while i < n && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 62u8 {
+                    i += 1u64
+                }
+                out.push_str(tag_hdr[ws_start..i])
+            }
+        } else {
+            out.push_str(tag_hdr[ws_start..i])
+        }
+    }
+    out.to_str() ?? tag_hdr.clone()
+}
+
+priv fn expand_svg_path_arcs(src: str) -> str {
+    let lower = crimson.core.ascii_lower(src)
+    if !lower.contains("<path") { return src.clone() }
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 60u8 {
+            let gt = svg_find_tag_end(src, i)
+            if gt < n && i + 1u64 < n && src.byte(i + 1u64) != 47u8 {
+                if svg_tag_name(src, i, gt) == "path" {
+                    out.push_str(rewrite_path_tag_d_attr(src[i..gt + 1u64].clone()))
+                    i = gt + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(src.byte(i))
+        i += 1u64
+    }
+    out.to_str() ?? src.clone()
+}
+
+// ---------------------------------------------------------------------------
+// ViewBox, Intrinsic Dimensions, Transform & <linearGradient> Helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_viewbox_nums(vb: str) -> (f64, f64, f64, f64, bool) {
+    let norm = vb.replace(",", " ")
+    let nums: Vec<f64> = []
+    for p in norm.split(" ") {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        if svg_parse_num(t) is .Some(v) {
+            nums.push(v)
+        }
+    }
+    if nums.len() >= 4u64 && nums[2u64] > 0.0 && nums[3u64] > 0.0 {
+        (nums[0u64], nums[1u64], nums[2u64], nums[3u64], true)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, false)
+    }
+}
+
+priv struct SvgRootGeom {
+    root_tag: str
+    out_w: u32
+    out_h: u32
+    vb_sx: f64
+    vb_sy: f64
+    vb_ox: f64
+    vb_oy: f64
+    has_svg_root: bool
+}
+
+priv fn parse_svg_root_geom(src: str, req_w: u32, req_h: u32) -> SvgRootGeom {
+    let n = src.len()
+    let root_tag = ""
+    let has_svg_root = false
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 60u8 {
+            let gt = svg_find_tag_end(src, i)
+            if gt < n && i + 1u64 < n && src.byte(i + 1u64) != 47u8 && src.byte(i + 1u64) != 33u8 && src.byte(i + 1u64) != 63u8 {
+                if svg_tag_name(src, i, gt) == "svg" {
+                    root_tag = src[i..gt + 1u64].clone()
+                    has_svg_root = true
+                    break
+                }
+            }
+            i = if gt < n { gt + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    if !has_svg_root {
+        return SvgRootGeom {
+            root_tag: ""
+            out_w: req_w
+            out_h: req_h
+            vb_sx: 1.0
+            vb_sy: 1.0
+            vb_ox: 0.0
+            vb_oy: 0.0
+            has_svg_root: false
+        }
+    }
+
+    let (vx, vy, vw, vh, has_vb): (f64, f64, f64, f64, bool) = if svg_get_attr(root_tag, "viewbox") is .Some(vb) {
+        parse_viewbox_nums(vb)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, false)
+    }
+    let raw_w_attr = (svg_get_attr(root_tag, "width") ?? "").trim()
+    let raw_h_attr = (svg_get_attr(root_tag, "height") ?? "").trim()
+    let aw = if raw_w_attr.ends_with("%") { 0.0 } else { svg_parse_len(raw_w_attr, 300.0) ?? 0.0 }
+    let ah = if raw_h_attr.ends_with("%") { 0.0 } else { svg_parse_len(raw_h_attr, 150.0) ?? 0.0 }
+    let nat_w = if aw > 0.0 { aw } else if has_vb { vw } else { 300.0 }
+    let nat_h = if ah > 0.0 { ah } else if has_vb { vh } else { 150.0 }
+
+    let out_w: u32 = if req_w > 0u32 {
+        req_w
+    } else if req_h > 0u32 && nat_h > 0.0 {
+        crimson.core.max_f32(1.0, (req_h.to_f64() * nat_w / nat_h + 0.5).to_f32()).to_u32()
+    } else {
+        crimson.core.max_f32(1.0, (nat_w + 0.5).to_f32()).to_u32()
+    }
+    let out_h: u32 = if req_h > 0u32 {
+        req_h
+    } else if req_w > 0u32 && nat_w > 0.0 {
+        crimson.core.max_f32(1.0, (req_w.to_f64() * nat_h / nat_w + 0.5).to_f32()).to_u32()
+    } else {
+        crimson.core.max_f32(1.0, (nat_h + 0.5).to_f32()).to_u32()
+    }
+
+    let ow_f = out_w.to_f64()
+    let oh_f = out_h.to_f64()
+    let vb_sx: f64 = 1.0
+    let vb_sy: f64 = 1.0
+    let vb_ox: f64 = 0.0
+    let vb_oy: f64 = 0.0
+    if has_vb && vw > 0.0 && vh > 0.0 {
+        let par = crimson.core.ascii_lower((svg_get_attr(root_tag, "preserveaspectratio") ?? "xmidymid meet").trim())
+        if par.starts_with("none") {
+            vb_sx = ow_f / vw
+            vb_sy = oh_f / vh
+            vb_ox = -vx * vb_sx
+            vb_oy = -vy * vb_sy
+        } else {
+            let rx = ow_f / vw
+            let ry = oh_f / vh
+            let sc = if par.contains("slice") {
+                if rx > ry { rx } else { ry }
+            } else {
+                if rx < ry { rx } else { ry }
+            }
+            vb_sx = sc
+            vb_sy = sc
+            let extra_x = ow_f - vw * sc
+            let extra_y = oh_f - vh * sc
+            let ax = if par.contains("xmin") { 0.0 } else if par.contains("xmax") { extra_x } else { extra_x * 0.5 }
+            let ay = if par.contains("ymin") { 0.0 } else if par.contains("ymax") { extra_y } else { extra_y * 0.5 }
+            vb_ox = ax - vx * sc
+            vb_oy = ay - vy * sc
+        }
+    } else if nat_w > 0.0 && nat_h > 0.0 {
+        vb_sx = ow_f / nat_w
+        vb_sy = oh_f / nat_h
+    }
+
+    SvgRootGeom {
+        root_tag
+        out_w
+        out_h
+        vb_sx
+        vb_sy
+        vb_ox
+        vb_oy
+        has_svg_root: true
+    }
+}
+
+@derive(Copy)
+priv struct SvgGradStop {
+    offset: f64
+    color: crimson.core.Color
+}
+
+priv struct SvgLinearGrad {
+    id: str
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    user_space: bool
+    stops: Vec<SvgGradStop>
+}
+
+priv fn parse_grad_coord(raw_opt: Option<str>, default_val: f64, user_space: bool) -> f64 {
+    let .Some(raw) = raw_opt else { return default_val }
+    let s = raw.trim()
+    if s.ends_with("%") {
+        let .Some(v) = svg_parse_num(s[0..s.len() - 1u64]) else { return default_val }
+        return if user_space { v } else { v / 100.0 }
+    }
+    svg_parse_num(s) ?? default_val
+}
+
+priv fn parse_svg_linear_gradients(src: str, current_color: crimson.core.Color) -> Vec<SvgLinearGrad> {
+    let out: Vec<SvgLinearGrad> = []
+    let lower = crimson.core.ascii_lower(src)
+    if !lower.contains("<lineargradient") { return out }
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 60u8 {
+            let gt = svg_find_tag_end(src, i)
+            if gt < n && i + 1u64 < n && src.byte(i + 1u64) != 47u8 {
+                if svg_tag_name(src, i, gt) == "lineargradient" {
+                    let hdr = src[i..gt + 1u64]
+                    let end_pos = svg_find_elem_end(src, i, gt, "lineargradient")
+                    let id = svg_get_attr(hdr, "id") ?? ""
+                    if !id.is_empty() {
+                        let units = crimson.core.ascii_lower((svg_get_attr(hdr, "gradientunits") ?? "objectboundingbox").trim())
+                        let user_space = units == "userspaceonuse"
+                        let x1 = parse_grad_coord(svg_get_attr(hdr, "x1"), 0.0, user_space)
+                        let y1 = parse_grad_coord(svg_get_attr(hdr, "y1"), 0.0, user_space)
+                        let x2 = parse_grad_coord(svg_get_attr(hdr, "x2"), if user_space { 100.0 } else { 1.0 }, user_space)
+                        let y2 = parse_grad_coord(svg_get_attr(hdr, "y2"), 0.0, user_space)
+
+                        let stops: Vec<SvgGradStop> = []
+                        let body = src[gt + 1u64..end_pos]
+                        let bi: u64 = 0u64
+                        while bi < body.len() {
+                            if body.byte(bi) == 60u8 {
+                                let bgt = svg_find_tag_end(body, bi)
+                                if bgt < body.len() && svg_tag_name(body, bi, bgt) == "stop" {
+                                    let shdr = body[bi..bgt + 1u64]
+                                    let off_s = (svg_get_attr(shdr, "offset") ?? "0").trim()
+                                    let off_v = if off_s.ends_with("%") {
+                                        (svg_parse_num(off_s[0..off_s.len() - 1u64]) ?? 0.0) / 100.0
+                                    } else {
+                                        svg_parse_num(off_s) ?? 0.0
+                                    }
+                                    let clamped_off = if off_v < 0.0 { 0.0 } else if off_v > 1.0 { 1.0 } else { off_v }
+                                    let col_s = svg_get_prop(shdr, "stop-color") ?? "#000000"
+                                    let base_col = crimson.css.parse_color_with_current(col_s, current_color) ?? crimson.core.Color.black()
+                                    let op = svg_parse_num(svg_get_prop(shdr, "stop-opacity") ?? "1") ?? 1.0
+                                    let op_c = crimson.core.clamp_f32(op.to_f32(), 0.0, 1.0)
+                                    let eff_a = (base_col.a.to_f32() * op_c + 0.5).to_u8()
+                                    stops.push(SvgGradStop { offset: clamped_off, color: base_col.with_alpha(eff_a) })
+                                }
+                                bi = if bgt < body.len() { bgt + 1u64 } else { body.len() }
+                            } else {
+                                bi += 1u64
+                            }
+                        }
+
+                        // Inherit stops from href/xlink:href if empty
+                        if stops.is_empty() {
+                            let href = svg_get_attr(hdr, "href") ?? (svg_get_attr(hdr, "xlink:href") ?? "")
+                            if href.starts_with("#") && href.len() > 1u64 {
+                                let ref_id = href[1..href.len()].trim()
+                                for prev in out {
+                                    if prev.id == ref_id {
+                                        for ps in prev.stops { stops.push(ps) }
+                                        break
+                                    }
+                                }
+                            }
+                        }
+
+                        // Sort stops by offset ascending
+                        for si in 1..stops.len() {
+                            let key = stops[si]
+                            let sj = si
+                            while sj > 0u64 && stops[sj - 1u64].offset > key.offset {
+                                stops[sj] = stops[sj - 1u64]
+                                sj -= 1u64
+                            }
+                            stops[sj] = key
+                        }
+
+                        if !stops.is_empty() {
+                            out.push(SvgLinearGrad {
+                                id
+                                x1
+                                y1
+                                x2
+                                y2
+                                user_space
+                                stops: move stops
+                            })
+                        }
+                    }
+                    i = end_pos
+                    continue
+                }
+            }
+            i = if gt < n { gt + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn find_svg_grad(grads: Vec<SvgLinearGrad>, id: str) -> Option<u64> {
+    for i in 0..grads.len() {
+        if grads[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn eval_svg_linear_grad(g: SvgLinearGrad, t_raw: f64) -> crimson.core.Color {
+    let sn = g.stops.len()
+    if sn == 0u64 { return crimson.core.Color.transparent() }
+    if sn == 1u64 { return g.stops[0u64].color }
+    let t = if t_raw <= 0.0 { 0.0 } else if t_raw >= 1.0 { 1.0 } else { t_raw }
+    if t <= g.stops[0u64].offset { return g.stops[0u64].color }
+    if t >= g.stops[sn - 1u64].offset { return g.stops[sn - 1u64].color }
+    for i in 0..(sn - 1u64) {
+        let s0 = g.stops[i]
+        let s1 = g.stops[i + 1u64]
+        if t >= s0.offset && t <= s1.offset {
+            let span = s1.offset - s0.offset
+            let f = if span > 0.000001 { (t - s0.offset) / span } else { 0.0 }
+            let r = (s0.color.r.to_f64() + (s1.color.r.to_f64() - s0.color.r.to_f64()) * f + 0.5).to_u8()
+            let gr = (s0.color.g.to_f64() + (s1.color.g.to_f64() - s0.color.g.to_f64()) * f + 0.5).to_u8()
+            let b = (s0.color.b.to_f64() + (s1.color.b.to_f64() - s0.color.b.to_f64()) * f + 0.5).to_u8()
+            let a = (s0.color.a.to_f64() + (s1.color.a.to_f64() - s0.color.a.to_f64()) * f + 0.5).to_u8()
+            return crimson.core.Color.rgba(r, gr, b, a)
+        }
+    }
+    g.stops[sn - 1u64].color
+}
+
+priv fn extract_svg_url_id(raw: str) -> Option<str> {
+    let s = raw.trim()
+    let ls = crimson.core.ascii_lower(s)
+    if !ls.starts_with("url(") || !s.ends_with(")") { return .None }
+    let inner = s[4..s.len() - 1u64].trim()
+    if inner.len() >= 2u64 && ((inner.starts_with("\"") && inner.ends_with("\"")) || (inner.starts_with("'") && inner.ends_with("'"))) {
+        inner = inner[1..inner.len() - 1u64].trim()
+    }
+    if inner.starts_with("#") && inner.len() > 1u64 {
+        return .Some(inner[1..inner.len()].trim())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Surface Blending Helpers (Straight RGBA8)
+// ---------------------------------------------------------------------------
+
+priv fn rgba_blend_over_px(mut dst: Vec<u8>, off: u64, sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0u8 || off + 3u64 >= dst.len() { return }
+    if sa == 255u8 {
+        dst[off] = sr
+        dst[off + 1u64] = sg
+        dst[off + 2u64] = sb
+        dst[off + 3u64] = 255u8
+        return
+    }
+    let src_c = crimson.core.Color.rgba(sr, sg, sb, sa)
+    let dst_c = crimson.core.Color.rgba(dst[off], dst[off + 1u64], dst[off + 2u64], dst[off + 3u64])
+    let out = crimson.core.Color.blend_over(src_c, dst_c)
+    dst[off] = out.r
+    dst[off + 1u64] = out.g
+    dst[off + 2u64] = out.b
+    dst[off + 3u64] = out.a
+}
+
+priv fn composite_rgba_layer(mut dst: Vec<u8>, src: Vec<u8>) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let i: u64 = 0u64
+    while i + 3u64 < n {
+        let sa = src[i + 3u64]
+        if sa > 0u8 {
+            rgba_blend_over_px(mut dst, i, src[i], src[i + 1u64], src[i + 2u64], sa)
+        }
+        i += 4u64
+    }
+}
+
+priv fn rewrite_tag_for_mask(tag_hdr: str) -> str {
+    let n = tag_hdr.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32u64)
+    let i: u64 = 0u64
+    while i < n && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 62u8 && tag_hdr.byte(i) != 47u8 {
+        out.push_byte(tag_hdr.byte(i))
+        i += 1u64
+    }
+    while i < n {
+        let ws_start = i
+        while i < n && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+        if i >= n || tag_hdr.byte(i) == 62u8 || tag_hdr.byte(i) == 47u8 {
+            out.push_str(" fill=\"#ffffff\" stroke=\"none\"")
+            out.push_str(tag_hdr[ws_start..n])
+            break
+        }
+        let a_start = i
+        while i < n && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 61u8 && tag_hdr.byte(i) != 62u8 && tag_hdr.byte(i) != 47u8 {
+            i += 1u64
+        }
+        let aname = crimson.core.ascii_lower(tag_hdr[a_start..i].clone())
+        while i < n && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+        if i < n && tag_hdr.byte(i) == 61u8 {
+            i += 1u64
+            while i < n && crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) { i += 1u64 }
+            if i < n && (tag_hdr.byte(i) == 34u8 || tag_hdr.byte(i) == 39u8) {
+                let q = tag_hdr.byte(i)
+                i += 1u64
+                while i < n && tag_hdr.byte(i) != q { i += 1u64 }
+                if i < n { i += 1u64 }
+            } else {
+                while i < n && !crimson.core.is_ascii_whitespace(tag_hdr.byte(i)) && tag_hdr.byte(i) != 62u8 {
+                    i += 1u64
+                }
+            }
+        }
+        if aname != "fill" && aname != "stroke" && aname != "fill-opacity" && aname != "opacity" && aname != "style" {
+            out.push_str(tag_hdr[ws_start..i])
+        }
+    }
+    out.to_str() ?? tag_hdr.clone()
+}
+
+priv fn svg_is_drawable_shape(tname: str) -> bool {
+    tname == "rect" || tname == "circle" || tname == "ellipse" || tname == "path" || tname == "polygon"
+}
+
+priv fn render_gradient_shape_mask(
+    geom: SvgRootGeom
+    g_stack: Vec<str>
+    shape_hdr: str
+    grad: SvgLinearGrad
+    eff_op: f64
+    mut dst: Vec<u8>
+) {
+    let mask_xml = std.bytes.Bytes.new()
+    mask_xml.push_str(geom.root_tag)
+    for gh in g_stack { mask_xml.push_str(gh) }
+    let mask_tag = rewrite_tag_for_mask(shape_hdr)
+    if mask_tag.ends_with("/>") {
+        mask_xml.push_str(mask_tag)
+    } else if mask_tag.ends_with(">") {
+        mask_xml.push_str(mask_tag[0..mask_tag.len() - 1u64])
+        mask_xml.push_str("/>")
+    }
+    for _ in 0..g_stack.len() { mask_xml.push_str("</g>") }
+    mask_xml.push_str("</svg>")
+    let m_str = mask_xml.to_str() ?? ""
+    let m_bytes = std.bytes.of_str(m_str)
+    let rendered = try { svg.render(m_bytes.view_of(), geom.out_w.to_u64(), geom.out_h.to_u64())? }
+    let .Ok(surf) = rendered else { return }
+    if surf.width != geom.out_w.to_u64() || surf.height != geom.out_h.to_u64() { return }
+    let w = surf.width
+    let h = surf.height
+    if surf.pixels.len() < w * h * 4u64 { return }
+
+    let min_x = w
+    let max_x: u64 = 0u64
+    let min_y = h
+    let max_y: u64 = 0u64
+    let any_px = false
+    for py in 0..h {
+        let row = py * w * 4u64
+        for px in 0..w {
+            if surf.pixels[row + px * 4u64 + 3u64] > 0u8 {
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+                any_px = true
+            }
+        }
+    }
+    if !any_px { return }
+
+    let gx1: f64 = if grad.user_space {
+        geom.vb_ox + grad.x1 * geom.vb_sx
+    } else {
+        min_x.to_f64() + grad.x1 * crimson.core.max_f32(1.0, (max_x - min_x + 1u64).to_f32()).to_f64()
+    }
+    let gy1: f64 = if grad.user_space {
+        geom.vb_oy + grad.y1 * geom.vb_sy
+    } else {
+        min_y.to_f64() + grad.y1 * crimson.core.max_f32(1.0, (max_y - min_y + 1u64).to_f32()).to_f64()
+    }
+    let gx2: f64 = if grad.user_space {
+        geom.vb_ox + grad.x2 * geom.vb_sx
+    } else {
+        min_x.to_f64() + grad.x2 * crimson.core.max_f32(1.0, (max_x - min_x + 1u64).to_f32()).to_f64()
+    }
+    let gy2: f64 = if grad.user_space {
+        geom.vb_oy + grad.y2 * geom.vb_sy
+    } else {
+        min_y.to_f64() + grad.y2 * crimson.core.max_f32(1.0, (max_y - min_y + 1u64).to_f32()).to_f64()
+    }
+    let dx = gx2 - gx1
+    let dy = gy2 - gy1
+    let len2 = dx * dx + dy * dy
+
+    for py in min_y..(max_y + 1u64) {
+        let fy = py.to_f64() + 0.5
+        let row = py * w * 4u64
+        for px in min_x..(max_x + 1u64) {
+            let off = row + px * 4u64
+            let ma = surf.pixels[off + 3u64]
+            if ma == 0u8 { continue }
+            let fx = px.to_f64() + 0.5
+            let t = if len2 > 0.000001 { ((fx - gx1) * dx + (fy - gy1) * dy) / len2 } else { 0.0 }
+            let gc = eval_svg_linear_grad(grad, t)
+            let sa = ((gc.a.to_f64() * (ma.to_f64() / 255.0) * eff_op) + 0.5).to_u8()
+            if sa > 0u8 {
+                rgba_blend_over_px(mut dst, off, gc.r, gc.g, gc.b, sa)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SVG <text> Parser & High-Quality SDF Geometric Vector Glyph Rasterizer
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SvgTransform2D {
+    sx: f64
+    sy: f64
+    tx: f64
+    ty: f64
+}
+
+priv fn svg_tf_identity() -> SvgTransform2D {
+    SvgTransform2D { sx: 1.0, sy: 1.0, tx: 0.0, ty: 0.0 }
+}
+
+priv fn svg_tf_compose(outer: SvgTransform2D, inner: SvgTransform2D) -> SvgTransform2D {
+    SvgTransform2D {
+        sx: outer.sx * inner.sx
+        sy: outer.sy * inner.sy
+        tx: outer.tx + outer.sx * inner.tx
+        ty: outer.ty + outer.sy * inner.ty
+    }
+}
+
+priv fn svg_parse_transform(raw: str) -> SvgTransform2D {
+    let acc = svg_tf_identity()
+    let s = crimson.core.ascii_lower(raw)
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (crimson.core.is_ascii_whitespace(s.byte(i)) || s.byte(i) == 44u8) { i += 1u64 }
+        let fstart = i
+        while i < n && crimson.core.is_ascii_alpha(s.byte(i)) { i += 1u64 }
+        let fname = s[fstart..i]
+        while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+        if i >= n || s.byte(i) != 40u8 { break }
+        i += 1u64
+        let astart = i
+        while i < n && s.byte(i) != 41u8 { i += 1u64 }
+        let args_s = s[astart..i].clone().replace(",", " ")
+        if i < n { i += 1u64 }
+        let nums: Vec<f64> = []
+        for p in args_s.split(" ") {
+            let pt = p.trim()
+            if pt.is_empty() { continue }
+            if svg_parse_num(pt) is .Some(v) { nums.push(v) }
+        }
+        if fname == "translate" && !nums.is_empty() {
+            let tx = nums[0u64]
+            let ty = if nums.len() >= 2u64 { nums[1u64] } else { 0.0 }
+            acc = svg_tf_compose(acc, SvgTransform2D { sx: 1.0, sy: 1.0, tx, ty })
+        } else if fname == "scale" && !nums.is_empty() {
+            let sx = nums[0u64]
+            let sy = if nums.len() >= 2u64 { nums[1u64] } else { sx }
+            acc = svg_tf_compose(acc, SvgTransform2D { sx, sy, tx: 0.0, ty: 0.0 })
+        } else if fname == "matrix" && nums.len() >= 6u64 {
+            acc = svg_tf_compose(acc, SvgTransform2D { sx: nums[0u64], sy: nums[3u64], tx: nums[4u64], ty: nums[5u64] })
+        }
+    }
+    acc
+}
+
+priv struct SvgInheritState {
+    fill_color: crimson.core.Color
+    fill_none: bool
+    fill_grad_id: str
+    font_size: f64
+    bold: bool
+    anchor: u8
+    baseline: u8
+    opacity: f64
+    tf: SvgTransform2D
+}
+
+priv struct SvgTextItem {
+    text: str
+    x: f64
+    y: f64
+    font_size: f64
+    bold: bool
+    fill_color: crimson.core.Color
+    fill_grad_id: str
+    opacity: f64
+    anchor: u8
+    baseline: u8
+    text_length: f64
+    letter_spacing: f64
+    tf: SvgTransform2D
+}
+
+priv fn svg_apply_inherit_attrs(base: SvgInheritState, tag_hdr: str, current_color: crimson.core.Color) -> SvgInheritState {
+    let st = SvgInheritState {
+        fill_color: base.fill_color
+        fill_none: base.fill_none
+        fill_grad_id: base.fill_grad_id.clone()
+        font_size: base.font_size
+        bold: base.bold
+        anchor: base.anchor
+        baseline: base.baseline
+        opacity: base.opacity
+        tf: base.tf
+    }
+    if svg_get_prop(tag_hdr, "fill") is .Some(fval) {
+        let lf = crimson.core.ascii_lower(fval.trim())
+        if lf == "none" {
+            st.fill_none = true
+            st.fill_grad_id = ""
+        } else if extract_svg_url_id(fval) is .Some(gid) {
+            st.fill_none = false
+            st.fill_grad_id = gid
+        } else if crimson.css.parse_color_with_current(fval, current_color) is .Some(c) {
+            st.fill_none = false
+            st.fill_grad_id = ""
+            st.fill_color = c
+        }
+    }
+    if svg_get_prop(tag_hdr, "font-size") is .Some(fs) {
+        if svg_parse_len(fs, st.font_size) is .Some(v) {
+            if v > 0.5 { st.font_size = v }
+        }
+    }
+    if svg_get_prop(tag_hdr, "font-weight") is .Some(fw) {
+        let lfw = crimson.core.ascii_lower(fw.trim())
+        if lfw == "bold" || lfw == "bolder" || lfw == "600" || lfw == "700" || lfw == "800" || lfw == "900" {
+            st.bold = true
+        } else if lfw == "normal" || lfw == "400" || lfw == "300" {
+            st.bold = false
+        }
+    }
+    if svg_get_prop(tag_hdr, "text-anchor") is .Some(ta) {
+        let lta = crimson.core.ascii_lower(ta.trim())
+        if lta == "middle" { st.anchor = 1u8 }
+        else if lta == "end" { st.anchor = 2u8 }
+        else if lta == "start" { st.anchor = 0u8 }
+    }
+    if svg_get_prop(tag_hdr, "dominant-baseline") is .Some(db) {
+        let ldb = crimson.core.ascii_lower(db.trim())
+        if ldb == "middle" || ldb == "central" { st.baseline = 1u8 }
+        else if ldb == "hanging" || ldb == "text-before-edge" { st.baseline = 2u8 }
+        else { st.baseline = 0u8 }
+    }
+    if svg_get_prop(tag_hdr, "opacity") is .Some(op_s) {
+        if svg_parse_num(op_s) is .Some(ov) {
+            let clamped = if ov < 0.0 { 0.0 } else if ov > 1.0 { 1.0 } else { ov }
+            st.opacity *= clamped
+        }
+    }
+    if svg_get_prop(tag_hdr, "fill-opacity") is .Some(fop_s) {
+        if svg_parse_num(fop_s) is .Some(fv) {
+            let clamped = if fv < 0.0 { 0.0 } else if fv > 1.0 { 1.0 } else { fv }
+            st.opacity *= clamped
+        }
+    }
+    if svg_get_attr(tag_hdr, "transform") is .Some(tf_s) {
+        st.tf = svg_tf_compose(st.tf, svg_parse_transform(tf_s))
+    }
+    st
+}
+
+priv fn strip_xml_tags_to_text(inner: str) -> str {
+    let n = inner.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if inner.byte(i) == 60u8 {
+            let gt = svg_find_tag_end(inner, i)
+            i = if gt < n { gt + 1u64 } else { n }
+        } else {
+            out.push_byte(inner.byte(i))
+            i += 1u64
+        }
+    }
+    svg_unescape_xml(out.to_str() ?? "")
+}
+
+/// Extract all `<text>` items (with inherited `<g>`/`<svg>` styling & transforms) and return a cleaned SVG
+/// string with `<text>...</text>` removed so `svg.render` renders only shapes cleanly.
+priv fn extract_svg_texts(src: str, current_color: crimson.core.Color) -> (str, Vec<SvgTextItem>) {
+    let texts: Vec<SvgTextItem> = []
+    let lower = crimson.core.ascii_lower(src)
+    if !lower.contains("<text") { return (src.clone(), move texts) }
+
+    let n = src.len()
+    let cleaned = std.bytes.Bytes.with_capacity(n)
+    let stack: Vec<SvgInheritState> = [SvgInheritState {
+        fill_color: crimson.core.Color.black()
+        fill_none: false
+        fill_grad_id: ""
+        font_size: 16.0
+        bold: false
+        anchor: 0u8
+        baseline: 0u8
+        opacity: 1.0
+        tf: svg_tf_identity()
+    }]
+    let in_defs: i32 = 0
+    let i: u64 = 0u64
+    while i < n {
+        if src.byte(i) == 60u8 {
+            if i + 3u64 < n && src[i..i + 4u64] == "<!--" {
+                let j = i + 4u64
+                while j + 2u64 < n && !(src.byte(j) == 45u8 && src.byte(j + 1u64) == 45u8 && src.byte(j + 2u64) == 62u8) {
+                    j += 1u64
+                }
+                let next_i = if j + 2u64 < n { j + 3u64 } else { n }
+                cleaned.push_str(src[i..next_i])
+                i = next_i
+                continue
+            }
+            let gt = svg_find_tag_end(src, i)
+            let next_i = if gt < n { gt + 1u64 } else { n }
+            let is_close = i + 1u64 < n && src.byte(i + 1u64) == 47u8
+            let is_self = svg_tag_is_self_closing(src, i, gt)
+            let tname = svg_tag_name(src, i, gt)
+            let tag_hdr = src[i..next_i]
+
+            if tname == "defs" || tname == "symbol" || tname == "clippath" || tname == "mask" {
+                if is_close {
+                    if in_defs > 0 { in_defs -= 1 }
+                } else if !is_self {
+                    in_defs += 1
+                }
+                cleaned.push_str(tag_hdr)
+                i = next_i
+                continue
+            }
+
+            if !is_close && in_defs == 0 && (tname == "svg" || tname == "g") {
+                if !is_self {
+                    let cur_st = stack[stack.len() - 1u64]
+                    stack.push(svg_apply_inherit_attrs(cur_st, tag_hdr, current_color))
+                }
+                cleaned.push_str(tag_hdr)
+                i = next_i
+                continue
+            }
+
+            if is_close && in_defs == 0 && (tname == "svg" || tname == "g") {
+                if stack.len() > 1u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                cleaned.push_str(tag_hdr)
+                i = next_i
+                continue
+            }
+
+            if !is_close && in_defs == 0 && tname == "text" {
+                let end_pos = svg_find_elem_end(src, i, gt, "text")
+                let cur_st = stack[stack.len() - 1u64]
+                let tst = svg_apply_inherit_attrs(cur_st, tag_hdr, current_color)
+                let close_start = end_pos
+                if end_pos >= 7u64 && crimson.core.ascii_lower(src[end_pos - 7u64..end_pos].clone()) == "</text>" {
+                    close_start = end_pos - 7u64
+                }
+                let raw_inner = if next_i < close_start { src[next_i..close_start] } else { "" }
+                let txt = crimson.core.collapse_whitespace(strip_xml_tags_to_text(raw_inner)).trim()
+                if !txt.is_empty() && !tst.fill_none && tst.opacity > 0.001 {
+                    let x = svg_parse_len(svg_get_attr(tag_hdr, "x") ?? "0", 100.0) ?? 0.0
+                    let y = svg_parse_len(svg_get_attr(tag_hdr, "y") ?? "0", 100.0) ?? 0.0
+                    let dx = svg_parse_len(svg_get_attr(tag_hdr, "dx") ?? "0", tst.font_size) ?? 0.0
+                    let dy = svg_parse_len(svg_get_attr(tag_hdr, "dy") ?? "0", tst.font_size) ?? 0.0
+                    let tlen = svg_parse_len(svg_get_attr(tag_hdr, "textlength") ?? "0", 100.0) ?? 0.0
+                    let lspc = svg_parse_len(svg_get_prop(tag_hdr, "letter-spacing") ?? "0", tst.font_size) ?? 0.0
+                    texts.push(SvgTextItem {
+                        text: txt
+                        x: x + dx
+                        y: y + dy
+                        font_size: tst.font_size
+                        bold: tst.bold
+                        fill_color: tst.fill_color
+                        fill_grad_id: tst.fill_grad_id.clone()
+                        opacity: tst.opacity
+                        anchor: tst.anchor
+                        baseline: tst.baseline
+                        text_length: tlen
+                        letter_spacing: lspc
+                        tf: tst.tf
+                    })
+                }
+                i = end_pos
+                continue
+            }
+
+            cleaned.push_str(tag_hdr)
+            i = next_i
+        } else {
+            cleaned.push_byte(src.byte(i))
+            i += 1u64
+        }
+    }
+    (cleaned.to_str() ?? src.clone(), move texts)
+}
+
+@derive(Copy)
+priv struct VecSeg {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+priv fn push_seg(mut segs: Vec<VecSeg>, x0: f32, y0: f32, x1: f32, y1: f32) {
+    segs.push(VecSeg { x0, y0, x1, y1 })
+}
+
+priv fn push_arc_segs(mut segs: Vec<VecSeg>, cx: f32, cy: f32, rx: f32, ry: f32, start_deg: f32, end_deg: f32, steps: u64) {
+    let d2r = std.f64.PI / 180.0
+    let a0 = start_deg.to_f64() * d2r
+    let a1 = end_deg.to_f64() * d2r
+    let px = cx + (rx.to_f64() * std.f64.cos(a0)).to_f32()
+    let py = cy + (ry.to_f64() * std.f64.sin(a0)).to_f32()
+    for si in 1..(steps + 1u64) {
+        let a = a0 + (a1 - a0) * (si.to_f64() / steps.to_f64())
+        let nx = cx + (rx.to_f64() * std.f64.cos(a)).to_f32()
+        let ny = cy + (ry.to_f64() * std.f64.sin(a)).to_f32()
+        segs.push(VecSeg { x0: px, y0: py, x1: nx, y1: ny })
+        px = nx
+        py = ny
+    }
+}
+
+/// Normalized geometric sans-serif advance width (in units of cap-height `1.0`) for ASCII code point `cp`.
+priv fn vec_glyph_advance(cp: u32) -> f32 {
+    match cp {
+        32u32 => 0.42
+        33u32 | 39u32 | 44u32 | 46u32 | 58u32 | 59u32 | 105u32 | 108u32 | 124u32 => 0.36
+        73u32 | 106u32 | 40u32 | 41u32 | 91u32 | 93u32 => 0.44
+        74u32 | 102u32 | 114u32 | 116u32 | 49u32 | 45u32 | 47u32 => 0.56
+        77u32 | 87u32 | 109u32 | 119u32 | 64u32 => 0.94
+        65u32 | 72u32 | 78u32 | 79u32 | 81u32 | 85u32 | 86u32 | 88u32 => 0.80
+        _ => 0.74
+    }
+}
+
+/// Populate geometric sans-serif stroke segments in `[0..adv] x [0..1]` (`y=0` cap top, `y=1` baseline) for `cp`.
+/// Returns `true` if geometric vector strokes were emitted, `false` to fall back to `glyph_bitmap_8x8`.
+priv fn build_vec_glyph(cp: u32, mut segs: Vec<VecSeg>) -> bool {
+    match cp {
+        32u32 => true
+        // Uppercase A-Z
+        65u32 => { // A
+            push_seg(mut segs, 0.08, 1.0, 0.38, 0.0)
+            push_seg(mut segs, 0.38, 0.0, 0.68, 1.0)
+            push_seg(mut segs, 0.19, 0.68, 0.57, 0.68)
+            true
+        }
+        66u32 => { // B
+            push_seg(mut segs, 0.10, 0.0, 0.10, 1.0)
+            push_seg(mut segs, 0.10, 0.0, 0.42, 0.0)
+            push_arc_segs(mut segs, 0.42, 0.23, 0.22, 0.23, -90.0, 90.0, 6u64)
+            push_seg(mut segs, 0.42, 0.46, 0.10, 0.46)
+            push_seg(mut segs, 0.10, 0.46, 0.44, 0.46)
+            push_arc_segs(mut segs, 0.44, 0.73, 0.24, 0.27, -90.0, 90.0, 6u64)
+            push_seg(mut segs, 0.44, 1.0, 0.10, 1.0)
+            true
+        }
+        67u32 => { // C
+            push_arc_segs(mut segs, 0.40, 0.50, 0.30, 0.50, -35.0, -325.0, 12u64)
+            true
+        }
+        68u32 => { // D
+            push_seg(mut segs, 0.10, 0.0, 0.10, 1.0)
+            push_seg(mut segs, 0.10, 0.0, 0.36, 0.0)
+            push_arc_segs(mut segs, 0.36, 0.50, 0.32, 0.50, -90.0, 90.0, 10u64)
+            push_seg(mut segs, 0.36, 1.0, 0.10, 1.0)
+            true
+        }
+        69u32 => { // E
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 0.0, 0.62, 0.0)
+            push_seg(mut segs, 0.12, 0.48, 0.54, 0.48)
+            push_seg(mut segs, 0.12, 1.0, 0.62, 1.0)
+            true
+        }
+        70u32 => { // F
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 0.0, 0.62, 0.0)
+            push_seg(mut segs, 0.12, 0.48, 0.52, 0.48)
+            true
+        }
+        71u32 => { // G
+            push_arc_segs(mut segs, 0.40, 0.50, 0.30, 0.50, -35.0, -355.0, 12u64)
+            push_seg(mut segs, 0.70, 0.55, 0.42, 0.55)
+            push_seg(mut segs, 0.70, 0.55, 0.70, 1.0)
+            true
+        }
+        72u32 => { // H
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.66, 0.0, 0.66, 1.0)
+            push_seg(mut segs, 0.12, 0.48, 0.66, 0.48)
+            true
+        }
+        73u32 => { // I
+            push_seg(mut segs, 0.22, 0.0, 0.22, 1.0)
+            push_seg(mut segs, 0.08, 0.0, 0.36, 0.0)
+            push_seg(mut segs, 0.08, 1.0, 0.36, 1.0)
+            true
+        }
+        74u32 => { // J
+            push_seg(mut segs, 0.44, 0.0, 0.44, 0.74)
+            push_arc_segs(mut segs, 0.26, 0.74, 0.18, 0.26, 0.0, 180.0, 6u64)
+            true
+        }
+        75u32 => { // K
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.64, 0.0, 0.14, 0.52)
+            push_seg(mut segs, 0.28, 0.42, 0.66, 1.0)
+            true
+        }
+        76u32 => { // L
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 1.0, 0.62, 1.0)
+            true
+        }
+        77u32 => { // M
+            push_seg(mut segs, 0.10, 1.0, 0.10, 0.0)
+            push_seg(mut segs, 0.10, 0.0, 0.46, 0.62)
+            push_seg(mut segs, 0.46, 0.62, 0.82, 0.0)
+            push_seg(mut segs, 0.82, 0.0, 0.82, 1.0)
+            true
+        }
+        78u32 => { // N
+            push_seg(mut segs, 0.12, 1.0, 0.12, 0.0)
+            push_seg(mut segs, 0.12, 0.0, 0.66, 1.0)
+            push_seg(mut segs, 0.66, 1.0, 0.66, 0.0)
+            true
+        }
+        79u32 => { // O
+            push_arc_segs(mut segs, 0.40, 0.50, 0.30, 0.50, 0.0, 360.0, 16u64)
+            true
+        }
+        80u32 => { // P
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 0.0, 0.44, 0.0)
+            push_arc_segs(mut segs, 0.44, 0.26, 0.22, 0.26, -90.0, 90.0, 6u64)
+            push_seg(mut segs, 0.44, 0.52, 0.12, 0.52)
+            true
+        }
+        81u32 => { // Q
+            push_arc_segs(mut segs, 0.40, 0.50, 0.30, 0.50, 0.0, 360.0, 16u64)
+            push_seg(mut segs, 0.48, 0.72, 0.72, 1.06)
+            true
+        }
+        82u32 => { // R
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 0.0, 0.44, 0.0)
+            push_arc_segs(mut segs, 0.44, 0.26, 0.22, 0.26, -90.0, 90.0, 6u64)
+            push_seg(mut segs, 0.44, 0.52, 0.12, 0.52)
+            push_seg(mut segs, 0.40, 0.52, 0.66, 1.0)
+            true
+        }
+        83u32 => { // S
+            push_arc_segs(mut segs, 0.38, 0.25, 0.25, 0.25, -20.0, -270.0, 8u64)
+            push_arc_segs(mut segs, 0.38, 0.75, 0.26, 0.25, -90.0, 165.0, 8u64)
+            true
+        }
+        84u32 => { // T
+            push_seg(mut segs, 0.06, 0.0, 0.68, 0.0)
+            push_seg(mut segs, 0.37, 0.0, 0.37, 1.0)
+            true
+        }
+        85u32 => { // U
+            push_seg(mut segs, 0.12, 0.0, 0.12, 0.70)
+            push_arc_segs(mut segs, 0.40, 0.70, 0.28, 0.30, 180.0, 0.0, 8u64)
+            push_seg(mut segs, 0.68, 0.70, 0.68, 0.0)
+            true
+        }
+        86u32 => { // V
+            push_seg(mut segs, 0.08, 0.0, 0.40, 1.0)
+            push_seg(mut segs, 0.40, 1.0, 0.72, 0.0)
+            true
+        }
+        87u32 => { // W
+            push_seg(mut segs, 0.08, 0.0, 0.26, 1.0)
+            push_seg(mut segs, 0.26, 1.0, 0.47, 0.34)
+            push_seg(mut segs, 0.47, 0.34, 0.68, 1.0)
+            push_seg(mut segs, 0.68, 1.0, 0.86, 0.0)
+            true
+        }
+        88u32 => { // X
+            push_seg(mut segs, 0.10, 0.0, 0.70, 1.0)
+            push_seg(mut segs, 0.70, 0.0, 0.10, 1.0)
+            true
+        }
+        89u32 => { // Y
+            push_seg(mut segs, 0.08, 0.0, 0.37, 0.50)
+            push_seg(mut segs, 0.66, 0.0, 0.37, 0.50)
+            push_seg(mut segs, 0.37, 0.50, 0.37, 1.0)
+            true
+        }
+        90u32 => { // Z
+            push_seg(mut segs, 0.10, 0.0, 0.64, 0.0)
+            push_seg(mut segs, 0.64, 0.0, 0.10, 1.0)
+            push_seg(mut segs, 0.10, 1.0, 0.64, 1.0)
+            true
+        }
+        // Digits 0-9
+        48u32 => { // 0
+            push_arc_segs(mut segs, 0.37, 0.50, 0.26, 0.50, 0.0, 360.0, 14u64)
+            true
+        }
+        49u32 => { // 1
+            push_seg(mut segs, 0.16, 0.18, 0.32, 0.0)
+            push_seg(mut segs, 0.32, 0.0, 0.32, 1.0)
+            push_seg(mut segs, 0.14, 1.0, 0.48, 1.0)
+            true
+        }
+        50u32 => { // 2
+            push_arc_segs(mut segs, 0.36, 0.26, 0.24, 0.26, 185.0, 390.0, 8u64)
+            push_seg(mut segs, 0.57, 0.40, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 1.0, 0.62, 1.0)
+            true
+        }
+        51u32 => { // 3
+            push_arc_segs(mut segs, 0.36, 0.25, 0.24, 0.25, -155.0, 90.0, 7u64)
+            push_arc_segs(mut segs, 0.36, 0.74, 0.25, 0.26, -90.0, 155.0, 7u64)
+            true
+        }
+        52u32 => { // 4
+            push_seg(mut segs, 0.52, 1.0, 0.52, 0.0)
+            push_seg(mut segs, 0.52, 0.0, 0.10, 0.66)
+            push_seg(mut segs, 0.10, 0.66, 0.64, 0.66)
+            true
+        }
+        53u32 => { // 5
+            push_seg(mut segs, 0.60, 0.0, 0.16, 0.0)
+            push_seg(mut segs, 0.16, 0.0, 0.14, 0.44)
+            push_arc_segs(mut segs, 0.36, 0.70, 0.25, 0.30, -135.0, 155.0, 8u64)
+            true
+        }
+        54u32 => { // 6
+            push_arc_segs(mut segs, 0.38, 0.50, 0.26, 0.50, -35.0, -180.0, 6u64)
+            push_arc_segs(mut segs, 0.38, 0.70, 0.26, 0.30, 0.0, 360.0, 12u64)
+            true
+        }
+        55u32 => { // 7
+            push_seg(mut segs, 0.10, 0.0, 0.64, 0.0)
+            push_seg(mut segs, 0.64, 0.0, 0.26, 1.0)
+            true
+        }
+        56u32 => { // 8
+            push_arc_segs(mut segs, 0.37, 0.24, 0.22, 0.24, 0.0, 360.0, 10u64)
+            push_arc_segs(mut segs, 0.37, 0.74, 0.26, 0.26, 0.0, 360.0, 10u64)
+            true
+        }
+        57u32 => { // 9
+            push_arc_segs(mut segs, 0.37, 0.30, 0.25, 0.30, 0.0, 360.0, 12u64)
+            push_arc_segs(mut segs, 0.37, 0.50, 0.25, 0.50, 0.0, 145.0, 6u64)
+            true
+        }
+        // Common lowercase a-z (clean geometric sans-serif)
+        97u32 => { // a
+            push_arc_segs(mut segs, 0.36, 0.68, 0.24, 0.32, 0.0, 360.0, 12u64)
+            push_seg(mut segs, 0.60, 0.36, 0.60, 1.0)
+            true
+        }
+        98u32 => { // b
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_arc_segs(mut segs, 0.36, 0.68, 0.24, 0.32, 0.0, 360.0, 12u64)
+            true
+        }
+        99u32 => { // c
+            push_arc_segs(mut segs, 0.38, 0.68, 0.25, 0.32, -35.0, -325.0, 10u64)
+            true
+        }
+        100u32 => { // d
+            push_seg(mut segs, 0.60, 0.0, 0.60, 1.0)
+            push_arc_segs(mut segs, 0.36, 0.68, 0.24, 0.32, 0.0, 360.0, 12u64)
+            true
+        }
+        101u32 => { // e
+            push_arc_segs(mut segs, 0.37, 0.68, 0.25, 0.32, 0.0, -325.0, 10u64)
+            push_seg(mut segs, 0.12, 0.66, 0.62, 0.66)
+            true
+        }
+        102u32 => { // f
+            push_arc_segs(mut segs, 0.38, 0.20, 0.16, 0.20, -180.0, -60.0, 5u64)
+            push_seg(mut segs, 0.22, 0.20, 0.22, 1.0)
+            push_seg(mut segs, 0.08, 0.42, 0.44, 0.42)
+            true
+        }
+        103u32 => { // g
+            push_arc_segs(mut segs, 0.36, 0.66, 0.24, 0.30, 0.0, 360.0, 12u64)
+            push_seg(mut segs, 0.60, 0.36, 0.60, 1.06)
+            push_arc_segs(mut segs, 0.36, 1.06, 0.24, 0.20, 0.0, 155.0, 6u64)
+            true
+        }
+        104u32 => { // h
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_arc_segs(mut segs, 0.36, 0.58, 0.24, 0.22, 180.0, 360.0, 6u64)
+            push_seg(mut segs, 0.60, 0.58, 0.60, 1.0)
+            true
+        }
+        105u32 => { // i
+            push_seg(mut segs, 0.18, 0.36, 0.18, 1.0)
+            push_seg(mut segs, 0.18, 0.12, 0.18, 0.16)
+            true
+        }
+        106u32 => { // j
+            push_seg(mut segs, 0.28, 0.36, 0.28, 1.06)
+            push_arc_segs(mut segs, 0.14, 1.06, 0.14, 0.18, 0.0, 140.0, 5u64)
+            push_seg(mut segs, 0.28, 0.12, 0.28, 0.16)
+            true
+        }
+        107u32 => { // k
+            push_seg(mut segs, 0.12, 0.0, 0.12, 1.0)
+            push_seg(mut segs, 0.58, 0.36, 0.14, 0.72)
+            push_seg(mut segs, 0.28, 0.62, 0.60, 1.0)
+            true
+        }
+        108u32 => { // l
+            push_seg(mut segs, 0.18, 0.0, 0.18, 1.0)
+            true
+        }
+        109u32 => { // m
+            push_seg(mut segs, 0.10, 0.36, 0.10, 1.0)
+            push_arc_segs(mut segs, 0.28, 0.56, 0.18, 0.20, 180.0, 360.0, 6u64)
+            push_seg(mut segs, 0.46, 0.56, 0.46, 1.0)
+            push_arc_segs(mut segs, 0.64, 0.56, 0.18, 0.20, 180.0, 360.0, 6u64)
+            push_seg(mut segs, 0.82, 0.56, 0.82, 1.0)
+            true
+        }
+        110u32 => { // n
+            push_seg(mut segs, 0.12, 0.36, 0.12, 1.0)
+            push_arc_segs(mut segs, 0.36, 0.58, 0.24, 0.22, 180.0, 360.0, 6u64)
+            push_seg(mut segs, 0.60, 0.58, 0.60, 1.0)
+            true
+        }
+        111u32 => { // o
+            push_arc_segs(mut segs, 0.37, 0.68, 0.25, 0.32, 0.0, 360.0, 12u64)
+            true
+        }
+        112u32 => { // p
+            push_seg(mut segs, 0.12, 0.36, 0.12, 1.26)
+            push_arc_segs(mut segs, 0.36, 0.68, 0.24, 0.32, 0.0, 360.0, 12u64)
+            true
+        }
+        113u32 => { // q
+            push_seg(mut segs, 0.60, 0.36, 0.60, 1.26)
+            push_arc_segs(mut segs, 0.36, 0.68, 0.24, 0.32, 0.0, 360.0, 12u64)
+            true
+        }
+        114u32 => { // r
+            push_seg(mut segs, 0.14, 0.36, 0.14, 1.0)
+            push_arc_segs(mut segs, 0.34, 0.56, 0.20, 0.20, 180.0, 290.0, 5u64)
+            true
+        }
+        115u32 => { // s
+            push_arc_segs(mut segs, 0.36, 0.52, 0.22, 0.16, -20.0, -270.0, 6u64)
+            push_arc_segs(mut segs, 0.36, 0.84, 0.23, 0.16, -90.0, 165.0, 6u64)
+            true
+        }
+        116u32 => { // t
+            push_seg(mut segs, 0.24, 0.10, 0.24, 0.86)
+            push_arc_segs(mut segs, 0.38, 0.86, 0.14, 0.14, 180.0, 90.0, 4u64)
+            push_seg(mut segs, 0.08, 0.38, 0.44, 0.38)
+            true
+        }
+        117u32 => { // u
+            push_seg(mut segs, 0.12, 0.36, 0.12, 0.78)
+            push_arc_segs(mut segs, 0.36, 0.78, 0.24, 0.22, 180.0, 0.0, 6u64)
+            push_seg(mut segs, 0.60, 0.36, 0.60, 1.0)
+            true
+        }
+        118u32 => { // v
+            push_seg(mut segs, 0.10, 0.36, 0.36, 1.0)
+            push_seg(mut segs, 0.36, 1.0, 0.62, 0.36)
+            true
+        }
+        119u32 => { // w
+            push_seg(mut segs, 0.08, 0.36, 0.24, 1.0)
+            push_seg(mut segs, 0.24, 1.0, 0.46, 0.54)
+            push_seg(mut segs, 0.46, 0.54, 0.68, 1.0)
+            push_seg(mut segs, 0.68, 1.0, 0.84, 0.36)
+            true
+        }
+        120u32 => { // x
+            push_seg(mut segs, 0.12, 0.36, 0.60, 1.0)
+            push_seg(mut segs, 0.60, 0.36, 0.12, 1.0)
+            true
+        }
+        121u32 => { // y
+            push_seg(mut segs, 0.12, 0.36, 0.36, 0.96)
+            push_seg(mut segs, 0.60, 0.36, 0.22, 1.26)
+            true
+        }
+        122u32 => { // z
+            push_seg(mut segs, 0.12, 0.36, 0.60, 0.36)
+            push_seg(mut segs, 0.60, 0.36, 0.12, 1.0)
+            push_seg(mut segs, 0.12, 1.0, 0.60, 1.0)
+            true
+        }
+        // Punctuation
+        45u32 => { push_seg(mut segs, 0.10, 0.56, 0.46, 0.56); true } // -
+        95u32 => { push_seg(mut segs, 0.06, 1.04, 0.66, 1.04); true } // _
+        46u32 => { push_seg(mut segs, 0.18, 0.94, 0.18, 0.98); true } // .
+        44u32 => { push_seg(mut segs, 0.20, 0.92, 0.12, 1.12); true } // ,
+        58u32 => { push_seg(mut segs, 0.18, 0.46, 0.18, 0.50); push_seg(mut segs, 0.18, 0.94, 0.18, 0.98); true } // :
+        33u32 => { push_seg(mut segs, 0.18, 0.0, 0.18, 0.70); push_seg(mut segs, 0.18, 0.94, 0.18, 0.98); true } // !
+        47u32 => { push_seg(mut segs, 0.12, 1.0, 0.46, 0.0); true } // /
+        43u32 => { push_seg(mut segs, 0.10, 0.52, 0.60, 0.52); push_seg(mut segs, 0.35, 0.24, 0.35, 0.80); true } // +
+        61u32 => { push_seg(mut segs, 0.10, 0.42, 0.62, 0.42); push_seg(mut segs, 0.10, 0.68, 0.62, 0.68); true } // =
+        _ => false
+    }
+}
+
+@inline
+priv fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax
+    let pay = py - ay
+    let bax = bx - ax
+    let bay = by - ay
+    let denom = bax * bax + bay * bay
+    let h = if denom > 0.000001 {
+        crimson.core.clamp_f32((pax * bax + pay * bay) / denom, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+priv fn rasterize_svg_text_item(
+    item: SvgTextItem
+    geom: SvgRootGeom
+    grads: Vec<SvgLinearGrad>
+    mut pixels: Vec<u8>
+) {
+    if item.text.is_empty() || item.font_size <= 0.5 { return }
+    let w_u = geom.out_w.to_u64()
+    let h_u = geom.out_h.to_u64()
+    if w_u == 0u64 || h_u == 0u64 || pixels.len() < w_u * h_u * 4u64 { return }
+
+    let cap_h = item.font_size * 0.72
+    let cps: Vec<u32> = []
+    let nat_w: f64 = 0.0
+    for cp in item.text.chars() {
+        let cp_v: u32 = cp + 0u32
+        cps.push(cp_v)
+        nat_w += vec_glyph_advance(cp_v).to_f64() * cap_h
+    }
+    if cps.len() > 1u64 {
+        nat_w += item.letter_spacing * (cps.len() - 1u64).to_f64()
+    }
+    if nat_w <= 0.001 { return }
+
+    let stretch_x = if item.text_length > 0.0 { item.text_length / nat_w } else { 1.0 }
+    let draw_w = if item.text_length > 0.0 { item.text_length } else { nat_w }
+    let start_x = match item.anchor {
+        1u8 => item.x - draw_w * 0.5
+        2u8 => item.x - draw_w
+        _ => item.x
+    }
+    let baseline_y = match item.baseline {
+        1u8 => item.y + cap_h * 0.5
+        2u8 => item.y + cap_h
+        _ => item.y
+    }
+    let top_y = baseline_y - cap_h
+
+    // Combined user-space -> output-pixel affine scale & offset
+    let tot_sx = geom.vb_sx * item.tf.sx
+    let tot_sy = geom.vb_sy * item.tf.sy
+    let tot_ox = geom.vb_ox + geom.vb_sx * item.tf.tx
+    let tot_oy = geom.vb_oy + geom.vb_sy * item.tf.ty
+    let px_h = std.f64.abs(cap_h * tot_sy).to_f32()
+    if px_h < 1.0 { return }
+
+    let stroke_r = crimson.core.max_f32(0.75, px_h * (if item.bold { 0.105 } else { 0.072 }))
+    let grad_idx: Option<u64> = if !item.fill_grad_id.is_empty() { find_svg_grad(grads, item.fill_grad_id) } else { .None }
+
+    // Text bounding box in pixel coordinates for objectBoundingBox gradients
+    let tb_x0 = tot_ox + start_x * tot_sx
+    let tb_x1 = tot_ox + (start_x + draw_w) * tot_sx
+    let tb_y0 = tot_oy + top_y * tot_sy
+    let tb_y1 = tot_oy + baseline_y * tot_sy
+    let tb_w = crimson.core.max_f32(1.0, std.f64.abs(tb_x1 - tb_x0).to_f32()).to_f64()
+    let tb_h = crimson.core.max_f32(1.0, std.f64.abs(tb_y1 - tb_y0).to_f32()).to_f64()
+    let tb_min_x = if tb_x0 < tb_x1 { tb_x0 } else { tb_x1 }
+    let tb_min_y = if tb_y0 < tb_y1 { tb_y0 } else { tb_y1 }
+
+    let cur_u = start_x
+    let segs: Vec<VecSeg> = []
+    let px_segs: Vec<VecSeg> = []
+    for ci in 0..cps.len() {
+        let cp = cps[ci]
+        let adv_u = vec_glyph_advance(cp).to_f64() * cap_h * stretch_x
+        if cp > 32u32 {
+            segs.clear()
+            if build_vec_glyph(cp, mut segs) {
+                if !segs.is_empty() {
+                    px_segs.clear()
+                    let min_px: f32 = 1000000.0
+                    let min_py: f32 = 1000000.0
+                    let max_px: f32 = -1000000.0
+                    let max_py: f32 = -1000000.0
+                    let gx_scale = cap_h * stretch_x
+                    for s in segs {
+                        let ax = (tot_ox + (cur_u + s.x0.to_f64() * gx_scale) * tot_sx).to_f32()
+                        let ay = (tot_oy + (top_y + s.y0.to_f64() * cap_h) * tot_sy).to_f32()
+                        let bx = (tot_ox + (cur_u + s.x1.to_f64() * gx_scale) * tot_sx).to_f32()
+                        let by = (tot_oy + (top_y + s.y1.to_f64() * cap_h) * tot_sy).to_f32()
+                        px_segs.push(VecSeg { x0: ax, y0: ay, x1: bx, y1: by })
+                        if ax < min_px { min_px = ax }
+                        if bx < min_px { min_px = bx }
+                        if ax > max_px { max_px = ax }
+                        if bx > max_px { max_px = bx }
+                        if ay < min_py { min_py = ay }
+                        if by < min_py { min_py = by }
+                        if ay > max_py { max_py = ay }
+                        if by > max_py { max_py = by }
+                    }
+                    let pad = stroke_r + 1.5
+                    let x0_i = std.f64.floor((min_px - pad).to_f64()).to_i64()
+                    let y0_i = std.f64.floor((min_py - pad).to_f64()).to_i64()
+                    let x1_i = std.f64.ceil((max_px + pad).to_f64()).to_i64()
+                    let y1_i = std.f64.ceil((max_py + pad).to_f64()).to_i64()
+                    let cx0 = if x0_i < 0 { 0u64 } else if x0_i.to_u64() > w_u { w_u } else { x0_i.to_u64() }
+                    let cy0 = if y0_i < 0 { 0u64 } else if y0_i.to_u64() > h_u { h_u } else { y0_i.to_u64() }
+                    let cx1 = if x1_i < 0 { 0u64 } else if x1_i.to_u64() > w_u { w_u } else { x1_i.to_u64() }
+                    let cy1 = if y1_i < 0 { 0u64 } else if y1_i.to_u64() > h_u { h_u } else { y1_i.to_u64() }
+
+                    for py in cy0..cy1 {
+                        let fy = py.to_f32() + 0.5
+                        let row = py * w_u * 4u64
+                        for px in cx0..cx1 {
+                            let fx = px.to_f32() + 0.5
+                            let best_d: f32 = 1000000.0
+                            for ps in px_segs {
+                                let d = sd_segment(fx, fy, ps.x0, ps.y0, ps.x1, ps.y1)
+                                if d < best_d { best_d = d }
+                            }
+                            let cov = crimson.core.clamp_f32(stroke_r + 0.5 - best_d, 0.0, 1.0)
+                            if cov > 0.0 {
+                                let col = if grad_idx is .Some(gi) {
+                                    let g = grads[gi]
+                                    let gx1 = if g.user_space { geom.vb_ox + g.x1 * geom.vb_sx } else { tb_min_x + g.x1 * tb_w }
+                                    let gy1 = if g.user_space { geom.vb_oy + g.y1 * geom.vb_sy } else { tb_min_y + g.y1 * tb_h }
+                                    let gx2 = if g.user_space { geom.vb_ox + g.x2 * geom.vb_sx } else { tb_min_x + g.x2 * tb_w }
+                                    let gy2 = if g.user_space { geom.vb_oy + g.y2 * geom.vb_sy } else { tb_min_y + g.y2 * tb_h }
+                                    let gdx = gx2 - gx1
+                                    let gdy = gy2 - gy1
+                                    let glen2 = gdx * gdx + gdy * gdy
+                                    let t = if glen2 > 0.000001 { ((fx.to_f64() - gx1) * gdx + (fy.to_f64() - gy1) * gdy) / glen2 } else { 0.0 }
+                                    eval_svg_linear_grad(g, t)
+                                } else {
+                                    item.fill_color
+                                }
+                                let ea = (col.a.to_f64() * cov.to_f64() * item.opacity + 0.5).to_u8()
+                                if ea > 0u8 {
+                                    rgba_blend_over_px(mut pixels, row + px * 4u64, col.r, col.g, col.b, ea)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Smooth fallback to 8x8 bitmap table for rare punctuation symbols
+                let bits = glyph_bitmap_8x8(cp)
+                let gx0 = (tot_ox + cur_u * tot_sx).to_f32()
+                let gy0 = (tot_oy + top_y * tot_sy).to_f32()
+                let gw = crimson.core.max_f32(2.0, std.f64.abs(adv_u * tot_sx).to_f32() * 0.9)
+                let gh = crimson.core.max_f32(2.0, px_h)
+                let ix0 = if gx0 < 0.0 { 0u64 } else { gx0.to_u64() }
+                let iy0 = if gy0 < 0.0 { 0u64 } else { gy0.to_u64() }
+                let ix1 = crimson.core.min_f32(w_u.to_f32(), gx0 + gw).to_u64()
+                let iy1 = crimson.core.min_f32(h_u.to_f32(), gy0 + gh).to_u64()
+                let ea = (item.fill_color.a.to_f64() * item.opacity + 0.5).to_u8()
+                for py in iy0..iy1 {
+                    let row_i = (((py.to_f32() - gy0) / gh) * 8.0).to_u64()
+                    let cr = if row_i > 7u64 { 7u64 } else { row_i }
+                    let rbits = (bits >> ((7u64 - cr) * 8u64)) & 0xFFu64
+                    if rbits == 0u64 { continue }
+                    let dst_row = py * w_u * 4u64
+                    for px in ix0..ix1 {
+                        let col_i = (((px.to_f32() - gx0) / gw) * 8.0).to_u64()
+                        let cc = if col_i > 7u64 { 7u64 } else { col_i }
+                        if ((rbits >> (7u64 - cc)) & 1u64) != 0u64 {
+                            rgba_blend_over_px(mut pixels, dst_row + px * 4u64, item.fill_color.r, item.fill_color.g, item.fill_color.b, ea)
+                        }
+                    }
+                }
+            }
+        }
+        cur_u += adv_u + item.letter_spacing * stretch_x
+    }
+}
+
+priv fn render_svg_chunk_into(
+    geom: SvgRootGeom
+    g_open_before: Vec<str>
+    chunk_body: str
+    mut dst: Vec<u8>
+) {
+    if chunk_body.trim().is_empty() { return }
+    // Quick check: skip chunks with no element tags
+    if !chunk_body.contains("<") { return }
+    let xml = std.bytes.Bytes.new()
+    xml.push_str(geom.root_tag)
+    for gh in g_open_before { xml.push_str(gh) }
+    xml.push_str(chunk_body)
+    // Close any unclosed groups opened before/in chunk
+    let open_g = g_open_before.len().to_i64()
+    let ci: u64 = 0u64
+    while ci < chunk_body.len() {
+        if chunk_body.byte(ci) == 60u8 {
+            let gt = svg_find_tag_end(chunk_body, ci)
+            if gt < chunk_body.len() {
+                let tn = svg_tag_name(chunk_body, ci, gt)
+                if tn == "g" {
+                    let is_cl = ci + 1u64 < chunk_body.len() && chunk_body.byte(ci + 1u64) == 47u8
+                    if is_cl {
+                        open_g -= 1
+                    } else if !svg_tag_is_self_closing(chunk_body, ci, gt) {
+                        open_g += 1
+                    }
+                }
+            }
+            ci = if gt < chunk_body.len() { gt + 1u64 } else { chunk_body.len() }
+        } else {
+            ci += 1u64
+        }
+    }
+    while open_g > 0 {
+        xml.push_str("</g>")
+        open_g -= 1
+    }
+    xml.push_str("</svg>")
+    let xs = xml.to_str() ?? ""
+    let xb = std.bytes.of_str(xs)
+    let rendered = try { svg.render(xb.view_of(), geom.out_w.to_u64(), geom.out_h.to_u64())? }
+    if rendered is .Ok(surf) {
+        if surf.width == geom.out_w.to_u64() && surf.height == geom.out_h.to_u64() {
+            composite_rgba_layer(mut dst, surf.pixels)
+        }
+    }
+}
+
+/// Render an SVG 1.1 document with gradient-filled shapes in exact document paint order.
+priv fn render_svg_with_gradients(
+    cleaned_svg: str
+    geom: SvgRootGeom
+    grads: Vec<SvgLinearGrad>
+    mut dst: Vec<u8>
+) -> bool {
+    let n = cleaned_svg.len()
+    // Find end of opening `<svg ...>` tag and start of closing `</svg>`
+    let root_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if cleaned_svg.byte(i) == 60u8 {
+            let gt = svg_find_tag_end(cleaned_svg, i)
+            if gt < n && svg_tag_name(cleaned_svg, i, gt) == "svg" {
+                root_end = gt + 1u64
+                break
+            }
+            i = if gt < n { gt + 1u64 } else { n }
+        } else {
+            i += 1u64
+        }
+    }
+    if root_end == 0u64 { return false }
+
+    let close_svg = n
+    let lower_all = crimson.core.ascii_lower(cleaned_svg)
+    if try { lower_all.rfind("</svg>")? } is .Ok(ci) {
+        close_svg = ci
+    }
+    if close_svg <= root_end { return false }
+
+    let g_stack: Vec<str> = []
+    let op_stack: Vec<f64> = [1.0]
+    let chunk_g_start: Vec<str> = []
+    let chunk_start = root_end
+    let in_defs: i32 = 0
+    let used_grad = false
+
+    let pos = root_end
+    while pos < close_svg {
+        if cleaned_svg.byte(pos) == 60u8 {
+            if pos + 3u64 < close_svg && cleaned_svg[pos..pos + 4u64] == "<!--" {
+                let j = pos + 4u64
+                while j + 2u64 < close_svg && !(cleaned_svg.byte(j) == 45u8 && cleaned_svg.byte(j + 1u64) == 45u8 && cleaned_svg.byte(j + 2u64) == 62u8) {
+                    j += 1u64
+                }
+                pos = if j + 2u64 < close_svg { j + 3u64 } else { close_svg }
+                continue
+            }
+            let gt = svg_find_tag_end(cleaned_svg, pos)
+            let next_pos = if gt < close_svg { gt + 1u64 } else { close_svg }
+            let is_close = pos + 1u64 < close_svg && cleaned_svg.byte(pos + 1u64) == 47u8
+            let is_self = svg_tag_is_self_closing(cleaned_svg, pos, gt)
+            let tname = svg_tag_name(cleaned_svg, pos, gt)
+            let hdr = cleaned_svg[pos..next_pos]
+
+            if tname == "defs" || tname == "symbol" || tname == "clippath" || tname == "mask" {
+                if is_close {
+                    if in_defs > 0 { in_defs -= 1 }
+                } else if !is_self {
+                    in_defs += 1
+                }
+                pos = next_pos
+                continue
+            }
+
+            if in_defs == 0 && tname == "g" {
+                if is_close {
+                    if !g_stack.is_empty() { g_stack.truncate(g_stack.len() - 1u64) }
+                    if op_stack.len() > 1u64 { op_stack.truncate(op_stack.len() - 1u64) }
+                } else if !is_self {
+                    g_stack.push(hdr.clone())
+                    let cur_op = op_stack[op_stack.len() - 1u64]
+                    let gop = svg_parse_num(svg_get_prop(hdr, "opacity") ?? "1") ?? 1.0
+                    let gop_c = if gop < 0.0 { 0.0 } else if gop > 1.0 { 1.0 } else { gop }
+                    op_stack.push(cur_op * gop_c)
+                }
+                pos = next_pos
+                continue
+            }
+
+            if in_defs == 0 && !is_close && svg_is_drawable_shape(tname) {
+                if svg_get_prop(hdr, "fill") is .Some(fill_v) {
+                    if extract_svg_url_id(fill_v) is .Some(gid) {
+                        if find_svg_grad(grads, gid) is .Some(gi) {
+                            let end_el = svg_find_elem_end(cleaned_svg, pos, gt, tname)
+                            // Flush preceding chunk before this gradient shape
+                            if pos > chunk_start {
+                                render_svg_chunk_into(geom, chunk_g_start, cleaned_svg[chunk_start..pos], mut dst)
+                            }
+                            let cur_op = op_stack[op_stack.len() - 1u64]
+                            let sop = svg_parse_num(svg_get_prop(hdr, "opacity") ?? "1") ?? 1.0
+                            let fop = svg_parse_num(svg_get_prop(hdr, "fill-opacity") ?? "1") ?? 1.0
+                            let eff_op = cur_op
+                                * (if sop < 0.0 { 0.0 } else if sop > 1.0 { 1.0 } else { sop })
+                                * (if fop < 0.0 { 0.0 } else if fop > 1.0 { 1.0 } else { fop })
+                            render_gradient_shape_mask(geom, g_stack, hdr, grads[gi], eff_op, mut dst)
+                            used_grad = true
+                            chunk_start = end_el
+                            chunk_g_start = []
+                            for gs in g_stack { chunk_g_start.push(gs.clone()) }
+                            pos = end_el
+                            continue
+                        }
+                    }
+                }
+            }
+            pos = next_pos
+        } else {
+            pos += 1u64
+        }
+    }
+
+    if used_grad && close_svg > chunk_start {
+        render_svg_chunk_into(geom, chunk_g_start, cleaned_svg[chunk_start..close_svg], mut dst)
+    }
+    used_grad
+}
+
+/// Full Phase 5 SVG 1.1 renderer pipeline returning a `DecodedImage` with `currentColor`,
+/// `<use>` expansion, `<path>` `A`/`a` elliptical arcs, `<linearGradient>` fills, and `<text>`.
+priv fn render_svg_decoded(
+    svg_bytes: [u8]
+    w: u32
+    h: u32
+    current_color: crimson.core.Color
+) -> Option<DecodedImage> {
+    if svg_bytes.len() == 0u64 { return .None }
+    let raw_str = std.bytes.to_str(svg_bytes) ?? ""
+    if raw_str.trim().is_empty() { return .None }
+
+    // 1. Resolve `currentColor`, expand `<use>`, expand `<path>` `A`/`a` elliptical arcs
+    let s1 = resolve_svg_current_color(raw_str, current_color)
+    let s2 = expand_svg_uses(s1)
+    let s3 = expand_svg_path_arcs(s2)
+
+    let geom = parse_svg_root_geom(s3, w, h)
+    if !geom.has_svg_root || geom.out_w == 0u32 || geom.out_h == 0u32 {
+        return .None
+    }
+
+    // 2. Parse `<defs>`/`<linearGradient>` definitions and extract `<text>` items
+    let grads = parse_svg_linear_gradients(s3, current_color)
+    let (cleaned_svg, texts) = extract_svg_texts(s3, current_color)
+
+    let has_grad_shape = !grads.is_empty() && crimson.core.ascii_lower(cleaned_svg).contains("url(")
+    let out_w = geom.out_w
+    let out_h = geom.out_h
+    let needed = out_w.to_u64() * out_h.to_u64() * 4u64
+    let pixels: Vec<u8> = []
+    let rendered_any = false
+
+    if has_grad_shape {
+        pixels = Vec.filled<u8>(needed, 0u8)
+        rendered_any = render_svg_with_gradients(cleaned_svg, geom, grads, mut pixels)
+    }
+
+    if !rendered_any {
+        let cb = std.bytes.of_str(cleaned_svg)
+        let rendered = try { svg.render(cb.view_of(), out_w.to_u64(), out_h.to_u64())? }
+        if rendered is .Ok(surf) {
+            if surf.width > 0u64 && surf.height > 0u64 && surf.pixels.len() >= surf.width * surf.height * 4u64 {
+                out_w = surf.width.to_u32()
+                out_h = surf.height.to_u32()
+                pixels = move surf.pixels
+                rendered_any = true
+            }
+        }
+    }
+
+    if !rendered_any {
+        if texts.is_empty() {
+            return .None
+        }
+        pixels = Vec.filled<u8>(needed, 0u8)
+    }
+
+    // 3. Composite all `<text>` elements using anti-aliased SDF geometric vector glyphs
+    if !texts.is_empty() {
+        let text_geom = if out_w == geom.out_w && out_h == geom.out_h {
+            geom
+        } else {
+            parse_svg_root_geom(s3, out_w, out_h)
+        }
+        for t in texts {
+            rasterize_svg_text_item(t, text_geom, grads, mut pixels)
+        }
+    }
+
+    .Some(DecodedImage {
+        w: out_w
+        h: out_h
+        rgba: move pixels
+    })
+}
