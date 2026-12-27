@@ -8,6 +8,8 @@ pub enum NodeKind {
     Element
     Text
     Comment
+    DocumentFragment
+    ShadowRoot
 }
 
 @derive(Eq, Show)
@@ -29,6 +31,9 @@ pub struct Node {
     pub next_sibling: crimson.core.NodeId
     pub live_value: Option<str> = .None
     pub live_checked: Option<bool> = .None
+    pub shadow_root: crimson.core.NodeId = crimson.core.NodeId.none()
+    pub shadow_host: crimson.core.NodeId = crimson.core.NodeId.none()
+    pub shadow_mode: ShadowMode = .Open
 }
 
 pub struct Document {
@@ -39,6 +44,10 @@ pub struct Document {
     pub focused_node: crimson.core.NodeId = crimson.core.NodeId.none()
     pub hovered_node: crimson.core.NodeId = crimson.core.NodeId.none()
     pub event_listeners: Vec<EventListenerEntry> = []
+    pub mutation_observers: Vec<MutationObserverEntry> = []
+    pub next_observer_id: u64 = 1u64
+    pub id_index: Map<str, crimson.core.NodeId>
+    pub has_duplicate_ids: bool = false
 }
 
 pub fn Document.new() -> Document {
@@ -65,6 +74,10 @@ pub fn Document.new() -> Document {
         focused_node: crimson.core.NodeId.none()
         hovered_node: crimson.core.NodeId.none()
         event_listeners: []
+        mutation_observers: []
+        next_observer_id: 1u64
+        id_index: Map.new<str, crimson.core.NodeId>()
+        has_duplicate_ids: false
     }
 }
 
@@ -173,6 +186,97 @@ pub fn Document.create_comment(mut doc: Document, text: str) -> crimson.core.Nod
     id
 }
 
+/// Create a lightweight `DocumentFragment` container whose children move cleanly on insertion.
+pub fn Document.create_document_fragment(mut doc: Document) -> crimson.core.NodeId {
+    let idx = doc.nodes.len()
+    let id = crimson.core.NodeId.from_index(idx)
+    doc.nodes.push(Node {
+        id
+        kind: .DocumentFragment
+        tag: "#document-fragment"
+        text: ""
+        attrs: []
+        parent: crimson.core.NodeId.none()
+        first_child: crimson.core.NodeId.none()
+        last_child: crimson.core.NodeId.none()
+        prev_sibling: crimson.core.NodeId.none()
+        next_sibling: crimson.core.NodeId.none()
+    })
+    doc.revision += 1u64
+    id
+}
+
+priv fn is_connected_to_root(doc: Document, id: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(id) { return false }
+    let cur = id
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 512u64 {
+        if cur == doc.root { return true }
+        cur = doc.nodes[cur.index()].parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn id_index_register_node(mut doc: Document, id: crimson.core.NodeId) {
+    if !doc.is_valid(id) { return }
+    if !(doc.nodes[id.index()].kind is .Element) { return }
+    let .Some(id_val) = doc.get_attr(id, "id") else { return }
+    if id_val.is_empty() { return }
+    if doc.id_index.lookup(id_val) is .Some(existing) {
+        if existing == id { return }
+        if doc.is_valid(existing) && is_connected_to_root(doc, existing) && (doc.get_attr(existing, "id") ?? "") == id_val {
+            doc.has_duplicate_ids = true
+            if compare_bp(doc, id, 0u64, existing, 0u64) < 0 {
+                doc.id_index.insert(id_val, id)
+            }
+            return
+        }
+    }
+    doc.id_index.insert(id_val, id)
+}
+
+priv fn id_index_unregister_node(mut doc: Document, id: crimson.core.NodeId) {
+    if !doc.is_valid(id) { return }
+    if !(doc.nodes[id.index()].kind is .Element) { return }
+    let .Some(id_val) = doc.get_attr(id, "id") else { return }
+    if id_val.is_empty() { return }
+    if doc.id_index.lookup(id_val) is .Some(existing) {
+        if existing == id {
+            let _ = doc.id_index.remove(id_val)
+        }
+    }
+}
+
+priv fn id_index_add_subtree(mut doc: Document, id: crimson.core.NodeId, depth: u64) {
+    if !doc.is_valid(id) || depth > 256u64 { return }
+    id_index_register_node(mut doc, id)
+    let cur = doc.nodes[id.index()].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        let next = doc.nodes[cur.index()].next_sibling
+        id_index_add_subtree(mut doc, cur, depth + 1u64)
+        cur = next
+    }
+}
+
+priv fn id_index_remove_subtree(mut doc: Document, id: crimson.core.NodeId, depth: u64) {
+    if !doc.is_valid(id) || depth > 256u64 { return }
+    id_index_unregister_node(mut doc, id)
+    let cur = doc.nodes[id.index()].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        let next = doc.nodes[cur.index()].next_sibling
+        id_index_remove_subtree(mut doc, cur, depth + 1u64)
+        cur = next
+    }
+}
+
+/// Rebuild the O(1) `id_index` cache from `doc.root`.
+pub fn Document.rebuild_id_index(mut doc: Document) {
+    doc.id_index = Map.new<str, crimson.core.NodeId>()
+    doc.has_duplicate_ids = false
+    id_index_add_subtree(mut doc, doc.root, 0u64)
+}
+
 priv fn is_ancestor_of(doc: Document, ancestor: crimson.core.NodeId, target: crimson.core.NodeId) -> bool {
     let cur = target
     let steps: u64 = 0
@@ -215,8 +319,48 @@ priv fn detach_node(mut doc: Document, child: crimson.core.NodeId) {
 pub fn Document.append_child(mut doc: Document, parent: crimson.core.NodeId, child: crimson.core.NodeId) {
     if !doc.is_valid(parent) || !doc.is_valid(child) { return }
     if parent == child || is_ancestor_of(doc, child, parent) { return }
-    if doc.nodes[child.index()].parent.is_some() {
+
+    // DocumentFragment: move all children cleanly into parent in order, leaving the fragment empty.
+    if doc.nodes[child.index()].kind is .DocumentFragment {
+        let moved: Vec<crimson.core.NodeId> = doc.children(child)
+        if moved.is_empty() { return }
+        let prev_last = doc.nodes[parent.index()].last_child
+        let parent_connected = is_connected_to_root(doc, parent)
+        for k in moved {
+            detach_node(mut doc, k)
+            let p_idx = parent.index()
+            let k_idx = k.index()
+            let cur_last = doc.nodes[p_idx].last_child
+            doc.nodes[k_idx].parent = parent
+            doc.nodes[k_idx].prev_sibling = cur_last
+            doc.nodes[k_idx].next_sibling = crimson.core.NodeId.none()
+            if cur_last.is_some() && doc.is_valid(cur_last) {
+                doc.nodes[cur_last.index()].next_sibling = k
+            } else {
+                doc.nodes[p_idx].first_child = k
+            }
+            doc.nodes[p_idx].last_child = k
+            if parent_connected {
+                id_index_add_subtree(mut doc, k, 0u64)
+            }
+        }
+        doc.revision += 1u64
+        emit_child_list_mutation(mut doc, child, [], clone_node_vec(moved), crimson.core.NodeId.none(), crimson.core.NodeId.none())
+        emit_child_list_mutation(mut doc, parent, moved, [], prev_last, crimson.core.NodeId.none())
+        return
+    }
+
+    let old_parent = doc.nodes[child.index()].parent
+    if old_parent.is_some() && doc.is_valid(old_parent) {
+        let old_prev = doc.nodes[child.index()].prev_sibling
+        let old_next = doc.nodes[child.index()].next_sibling
+        let was_connected = is_connected_to_root(doc, old_parent)
         detach_node(mut doc, child)
+        if was_connected {
+            id_index_remove_subtree(mut doc, child, 0u64)
+        }
+        let rem: Vec<crimson.core.NodeId> = [child]
+        emit_child_list_mutation(mut doc, old_parent, [], rem, old_prev, old_next)
     }
     let p_idx = parent.index()
     let c_idx = child.index()
@@ -230,14 +374,27 @@ pub fn Document.append_child(mut doc: Document, parent: crimson.core.NodeId, chi
         doc.nodes[p_idx].first_child = child
     }
     doc.nodes[p_idx].last_child = child
+    if is_connected_to_root(doc, parent) {
+        id_index_add_subtree(mut doc, child, 0u64)
+    }
     doc.revision += 1u64
+    let added: Vec<crimson.core.NodeId> = [child]
+    emit_child_list_mutation(mut doc, parent, added, [], prev_last, crimson.core.NodeId.none())
 }
 
 pub fn Document.remove_child(mut doc: Document, parent: crimson.core.NodeId, child: crimson.core.NodeId) -> bool {
     if !doc.is_valid(parent) || !doc.is_valid(child) { return false }
     if doc.nodes[child.index()].parent != parent { return false }
+    let prev_sib = doc.nodes[child.index()].prev_sibling
+    let next_sib = doc.nodes[child.index()].next_sibling
+    let was_connected = is_connected_to_root(doc, parent)
     detach_node(mut doc, child)
+    if was_connected {
+        id_index_remove_subtree(mut doc, child, 0u64)
+    }
     doc.revision += 1u64
+    let rem: Vec<crimson.core.NodeId> = [child]
+    emit_child_list_mutation(mut doc, parent, [], rem, prev_sib, next_sib)
     true
 }
 
@@ -252,8 +409,49 @@ pub fn Document.insert_before(mut doc: Document, parent: crimson.core.NodeId, ne
         return false
     }
     if new_child == ref_child { return true }
-    if doc.nodes[new_child.index()].parent.is_some() {
+
+    // DocumentFragment: move all children cleanly right before ref_child in order.
+    if doc.nodes[new_child.index()].kind is .DocumentFragment {
+        let moved: Vec<crimson.core.NodeId> = doc.children(new_child)
+        if moved.is_empty() { return true }
+        let orig_prev = doc.nodes[ref_child.index()].prev_sibling
+        let parent_connected = is_connected_to_root(doc, parent)
+        for k in moved {
+            detach_node(mut doc, k)
+            let p_idx = parent.index()
+            let k_idx = k.index()
+            let r_idx = ref_child.index()
+            let prev = doc.nodes[r_idx].prev_sibling
+            doc.nodes[k_idx].parent = parent
+            doc.nodes[k_idx].prev_sibling = prev
+            doc.nodes[k_idx].next_sibling = ref_child
+            doc.nodes[r_idx].prev_sibling = k
+            if prev.is_some() && doc.is_valid(prev) {
+                doc.nodes[prev.index()].next_sibling = k
+            } else {
+                doc.nodes[p_idx].first_child = k
+            }
+            if parent_connected {
+                id_index_add_subtree(mut doc, k, 0u64)
+            }
+        }
+        doc.revision += 1u64
+        emit_child_list_mutation(mut doc, new_child, [], clone_node_vec(moved), crimson.core.NodeId.none(), crimson.core.NodeId.none())
+        emit_child_list_mutation(mut doc, parent, moved, [], orig_prev, ref_child)
+        return true
+    }
+
+    let old_parent = doc.nodes[new_child.index()].parent
+    if old_parent.is_some() && doc.is_valid(old_parent) {
+        let old_prev = doc.nodes[new_child.index()].prev_sibling
+        let old_next = doc.nodes[new_child.index()].next_sibling
+        let was_connected = is_connected_to_root(doc, old_parent)
         detach_node(mut doc, new_child)
+        if was_connected {
+            id_index_remove_subtree(mut doc, new_child, 0u64)
+        }
+        let rem: Vec<crimson.core.NodeId> = [new_child]
+        emit_child_list_mutation(mut doc, old_parent, [], rem, old_prev, old_next)
     }
     let p_idx = parent.index()
     let n_idx = new_child.index()
@@ -268,7 +466,12 @@ pub fn Document.insert_before(mut doc: Document, parent: crimson.core.NodeId, ne
     } else {
         doc.nodes[p_idx].first_child = new_child
     }
+    if is_connected_to_root(doc, parent) {
+        id_index_add_subtree(mut doc, new_child, 0u64)
+    }
     doc.revision += 1u64
+    let added: Vec<crimson.core.NodeId> = [new_child]
+    emit_child_list_mutation(mut doc, parent, added, [], prev, ref_child)
     true
 }
 
@@ -284,18 +487,27 @@ pub fn Document.replace_child(mut doc: Document, parent: crimson.core.NodeId, ne
 pub fn Document.clear_children(mut doc: Document, id: crimson.core.NodeId) {
     if !doc.is_valid(id) { return }
     let idx = id.index()
+    let removed: Vec<crimson.core.NodeId> = []
+    let was_connected = is_connected_to_root(doc, id)
     let cur = doc.nodes[idx].first_child
     while cur.is_some() && doc.is_valid(cur) {
         let c_idx = cur.index()
         let next = doc.nodes[c_idx].next_sibling
+        if was_connected {
+            id_index_remove_subtree(mut doc, cur, 0u64)
+        }
         doc.nodes[c_idx].parent = crimson.core.NodeId.none()
         doc.nodes[c_idx].prev_sibling = crimson.core.NodeId.none()
         doc.nodes[c_idx].next_sibling = crimson.core.NodeId.none()
+        removed.push(cur)
         cur = next
     }
     doc.nodes[idx].first_child = crimson.core.NodeId.none()
     doc.nodes[idx].last_child = crimson.core.NodeId.none()
     doc.revision += 1u64
+    if !removed.is_empty() {
+        emit_child_list_mutation(mut doc, id, [], removed, crimson.core.NodeId.none(), crimson.core.NodeId.none())
+    }
 }
 
 priv fn clone_node_depth(mut doc: Document, id: crimson.core.NodeId, deep: bool, depth: u64) -> crimson.core.NodeId {
@@ -354,32 +566,58 @@ pub fn Document.set_attr(mut doc: Document, id: crimson.core.NodeId, name: str, 
     if !doc.is_valid(id) { return }
     let idx = id.index()
     let lower_name = crimson.core.ascii_lower(name)
-    let count = doc.nodes[idx].attrs.len()
-    for i in 0..count {
-        if doc.nodes[idx].attrs[i].name == lower_name || crimson.core.ascii_lower(doc.nodes[idx].attrs[i].name) == lower_name {
-            doc.nodes[idx].attrs[i].value = value.clone()
-            doc.revision += 1u64
-            return
-        }
+    let is_id_attr = lower_name == "id"
+    if is_id_attr {
+        id_index_unregister_node(mut doc, id)
     }
-    doc.nodes[idx].attrs.push(Attr { name: lower_name, value: value.clone() })
+    let count = doc.nodes[idx].attrs.len()
+    let old_val: Option<str> = .None
+    let replaced = for i in 0..count {
+        if doc.nodes[idx].attrs[i].name == lower_name || crimson.core.ascii_lower(doc.nodes[idx].attrs[i].name) == lower_name {
+            old_val = .Some(doc.nodes[idx].attrs[i].value.clone())
+            doc.nodes[idx].attrs[i].value = value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        doc.nodes[idx].attrs.push(Attr { name: lower_name.clone(), value: value.clone() })
+    }
+    if is_id_attr && is_connected_to_root(doc, id) {
+        id_index_register_node(mut doc, id)
+    }
     doc.revision += 1u64
+    emit_attribute_mutation(mut doc, id, lower_name, old_val)
 }
 
 /// Set an attribute preserving exact attribute name casing (for foreign SVG/MathML elements).
 pub fn Document.set_attr_raw(mut doc: Document, id: crimson.core.NodeId, name: str, value: str) {
     if !doc.is_valid(id) { return }
     let idx = id.index()
-    let count = doc.nodes[idx].attrs.len()
-    for i in 0..count {
-        if doc.nodes[idx].attrs[i].name == name {
-            doc.nodes[idx].attrs[i].value = value.clone()
-            doc.revision += 1u64
-            return
-        }
+    let is_id_attr = crimson.core.ascii_lower(name) == "id"
+    if is_id_attr {
+        id_index_unregister_node(mut doc, id)
     }
-    doc.nodes[idx].attrs.push(Attr { name: name.clone(), value: value.clone() })
+    let count = doc.nodes[idx].attrs.len()
+    let old_val: Option<str> = .None
+    let replaced = for i in 0..count {
+        if doc.nodes[idx].attrs[i].name == name {
+            old_val = .Some(doc.nodes[idx].attrs[i].value.clone())
+            doc.nodes[idx].attrs[i].value = value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        doc.nodes[idx].attrs.push(Attr { name: name.clone(), value: value.clone() })
+    }
+    if is_id_attr && is_connected_to_root(doc, id) {
+        id_index_register_node(mut doc, id)
+    }
     doc.revision += 1u64
+    emit_attribute_mutation(mut doc, id, name, old_val)
 }
 
 pub fn Document.get_attr(doc: Document, id: crimson.core.NodeId, name: str) -> Option<str> {
@@ -420,12 +658,22 @@ pub fn Document.remove_attribute(mut doc: Document, id: crimson.core.NodeId, nam
     if !doc.is_valid(id) { return false }
     let idx = id.index()
     let lower_name = crimson.core.ascii_lower(name)
+    let is_id_attr = lower_name == "id"
+    if is_id_attr {
+        id_index_unregister_node(mut doc, id)
+    }
     let count = doc.nodes[idx].attrs.len()
     let kept: Vec<Attr> = []
     let removed = false
+    let old_val: Option<str> = .None
+    let removed_name = lower_name.clone()
     for i in 0..count {
         let aname = doc.nodes[idx].attrs[i].name
         if aname == name || crimson.core.ascii_lower(aname) == lower_name {
+            if !removed {
+                old_val = .Some(doc.nodes[idx].attrs[i].value.clone())
+                removed_name = aname.clone()
+            }
             removed = true
         } else {
             kept.push(Attr {
@@ -437,6 +685,7 @@ pub fn Document.remove_attribute(mut doc: Document, id: crimson.core.NodeId, nam
     if removed {
         doc.nodes[idx].attrs = move kept
         doc.revision += 1u64
+        emit_attribute_mutation(mut doc, id, removed_name, old_val)
     }
     removed
 }
@@ -522,6 +771,210 @@ pub fn Document.class_list_toggle(mut doc: Document, id: crimson.core.NodeId, cl
     }
 }
 
+pub fn Document.class_list_replace(mut doc: Document, id: crimson.core.NodeId, old_cls: str, new_cls: str) -> bool {
+    if !doc.is_valid(id) { return false }
+    let want_old = old_cls.trim()
+    let want_new = new_cls.trim()
+    if want_old.is_empty() || want_new.is_empty() || !doc.has_class(id, want_old) { return false }
+    let existing = doc.get_attr(id, "class") ?? ""
+    let parts = split_ascii_ws(existing)
+    let out = std.bytes.Bytes.new()
+    let seen_new = false
+    let written: u64 = 0u64
+    for p in parts {
+        if p == want_old {
+            if seen_new { continue }
+            seen_new = true
+            if written > 0u64 { out.push_byte(32u8) }
+            out.push_str(want_new)
+            written += 1u64
+        } else if p == want_new {
+            if seen_new { continue }
+            seen_new = true
+            if written > 0u64 { out.push_byte(32u8) }
+            out.push_str(p)
+            written += 1u64
+        } else {
+            if written > 0u64 { out.push_byte(32u8) }
+            out.push_str(p)
+            written += 1u64
+        }
+    }
+    doc.set_attr(id, "class", out.to_str() ?? "")
+    true
+}
+
+pub fn Document.class_list_items(doc: Document, id: crimson.core.NodeId) -> Vec<str> {
+    let .Some(cls) = doc.get_attr(id, "class") else { return [] }
+    split_ascii_ws(cls)
+}
+
+pub fn Document.class_list_len(doc: Document, id: crimson.core.NodeId) -> u64 {
+    doc.class_list_items(id).len()
+}
+
+/// Value-oriented `DOMTokenList` helper for `class`, `rel`, `sandbox`, and `part` token attributes.
+pub struct DomTokenList {
+    pub tokens: Vec<str> = []
+}
+
+pub fn DomTokenList.from_str(raw: str) -> DomTokenList {
+    let raw_parts = split_ascii_ws(raw)
+    let uniq: Vec<str> = []
+    for p in raw_parts {
+        let exists = for u in uniq {
+            if u == p { break true }
+        } else {
+            false
+        }
+        if !exists {
+            uniq.push(p.clone())
+        }
+    }
+    DomTokenList { tokens: move uniq }
+}
+
+pub fn DomTokenList.contains(list: DomTokenList, token: str) -> bool {
+    let want = token.trim()
+    if want.is_empty() { return false }
+    for t in list.tokens {
+        if t == want { return true }
+    }
+    false
+}
+
+pub fn DomTokenList.add(mut list: DomTokenList, token: str) {
+    let want = token.trim()
+    if want.is_empty() || list.contains(want) { return }
+    list.tokens.push(want)
+}
+
+pub fn DomTokenList.remove(mut list: DomTokenList, token: str) {
+    let want = token.trim()
+    if want.is_empty() { return }
+    let kept: Vec<str> = []
+    for t in list.tokens {
+        if t != want { kept.push(t.clone()) }
+    }
+    list.tokens = move kept
+}
+
+pub fn DomTokenList.toggle(mut list: DomTokenList, token: str) -> bool {
+    let want = token.trim()
+    if want.is_empty() { return false }
+    if list.contains(want) {
+        list.remove(want)
+        false
+    } else {
+        list.add(want)
+        true
+    }
+}
+
+pub fn DomTokenList.replace(mut list: DomTokenList, old_tok: str, new_tok: str) -> bool {
+    let want_old = old_tok.trim()
+    let want_new = new_tok.trim()
+    if want_old.is_empty() || want_new.is_empty() || !list.contains(want_old) { return false }
+    let next: Vec<str> = []
+    let seen_new = false
+    for t in list.tokens {
+        let val = if t == want_old { want_new.clone() } else { t.clone() }
+        if val == want_new {
+            if seen_new { continue }
+            seen_new = true
+        }
+        next.push(val)
+    }
+    list.tokens = move next
+    true
+}
+
+pub fn DomTokenList.len(list: DomTokenList) -> u64 {
+    list.tokens.len()
+}
+
+pub fn DomTokenList.to_string(list: DomTokenList) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..list.tokens.len() {
+        if i > 0u64 { out.push_byte(32u8) }
+        out.push_str(list.tokens[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Convert a camelCase `dataset` key (e.g. `userId`) to its HTML `data-*` attribute name (`data-user-id`).
+pub fn camel_to_data_attr(camel_key: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(camel_key.len() + 8u64)
+    out.push_str("data-")
+    let n = camel_key.len()
+    for i in 0..n {
+        let b = camel_key.byte(i)
+        if crimson.core.is_ascii_upper(b) {
+            out.push_byte(45u8)
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? "data-"
+}
+
+/// Convert an HTML `data-*` attribute name (e.g. `data-user-id`) to its camelCase `dataset` key (`userId`).
+pub fn data_attr_to_camel(attr_name: str) -> Option<str> {
+    if !attr_name.starts_with("data-") { return .None }
+    let body = attr_name[5..attr_name.len()].clone()
+    let n = body.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = body.byte(i)
+        if b == 45u8 && i + 1u64 < n && crimson.core.is_ascii_lower(body.byte(i + 1u64)) {
+            out.push_byte(body.byte(i + 1u64) - 32u8)
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// Read `element.dataset[camel_key]` (mapping e.g. `userId` <-> `data-user-id`).
+pub fn Document.dataset_get(doc: Document, id: crimson.core.NodeId, camel_key: str) -> Option<str> {
+    if !doc.is_valid(id) { return .None }
+    let attr_name = camel_to_data_attr(camel_key)
+    doc.get_attr(id, attr_name)
+}
+
+/// Write `element.dataset[camel_key] = val` (mapping e.g. `userId` <-> `data-user-id`).
+pub fn Document.dataset_set(mut doc: Document, id: crimson.core.NodeId, camel_key: str, val: str) {
+    if !doc.is_valid(id) { return }
+    let attr_name = camel_to_data_attr(camel_key)
+    doc.set_attr(id, attr_name, val)
+}
+
+/// Delete `element.dataset[camel_key]` (removing the underlying `data-*` attribute).
+pub fn Document.dataset_delete(mut doc: Document, id: crimson.core.NodeId, camel_key: str) -> bool {
+    if !doc.is_valid(id) { return false }
+    let attr_name = camel_to_data_attr(camel_key)
+    doc.remove_attribute(id, attr_name)
+}
+
+/// Return all `(camelKey, value)` pairs present in `element.dataset`.
+pub fn Document.dataset_entries(doc: Document, id: crimson.core.NodeId) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if !doc.is_valid(id) { return out }
+    let idx = id.index()
+    let n = doc.nodes[idx].attrs.len()
+    for i in 0..n {
+        let aname = doc.nodes[idx].attrs[i].name
+        if data_attr_to_camel(aname) is .Some(ck) {
+            out.push((ck, doc.nodes[idx].attrs[i].value.clone()))
+        }
+    }
+    out
+}
+
 pub fn Document.children(doc: Document, id: crimson.core.NodeId) -> Vec<crimson.core.NodeId> {
     let out: Vec<crimson.core.NodeId> = []
     if !doc.is_valid(id) { return out }
@@ -537,8 +990,10 @@ pub fn Document.set_text_content(mut doc: Document, id: crimson.core.NodeId, tex
     if !doc.is_valid(id) { return }
     let idx = id.index()
     if doc.nodes[idx].kind is .Text || doc.nodes[idx].kind is .Comment {
+        let old_text = doc.nodes[idx].text.clone()
         doc.nodes[idx].text = text.clone()
         doc.revision += 1u64
+        emit_character_data_mutation(mut doc, id, old_text)
         return
     }
     doc.clear_children(id)
@@ -587,7 +1042,19 @@ priv fn find_by_id_dfs(doc: Document, id: crimson.core.NodeId, target_id: str, d
 }
 
 pub fn Document.find_by_id(doc: Document, target_id: str) -> Option<crimson.core.NodeId> {
-    find_by_id_dfs(doc, doc.root, target_id, 0u64)
+    if target_id.is_empty() { return .None }
+    if doc.id_index.lookup(target_id) is .Some(nid) {
+        if doc.is_valid(nid) && doc.nodes[nid.index()].kind is .Element && is_connected_to_root(doc, nid) {
+            if (doc.get_attr(nid, "id") ?? "") == target_id {
+                return .Some(nid)
+            }
+        }
+        return find_by_id_dfs(doc, doc.root, target_id, 0u64)
+    }
+    if doc.has_duplicate_ids {
+        return find_by_id_dfs(doc, doc.root, target_id, 0u64)
+    }
+    .None
 }
 
 priv fn find_first_tag_dfs(doc: Document, id: crimson.core.NodeId, lower_tag: str, depth: u64) -> Option<crimson.core.NodeId> {
@@ -713,6 +1180,20 @@ priv fn serialize_html_node(doc: Document, id: crimson.core.NodeId, raw_parent: 
     let idx = id.index()
     match doc.nodes[idx].kind {
         .Document => {
+            let cur = doc.nodes[idx].first_child
+            while cur.is_some() && doc.is_valid(cur) {
+                serialize_html_node(doc, cur, false, mut out, depth + 1u64)
+                cur = doc.nodes[cur.index()].next_sibling
+            }
+        }
+        .DocumentFragment => {
+            let cur = doc.nodes[idx].first_child
+            while cur.is_some() && doc.is_valid(cur) {
+                serialize_html_node(doc, cur, false, mut out, depth + 1u64)
+                cur = doc.nodes[cur.index()].next_sibling
+            }
+        }
+        .ShadowRoot => {
             let cur = doc.nodes[idx].first_child
             while cur.is_some() && doc.is_valid(cur) {
                 serialize_html_node(doc, cur, false, mut out, depth + 1u64)
@@ -1078,6 +1559,8 @@ priv fn dump_node(doc: Document, id: crimson.core.NodeId, indent: u64, mut out: 
     let idx = id.index()
     match doc.nodes[idx].kind {
         .Document => out.push_str("#document\n")
+        .DocumentFragment => out.push_str("#document-fragment\n")
+        .ShadowRoot => out.push_str("#shadow-root\n")
         .Doctype => out.push_str("<!DOCTYPE html>\n")
         .Comment => out.push_str("<!-- ${doc.nodes[idx].text} -->\n")
         .Text => {

@@ -1,0 +1,420 @@
+/// Live `DomJsBridge`: translates DOM queries, properties, classList, dataset, tree mutations,
+/// and EventTarget plans cleanly between `crimson.dom.Document` and `crimson.js`.
+namespace crimson.webapi
+
+pub struct DomJsBridge {
+    pub node_to_obj: Map<u64, crimson.core.ObjId>
+    pub obj_to_node: Map<u64, crimson.core.NodeId>
+}
+
+pub fn DomJsBridge.new() -> DomJsBridge {
+    DomJsBridge {
+        node_to_obj: Map.new<u64, crimson.core.ObjId>()
+        obj_to_node: Map.new<u64, crimson.core.NodeId>()
+    }
+}
+
+priv fn dom_node_type_num(kind: crimson.dom.NodeKind) -> f64 {
+    match kind {
+        .Element => 1.0
+        .Text => 3.0
+        .Comment => 8.0
+        .Document => 9.0
+        .Doctype => 10.0
+        .DocumentFragment => 11.0
+        .ShadowRoot => 11.0
+    }
+}
+
+priv fn upper_ascii_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if crimson.core.is_ascii_lower(b) { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn sync_wrapped_props(
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    nid: crimson.core.NodeId
+    oid: crimson.core.ObjId
+) {
+    let idx = nid.index()
+    let kind = doc.nodes[idx].kind
+    heap.set_prop(oid, "nodeType", .Num { v: dom_node_type_num(kind) })
+    let tag_upper = if kind is .Element { upper_ascii_str(doc.nodes[idx].tag) } else { doc.nodes[idx].tag.clone() }
+    let tag_val = heap.intern_str(tag_upper)
+    heap.set_prop(oid, "tagName", tag_val)
+    heap.set_prop(oid, "nodeName", tag_val)
+    let id_val = heap.intern_str(doc.get_attr(nid, "id") ?? "")
+    heap.set_prop(oid, "id", id_val)
+    let cls_val = heap.intern_str(doc.get_attr(nid, "class") ?? "")
+    heap.set_prop(oid, "className", cls_val)
+    let txt_val = heap.intern_str(doc.text_content(nid))
+    heap.set_prop(oid, "textContent", txt_val)
+    let html_val = heap.intern_str(doc.serialize_inner_html(nid))
+    heap.set_prop(oid, "innerHTML", html_val)
+}
+
+/// Wrap a `crimson.core.NodeId` into a live `crimson.js.JsVal` object handle (preserving wrapper identity).
+pub fn DomJsBridge.wrap_node(
+    mut bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    nid: crimson.core.NodeId
+) -> crimson.js.JsVal {
+    if !doc.is_valid(nid) { return .Null }
+    let key = nid.raw.to_u64()
+    if bridge.node_to_obj.lookup(key) is .Some(existing) {
+        if existing.is_some() && existing.index() < heap.objects.len() && heap.objects[existing.index()].alive {
+            sync_wrapped_props(doc, mut heap, nid, existing)
+            return .Obj { id: existing }
+        }
+    }
+    let idx = nid.index()
+    let elem_id = doc.get_attr(nid, "id") ?? ""
+    let attached = doc.nodes[idx].parent.is_some() || nid == doc.root
+    let oid = heap.alloc_dom_object(elem_id, 1u8, doc.nodes[idx].tag, attached)
+    sync_wrapped_props(doc, mut heap, nid, oid)
+    bridge.node_to_obj.insert(key, oid)
+    bridge.obj_to_node.insert(oid.raw.to_u64(), nid)
+    .Obj { id: oid }
+}
+
+/// Recover the underlying `crimson.core.NodeId` from a wrapped JS DOM object value.
+pub fn DomJsBridge.unwrap_node(bridge: DomJsBridge, val: crimson.js.JsVal) -> Option<crimson.core.NodeId> {
+    if val is .Obj { id: oid } {
+        return bridge.obj_to_node.lookup(oid.raw.to_u64())
+    }
+    .None
+}
+
+/// `document.getElementById(id)` -> wrapped `JsVal.Obj` or `JsVal.Null`.
+pub fn DomJsBridge.get_element_by_id(
+    mut bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    id: str
+) -> crimson.js.JsVal {
+    let .Some(nid) = doc.find_by_id(id) else { return .Null }
+    bridge.wrap_node(doc, mut heap, nid)
+}
+
+/// `document.querySelector(selector)` -> wrapped `JsVal.Obj` or `JsVal.Null`.
+pub fn DomJsBridge.query_selector(
+    mut bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    selector: str
+) -> crimson.js.JsVal {
+    let .Some(nid) = doc.query_selector(selector) else { return .Null }
+    bridge.wrap_node(doc, mut heap, nid)
+}
+
+/// `document.querySelectorAll(selector)` -> JS Array (`JsVal.Obj`) of wrapped elements.
+pub fn DomJsBridge.query_selector_all(
+    mut bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    selector: str
+) -> crimson.js.JsVal {
+    let matches = doc.query_selector_all(selector)
+    let arr = heap.alloc_object(true)
+    for nid in matches {
+        let wrapped = bridge.wrap_node(doc, mut heap, nid)
+        heap.objects[arr.index()].elements.push(wrapped)
+    }
+    .Obj { id: arr }
+}
+
+/// `element.getAttribute(name)` -> `JsVal.Str` or `JsVal.Null`.
+pub fn DomJsBridge.get_attribute(
+    bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    name: str
+) -> crimson.js.JsVal {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return .Null }
+    let .Some(v) = doc.get_attr(nid, name) else { return .Null }
+    heap.intern_str(v)
+}
+
+/// `element.setAttribute(name, val)`.
+pub fn DomJsBridge.set_attribute(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    name: str
+    val: crimson.js.JsVal
+) -> bool {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return false }
+    let s = heap.val_to_string(val)
+    doc.set_attr(nid, name, s)
+    if elem is .Obj { id: oid } {
+        sync_wrapped_props(doc, mut heap, nid, oid)
+    }
+    true
+}
+
+/// `node.textContent` getter -> `JsVal.Str`.
+pub fn DomJsBridge.get_text_content(
+    bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    node_val: crimson.js.JsVal
+) -> crimson.js.JsVal {
+    let .Some(nid) = bridge.unwrap_node(node_val) else { return .Null }
+    heap.intern_str(doc.text_content(nid))
+}
+
+/// `node.textContent = val` setter.
+pub fn DomJsBridge.set_text_content(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    node_val: crimson.js.JsVal
+    val: crimson.js.JsVal
+) -> bool {
+    let .Some(nid) = bridge.unwrap_node(node_val) else { return false }
+    let s = heap.val_to_string(val)
+    doc.set_text_content(nid, s)
+    if node_val is .Obj { id: oid } {
+        sync_wrapped_props(doc, mut heap, nid, oid)
+    }
+    true
+}
+
+/// `element.innerHTML` getter -> `JsVal.Str`.
+pub fn DomJsBridge.get_inner_html(
+    bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+) -> crimson.js.JsVal {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return .Null }
+    heap.intern_str(doc.serialize_inner_html(nid))
+}
+
+/// `element.classList.contains(cls)` -> `JsVal.Bool`.
+pub fn DomJsBridge.class_list_contains(
+    bridge: DomJsBridge
+    doc: crimson.dom.Document
+    elem: crimson.js.JsVal
+    cls: str
+) -> crimson.js.JsVal {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return .Bool { v: false } }
+    .Bool { v: doc.class_list_contains(nid, cls) }
+}
+
+/// `element.classList.add(cls)`.
+pub fn DomJsBridge.class_list_add(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    cls: str
+) -> bool {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return false }
+    doc.class_list_add(nid, cls)
+    if elem is .Obj { id: oid } {
+        sync_wrapped_props(doc, mut heap, nid, oid)
+    }
+    true
+}
+
+/// `element.classList.remove(cls)`.
+pub fn DomJsBridge.class_list_remove(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    cls: str
+) -> bool {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return false }
+    doc.class_list_remove(nid, cls)
+    if elem is .Obj { id: oid } {
+        sync_wrapped_props(doc, mut heap, nid, oid)
+    }
+    true
+}
+
+/// `element.classList.toggle(cls)` -> `JsVal.Bool`.
+pub fn DomJsBridge.class_list_toggle(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    cls: str
+) -> crimson.js.JsVal {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return .Bool { v: false } }
+    let now_present = doc.class_list_toggle(nid, cls)
+    if elem is .Obj { id: oid } {
+        sync_wrapped_props(doc, mut heap, nid, oid)
+    }
+    .Bool { v: now_present }
+}
+
+/// `element.dataset[camelKey]` getter -> `JsVal.Str` or `JsVal.Undefined`.
+pub fn DomJsBridge.dataset_get(
+    bridge: DomJsBridge
+    doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    camel_key: str
+) -> crimson.js.JsVal {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return .Undefined }
+    let .Some(v) = doc.dataset_get(nid, camel_key) else { return .Undefined }
+    heap.intern_str(v)
+}
+
+/// `element.dataset[camelKey] = val` setter.
+pub fn DomJsBridge.dataset_set(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    elem: crimson.js.JsVal
+    camel_key: str
+    val: crimson.js.JsVal
+) -> bool {
+    let .Some(nid) = bridge.unwrap_node(elem) else { return false }
+    let s = heap.val_to_string(val)
+    doc.dataset_set(nid, camel_key, s)
+    if elem is .Obj { id: oid } {
+        sync_wrapped_props(doc, mut heap, nid, oid)
+    }
+    true
+}
+
+/// `document.createElement(tag)` -> wrapped `JsVal.Obj`.
+pub fn DomJsBridge.create_element(
+    mut bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    tag: str
+) -> crimson.js.JsVal {
+    let nid = doc.create_element(tag)
+    bridge.wrap_node(doc, mut heap, nid)
+}
+
+/// `parent.appendChild(child)` -> returns `child` on success, `JsVal.Null` on failure.
+pub fn DomJsBridge.append_child(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    parent_val: crimson.js.JsVal
+    child_val: crimson.js.JsVal
+) -> crimson.js.JsVal {
+    let .Some(pid) = bridge.unwrap_node(parent_val) else { return .Null }
+    let .Some(cid) = bridge.unwrap_node(child_val) else { return .Null }
+    doc.append_child(pid, cid)
+    if parent_val is .Obj { id: poid } {
+        sync_wrapped_props(doc, mut heap, pid, poid)
+    }
+    if child_val is .Obj { id: coid } {
+        heap.objects[coid.index()].dom_attached = doc.nodes[cid.index()].parent.is_some()
+        sync_wrapped_props(doc, mut heap, cid, coid)
+    }
+    child_val
+}
+
+/// `parent.removeChild(child)` -> returns `child` if removed, `JsVal.Null` otherwise.
+pub fn DomJsBridge.remove_child(
+    bridge: DomJsBridge
+    mut doc: crimson.dom.Document
+    mut heap: crimson.js.JsHeap
+    parent_val: crimson.js.JsVal
+    child_val: crimson.js.JsVal
+) -> crimson.js.JsVal {
+    let .Some(pid) = bridge.unwrap_node(parent_val) else { return .Null }
+    let .Some(cid) = bridge.unwrap_node(child_val) else { return .Null }
+    if !doc.remove_child(pid, cid) { return .Null }
+    if parent_val is .Obj { id: poid } {
+        sync_wrapped_props(doc, mut heap, pid, poid)
+    }
+    if child_val is .Obj { id: coid } {
+        heap.objects[coid.index()].dom_attached = false
+    }
+    child_val
+}
+
+/// Compute the ordered EventTarget dispatch plan for a `DomEvent` against `doc`.
+pub fn DomJsBridge.dispatch_event_plan(
+    doc: crimson.dom.Document
+    ev: crimson.dom.DomEvent
+) -> Vec<crimson.dom.DispatchStep> {
+    doc.matching_listeners(ev.target, ev.event_type, ev.bubbles)
+}
+
+priv fn bridge_resolve_target(doc: crimson.dom.Document, target: str) -> Option<crimson.core.NodeId> {
+    if doc.find_by_id(target) is .Some(nid) {
+        return .Some(nid)
+    }
+    doc.query_selector(target)
+}
+
+/// Apply a batch of `crimson.js.DomMutation` records onto `doc`, returning the latest title if updated.
+pub fn DomJsBridge.apply_eval_mutations(
+    mut doc: crimson.dom.Document
+    muts: Vec<crimson.js.DomMutation>
+) -> Option<str> {
+    let latest_title: Option<str> = .None
+    for m in muts {
+        match m {
+            .SetTitle { title } => {
+                latest_title = .Some(title.clone())
+            }
+            .SetTextById { element_id, text } => {
+                if bridge_resolve_target(doc, element_id) is .Some(nid) {
+                    doc.set_text_content(nid, text)
+                }
+            }
+            .SetAttrById { element_id, name, value } => {
+                if bridge_resolve_target(doc, element_id) is .Some(nid) {
+                    doc.set_attr(nid, name, value)
+                }
+            }
+            .SetHtmlById { element_id, html } => {
+                if bridge_resolve_target(doc, element_id) is .Some(nid) {
+                    doc.set_text_content(nid, html)
+                }
+            }
+            .AddClassById { element_id, class_name } => {
+                if bridge_resolve_target(doc, element_id) is .Some(nid) {
+                    doc.class_list_add(nid, class_name)
+                }
+            }
+            .RemoveClassById { element_id, class_name } => {
+                if bridge_resolve_target(doc, element_id) is .Some(nid) {
+                    doc.class_list_remove(nid, class_name)
+                }
+            }
+            .SetStyleById { element_id, property, value } => {
+                if bridge_resolve_target(doc, element_id) is .Some(nid) {
+                    let cur = doc.get_attr(nid, "style") ?? ""
+                    let next_style = if cur.trim().is_empty() {
+                        "$property: $value;"
+                    } else {
+                        "${cur.trim()}; $property: $value;"
+                    }
+                    doc.set_attr(nid, "style", next_style)
+                }
+            }
+            .AppendTextElement { parent_id, tag, id, text } => {
+                if bridge_resolve_target(doc, parent_id) is .Some(pid) {
+                    let eid = doc.create_element(tag)
+                    if !id.is_empty() { doc.set_attr(eid, "id", id) }
+                    if !text.is_empty() {
+                        let tid = doc.create_text(text)
+                        doc.append_child(eid, tid)
+                    }
+                    doc.append_child(pid, eid)
+                }
+            }
+        }
+    }
+    latest_title
+}
