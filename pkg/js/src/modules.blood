@@ -1263,7 +1263,7 @@ pub fn parse_module(mod_src: ModuleSource) -> Result<ModuleRecord, str> {
 
 priv fn is_expr_preceding_brace(tok: ModTok) -> bool {
     match tok.kind {
-        .Eq | .LParen | .LBracket | .Comma | .Colon | .Arrow | .Star => true
+        .Eq | .LParen | .LBracket | .Comma | .Colon | .Star => true
         .Ident => {
             let t = tok.text
             t == "return" || t == "throw" || t == "yield" || t == "await" || t == "case" || t == "typeof" || t == "void"
@@ -1668,13 +1668,25 @@ pub fn ModuleRegistry.evaluate(reg: ModuleRegistry, entry_specifier: str) -> Res
     reg.evaluate_in_session(mut sess, entry_specifier)
 }
 
-/// Link and evaluate the ES module graph rooted at `entry_specifier` inside `sess`,
-/// preserving live namespace/export bindings and returning the entry module's exports.
-pub fn ModuleRegistry.evaluate_in_session(
+@derive(Copy, Eq)
+priv enum ModuleBundleMode {
+    ExposeEntryGlobal
+    ScopedIife
+}
+
+priv struct LinkedModuleBundle {
+    entry_norm: str
+    parsed: Vec<ModuleRecord>
+    spec_to_id: Map<str, u64>
+    eval_order: Vec<str>
+    bundle: str
+}
+
+priv fn link_module_graph_bundle(
     reg: ModuleRegistry
-    mut sess: JsSession
     entry_specifier: str
-) -> Result<ModuleEvalResult, str> {
+    mode: ModuleBundleMode
+) -> Result<LinkedModuleBundle, str> {
     let entry_norm = normalize_module_path(entry_specifier)
     let entry_src = match reg.modules.get_view_str(entry_norm) {
         .Some(s) => s.to_owned()
@@ -1763,8 +1775,13 @@ pub fn ModuleRegistry.evaluate_in_session(
         eval_order.push(parsed[mid].specifier.clone())
     }
 
-    // 4. Generate two-phase (Instantiate + Evaluate) live-binding JS bundle
+    // 4. Generate two-phase (Instantiate + Evaluate) live-binding JS bundle scoped in an IIFE
+    //    so multiple `<script type="module">` executions in one `JsSession` never collide.
     let js = std.bytes.Bytes.new()
+    match mode {
+        .ExposeEntryGlobal => js.push_str("var __crimson_entry_exports = (function() {\n")
+        .ScopedIife => js.push_str("(function() {\n")
+    }
     js.push_str("const __crimson_mods = [];\n")
     js.push_str("for (let __mi = 0; __mi < ${mod_count}; __mi++) { __crimson_mods.push({}); }\n")
 
@@ -1880,17 +1897,41 @@ pub fn ModuleRegistry.evaluate_in_session(
     for mid in order_ids {
         js.push_str("__crimson_eval_${mid}();\n")
     }
-    js.push_str("var __crimson_entry_exports = __crimson_mods[0];\n")
+    match mode {
+        .ExposeEntryGlobal => js.push_str("return __crimson_mods[0];\n})();\n")
+        .ScopedIife => js.push_str("})();\n")
+    }
 
     let bundle = js.to_str() ?? ""
-    let eval_res = sess.eval(bundle)
+    .Ok(LinkedModuleBundle {
+        entry_norm
+        parsed: move parsed
+        spec_to_id: move spec_to_id
+        eval_order: move eval_order
+        bundle
+    })
+}
+
+/// Link and evaluate the ES module graph rooted at `entry_specifier` inside `sess`,
+/// preserving live namespace/export bindings and returning the entry module's exports.
+pub fn ModuleRegistry.evaluate_in_session(
+    reg: ModuleRegistry
+    mut sess: JsSession
+    entry_specifier: str
+) -> Result<ModuleEvalResult, str> {
+    let linked = match link_module_graph_bundle(reg, entry_specifier, .ExposeEntryGlobal) {
+        .Ok(lb) => lb
+        .Err(err_msg) => return .Err(err_msg)
+    }
+
+    let eval_res = sess.eval(linked.bundle)
     if eval_res.error is .Some(err_msg) {
         return .Err(err_msg)
     }
 
     // 5. Materialize entry module's live exports from `sess.vm`
     let vmods: Vec<u64> = []
-    let entry_export_names = collect_all_export_names(parsed.view_of(), spec_to_id, 0u64, .IncludeDefault, mut vmods)
+    let entry_export_names = collect_all_export_names(linked.parsed.view_of(), linked.spec_to_id, 0u64, .IncludeDefault, mut vmods)
     let exports_map: Map<str, str> = Map.new<str, str>()
     if sess.vm.heap.env_get(sess.vm.global_env_id, "__crimson_entry_exports") is .Some(ns_val) {
         for exp_nm in entry_export_names {
@@ -1906,12 +1947,43 @@ pub fn ModuleRegistry.evaluate_in_session(
     }
 
     .Ok(ModuleEvalResult {
-        entry: entry_norm
+        entry: linked.entry_norm
         exports: move exports_map
         export_names: move entry_export_names
         logs: eval_res.logs
-        eval_order: move eval_order
+        eval_order: move linked.eval_order
         ic_hits: eval_res.ic_hits
         ic_misses: eval_res.ic_misses
     })
+}
+
+/// Link and execute an ES module graph (`<script type="module">`) directly inside this
+/// persistent `JsSession`, returning the full `EvalResult` (DOM mutations, Canvas draw
+/// batches, console output, queued fetches, microtask side effects, and errors).
+pub fn JsSession.eval_module_graph(
+    mut sess: JsSession
+    sources: Vec<ModuleSource>
+    entry: str
+) -> EvalResult {
+    let reg = ModuleRegistry.new()
+    for src in sources {
+        reg.register(src)
+    }
+    match link_module_graph_bundle(reg, entry, .ScopedIife) {
+        .Ok(linked) => sess.eval(linked.bundle)
+        .Err(err_msg) => {
+            EvalResult {
+                value: "undefined"
+                logs: []
+                mutations: []
+                canvas_batches: []
+                error: .Some(err_msg)
+                gc_runs: 0u64
+                gc_reclaimed: 0u64
+                live_objects: sess.vm.heap.live_object_count()
+                ic_hits: 0u64
+                ic_misses: 0u64
+            }
+        }
+    }
 }
