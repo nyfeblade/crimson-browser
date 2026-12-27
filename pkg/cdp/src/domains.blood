@@ -564,6 +564,53 @@ priv fn push_quad(mut out: std.bytes.Bytes, r: crimson.core.Rect) {
     out.push_byte(93u8)
 }
 
+priv fn is_dom_descendant_of(doc: crimson.dom.Document, node: crimson.core.NodeId, ancestor: crimson.core.NodeId) -> bool {
+    let cur = node
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 64u64 {
+        if cur == ancestor { return true }
+        cur = doc.nodes[cur.index()].parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn fallback_inline_rect_cdp(doc: crimson.dom.Document, layout: crimson.layout.LayoutTree, nid: crimson.core.NodeId) -> Option<crimson.core.Rect> {
+    if layout.get_bounding_client_rect(nid) is .Some(r) {
+        if r.w > 0.0 || r.h > 0.0 {
+            return .Some(r)
+        }
+    }
+    let found = false
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_r: f32 = 0.0
+    let max_b: f32 = 0.0
+    for b in layout.boxes {
+        if b.style.display is .None || b.style.visibility_hidden { continue }
+        for run in b.text_runs {
+            if run.w > 0.0 && run.h > 0.0 && is_dom_descendant_of(doc, run.node, nid) {
+                if !found {
+                    min_x = run.x
+                    min_y = run.y
+                    max_r = run.x + run.w
+                    max_b = run.y + run.h
+                    found = true
+                } else {
+                    if run.x < min_x { min_x = run.x }
+                    if run.y < min_y { min_y = run.y }
+                    if run.x + run.w > max_r { max_r = run.x + run.w }
+                    if run.y + run.h > max_b { max_b = run.y + run.h }
+                }
+            }
+        }
+    }
+    if found {
+        return .Some(crimson.core.Rect.new(min_x, min_y, max_r - min_x, max_b - min_y))
+    }
+    .None
+}
+
 priv fn handle_dom_domain(s: CdpSession, id: u64, action: str, params_json: str) -> CdpResponse {
     if action == "getDocument" {
         let raw_depth = cdp_param_i64(params_json, "depth") ?? 2
@@ -658,31 +705,49 @@ priv fn handle_dom_domain(s: CdpSession, id: u64, action: str, params_json: str)
             return CdpResponse.err(id, -32000, "Could not find node with given id")
         }
         let found_box: Option<u64> = for bi in 0..s.page.layout.boxes.len() {
-            if s.page.layout.boxes[bi].node == nid {
+            let b = s.page.layout.boxes[bi]
+            if b.node == nid && b.tag != "::before" && b.tag != "::after" {
                 break .Some(bi)
             }
         } else {
             .None
         }
-        let .Some(bi) = found_box else {
-            return CdpResponse.err(id, -32000, "Could not compute box model for node $raw_nid")
+        if found_box is .Some(bi) {
+            let lb = s.page.layout.boxes[bi]
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"model\":{\"content\":")
+            push_quad(mut out, lb.content_rect)
+            out.push_str(",\"padding\":")
+            push_quad(mut out, lb.padding_rect)
+            out.push_str(",\"border\":")
+            push_quad(mut out, lb.border_rect)
+            out.push_str(",\"margin\":")
+            push_quad(mut out, lb.margin_rect)
+            out.push_str(",\"width\":")
+            push_f32_num(mut out, lb.border_rect.w)
+            out.push_str(",\"height\":")
+            push_f32_num(mut out, lb.border_rect.h)
+            out.push_str("}}")
+            return CdpResponse.ok(id, out.to_str() ?? "{}", [])
         }
-        let lb = s.page.layout.boxes[bi]
-        let out = std.bytes.Bytes.new()
-        out.push_str("{\"model\":{\"content\":")
-        push_quad(mut out, lb.content_rect)
-        out.push_str(",\"padding\":")
-        push_quad(mut out, lb.padding_rect)
-        out.push_str(",\"border\":")
-        push_quad(mut out, lb.border_rect)
-        out.push_str(",\"margin\":")
-        push_quad(mut out, lb.margin_rect)
-        out.push_str(",\"width\":")
-        push_f32_num(mut out, lb.border_rect.w)
-        out.push_str(",\"height\":")
-        push_f32_num(mut out, lb.border_rect.h)
-        out.push_str("}}")
-        return CdpResponse.ok(id, out.to_str() ?? "{}", [])
+        if fallback_inline_rect_cdp(s.page.doc, s.page.layout, nid) is .Some(r) {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"model\":{\"content\":")
+            push_quad(mut out, r)
+            out.push_str(",\"padding\":")
+            push_quad(mut out, r)
+            out.push_str(",\"border\":")
+            push_quad(mut out, r)
+            out.push_str(",\"margin\":")
+            push_quad(mut out, r)
+            out.push_str(",\"width\":")
+            push_f32_num(mut out, r.w)
+            out.push_str(",\"height\":")
+            push_f32_num(mut out, r.h)
+            out.push_str("}}")
+            return CdpResponse.ok(id, out.to_str() ?? "{}", [])
+        }
+        return CdpResponse.err(id, -32000, "Could not compute box model for node $raw_nid")
     }
     CdpResponse.err(id, -32601, "Method not supported: DOM.$action")
 }
@@ -848,6 +913,24 @@ priv fn focus_next_element(mut doc: crimson.dom.Document) {
     doc.set_focused(items[next_idx])
 }
 
+priv fn push_utf8_cp_cdp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
 priv fn handle_input_domain(
     mut s: CdpSession
     id: u64
@@ -864,43 +947,73 @@ priv fn handle_input_domain(
         let doc_y = vy + s.page.scroll_y
         let hit_raw_node = s.page.layout.hit_test(vx, doc_y) ?? crimson.core.NodeId.none()
         let hit_elem = nearest_element_node(s.page.doc, hit_raw_node)
+        let action_str = "none"
+        let mutated = false
+        let events: Vec<CdpEvent> = []
 
         if ev_type == "mouseMoved" {
             let prev_hover = s.page.doc.hovered_node
             s.page.doc.set_hovered(hit_elem)
             if prev_hover != hit_elem {
                 recompute_styles_and_layout(mut s, fonts)
+                action_str = "hover"
+                mutated = true
             }
-        } else if ev_type == "mousePressed" {
+        } else if ev_type == "mousePressed" || ev_type == "click" {
+            let prev_logs_len = s.page.console_logs.len()
             s.page.doc.set_hovered(hit_elem)
             let focus_target = find_focus_target(s.page.doc, hit_elem)
-            s.page.doc.set_focused(focus_target)
-            if focus_target.is_some() && s.page.doc.is_valid(focus_target) {
-                let idx = focus_target.index()
-                if s.page.doc.nodes[idx].kind is .Element && s.page.doc.nodes[idx].tag == "input" {
-                    let itype = crimson.core.ascii_lower(s.page.doc.get_attr(focus_target, "type") ?? "text")
-                    if itype == "checkbox" {
-                        let _ = s.page.doc.toggle_checked(focus_target)
-                    } else if itype == "radio" {
-                        s.page.doc.set_checked(focus_target, true)
+            let rev_before = s.page.doc.revision
+            let click_act = s.page.interact_click(vx, vy, fonts)
+            match click_act {
+                .Navigate { url } => {
+                    s.last_hit_href = .Some(url.clone())
+                    action_str = "navigate"
+                    mutated = s.page.doc.revision != rev_before
+                    if focus_target.is_some() && is_focusable_element(s.page.doc, focus_target) {
+                        s.page.doc.set_focused(focus_target)
+                    }
+                }
+                .Mutated => {
+                    s.last_hit_href = s.page.hit_link_at(vx, vy)
+                    action_str = "mutated"
+                    mutated = true
+                }
+                .None => {
+                    s.last_hit_href = s.page.hit_link_at(vx, vy)
+                    action_str = "none"
+                    if focus_target.is_some() && is_focusable_element(s.page.doc, focus_target) {
+                        s.page.doc.set_focused(focus_target)
+                        recompute_styles_and_layout(mut s, fonts)
+                        mutated = true
                     }
                 }
             }
-            s.last_hit_href = s.page.hit_link_at(vx, vy)
-            recompute_styles_and_layout(mut s, fonts)
+            if s.runtime_enabled && s.page.console_logs.len() > prev_logs_len {
+                for li in prev_logs_len..s.page.console_logs.len() {
+                    events.push(console_event_for_line(s.page.console_logs[li]))
+                }
+            }
         } else if ev_type == "mouseReleased" {
             s.last_hit_href = s.page.hit_link_at(vx, vy)
         } else if ev_type == "mouseWheel" {
+            let prev_y = s.page.scroll_y
             let dy = (cdp_param_f64(params_json, "deltaY") ?? 0.0).to_f32()
             s.page.scroll_by(dy)
+            if s.page.scroll_y != prev_y {
+                action_str = "scroll"
+                mutated = true
+            }
         } else {
             return CdpResponse.err(id, -32602, "Unsupported mouse event type: $ev_type")
         }
 
         let href_s = s.last_hit_href ?? ""
         let href_j = cdp_json_str(href_s)
-        let res_json = "{\"hitNodeId\":${hit_elem.raw},\"hoveredNodeId\":${s.page.doc.hovered_node.raw},\"focusedNodeId\":${s.page.doc.focused_node.raw},\"href\":$href_j}"
-        return CdpResponse.ok(id, res_json, [])
+        let act_j = cdp_json_str(action_str)
+        let mut_j = if mutated { "true" } else { "false" }
+        let res_json = "{\"hitNodeId\":${hit_elem.raw},\"hoveredNodeId\":${s.page.doc.hovered_node.raw},\"focusedNodeId\":${s.page.doc.focused_node.raw},\"href\":$href_j,\"action\":$act_j,\"mutated\":$mut_j}"
+        return CdpResponse.ok(id, res_json, events)
     }
 
     if action == "dispatchKeyEvent" {
@@ -915,13 +1028,13 @@ priv fn handle_input_domain(
                 s.page.styles = crimson.css.compute_styles_vp(s.page.doc, s.page.sheets, s.viewport_w, s.viewport_h)
             } else {
                 let fid = s.page.doc.focused_node
-                if is_text_editable(s.page.doc, fid) {
-                    let cur = s.page.doc.input_value(fid)
+                if is_text_editable(s.page.doc, fid) && !s.page.doc.is_disabled(fid) {
                     if key == "Backspace" {
-                        let next_v = pop_last_utf8_char(cur)
-                        s.page.doc.set_input_value(fid, next_v)
+                        let _ = s.page.backspace_focused(fonts)
                     } else if key == "Enter" && s.page.doc.nodes[fid.index()].tag == "textarea" {
+                        let cur = s.page.doc.input_value(fid)
                         s.page.doc.set_input_value(fid, "$cur\n")
+                        recompute_styles_and_layout(mut s, fonts)
                     } else {
                         let add = if !text.is_empty() {
                             text
@@ -931,7 +1044,18 @@ priv fn handle_input_domain(
                             ""
                         }
                         if !add.is_empty() {
-                            s.page.doc.set_input_value(fid, "$cur$add")
+                            for cp in add.chars() {
+                                if cp >= 32u32 && cp <= 126u32 {
+                                    let _ = s.page.type_char(cp, fonts)
+                                } else {
+                                    let cur = s.page.doc.input_value(fid)
+                                    let buf = std.bytes.Bytes.new()
+                                    buf.push_str(cur)
+                                    push_utf8_cp_cdp(mut buf, cp)
+                                    s.page.doc.set_input_value(fid, buf.to_str() ?? cur)
+                                    recompute_styles_and_layout(mut s, fonts)
+                                }
+                            }
                         }
                     }
                 }
@@ -950,17 +1074,36 @@ priv fn handle_input_domain(
         let .Some(text) = cdp_param_str(params_json, "text") else {
             return CdpResponse.err(id, -32602, "Input.insertText requires 'text' parameter")
         }
-        let fid = s.page.doc.focused_node
-        if fid.is_some() && s.page.doc.is_valid(fid) {
-            let cur = s.page.doc.input_value(fid)
-            s.page.doc.set_input_value(fid, "$cur$text")
+        let mutated = false
+        for cp in text.chars() {
+            if cp >= 32u32 && cp <= 126u32 {
+                if s.page.type_char(cp, fonts) {
+                    mutated = true
+                }
+            } else {
+                let fid = s.page.doc.focused_node
+                if is_text_editable(s.page.doc, fid) && !s.page.doc.is_disabled(fid) {
+                    let is_ta_nl = cp == 10u32 && s.page.doc.nodes[fid.index()].tag == "textarea"
+                    if cp > 126u32 || is_ta_nl {
+                        let cur = s.page.doc.input_value(fid)
+                        let buf = std.bytes.Bytes.new()
+                        buf.push_str(cur)
+                        push_utf8_cp_cdp(mut buf, cp)
+                        s.page.doc.set_input_value(fid, buf.to_str() ?? cur)
+                        recompute_styles_and_layout(mut s, fonts)
+                        mutated = true
+                    }
+                }
+            }
         }
+        let fid = s.page.doc.focused_node
         let cur_val = if fid.is_some() && s.page.doc.is_valid(fid) {
             s.page.doc.input_value(fid)
         } else {
             ""
         }
-        return CdpResponse.ok(id, "{\"focusedNodeId\":${fid.raw},\"value\":${cdp_json_str(cur_val)}}", [])
+        let mut_j = if mutated { "true" } else { "false" }
+        return CdpResponse.ok(id, "{\"focusedNodeId\":${fid.raw},\"value\":${cdp_json_str(cur_val)},\"mutated\":$mut_j}", [])
     }
 
     CdpResponse.err(id, -32601, "Method not supported: Input.$action")
@@ -1006,12 +1149,115 @@ priv fn handle_emulation_domain(
     CdpResponse.err(id, -32601, "Method not supported: Emulation.$action")
 }
 
+priv fn splice_json_obj_fields(base_obj: str, extra_fields: str) -> str {
+    let trimmed = base_obj.trim()
+    if trimmed.len() >= 2u64 && trimmed.byte(trimmed.len() - 1u64) == 125u8 {
+        let prefix = trimmed[0..trimmed.len() - 1u64].clone()
+        return "$prefix,$extra_fields}"
+    }
+    base_obj.clone()
+}
+
 priv fn handle_accessibility_domain(s: CdpSession, id: u64, action: str) -> CdpResponse {
     if action == "getFullAXTree" {
         let ax = crimson.extract.extract_ax_json(s.page.doc, s.page.url)
+        let snap = crimson.extract.build_agent_snapshot(s.page.doc, s.page.layout, s.page.url, s.page.title)
+        let snap_json = snap.to_json()
+        if cdp_param_raw(snap_json, "refs") is .Some(refs_raw) {
+            return CdpResponse.ok(id, splice_json_obj_fields(ax, "\"refs\":$refs_raw"), [])
+        }
         return CdpResponse.ok(id, ax, [])
     }
     CdpResponse.err(id, -32601, "Method not supported: Accessibility.$action")
+}
+
+priv fn handle_crimson_domain(
+    mut s: CdpSession
+    id: u64
+    action: str
+    params_json: str
+    fonts: crimson.font.FontSet
+) -> CdpResponse {
+    if action == "getAgentSnapshot" {
+        let snap = crimson.extract.build_agent_snapshot(s.page.doc, s.page.layout, s.page.url, s.page.title)
+        let compact = snap.to_compact_text()
+        let fmt = crimson.core.ascii_lower((cdp_param_str(params_json, "format") ?? "json").trim())
+        if fmt == "compact" || fmt == "text" {
+            let res = "{\"url\":${cdp_json_str(snap.url)},\"title\":${cdp_json_str(snap.title)},\"compact\":${cdp_json_str(compact)},\"refCount\":${snap.refs.len()}}"
+            return CdpResponse.ok(id, res, [])
+        }
+        let snap_json = snap.to_json()
+        let enriched = splice_json_obj_fields(snap_json, "\"compact\":${cdp_json_str(compact)},\"refCount\":${snap.refs.len()}")
+        return CdpResponse.ok(id, enriched, [])
+    }
+    if action == "getStructuredMeta" {
+        let meta = crimson.extract.extract_structured_meta(s.page.doc)
+        return CdpResponse.ok(id, meta.to_json(), [])
+    }
+    if action == "clickRef" {
+        let ref_opt: Option<str> = if cdp_param_str(params_json, "ref") is .Some(r) {
+            .Some(r)
+        } else {
+            cdp_param_str(params_json, "refId")
+        }
+        let .Some(ref_id) = ref_opt else {
+            return CdpResponse.err(id, -32602, "Crimson.clickRef requires 'ref' parameter")
+        }
+        let before = crimson.extract.build_agent_snapshot(s.page.doc, s.page.layout, s.page.url, s.page.title)
+        let .Some(target_ref) = before.find_ref(ref_id) else {
+            return CdpResponse.err(id, -32000, "Agent ref not found: $ref_id")
+        }
+        let (cx, cy) = target_ref.center()
+        let vy = cy - s.page.scroll_y
+        let prev_logs_len = s.page.console_logs.len()
+        let rev_before = s.page.doc.revision
+        let click_act = s.page.interact_click(cx, vy, fonts)
+        let action_str = "none"
+        let mutated = false
+        match click_act {
+            .Navigate { url } => {
+                s.last_hit_href = .Some(url.clone())
+                action_str = "navigate"
+                mutated = s.page.doc.revision != rev_before
+            }
+            .Mutated => {
+                s.last_hit_href = s.page.hit_link_at(cx, vy)
+                action_str = "mutated"
+                mutated = true
+            }
+            .None => {
+                s.last_hit_href = s.page.hit_link_at(cx, vy)
+                action_str = "none"
+            }
+        }
+        let events: Vec<CdpEvent> = []
+        if s.runtime_enabled && s.page.console_logs.len() > prev_logs_len {
+            for li in prev_logs_len..s.page.console_logs.len() {
+                events.push(console_event_for_line(s.page.console_logs[li]))
+            }
+        }
+        let after = crimson.extract.build_agent_snapshot(s.page.doc, s.page.layout, s.page.url, s.page.title)
+        let diff = crimson.extract.diff_agent_snapshots(before, after)
+        let href_s = s.last_hit_href ?? ""
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"ref\":")
+        std.json.push_str(mut out, target_ref.ref_id)
+        out.push_str(",\"x\":")
+        push_f32_num(mut out, cx)
+        out.push_str(",\"y\":")
+        push_f32_num(mut out, cy)
+        out.push_str(",\"action\":")
+        std.json.push_str(mut out, action_str)
+        out.push_str(",\"mutated\":")
+        out.push_str(if mutated { "true" } else { "false" })
+        out.push_str(",\"href\":")
+        std.json.push_str(mut out, href_s)
+        out.push_str(",\"diff\":")
+        std.json.push_str(mut out, diff)
+        out.push_byte(125u8)
+        return CdpResponse.ok(id, out.to_str() ?? "{}", events)
+    }
+    CdpResponse.err(id, -32601, "Method not supported: Crimson.$action")
 }
 
 priv fn handle_css_domain(s: CdpSession, id: u64, action: str, params_json: str) -> CdpResponse {
@@ -1203,6 +1449,9 @@ priv fn dispatch_domain_command(
     }
     if domain == "Accessibility" {
         return handle_accessibility_domain(s, id, action)
+    }
+    if domain == "Crimson" {
+        return handle_crimson_domain(mut s, id, action, params_json, fonts)
     }
     if domain == "CSS" {
         return handle_css_domain(s, id, action, params_json)

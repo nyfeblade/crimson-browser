@@ -1,0 +1,836 @@
+/// Interactive AI Agent Accessibility Ref System (`@e1..@eN`) with exact `LayoutTree`
+/// bounding rects, ultra-compact LLM text views, valid JSON serialization, and snapshot
+/// diffing (`crimson.extract`). Strictly `caps: []`, zero unsafe, zero `std.SecureMap`.
+namespace crimson.extract
+
+@derive(Eq, Show)
+pub struct AgentRef {
+    pub ref_id: str
+    pub node: crimson.core.NodeId
+    pub role: str
+    pub name: str = ""
+    pub label: str = ""
+    pub value: str = ""
+    pub href: str = ""
+    pub checked: bool = false
+    pub disabled: bool = false
+    pub focused: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@derive(Eq, Show)
+pub struct AgentSnapshot {
+    pub url: str
+    pub title: str
+    pub refs: Vec<AgentRef>
+    pub text_outline: str
+}
+
+/// Return the click-target center `(x + w * 0.5, y + h * 0.5)` of `ref_item`.
+pub fn AgentRef.center(ref_item: AgentRef) -> (f32, f32) {
+    (ref_item.x + ref_item.w * 0.5, ref_item.y + ref_item.h * 0.5)
+}
+
+priv fn clone_agent_ref(r: AgentRef) -> AgentRef {
+    AgentRef {
+        ref_id: r.ref_id.clone()
+        node: r.node
+        role: r.role.clone()
+        name: r.name.clone()
+        label: r.label.clone()
+        value: r.value.clone()
+        href: r.href.clone()
+        checked: r.checked
+        disabled: r.disabled
+        focused: r.focused
+        x: r.x
+        y: r.y
+        w: r.w
+        h: r.h
+    }
+}
+
+priv fn push_json_f32(mut out: std.bytes.Bytes, v: f32) {
+    let d = v.to_f64()
+    if std.f64.is_nan(d) || std.f64.is_infinite(d) {
+        out.push_str("0")
+        return
+    }
+    if std.f64.trunc(d) == d && d >= -9000000000000000.0 && d <= 9000000000000000.0 {
+        out.push_i64(d.to_i64())
+        return
+    }
+    out.push_str("$v")
+}
+
+priv fn resolve_agent_href(base_url: str, raw_href: str) -> str {
+    let trimmed = raw_href.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+        || trimmed.starts_with("about:") || trimmed.starts_with("data:")
+        || trimmed.starts_with("mailto:") || trimmed.starts_with("javascript:")
+        || trimmed.starts_with("file://")
+    {
+        return trimmed
+    }
+    if base_url.starts_with("http://") || base_url.starts_with("https://") || base_url.starts_with("file://") {
+        if crimson.core.Url.parse(base_url) is .Some(base) {
+            if crimson.core.Url.resolve(base, trimmed) is .Some(res) {
+                return crimson.core.Url.to_string(res)
+            }
+        }
+    }
+    trimmed
+}
+
+priv fn is_dom_hidden_or_non_content(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(id) { return true }
+    let idx = id.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = doc.nodes[idx].tag
+        if is_non_content_tag(tag) || is_hidden_element(doc, id) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_dom_hidden_ancestor(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    let cur = id
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 128u64 {
+        if is_dom_hidden_or_non_content(doc, cur) {
+            return true
+        }
+        cur = doc.nodes[cur.index()].parent
+        steps += 1u64
+    }
+    false
+}
+
+/// Determine the normalized interactive AI-agent role for `id`, or `""` if not interactive.
+priv fn agent_interactive_role(doc: crimson.dom.Document, id: crimson.core.NodeId) -> str {
+    if !doc.is_valid(id) { return "" }
+    let idx = id.index()
+    if !(doc.nodes[idx].kind is .Element) { return "" }
+    let tag = doc.nodes[idx].tag
+
+    if doc.get_attr(id, "role") is .Some(raw_role) {
+        let lr = crimson.core.ascii_lower(raw_role.trim())
+        if lr == "presentation" || lr == "none" { return "" }
+        if lr == "button" || lr == "link" || lr == "tab" || lr == "menuitem"
+            || lr == "checkbox" || lr == "radio" || lr == "textbox" || lr == "combobox"
+        {
+            return lr
+        }
+        if lr == "searchbox" { return "textbox" }
+        if lr == "switch" { return "checkbox" }
+    }
+
+    if tag == "a" {
+        return if doc.get_attr(id, "href").is_some() { "link" } else { "" }
+    }
+    if tag == "button" { return "button" }
+    if tag == "input" {
+        let itype = crimson.core.ascii_lower((doc.get_attr(id, "type") ?? "text").trim())
+        if itype == "hidden" { return "" }
+        if itype == "checkbox" { return "checkbox" }
+        if itype == "radio" { return "radio" }
+        if itype == "submit" || itype == "button" || itype == "reset" || itype == "image" {
+            return "button"
+        }
+        return "textbox"
+    }
+    if tag == "textarea" { return "textbox" }
+    if tag == "select" { return "combobox" }
+    if tag == "summary" { return "summary" }
+    if doc.get_attr(id, "onclick") is .Some(oc) {
+        if !oc.trim().is_empty() { return "clickable" }
+    }
+    ""
+}
+
+priv fn collect_label_own_text(doc: crimson.dom.Document, id: crimson.core.NodeId, mut out: std.bytes.Bytes, depth: u64) {
+    if !doc.is_valid(id) || depth > 32u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Text => {
+            let txt = crimson.core.collapse_whitespace(doc.nodes[idx].text).trim()
+            if !txt.is_empty() {
+                if !out.is_empty() { out.push_byte(32u8) }
+                out.push_str(txt)
+            }
+        }
+        .Element => {
+            let tag = doc.nodes[idx].tag
+            if is_non_content_tag(tag) || is_hidden_element(doc, id) { return }
+            if depth > 0u64 && (tag == "input" || tag == "textarea" || tag == "select" || tag == "button") {
+                return
+            }
+            for k in doc.children(id) {
+                collect_label_own_text(doc, k, mut out, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn find_wrapping_label_text(doc: crimson.dom.Document, id: crimson.core.NodeId) -> str {
+    let cur = doc.nodes[id.index()].parent
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 16u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element && doc.nodes[idx].tag == "label" {
+            let buf = std.bytes.Bytes.new()
+            collect_label_own_text(doc, cur, mut buf, 0u64)
+            let txt = (buf.to_str() ?? "").trim()
+            if !txt.is_empty() { return txt }
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    ""
+}
+
+priv fn find_descendant_img_alt(doc: crimson.dom.Document, id: crimson.core.NodeId, depth: u64) -> str {
+    if !doc.is_valid(id) || depth > 16u64 { return "" }
+    let idx = id.index()
+    if doc.nodes[idx].kind is .Element {
+        if doc.nodes[idx].tag == "img" {
+            let alt = crimson.core.collapse_whitespace(doc.get_attr(id, "alt") ?? "").trim()
+            if !alt.is_empty() { return alt }
+        }
+    }
+    for k in doc.children(id) {
+        let found = find_descendant_img_alt(doc, k, depth + 1u64)
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+/// Compute accessible name in WAI-ARIA / agent priority order:
+/// `aria-label` > `aria-labelledby` > `<label for>` > ancestor `<label>` > inner text / img `alt` >
+/// `placeholder` > `value` (for buttons / static value fallback) > `title` > `alt`.
+priv fn agent_accessible_name(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    role: str
+    label_map: Map<str, str>
+) -> str {
+    if doc.get_attr(id, "aria-label") is .Some(al) {
+        let t = crimson.core.collapse_whitespace(al).trim()
+        if !t.is_empty() { return t }
+    }
+    if doc.get_attr(id, "aria-labelledby") is .Some(lby) {
+        let buf = std.bytes.Bytes.new()
+        for raw_id in lby.split(" ") {
+            let tid = raw_id.trim()
+            if !tid.is_empty() {
+                if doc.find_by_id(tid) is .Some(target_node) {
+                    let txt = crimson.core.collapse_whitespace(doc.text_content(target_node)).trim()
+                    if !txt.is_empty() {
+                        if !buf.is_empty() { buf.push_byte(32u8) }
+                        buf.push_str(txt)
+                    }
+                }
+            }
+        }
+        let joined = (buf.to_str() ?? "").trim()
+        if !joined.is_empty() { return joined }
+    }
+    if doc.get_attr(id, "id") is .Some(elem_id) {
+        let eid_t = elem_id.trim()
+        if !eid_t.is_empty() {
+            if label_map.lookup(eid_t) is .Some(lbl) {
+                return lbl
+            }
+        }
+    }
+    let wrap_lbl = find_wrapping_label_text(doc, id)
+    if !wrap_lbl.is_empty() { return wrap_lbl }
+
+    let tag = doc.nodes[id.index()].tag
+    if tag != "input" && tag != "textarea" && tag != "select" {
+        let inner = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+        if !inner.is_empty() { return inner }
+        let img_alt = find_descendant_img_alt(doc, id, 0u64)
+        if !img_alt.is_empty() { return img_alt }
+    }
+    if doc.get_attr(id, "placeholder") is .Some(ph) {
+        let t = crimson.core.collapse_whitespace(ph).trim()
+        if !t.is_empty() { return t }
+    }
+    if tag == "input" {
+        if role == "button" {
+            let v_attr = crimson.core.collapse_whitespace(doc.get_attr(id, "value") ?? "").trim()
+            if !v_attr.is_empty() { return v_attr }
+            let alt_attr = crimson.core.collapse_whitespace(doc.get_attr(id, "alt") ?? "").trim()
+            if !alt_attr.is_empty() { return alt_attr }
+        }
+    }
+    if doc.get_attr(id, "title") is .Some(ti) {
+        let t = crimson.core.collapse_whitespace(ti).trim()
+        if !t.is_empty() { return t }
+    }
+    if doc.get_attr(id, "alt") is .Some(alt_v) {
+        let t = crimson.core.collapse_whitespace(alt_v).trim()
+        if !t.is_empty() { return t }
+    }
+    if tag == "input" {
+        let v_attr = crimson.core.collapse_whitespace(doc.get_attr(id, "value") ?? "").trim()
+        if !v_attr.is_empty() { return v_attr }
+    }
+    ""
+}
+
+priv fn union_rect_in_map(mut map: Map<u64, crimson.core.Rect>, key: u64, r: crimson.core.Rect) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    if map.lookup(key) is .Some(prev) {
+        let min_x = crimson.core.min_f32(prev.x, r.x)
+        let min_y = crimson.core.min_f32(prev.y, r.y)
+        let max_r = crimson.core.max_f32(prev.x + prev.w, r.x + r.w)
+        let max_b = crimson.core.max_f32(prev.y + prev.h, r.y + r.h)
+        map.insert(key, crimson.core.Rect.new(min_x, min_y, max_r - min_x, max_b - min_y))
+    } else {
+        map.insert(key, r)
+    }
+}
+
+priv fn record_inline_ancestor_rect(
+    doc: crimson.dom.Document
+    start_node: crimson.core.NodeId
+    rect: crimson.core.Rect
+    box_nodes: Map<u64, bool>
+    mut visible_rects: Map<u64, crimson.core.Rect>
+) {
+    if rect.w <= 0.0 || rect.h <= 0.0 { return }
+    let cur = start_node
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 64u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element {
+            let tag = doc.nodes[idx].tag
+            if tag == "body" || tag == "html" { return }
+            let role = agent_interactive_role(doc, cur)
+            if !role.is_empty() && !box_nodes.contains(idx) {
+                union_rect_in_map(mut visible_rects, idx, rect)
+                return
+            }
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+}
+
+priv fn collect_visible_layout_rects(
+    doc: crimson.dom.Document
+    tree: crimson.layout.LayoutTree
+    box_id: crimson.core.BoxId
+    mut box_nodes: Map<u64, bool>
+    mut visible_rects: Map<u64, crimson.core.Rect>
+    mut visible_any_nodes: Map<u64, bool>
+    depth: u64
+) {
+    if box_id.is_none() || box_id.index() >= tree.boxes.len() || depth > 256u64 { return }
+    let b = tree.boxes[box_id.index()]
+    if b.style.display is .None || b.style.opacity <= 0.001 { return }
+
+    let is_pseudo = b.tag == "::before" || b.tag == "::after"
+    let is_vis = !b.style.visibility_hidden
+
+    if is_vis && !is_pseudo && b.node.is_some() && doc.is_valid(b.node) {
+        let nidx = b.node.index()
+        visible_any_nodes.insert(nidx, true)
+        if b.border_rect.w > 0.0 && b.border_rect.h > 0.0 {
+            let role = agent_interactive_role(doc, b.node)
+            if !role.is_empty() {
+                box_nodes.insert(nidx, true)
+                visible_rects.insert(nidx, b.border_rect)
+            } else {
+                // Propagate non-interactive replaced/inline boxes (e.g. <img> inside <a>) to inline interactive ancestor
+                let parent = doc.nodes[nidx].parent
+                if parent.is_some() {
+                    record_inline_ancestor_rect(doc, parent, b.border_rect, box_nodes, mut visible_rects)
+                }
+            }
+        }
+    }
+
+    if is_vis {
+        for run in b.text_runs {
+            if run.w > 0.0 && run.h > 0.0 && run.node.is_some() && doc.is_valid(run.node) {
+                visible_any_nodes.insert(run.node.index(), true)
+                let rr = crimson.core.Rect.new(run.x, run.y, run.w, run.h)
+                record_inline_ancestor_rect(doc, run.node, rr, box_nodes, mut visible_rects)
+            }
+        }
+    }
+
+    for k in b.children {
+        collect_visible_layout_rects(doc, tree, k, mut box_nodes, mut visible_rects, mut visible_any_nodes, depth + 1u64)
+    }
+}
+
+priv fn collect_ordered_agent_refs(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    eff_url: str
+    label_map: Map<str, str>
+    visible_rects: Map<u64, crimson.core.Rect>
+    mut counter: u64
+    mut out: Vec<AgentRef>
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 128u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Document => {
+            for k in doc.children(id) {
+                collect_ordered_agent_refs(doc, k, eff_url, label_map, visible_rects, mut counter, mut out, depth + 1u64)
+            }
+        }
+        .Element => {
+            if is_dom_hidden_or_non_content(doc, id) { return }
+            let role = agent_interactive_role(doc, id)
+            if !role.is_empty() {
+                if visible_rects.lookup(idx) is .Some(rect) {
+                    if rect.w > 0.0 && rect.h > 0.0 {
+                        counter += 1u64
+                        let tag = doc.nodes[idx].tag
+                        let acc_name = agent_accessible_name(doc, id, role, label_map)
+                        let val = if tag == "textarea" || tag == "select" || (tag == "input" && role != "button") {
+                            doc.input_value(id)
+                        } else {
+                            ""
+                        }
+                        let href = if tag == "a" || role == "link" {
+                            if doc.get_attr(id, "href") is .Some(raw_h) {
+                                resolve_agent_href(eff_url, raw_h)
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
+                        let is_chk = if role == "checkbox" || role == "radio" {
+                            doc.is_checked(id)
+                                || crimson.core.ascii_lower((doc.get_attr(id, "aria-checked") ?? "").trim()) == "true"
+                        } else {
+                            false
+                        }
+                        let is_dis = doc.is_disabled(id)
+                            || crimson.core.ascii_lower((doc.get_attr(id, "aria-disabled") ?? "").trim()) == "true"
+                        let is_foc = doc.is_focused(id)
+
+                        out.push(AgentRef {
+                            ref_id: "@e$counter"
+                            node: id
+                            role
+                            name: acc_name.clone()
+                            label: acc_name
+                            value: val
+                            href
+                            checked: is_chk
+                            disabled: is_dis
+                            focused: is_foc
+                            x: rect.x
+                            y: rect.y
+                            w: rect.w
+                            h: rect.h
+                        })
+                    }
+                }
+            }
+            let tag = doc.nodes[idx].tag
+            if tag == "textarea" || tag == "select" { return }
+            for k in doc.children(id) {
+                collect_ordered_agent_refs(doc, k, eff_url, label_map, visible_rects, mut counter, mut out, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn collect_text_outline(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    visible_any_nodes: Map<u64, bool>
+    mut lines: Vec<str>
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 128u64 || lines.len() >= 48u64 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Document => {
+            for k in doc.children(id) {
+                collect_text_outline(doc, k, visible_any_nodes, mut lines, depth + 1u64)
+            }
+        }
+        .Element => {
+            if is_dom_hidden_or_non_content(doc, id) { return }
+            let tag = doc.nodes[idx].tag
+            let h_lvl = heading_tag_level(tag)
+            if h_lvl > 0u64 {
+                if visible_any_nodes.contains(idx) {
+                    let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                    if !txt.is_empty() {
+                        lines.push(format_heading_md(h_lvl, txt))
+                    }
+                }
+                return
+            }
+            if tag == "p" || tag == "li" || tag == "blockquote" {
+                if visible_any_nodes.contains(idx) {
+                    let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                    if !txt.is_empty() {
+                        let snippet = if txt.len() > 160u64 {
+                            let cut = txt.floor_char_boundary(160u64)
+                            "${txt[0..cut].trim()}..."
+                        } else {
+                            txt
+                        }
+                        if tag == "li" {
+                            lines.push("- $snippet")
+                        } else {
+                            lines.push(snippet)
+                        }
+                    }
+                }
+                return
+            }
+            if (tag == "div" || tag == "section" || tag == "article") && !has_block_child(doc, id) && agent_interactive_role(doc, id).is_empty() {
+                if visible_any_nodes.contains(idx) {
+                    let txt = crimson.core.collapse_whitespace(doc.text_content(id)).trim()
+                    if !txt.is_empty() {
+                        let snippet = if txt.len() > 160u64 {
+                            let cut = txt.floor_char_boundary(160u64)
+                            "${txt[0..cut].trim()}..."
+                        } else {
+                            txt
+                        }
+                        lines.push(snippet)
+                    }
+                }
+                return
+            }
+            for k in doc.children(id) {
+                collect_text_outline(doc, k, visible_any_nodes, mut lines, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Build an ultra-token-efficient AI-agent snapshot (`@e1..@eN`) by walking visible laid-out
+/// boxes in reading order and computing exact clickable bounding rectangles `(x, y, w, h)`.
+pub fn build_agent_snapshot(
+    doc: crimson.dom.Document
+    tree: crimson.layout.LayoutTree
+    url: str
+    title: str
+) -> AgentSnapshot {
+    let eff_url = if !url.trim().is_empty() { url.trim() } else { doc.base_url.clone() }
+    let eff_title = if !title.trim().is_empty() { title.trim() } else { doc.title() }
+
+    let box_nodes: Map<u64, bool> = Map.new<u64, bool>()
+    let visible_rects: Map<u64, crimson.core.Rect> = Map.new<u64, crimson.core.Rect>()
+    let visible_any_nodes: Map<u64, bool> = Map.new<u64, bool>()
+
+    if tree.root.is_some() && !tree.boxes.is_empty() {
+        collect_visible_layout_rects(doc, tree, tree.root, mut box_nodes, mut visible_rects, mut visible_any_nodes, 0u64)
+    }
+
+    let label_map = build_label_map(doc)
+    let start = doc.find_first_tag("body") ?? doc.root
+    let counter: u64 = 0u64
+    let refs: Vec<AgentRef> = []
+    collect_ordered_agent_refs(doc, start, eff_url, label_map, visible_rects, mut counter, mut refs, 0u64)
+
+    // Ensure outline skips hidden ancestors as well
+    let outline_lines: Vec<str> = []
+    if !has_dom_hidden_ancestor(doc, start) {
+        collect_text_outline(doc, start, visible_any_nodes, mut outline_lines, 0u64)
+    }
+    let obuf = std.bytes.Bytes.new()
+    for i in 0..outline_lines.len() {
+        if i > 0u64 { obuf.push_byte(10u8) }
+        obuf.push_str(outline_lines[i])
+    }
+
+    AgentSnapshot {
+        url: eff_url
+        title: eff_title
+        refs: move refs
+        text_outline: obuf.to_str() ?? ""
+    }
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !crimson.core.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_agent_ref_id(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() { return "" }
+    if t.len() >= 3u64 && t.byte(0u64) == 64u8 && (t.byte(1u64) == 101u8 || t.byte(1u64) == 69u8) {
+        let rest = t[2..t.len()].clone()
+        return "@e$rest"
+    }
+    if t.len() >= 2u64 && (t.byte(0u64) == 101u8 || t.byte(0u64) == 69u8) && is_all_ascii_digits(t[1..t.len()].clone()) {
+        let rest = t[1..t.len()].clone()
+        return "@e$rest"
+    }
+    if is_all_ascii_digits(t) {
+        return "@e$t"
+    }
+    t
+}
+
+/// Look up an interactive ref by `"@e3"`, `"e3"`, or `"3"`.
+pub fn AgentSnapshot.find_ref(snap: AgentSnapshot, ref_id: str) -> Option<AgentRef> {
+    let target = normalize_agent_ref_id(ref_id)
+    if target.is_empty() { return .None }
+    for r in snap.refs {
+        if r.ref_id == target {
+            return .Some(clone_agent_ref(r))
+        }
+    }
+    .None
+}
+
+priv fn escape_inline_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 10u8 || b == 13u8 { out.push_byte(32u8) }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn format_single_ref_line(r: AgentRef) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r.ref_id)
+    out.push_str(" [")
+    out.push_str(r.role)
+    out.push_str("] \"")
+    out.push_str(escape_inline_quote(r.name))
+    out.push_byte(34u8)
+    if !r.href.is_empty() {
+        out.push_str(" -> ")
+        out.push_str(r.href)
+    }
+    if r.role == "textbox" || r.role == "combobox" || !r.value.is_empty() {
+        out.push_str(" val=\"")
+        out.push_str(escape_inline_quote(r.value))
+        out.push_byte(34u8)
+    }
+    if r.role == "checkbox" || r.role == "radio" {
+        out.push_str(if r.checked { " checked" } else { " unchecked" })
+    }
+    if r.focused {
+        out.push_str(" focused")
+    }
+    if r.disabled {
+        out.push_str(" disabled")
+    }
+    out.to_str() ?? ""
+}
+
+/// Emit an ultra-compact LLM-ready view of `snap` (page header, text outline, and `@e1..@eN` refs).
+pub fn AgentSnapshot.to_compact_text(snap: AgentSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    if !snap.title.is_empty() {
+        out.push_str("Page: ${snap.title} (${snap.url})\n")
+    } else {
+        out.push_str("Page: ${snap.url}\n")
+    }
+    if !snap.text_outline.is_empty() {
+        out.push_str("Outline:\n")
+        out.push_str(snap.text_outline)
+        out.push_byte(10u8)
+    }
+    out.push_str("Refs (${snap.refs.len()}):\n")
+    for r in snap.refs {
+        out.push_str(format_single_ref_line(r))
+        out.push_byte(10u8)
+    }
+    (out.to_str() ?? "").trim()
+}
+
+/// Emit an RFC 8259 JSON object containing `url`, `title`, `outline`, and `refs` with exact bounding rects.
+pub fn AgentSnapshot.to_json(snap: AgentSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    push_json_kv_str(mut out, "url", snap.url, false)
+    push_json_kv_str(mut out, "title", snap.title, true)
+    push_json_kv_str(mut out, "outline", snap.text_outline, true)
+    out.push_str(",\"refs\":[")
+    for i in 0..snap.refs.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let r = snap.refs[i]
+        let (cx, cy) = r.center()
+        out.push_byte(123u8)
+        push_json_kv_str(mut out, "ref", r.ref_id, false)
+        push_json_kv_str(mut out, "ref_id", r.ref_id, true)
+        out.push_str(",\"node_id\":")
+        out.push_u64(r.node.raw.to_u64())
+        push_json_kv_str(mut out, "role", r.role, true)
+        push_json_kv_str(mut out, "name", r.name, true)
+        push_json_kv_str(mut out, "value", r.value, true)
+        push_json_kv_str(mut out, "href", r.href, true)
+        out.push_str(",\"checked\":")
+        out.push_str(if r.checked { "true" } else { "false" })
+        out.push_str(",\"disabled\":")
+        out.push_str(if r.disabled { "true" } else { "false" })
+        out.push_str(",\"focused\":")
+        out.push_str(if r.focused { "true" } else { "false" })
+        out.push_str(",\"x\":")
+        push_json_f32(mut out, r.x)
+        out.push_str(",\"y\":")
+        push_json_f32(mut out, r.y)
+        out.push_str(",\"w\":")
+        push_json_f32(mut out, r.w)
+        out.push_str(",\"h\":")
+        push_json_f32(mut out, r.h)
+        out.push_str(",\"cx\":")
+        push_json_f32(mut out, cx)
+        out.push_str(",\"cy\":")
+        push_json_f32(mut out, cy)
+        out.push_str(",\"rect\":{\"x\":")
+        push_json_f32(mut out, r.x)
+        out.push_str(",\"y\":")
+        push_json_f32(mut out, r.y)
+        out.push_str(",\"w\":")
+        push_json_f32(mut out, r.w)
+        out.push_str(",\"h\":")
+        push_json_f32(mut out, r.h)
+        out.push_str("}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn ref_match_key(r: AgentRef) -> str {
+    if r.node.is_some() {
+        "n:${r.node.raw}"
+    } else {
+        "r:${r.ref_id}"
+    }
+}
+
+priv fn describe_ref_changes(b: AgentRef, a: AgentRef) -> str {
+    let parts: Vec<str> = []
+    if b.ref_id != a.ref_id {
+        parts.push("ref ${b.ref_id} -> ${a.ref_id}")
+    }
+    if b.role != a.role {
+        parts.push("role ${b.role} -> ${a.role}")
+    }
+    if b.name != a.name {
+        parts.push("name \"${escape_inline_quote(b.name)}\" -> \"${escape_inline_quote(a.name)}\"")
+    }
+    if b.value != a.value {
+        parts.push("value \"${escape_inline_quote(b.value)}\" -> \"${escape_inline_quote(a.value)}\"")
+    }
+    if b.href != a.href {
+        parts.push("href \"${b.href}\" -> \"${a.href}\"")
+    }
+    if b.checked != a.checked {
+        let bs = if b.checked { "true" } else { "false" }
+        let as_ = if a.checked { "true" } else { "false" }
+        parts.push("checked $bs -> $as_")
+    }
+    if b.focused != a.focused {
+        let bs = if b.focused { "true" } else { "false" }
+        let as_ = if a.focused { "true" } else { "false" }
+        parts.push("focused $bs -> $as_")
+    }
+    if b.disabled != a.disabled {
+        let bs = if b.disabled { "true" } else { "false" }
+        let as_ = if a.disabled { "true" } else { "false" }
+        parts.push("disabled $bs -> $as_")
+    }
+    if parts.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("~ ${a.ref_id} [${a.role}] \"${escape_inline_quote(a.name)}\": ")
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(parts[i])
+    }
+    out.to_str() ?? ""
+}
+
+/// Produce a compact interaction diff showing URL/title changes, added/removed refs,
+/// state mutations (`value`, `checked`, `focused`, `disabled`, `name`, `href`), and outline changes.
+pub fn diff_agent_snapshots(before: AgentSnapshot, after: AgentSnapshot) -> str {
+    let lines: Vec<str> = []
+    if before.url != after.url {
+        lines.push("~ URL: ${before.url} -> ${after.url}")
+    }
+    if before.title != after.title {
+        lines.push("~ Title: \"${escape_inline_quote(before.title)}\" -> \"${escape_inline_quote(after.title)}\"")
+    }
+
+    let before_by_key: Map<str, u64> = Map.new<str, u64>()
+    for bi in 0..before.refs.len() {
+        before_by_key.insert(ref_match_key(before.refs[bi]), bi)
+    }
+
+    let after_by_key: Map<str, u64> = Map.new<str, u64>()
+    for ai in 0..after.refs.len() {
+        after_by_key.insert(ref_match_key(after.refs[ai]), ai)
+    }
+
+    // Removed refs
+    for bi in 0..before.refs.len() {
+        let key = ref_match_key(before.refs[bi])
+        if !after_by_key.contains(key) {
+            lines.push("- ${format_single_ref_line(before.refs[bi])}")
+        }
+    }
+
+    // Changed and added refs in after-order
+    for ai in 0..after.refs.len() {
+        let a_ref = after.refs[ai]
+        let key = ref_match_key(a_ref)
+        if before_by_key.lookup(key) is .Some(bi) {
+            let delta = describe_ref_changes(before.refs[bi], a_ref)
+            if !delta.is_empty() {
+                lines.push(delta)
+            }
+        } else {
+            lines.push("+ ${format_single_ref_line(a_ref)}")
+        }
+    }
+
+    if before.text_outline != after.text_outline {
+        let od = diff_snapshots(before.text_outline, after.text_outline)
+        if od.changed {
+            for rline in od.removed_lines {
+                lines.push("- [outline] $rline")
+            }
+            for aline in od.added_lines {
+                lines.push("+ [outline] $aline")
+            }
+        }
+    }
+
+    if lines.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push_byte(10u8) }
+        out.push_str(lines[i])
+    }
+    out.to_str() ?? ""
+}
