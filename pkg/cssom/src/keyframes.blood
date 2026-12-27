@@ -1,0 +1,583 @@
+/// CSS Animations `@keyframes` parser, W3C Cubic-Bezier timing solver, and value interpolator (`crimson.cssom`).
+namespace crimson.cssom
+
+@derive(Copy, Eq, Show)
+pub enum TimingFunction {
+    Linear
+    Ease
+    EaseIn
+    EaseOut
+    EaseInOut
+    CubicBezier { x1: f64, y1: f64, x2: f64, y2: f64 }
+    StepStart
+    StepEnd
+}
+
+@derive(Eq, Show)
+pub struct KeyframeStop {
+    pub offset: f64
+    pub declarations: Vec<crimson.css.Declaration>
+}
+
+@derive(Eq, Show)
+pub struct KeyframeRule {
+    pub name: str
+    pub stops: Vec<KeyframeStop>
+}
+
+@derive(Copy, Eq, Show)
+pub struct AnimatedSample {
+    pub opacity: Option<f32> = .None
+    pub color: Option<crimson.core.Color> = .None
+    pub bg_color: Option<crimson.core.Color> = .None
+    pub width_px: Option<f32> = .None
+    pub height_px: Option<f32> = .None
+    pub top_px: Option<f32> = .None
+    pub left_px: Option<f32> = .None
+    pub translate_x_px: Option<f32> = .None
+    pub translate_y_px: Option<f32> = .None
+    pub scale_x: Option<f32> = .None
+    pub scale_y: Option<f32> = .None
+    pub rotate_deg: Option<f32> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv struct TransformValues {
+    has_tx: bool = false
+    has_ty: bool = false
+    has_scale: bool = false
+    has_rotate: bool = false
+    tx: f32 = 0.0
+    ty: f32 = 0.0
+    sx: f32 = 1.0
+    sy: f32 = 1.0
+    rot: f32 = 0.0
+}
+
+priv fn clamp_unit(v: f64) -> f64 {
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+priv fn bezier_coord(p1: f64, p2: f64, u: f64) -> f64 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+priv fn bezier_deriv(p1: f64, p2: f64, u: f64) -> f64 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * p1 + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (1.0 - p2)
+}
+
+/// W3C CSS Easing Functions Level 1 cubic-bezier solver for control points `(x1, y1, x2, y2)` at `x in [0, 1]`.
+/// Uses Newton-Raphson with guaranteed bisection fallback for convergence to `< 1e-7`.
+pub fn eval_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    let cx1 = clamp_unit(x1)
+    let cx2 = clamp_unit(x2)
+
+    // Newton-Raphson fast path
+    let u = x
+    for _ in 0..8u64 {
+        let bx = bezier_coord(cx1, cx2, u) - x
+        if std.f64.abs(bx) < 0.0000001 {
+            return bezier_coord(y1, y2, u)
+        }
+        let d = bezier_deriv(cx1, cx2, u)
+        if std.f64.abs(d) < 0.000001 { break }
+        let next_u = u - bx / d
+        if next_u < 0.0 || next_u > 1.0 { break }
+        u = next_u
+    }
+
+    // Bisection fallback for monotonic B_x(u) on [0, 1]
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let mid: f64 = 0.5
+    for _ in 0..28u64 {
+        mid = (lo + hi) * 0.5
+        let bx = bezier_coord(cx1, cx2, mid)
+        if std.f64.abs(bx - x) < 0.0000001 { break }
+        if bx < x { lo = mid } else { hi = mid }
+    }
+    bezier_coord(y1, y2, mid)
+}
+
+/// Evaluate a CSS easing `TimingFunction` at normalized time `t in [0.0, 1.0]`.
+pub fn eval_timing_function(tf: TimingFunction, t: f64) -> f64 {
+    let ct = clamp_unit(t)
+    match tf {
+        .Linear => ct
+        .Ease => eval_cubic_bezier(0.25, 0.1, 0.25, 1.0, ct)
+        .EaseIn => eval_cubic_bezier(0.42, 0.0, 1.0, 1.0, ct)
+        .EaseOut => eval_cubic_bezier(0.0, 0.0, 0.58, 1.0, ct)
+        .EaseInOut => eval_cubic_bezier(0.42, 0.0, 0.58, 1.0, ct)
+        .CubicBezier { x1, y1, x2, y2 } => eval_cubic_bezier(x1, y1, x2, y2, ct)
+        .StepStart => if ct > 0.0 { 1.0 } else { 0.0 }
+        .StepEnd => if ct >= 1.0 { 1.0 } else { 0.0 }
+    }
+}
+
+/// Parse a CSS `animation-timing-function` value (`linear`, `ease`, `ease-in`, `ease-out`, `ease-in-out`, `cubic-bezier(...)`).
+pub fn parse_timing_function(raw: str) -> TimingFunction {
+    let s = crimson.core.ascii_lower(raw.trim())
+    if s == "linear" { return .Linear }
+    if s == "ease" { return .Ease }
+    if s == "ease-in" { return .EaseIn }
+    if s == "ease-out" { return .EaseOut }
+    if s == "ease-in-out" { return .EaseInOut }
+    if s == "step-start" { return .StepStart }
+    if s == "step-end" { return .StepEnd }
+    if s.starts_with("cubic-bezier(") && s.ends_with(")") {
+        let inner = s[13..s.len() - 1u64].trim()
+        let parts = inner.split(",")
+        if parts.len() == 4u64 {
+            let p0 = try { std.num.parse_f64(parts[0u64].trim())? }
+            let p1 = try { std.num.parse_f64(parts[1u64].trim())? }
+            let p2 = try { std.num.parse_f64(parts[2u64].trim())? }
+            let p3 = try { std.num.parse_f64(parts[3u64].trim())? }
+            if p0 is .Ok(x1) {
+                if p1 is .Ok(y1) {
+                    if p2 is .Ok(x2) {
+                        if p3 is .Ok(y2) {
+                            return .CubicBezier { x1, y1, x2, y2 }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ease
+}
+
+/// Linearly interpolate between two `f32` values at progress `t`.
+pub fn interpolate_f32(a: f32, b: f32, t: f64) -> f32 {
+    (a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_f32()
+}
+
+priv fn clamp_f64_to_u8(v: f64) -> u8 {
+    let rounded = std.f64.floor(v + 0.5)
+    if rounded < 0.0 { 0u8 } else if rounded > 255.0 { 255u8 } else { rounded.to_u8() }
+}
+
+/// Linearly interpolate between two `crimson.core.Color` values in sRGB at progress `t`.
+pub fn interpolate_color(a: crimson.core.Color, b: crimson.core.Color, t: f64) -> crimson.core.Color {
+    let r = a.r.to_f64() + (b.r.to_f64() - a.r.to_f64()) * t
+    let g = a.g.to_f64() + (b.g.to_f64() - a.g.to_f64()) * t
+    let bl = a.b.to_f64() + (b.b.to_f64() - a.b.to_f64()) * t
+    let al = a.a.to_f64() + (b.a.to_f64() - a.a.to_f64()) * t
+    crimson.core.Color.rgba(clamp_f64_to_u8(r), clamp_f64_to_u8(g), clamp_f64_to_u8(bl), clamp_f64_to_u8(al))
+}
+
+priv fn scan_matching_brace(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let depth: u64 = 1
+    let quote: u8 = 0u8
+    while i < n && depth > 0u64 {
+        let b = src.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 123u8 {
+            depth += 1u64
+        } else if b == 125u8 {
+            depth -= 1u64
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn parse_keyframe_offset(raw: str) -> Option<f64> {
+    let lt = crimson.core.ascii_lower(raw.trim())
+    if lt == "from" { return .Some(0.0) }
+    if lt == "to" { return .Some(1.0) }
+    if lt.ends_with("%") {
+        let parsed = try { std.num.parse_f64(lt[0..lt.len() - 1u64].trim())? }
+        if parsed is .Ok(v) {
+            if v >= 0.0 && v <= 100.0 { return .Some(v / 100.0) }
+        }
+    }
+    .None
+}
+
+priv fn clone_decls(xs: Vec<crimson.css.Declaration>) -> Vec<crimson.css.Declaration> {
+    let out: Vec<crimson.css.Declaration> = []
+    for d in xs {
+        out.push(crimson.css.Declaration { property: d.property.clone(), value: d.value.clone(), important: d.important })
+    }
+    out
+}
+
+priv fn insert_sorted_stop(mut stops: Vec<KeyframeStop>, offset: f64, decls: Vec<crimson.css.Declaration>) {
+    // Merge into existing stop if offset matches within 1e-6
+    for si in 0..stops.len() {
+        if std.f64.abs(stops[si].offset - offset) < 0.000001 {
+            for d in decls {
+                stops[si].declarations.push(crimson.css.Declaration {
+                    property: d.property.clone()
+                    value: d.value.clone()
+                    important: d.important
+                })
+            }
+            return
+        }
+    }
+    stops.push(KeyframeStop { offset, declarations: clone_decls(decls) })
+    // Insertion-sort newly appended stop into ascending offset order
+    let i = stops.len() - 1u64
+    while i > 0u64 && stops[i].offset < stops[i - 1u64].offset {
+        let prev_off = stops[i - 1u64].offset
+        let prev_decls = clone_decls(stops[i - 1u64].declarations)
+        let cur_off = stops[i].offset
+        let cur_decls = clone_decls(stops[i].declarations)
+        stops[i] = KeyframeStop { offset: prev_off, declarations: move prev_decls }
+        stops[i - 1u64] = KeyframeStop { offset: cur_off, declarations: move cur_decls }
+        i -= 1u64
+    }
+}
+
+priv fn parse_keyframes_body(body: str) -> Vec<KeyframeStop> {
+    let stops: Vec<KeyframeStop> = []
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(body.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let sel_start = i
+        while i < n && body.byte(i) != 123u8 { i += 1u64 }
+        if i >= n { break }
+        let sel_raw = body[sel_start..i].trim()
+        i += 1u64
+        let block_start = i
+        i = scan_matching_brace(body, i)
+        let block_end = if i > block_start { i - 1u64 } else { block_start }
+        let decls = crimson.css.parse_declarations(body[block_start..block_end].clone())
+        if decls.is_empty() { continue }
+        for part in sel_raw.split(",") {
+            if parse_keyframe_offset(part) is .Some(off) {
+                insert_sorted_stop(mut stops, off, clone_decls(decls))
+            }
+        }
+    }
+    stops
+}
+
+/// Parse all `@keyframes name { from { ... } 50% { ... } to { ... } }` rules from raw CSS text.
+pub fn parse_keyframes(css_text: str) -> Vec<KeyframeRule> {
+    let clean = strip_css_comments(css_text)
+    let lower = crimson.core.ascii_lower(clean)
+    let out: Vec<KeyframeRule> = []
+    let n = clean.len()
+    let pos: u64 = 0
+    while pos < n {
+        let next_std = try { lower.find_from("@keyframes", pos)? }
+        let next_wk = try { lower.find_from("@-webkit-keyframes", pos)? }
+        let found_at: Option<(u64, u64)> = match next_std {
+            .Ok(si) => match next_wk {
+                .Ok(wi) => if si <= wi { .Some((si, 10u64)) } else { .Some((wi, 18u64)) }
+                .Err(_) => .Some((si, 10u64))
+            }
+            .Err(_) => match next_wk {
+                .Ok(wi) => .Some((wi, 18u64))
+                .Err(_) => .None
+            }
+        }
+        let .Some((idx, kw_len)) = found_at else { break }
+        let open_b = try { clean.find_from("{", idx + kw_len)? }
+        let .Ok(ob) = open_b else { break }
+        let name = strip_quotes(clean[idx + kw_len..ob].trim())
+        let body_start = ob + 1u64
+        let after_close = scan_matching_brace(clean, body_start)
+        let body_end = if after_close > body_start { after_close - 1u64 } else { body_start }
+        if !name.is_empty() {
+            let stops = parse_keyframes_body(clean[body_start..body_end].clone())
+            if !stops.is_empty() {
+                out.push(KeyframeRule { name, stops: move stops })
+            }
+        }
+        pos = after_close
+    }
+    out
+}
+
+priv fn find_decl_value(stop: KeyframeStop, prop: str) -> Option<str> {
+    let found: Option<str> = .None
+    for d in stop.declarations {
+        if d.property == prop { found = .Some(d.value.clone()) }
+    }
+    found
+}
+
+priv fn parse_numeric_with_unit(raw: str) -> Option<(f32, str)> {
+    let s = crimson.core.ascii_lower(raw.trim())
+    if s.is_empty() { return .None }
+    if s.ends_with("px") {
+        if try { std.num.parse_f64(s[0..s.len() - 2u64].trim())? } is .Ok(v) { return .Some((v.to_f32(), "px")) }
+        return .None
+    }
+    if s.ends_with("%") {
+        if try { std.num.parse_f64(s[0..s.len() - 1u64].trim())? } is .Ok(v) { return .Some((v.to_f32(), "%")) }
+        return .None
+    }
+    if s.ends_with("deg") {
+        if try { std.num.parse_f64(s[0..s.len() - 3u64].trim())? } is .Ok(v) { return .Some((v.to_f32(), "deg")) }
+        return .None
+    }
+    if s.ends_with("rem") {
+        if try { std.num.parse_f64(s[0..s.len() - 3u64].trim())? } is .Ok(v) { return .Some((v.to_f32(), "rem")) }
+        return .None
+    }
+    if s.ends_with("em") {
+        if try { std.num.parse_f64(s[0..s.len() - 2u64].trim())? } is .Ok(v) { return .Some((v.to_f32(), "em")) }
+        return .None
+    }
+    if try { std.num.parse_f64(s)? } is .Ok(v) {
+        return .Some((v.to_f32(), ""))
+    }
+    .None
+}
+
+priv fn parse_transform_values(raw: str) -> TransformValues {
+    let tv = TransformValues {}
+    let lv = crimson.core.ascii_lower(raw.trim())
+    if lv.is_empty() || lv == "none" { return tv }
+    let n = lv.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(lv.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && lv.byte(i) != 40u8 { i += 1u64 }
+        if i >= n { break }
+        let fname = lv[start..i].trim()
+        i += 1u64
+        let astart = i
+        let pd: i32 = 1
+        while i < n && pd > 0 {
+            if lv.byte(i) == 40u8 { pd += 1 }
+            else if lv.byte(i) == 41u8 { pd -= 1 }
+            i += 1u64
+        }
+        let aend = if i > astart { i - 1u64 } else { astart }
+        let arg_slice = lv[astart..aend].clone()
+        let args = arg_slice.split(",")
+        if fname == "translatex" && !args.is_empty() {
+            if parse_numeric_with_unit(args[0u64]) is .Some((v, _)) {
+                tv.tx += v
+                tv.has_tx = true
+            }
+        } else if fname == "translatey" && !args.is_empty() {
+            if parse_numeric_with_unit(args[0u64]) is .Some((v, _)) {
+                tv.ty += v
+                tv.has_ty = true
+            }
+        } else if fname == "translate" || fname == "translate3d" {
+            if !args.is_empty() {
+                if parse_numeric_with_unit(args[0u64]) is .Some((v, _)) {
+                    tv.tx += v
+                    tv.has_tx = true
+                }
+            }
+            if args.len() >= 2u64 {
+                if parse_numeric_with_unit(args[1u64]) is .Some((v, _)) {
+                    tv.ty += v
+                    tv.has_ty = true
+                }
+            }
+        } else if fname == "scale" && !args.is_empty() {
+            if try { std.num.parse_f64(args[0u64].trim())? } is .Ok(v0) {
+                tv.sx *= v0.to_f32()
+                tv.has_scale = true
+                if args.len() >= 2u64 {
+                    if try { std.num.parse_f64(args[1u64].trim())? } is .Ok(v1) {
+                        tv.sy *= v1.to_f32()
+                    } else {
+                        tv.sy *= v0.to_f32()
+                    }
+                } else {
+                    tv.sy *= v0.to_f32()
+                }
+            }
+        } else if fname == "scalex" && !args.is_empty() {
+            if try { std.num.parse_f64(args[0u64].trim())? } is .Ok(v0) {
+                tv.sx *= v0.to_f32()
+                tv.has_scale = true
+            }
+        } else if fname == "scaley" && !args.is_empty() {
+            if try { std.num.parse_f64(args[0u64].trim())? } is .Ok(v0) {
+                tv.sy *= v0.to_f32()
+                tv.has_scale = true
+            }
+        } else if fname == "rotate" && !args.is_empty() {
+            let a = args[0u64].trim()
+            if a.ends_with("turn") {
+                if try { std.num.parse_f64(a[0..a.len() - 4u64].trim())? } is .Ok(v) {
+                    tv.rot += (v * 360.0).to_f32()
+                    tv.has_rotate = true
+                }
+            } else if a.ends_with("rad") {
+                if try { std.num.parse_f64(a[0..a.len() - 3u64].trim())? } is .Ok(v) {
+                    tv.rot += (v * (180.0 / std.f64.PI)).to_f32()
+                    tv.has_rotate = true
+                }
+            } else if parse_numeric_with_unit(a) is .Some((v, _)) {
+                tv.rot += v
+                tv.has_rotate = true
+            }
+        }
+    }
+    tv
+}
+
+priv fn find_prop_segment(rule: KeyframeRule, prop: str, t: f64, timing: TimingFunction) -> Option<(str, str, f64)> {
+    let ct = clamp_unit(t)
+    let matched_offsets: Vec<f64> = []
+    let matched_vals: Vec<str> = []
+    let matched_timings: Vec<Option<TimingFunction>> = []
+    for stop in rule.stops {
+        if find_decl_value(stop, prop) is .Some(v) {
+            matched_offsets.push(stop.offset)
+            matched_vals.push(v)
+            if find_decl_value(stop, "animation-timing-function") is .Some(tf_s) {
+                matched_timings.push(.Some(parse_timing_function(tf_s)))
+            } else {
+                matched_timings.push(.None)
+            }
+        }
+    }
+    let m = matched_offsets.len()
+    if m == 0u64 { return .None }
+    if m == 1u64 || ct <= matched_offsets[0u64] {
+        return .Some((matched_vals[0u64].clone(), matched_vals[0u64].clone(), 0.0))
+    }
+    if ct >= matched_offsets[m - 1u64] {
+        return .Some((matched_vals[m - 1u64].clone(), matched_vals[m - 1u64].clone(), 1.0))
+    }
+    for i in 0..m - 1u64 {
+        let o0 = matched_offsets[i]
+        let o1 = matched_offsets[i + 1u64]
+        if ct >= o0 && ct <= o1 {
+            let span = o1 - o0
+            let local_u = if span <= 0.000001 { 1.0 } else { (ct - o0) / span }
+            let seg_timing = matched_timings[i] ?? timing
+            let eased = eval_timing_function(seg_timing, local_u)
+            return .Some((matched_vals[i].clone(), matched_vals[i + 1u64].clone(), eased))
+        }
+    }
+    .Some((matched_vals[m - 1u64].clone(), matched_vals[m - 1u64].clone(), 1.0))
+}
+
+priv fn is_color_anim_prop(p: str) -> bool {
+    p == "color" || p == "background-color" || p == "border-color"
+        || p == "border-top-color" || p == "border-right-color"
+        || p == "border-bottom-color" || p == "border-left-color" || p == "outline-color"
+}
+
+/// Sample and interpolate a single CSS property from `rule` at normalized time `t in [0.0, 1.0]` using `timing`.
+pub fn sample_keyframe_property(rule: KeyframeRule, prop: str, t: f64, timing: TimingFunction) -> Option<str> {
+    let p = crimson.core.ascii_lower(prop.trim())
+    let .Some((v0, v1, eased)) = find_prop_segment(rule, p, t, timing) else { return .None }
+
+    if is_color_anim_prop(p) {
+        if crimson.css.parse_color(v0) is .Some(c0) {
+            if crimson.css.parse_color(v1) is .Some(c1) {
+                return .Some(format_css_color(interpolate_color(c0, c1, eased)))
+            }
+        }
+    }
+
+    if p == "transform" {
+        let tv0 = parse_transform_values(v0)
+        let tv1 = parse_transform_values(v1)
+        let parts: Vec<str> = []
+        if tv0.has_tx || tv1.has_tx || tv0.has_ty || tv1.has_ty {
+            let tx = interpolate_f32(tv0.tx, tv1.tx, eased)
+            let ty = interpolate_f32(tv0.ty, tv1.ty, eased)
+            parts.push("translate(${format_css_f32(tx)}px, ${format_css_f32(ty)}px)")
+        }
+        if tv0.has_scale || tv1.has_scale {
+            let sx = interpolate_f32(tv0.sx, tv1.sx, eased)
+            let sy = interpolate_f32(tv0.sy, tv1.sy, eased)
+            if sx == sy { parts.push("scale(${format_css_f32(sx)})") } else { parts.push("scale(${format_css_f32(sx)}, ${format_css_f32(sy)})") }
+        }
+        if tv0.has_rotate || tv1.has_rotate {
+            let rot = interpolate_f32(tv0.rot, tv1.rot, eased)
+            parts.push("rotate(${format_css_f32(rot)}deg)")
+        }
+        return .Some(if parts.is_empty() { "none" } else { std.text.join(parts, " ") })
+    }
+
+    if parse_numeric_with_unit(v0) is .Some((n0, u0)) {
+        if parse_numeric_with_unit(v1) is .Some((n1, u1)) {
+            if u0 == u1 || (n0 == 0.0 && u0.is_empty()) || (n1 == 0.0 && u1.is_empty()) {
+                let unit = if !u0.is_empty() { u0 } else { u1 }
+                let val = interpolate_f32(n0, n1, eased)
+                return .Some("${format_css_f32(val)}${unit}")
+            }
+        }
+    }
+
+    // Discrete fallback: flip at 50% progress per W3C Web Animations
+    .Some(if eased < 0.5 { v0 } else { v1 })
+}
+
+priv fn sample_numeric_prop(rule: KeyframeRule, prop: str, t: f64, timing: TimingFunction) -> Option<f32> {
+    let .Some((v0, v1, eased)) = find_prop_segment(rule, prop, t, timing) else { return .None }
+    if parse_numeric_with_unit(v0) is .Some((n0, _)) {
+        if parse_numeric_with_unit(v1) is .Some((n1, _)) {
+            return .Some(interpolate_f32(n0, n1, eased))
+        }
+    }
+    .None
+}
+
+priv fn sample_color_prop(rule: KeyframeRule, prop: str, t: f64, timing: TimingFunction) -> Option<crimson.core.Color> {
+    let .Some((v0, v1, eased)) = find_prop_segment(rule, prop, t, timing) else { return .None }
+    if crimson.css.parse_color(v0) is .Some(c0) {
+        if crimson.css.parse_color(v1) is .Some(c1) {
+            return .Some(interpolate_color(c0, c1, eased))
+        }
+    }
+    .None
+}
+
+/// Sample all typed animated properties (`opacity`, `color`, `background-color`, geometry, and `transform`)
+/// from `rule` at normalized time `t in [0.0, 1.0]` using `timing`.
+pub fn sample_keyframes(rule: KeyframeRule, t: f64, timing: TimingFunction) -> AnimatedSample {
+    let sample = AnimatedSample {}
+    if sample_numeric_prop(rule, "opacity", t, timing) is .Some(op) {
+        sample.opacity = .Some(crimson.core.clamp_f32(op, 0.0, 1.0))
+    }
+    sample.color = sample_color_prop(rule, "color", t, timing)
+    sample.bg_color = sample_color_prop(rule, "background-color", t, timing)
+    sample.width_px = sample_numeric_prop(rule, "width", t, timing)
+    sample.height_px = sample_numeric_prop(rule, "height", t, timing)
+    sample.top_px = sample_numeric_prop(rule, "top", t, timing)
+    sample.left_px = sample_numeric_prop(rule, "left", t, timing)
+
+    if find_prop_segment(rule, "transform", t, timing) is .Some((v0, v1, eased)) {
+        let tv0 = parse_transform_values(v0)
+        let tv1 = parse_transform_values(v1)
+        if tv0.has_tx || tv1.has_tx {
+            sample.translate_x_px = .Some(interpolate_f32(tv0.tx, tv1.tx, eased))
+        }
+        if tv0.has_ty || tv1.has_ty {
+            sample.translate_y_px = .Some(interpolate_f32(tv0.ty, tv1.ty, eased))
+        }
+        if tv0.has_scale || tv1.has_scale {
+            sample.scale_x = .Some(interpolate_f32(tv0.sx, tv1.sx, eased))
+            sample.scale_y = .Some(interpolate_f32(tv0.sy, tv1.sy, eased))
+        }
+        if tv0.has_rotate || tv1.has_rotate {
+            sample.rotate_deg = .Some(interpolate_f32(tv0.rot, tv1.rot, eased))
+        }
+    }
+    sample
+}
