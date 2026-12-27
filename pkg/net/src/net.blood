@@ -681,15 +681,83 @@ priv fn parse_data_url(raw_url: str) -> FetchResponse {
     }
 }
 
-priv fn method_from_str(m: str) -> http.Method {
+priv fn parse_http_method(m: str) -> Option<(http.Method, str)> {
     let low = crimson.core.ascii_lower(m.trim())
-    if low == "post" { http.Method.Post }
-    else if low == "put" { http.Method.Put }
-    else if low == "delete" { http.Method.Delete }
-    else if low == "patch" { http.Method.Patch }
-    else if low == "head" { http.Method.Head }
-    else if low == "options" { http.Method.Options }
-    else { http.Method.Get }
+    if low == "get" { .Some((http.Method.Get, "GET")) }
+    else if low == "post" { .Some((http.Method.Post, "POST")) }
+    else if low == "put" { .Some((http.Method.Put, "PUT")) }
+    else if low == "delete" { .Some((http.Method.Delete, "DELETE")) }
+    else if low == "patch" { .Some((http.Method.Patch, "PATCH")) }
+    else if low == "head" { .Some((http.Method.Head, "HEAD")) }
+    else if low == "options" { .Some((http.Method.Options, "OPTIONS")) }
+    else { .None }
+}
+
+priv fn method_from_str(m: str) -> http.Method {
+    if parse_http_method(m) is .Some((parsed, _)) {
+        return parsed
+    }
+    http.Method.Get
+}
+
+priv fn normalize_method_name(m: str) -> str {
+    if parse_http_method(m) is .Some((_, canonical)) {
+        return canonical
+    }
+    crimson.core.ascii_lower(m.trim())
+}
+
+priv fn method_may_send_content_type(method: http.Method) -> bool {
+    method == http.Method.Post
+        || method == http.Method.Put
+        || method == http.Method.Patch
+        || method == http.Method.Delete
+}
+
+/// Outcome of applying RFC 9110 §15.4 redirect semantics to an in-flight HTTP request.
+@derive(Eq, Show)
+pub struct RedirectTransition {
+    pub method: str
+    pub body: str
+    pub content_type: str
+    pub body_cleared: bool
+}
+
+/// Pure RFC 9110 §15.4 redirect method/body transition rules:
+/// - `301` / `302`: rewrites `POST` -> `GET` and clears `body` and `content_type`; preserves other methods.
+/// - `303`: rewrites any non-`GET`/non-`HEAD` method to `GET` and clears `body` and `content_type`
+///   (preserving `HEAD` as `HEAD` with cleared body/`content_type`).
+/// - `307` / `308`: preserves original HTTP method, `body`, and `content_type` verbatim.
+pub fn apply_redirect_semantics(
+    status: u16
+    method: str
+    body: str
+    content_type: str
+) -> RedirectTransition {
+    let canonical = normalize_method_name(method)
+    if status == 303u16 {
+        let next_method = if canonical == "HEAD" { "HEAD" } else { "GET" }
+        return RedirectTransition {
+            method: next_method
+            body: ""
+            content_type: ""
+            body_cleared: true
+        }
+    }
+    if (status == 301u16 || status == 302u16) && canonical == "POST" {
+        return RedirectTransition {
+            method: "GET"
+            body: ""
+            content_type: ""
+            body_cleared: true
+        }
+    }
+    RedirectTransition {
+        method: canonical
+        body: body.clone()
+        content_type: content_type.clone()
+        body_cleared: false
+    }
 }
 
 priv fn url_scheme_lower(u: str) -> str {
@@ -761,6 +829,7 @@ priv struct HopMeta {
     if_modified_since: str
     cookie_hdr: str
     cross_origin: bool
+    drop_body_headers: bool
 }
 
 priv fn build_hop_request(
@@ -783,7 +852,10 @@ priv fn build_hop_request(
     for i in 0..headers.len() {
         let hname = headers[i].name
         let low = crimson.core.ascii_lower(hname.trim())
-        if meta.cross_origin && (low == "authorization" || low == "cookie") {
+        if meta.cross_origin && (low == "authorization" || low == "proxy-authorization" || low == "cookie") {
+            continue
+        }
+        if meta.drop_body_headers && (low == "content-type" || low == "content-length") {
             continue
         }
         if low == "cookie" { has_custom_cookie = true }
@@ -791,7 +863,8 @@ priv fn build_hop_request(
         req = try_add_header(move req, hname, headers[i].value)
     }
 
-    if !has_custom_ct && !meta.content_type.is_empty() && !body_bytes.is_empty() {
+    let allow_ct = !body_bytes.is_empty() || method_may_send_content_type(method)
+    if !meta.drop_body_headers && !has_custom_ct && !meta.content_type.is_empty() && allow_ct {
         req = try_add_header(move req, "Content-Type", meta.content_type)
     }
     if !meta.if_none_match.is_empty() {
@@ -829,7 +902,8 @@ pub fn fetch_with_options(
         }
     }
 
-    let cur_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let init_scheme = url_scheme_lower(trimmed)
+    let cur_url = if init_scheme == "http" || init_scheme == "https" {
         trimmed
     } else {
         "https://$trimmed"
@@ -837,6 +911,8 @@ pub fn fetch_with_options(
     let start_origin = url_origin_key(cur_url)
     let cur_method = method_from_str(options.method)
     let send_body = !options.body.is_empty()
+    let cur_content_type = options.content_type.clone()
+    let drop_body_headers = false
     let hops: u32 = 0u32
 
     loop {
@@ -853,11 +929,12 @@ pub fn fetch_with_options(
             options.headers.view_of()
             body_view
             HopMeta {
-                content_type: options.content_type.clone()
+                content_type: cur_content_type.clone()
                 if_none_match: inm.clone()
                 if_modified_since: ims.clone()
                 cookie_hdr
                 cross_origin
+                drop_body_headers
             }
         )
 
@@ -925,10 +1002,22 @@ pub fn fetch_with_options(
                             error: .Some("Blocked HTTPS-to-HTTP redirect downgrade: $next_url")
                         }
                     }
-                    // RFC 9110: 303 (and 301/302 on POST) switches to GET without body
-                    if resp.status == 303u16 || ((resp.status == 301u16 || resp.status == 302u16) && cur_method == http.Method.Post) {
+                    // RFC 9110 §15.4 redirect semantics:
+                    // - 303: rewrite any non-GET/HEAD method to GET and clear body & Content-Type
+                    // - 301/302: rewrite POST to GET and clear body & Content-Type
+                    // - 307/308: preserve original method, body, and Content-Type
+                    if resp.status == 303u16 {
+                        if cur_method != http.Method.Head {
+                            cur_method = http.Method.Get
+                        }
+                        send_body = false
+                        cur_content_type = ""
+                        drop_body_headers = true
+                    } else if (resp.status == 301u16 || resp.status == 302u16) && cur_method == http.Method.Post {
                         cur_method = http.Method.Get
                         send_body = false
+                        cur_content_type = ""
+                        drop_body_headers = true
                     }
                     cur_url = next_url
                     hops += 1u32
@@ -964,6 +1053,71 @@ pub fn fetch_with_options(
             }
         }
     }
+}
+
+/// Typed HTTP request payload pairing body text with its MIME `Content-Type`.
+@derive(Eq, Show)
+pub struct RequestBody {
+    pub data: str = ""
+    pub content_type: str = ""
+}
+
+pub fn RequestBody.empty() -> RequestBody {
+    RequestBody {}
+}
+
+pub fn RequestBody.new(data: str, content_type: str) -> RequestBody {
+    RequestBody { data: data.clone(), content_type: content_type.clone() }
+}
+
+/// Execute an HTTP/HTTPS request using any standard HTTP method (`GET`, `POST`, `PUT`, `DELETE`,
+/// `PATCH`, `HEAD`, `OPTIONS`), typed `payload` (`data` + `content_type`), RFC 6265bis `CookieJar`
+/// transmission & `Set-Cookie` persistence on every hop, per-hop SSRF & HTTPS-downgrade guards,
+/// RFC 9110 redirect semantics (`301`/`302`/`303` vs `307`/`308`), and automatic decompression.
+pub fn fetch_method(
+    method: str
+    url: str
+    payload: RequestBody
+    mut jar: CookieJar
+) -> Result<FetchResponse, str> needs { http.Client } {
+    let .Some((_, canonical_method)) = parse_http_method(method) else {
+        return .Err("Unsupported HTTP method: $method")
+    }
+    let body_bytes: Vec<u8> = if payload.data.is_empty() { [] } else { std.bytes.of_str(payload.data) }
+    let opts = RequestOptions {
+        method: canonical_method
+        body: move body_bytes
+        content_type: payload.content_type.clone()
+        max_redirects: 10u32
+        block_private: true
+    }
+    let resp = fetch_with_options(url, opts, mut jar)
+    if resp.error is .Some(err) {
+        return .Err(err.clone())
+    }
+    .Ok(move resp)
+}
+
+/// Execute an HTTP/HTTPS `POST` request with `body` and `content_type` using an ephemeral
+/// `CookieJar`, enforcing SSRF validation, RFC 9110 redirects, and automatic decompression.
+pub fn post_url(
+    url: str
+    body: str
+    content_type: str
+) -> Result<FetchResponse, str> needs { http.Client } {
+    let jar = CookieJar.new()
+    fetch_method("POST", url, RequestBody.new(body, content_type), mut jar)
+}
+
+/// Encode `fields` as `application/x-www-form-urlencoded` and submit via HTTP/HTTPS `POST`
+/// with full SSRF validation, RFC 9110 redirects, and `CookieJar` persistence across hops.
+pub fn post_form(
+    url: str
+    fields: Vec<FormField>
+    mut jar: CookieJar
+) -> Result<FetchResponse, str> needs { http.Client } {
+    let encoded = encode_form_urlencoded(fields)
+    fetch_method("POST", url, RequestBody.new(encoded, "application/x-www-form-urlencoded"), mut jar)
 }
 
 /// Safe HTTP/HTTPS fetch that validates BOTH the initial URL and EVERY redirect target

@@ -13,12 +13,17 @@ pub enum DomMutation {
     RemoveClassById { element_id: str, class_name: str }
     SetStyleById { element_id: str, property: str, value: str }
     AppendTextElement { parent_id: str, tag: str, id: str, text: str }
+    CreateElement { temp_id: str, tag: str }
+    AppendChild { parent_id: str, child_id: str }
+    RemoveNode { target_id: str }
+    SetStyleProp { target_id: str, prop: str, value: str }
 }
 
 pub struct EvalResult {
     pub value: str
     pub logs: Vec<str>
     pub mutations: Vec<DomMutation>
+    pub canvas_batches: Vec<CanvasDrawBatch> = []
     pub error: Option<str>
     pub gc_runs: u64 = 0u64
     pub gc_reclaimed: u64 = 0u64
@@ -95,6 +100,10 @@ priv struct Vm {
     url_proto_oid: crimson.core.ObjId
     url_search_params_proto_oid: crimson.core.ObjId
     local_storage_oid: crimson.core.ObjId
+    date_proto_oid: crimson.core.ObjId
+    intl_oid: crimson.core.ObjId
+    intl_numfmt_proto_oid: crimson.core.ObjId
+    canvas_ctx_proto_oid: crimson.core.ObjId
     has_exception: bool
     exception_val: JsVal
     steps: u64
@@ -116,6 +125,19 @@ priv struct Vm {
     cancelled_in_tick: Vec<u64>
     local_storage: Map<str, str>
     local_storage_keys: Vec<str>
+    canvas_states: Vec<CanvasCtxState>
+    turn_canvas_batches: Vec<CanvasDrawBatch>
+    canvas_batches: Vec<CanvasDrawBatch>
+    pending_fetches: Vec<PendingFetch>
+    in_flight_fetches: Vec<InFlightFetch>
+    next_fetch_id: u64
+    dom_nodes: Vec<DomNodeRecord>
+    dom_node_index: Map<str, u64>
+    removed_dom_ids: Vec<str>
+    next_dom_temp_id: u64
+    has_seeded_tree: bool
+    intl_numfmts: Vec<IntlNumFmtConfig>
+    date_now_base_ms: i64
 }
 
 priv fn f64_to_u32(x: f64) -> u32 {
@@ -375,6 +397,13 @@ priv fn Vm.maybe_gc(mut vm: Vm) {
     roots.push(.Obj { id: vm.url_proto_oid })
     roots.push(.Obj { id: vm.url_search_params_proto_oid })
     roots.push(.Obj { id: vm.local_storage_oid })
+    roots.push(.Obj { id: vm.date_proto_oid })
+    roots.push(.Obj { id: vm.intl_oid })
+    roots.push(.Obj { id: vm.intl_numfmt_proto_oid })
+    roots.push(.Obj { id: vm.canvas_ctx_proto_oid })
+    for ff in vm.in_flight_fetches {
+        roots.push(.Obj { id: ff.promise_oid })
+    }
     for el in vm.event_listeners {
         roots.push(el.callback)
     }
@@ -655,6 +684,7 @@ priv fn Vm.get_dom_proxy(mut vm: Vm, elem_oid: crimson.core.ObjId, cache_key: st
     let dom_id = vm.heap.objects[elem_oid.index()].dom_id.clone()
     let attached = vm.heap.objects[elem_oid.index()].dom_attached
     let proxy = vm.heap.alloc_dom_object(dom_id, proxy_kind, "", attached)
+    vm.heap.objects[proxy.index()].owner_oid = elem_oid
     vm.heap.set_prop_non_enum(elem_oid, cache_key, .Obj { id: proxy })
     .Obj { id: proxy }
 }
@@ -672,11 +702,19 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 if id == vm.doc_oid && k.name == "title" {
                     return vm.heap.intern_str(vm.doc_title.clone())
                 }
+                if id == vm.doc_oid && k.name == "body" {
+                    let _ = dom_ensure_node(mut vm, "body", "body", "body", .AttachedExisting)
+                    return .Obj { id: dom_make_element_handle(mut vm, "body") }
+                }
+                if id == vm.doc_oid && k.name == "documentElement" {
+                    let _ = dom_ensure_node(mut vm, "html", "html", "html", .AttachedExisting)
+                    return .Obj { id: dom_make_element_handle(mut vm, "html") }
+                }
                 if id == vm.local_storage_oid && k.name == "length" {
                     return .Num { v: vm.local_storage_keys.len().to_f64() }
                 }
                 let dkind = vm.heap.objects[oi].dom_kind
-                let dom_id = vm.heap.objects[oi].dom_id.clone()
+                let dom_id = dom_effective_id(vm, id)
                 if dkind == 2u8 && !dom_id.is_empty() {
                     if k.name == "length" {
                         return .Num { v: vm_dom_get_classes(vm, dom_id).len().to_f64() }
@@ -691,19 +729,91 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                         return vm.heap.intern_str(sv)
                     }
                 }
+                if dkind == 4u8 && !dom_id.is_empty() {
+                    let attr_name = dataset_prop_to_attr(k.name)
+                    if vm_dom_get_attr(vm, dom_id, attr_name) is .Some(dv) {
+                        return vm.heap.intern_str(dv)
+                    }
+                    return .Undefined
+                }
                 let has_dom = dkind == 1u8 || !dom_id.is_empty()
-                if has_dom && dkind != 2u8 && dkind != 3u8 {
+                if has_dom && dkind != 2u8 && dkind != 3u8 && dkind != 4u8 {
                     if k.name == "classList" {
                         return vm.get_dom_proxy(id, "__classList", 2u8)
                     }
                     if k.name == "style" {
                         return vm.get_dom_proxy(id, "__style", 3u8)
                     }
-                    if k.name == "id" && !dom_id.is_empty() {
+                    if k.name == "dataset" {
+                        return vm.get_dom_proxy(id, "__dataset", 4u8)
+                    }
+                    if k.name == "id" {
+                        if vm.heap.objects[oi].dom_is_temp {
+                            return vm.heap.intern_str("")
+                        }
                         return vm.heap.intern_str(dom_id)
                     }
-                    if k.name == "tagName" && !vm.heap.objects[oi].dom_tag.is_empty() {
-                        return vm.heap.intern_str(ascii_upper_str(vm.heap.objects[oi].dom_tag.clone()))
+                    if k.name == "tagName" {
+                        let t = if !vm.heap.objects[oi].dom_tag.is_empty() {
+                            vm.heap.objects[oi].dom_tag.clone()
+                        } else if dom_find_node_idx(vm, dom_id) is .Some(nidx) {
+                            vm.dom_nodes[nidx].tag.clone()
+                        } else {
+                            ""
+                        }
+                        if !t.is_empty() {
+                            return vm.heap.intern_str(ascii_upper_str(t))
+                        }
+                    }
+                    if k.name == "width" {
+                        if vm.heap.get_own_prop(id, "width") is .Some(ov) { return ov }
+                        if !dom_id.is_empty() {
+                            if vm_dom_get_attr(vm, dom_id, "width") is .Some(w_raw) {
+                                return .Num { v: canvas_parse_dim_attr(w_raw, 300.0).to_f64() }
+                            }
+                        }
+                        let lower_t = crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag)
+                        if lower_t == "canvas" || lower_t.is_empty() || vm.heap.get_own_prop(id, "__ctx2d").is_some() {
+                            return .Num { v: 300.0 }
+                        }
+                    }
+                    if k.name == "height" {
+                        if vm.heap.get_own_prop(id, "height") is .Some(ov) { return ov }
+                        if !dom_id.is_empty() {
+                            if vm_dom_get_attr(vm, dom_id, "height") is .Some(h_raw) {
+                                return .Num { v: canvas_parse_dim_attr(h_raw, 150.0).to_f64() }
+                            }
+                        }
+                        let lower_t = crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag)
+                        if lower_t == "canvas" || lower_t.is_empty() || vm.heap.get_own_prop(id, "__ctx2d").is_some() {
+                            return .Num { v: 150.0 }
+                        }
+                    }
+                    if k.name == "parentElement" || k.name == "parentNode" {
+                        if dom_find_node_idx(vm, dom_id) is .Some(nidx) {
+                            let pk = vm.dom_nodes[nidx].parent_key.clone()
+                            if !pk.is_empty() {
+                                return .Obj { id: dom_make_element_handle(mut vm, pk) }
+                            }
+                        }
+                        return .Null
+                    }
+                    if k.name == "children" {
+                        let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+                        let child_keys: Vec<str> = []
+                        if dom_find_node_idx(vm, dom_id) is .Some(nidx) {
+                            for ck in vm.dom_nodes[nidx].children {
+                                child_keys.push(ck.clone())
+                            }
+                        }
+                        let saved = vm.temp_roots.len()
+                        vm.temp_roots.push(.Obj { id: arr })
+                        for ck in child_keys {
+                            let h = dom_make_element_handle(mut vm, ck)
+                            vm.heap.objects[arr.index()].elements.push(.Obj { id: h })
+                        }
+                        vm.truncate_temp_roots(saved)
+                        return .Obj { id: arr }
                     }
                     if !dom_id.is_empty() {
                         if k.name == "textContent" || k.name == "innerText" {
@@ -1000,6 +1110,10 @@ priv fn vm_has_property(mut vm: Vm, id: crimson.core.ObjId, k: PropKey, depth: u
     if vm.heap.objects[id.index()].obj_kind == OBJ_PROXY {
         return proxy_has(mut vm, id, k, depth + 1u64)
     }
+    if !k.is_sym && vm.heap.objects[id.index()].dom_kind == 4u8 {
+        let dom_id = dom_effective_id(vm, id)
+        return vm_dom_get_attr(vm, dom_id, dataset_prop_to_attr(k.name)).is_some()
+    }
     let cur = id
     let guard: u64 = 0u64
     while cur.is_some() && guard < 64u64 {
@@ -1028,6 +1142,11 @@ priv fn vm_delete_property(mut vm: Vm, id: crimson.core.ObjId, k: PropKey, depth
     if vm.heap.objects[oi].obj_kind == OBJ_PROXY {
         return proxy_delete_property(mut vm, id, k, depth + 1u64)
     }
+    if !k.is_sym && vm.heap.objects[oi].dom_kind == 4u8 {
+        let dom_id = dom_effective_id(vm, id)
+        vm_dom_remove_attr(mut vm, dom_id, dataset_prop_to_attr(k.name))
+        return true
+    }
     if !k.is_sym && vm.heap.objects[oi].is_array {
         let kf = parse_js_num_str(k.name)
         if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf {
@@ -1048,6 +1167,13 @@ priv fn vm_own_keys(mut vm: Vm, id: crimson.core.ObjId, depth: u64) -> Vec<PropK
     let oi = id.index()
     if vm.heap.objects[oi].obj_kind == OBJ_PROXY {
         return proxy_own_keys(mut vm, id, depth + 1u64)
+    }
+    if vm.heap.objects[oi].dom_kind == 4u8 {
+        let dom_id = dom_effective_id(vm, id)
+        for dk in dom_dataset_keys(vm, dom_id) {
+            out.push(PropKey.from_str(dk))
+        }
+        return out
     }
     if vm.heap.objects[oi].is_array {
         let en = vm.heap.objects[oi].elements.len()
@@ -1123,8 +1249,13 @@ priv fn vm_to_primitive(mut vm: Vm, val: JsVal, hint: str, depth: u64) -> JsVal 
         }
         return res
     }
-    let first_m = if hint == "string" { "toString" } else { "valueOf" }
-    let second_m = if hint == "string" { "valueOf" } else { "toString" }
+    let eff_hint = if hint == "default" && vm.heap.objects[id.index()].obj_kind == OBJ_DATE {
+        "string"
+    } else {
+        hint
+    }
+    let first_m = if eff_hint == "string" { "toString" } else { "valueOf" }
+    let second_m = if eff_hint == "string" { "valueOf" } else { "toString" }
     let m1 = vm_get_property(mut vm, val, PropKey.from_str(first_m), val, depth + 1u64)
     if vm.has_exception { return .Undefined }
     if vm.heap.is_callable(m1) {
@@ -1254,16 +1385,59 @@ priv fn Vm.set_obj_prop_dom_hook(mut vm: Vm, id: crimson.core.ObjId, key: str, v
         let css_prop = camel_to_kebab(key)
         let val_s = vm.heap.val_to_string(val)
         vm.heap.set_prop(id, key, val)
-        let dom_id = vm.heap.objects[idx].dom_id.clone()
+        let dom_id = dom_effective_id(vm, id)
+        let attached = dom_effective_attached(vm, id)
+        let is_temp = dom_effective_is_temp(vm, id)
         if !dom_id.is_empty() {
             vm_dom_set_style(mut vm, dom_id, css_prop, val_s)
-            vm.mutations.push(.SetStyleById {
-                element_id: dom_id
-                property: css_prop
-                value: val_s
-            })
+            if attached {
+                if is_temp || css_prop.starts_with("--") {
+                    vm.mutations.push(.SetStyleProp {
+                        target_id: dom_id
+                        prop: css_prop
+                        value: val_s
+                    })
+                } else {
+                    vm.mutations.push(.SetStyleById {
+                        element_id: dom_id
+                        property: css_prop
+                        value: val_s
+                    })
+                }
+            }
         }
         return
+    }
+    if dkind == 4u8 {
+        let attr_name = dataset_prop_to_attr(key)
+        let val_s = vm.heap.val_to_string(val)
+        let dom_id = dom_effective_id(vm, id)
+        let attached = dom_effective_attached(vm, id)
+        if !dom_id.is_empty() {
+            vm_dom_set_attr(mut vm, dom_id, attr_name, val_s)
+            if attached {
+                vm.mutations.push(.SetAttrById {
+                    element_id: dom_id
+                    name: attr_name
+                    value: val_s
+                })
+            }
+        }
+        return
+    }
+    if vm.heap.objects[idx].obj_kind == OBJ_CANVAS_CTX2D {
+        if key == "lineWidth" {
+            let nf = vm.heap.val_to_num(val)
+            if !std.f64.is_finite(nf) || nf <= 0.0 { return }
+            vm.heap.set_prop(id, key, .Num { v: nf })
+            return
+        }
+        if key == "globalAlpha" {
+            let nf = vm.heap.val_to_num(val)
+            if !std.f64.is_finite(nf) || nf < 0.0 || nf > 1.0 { return }
+            vm.heap.set_prop(id, key, .Num { v: nf })
+            return
+        }
     }
     vm.heap.set_prop(id, key, val)
     if vm.heap.objects[idx].obj_kind == OBJ_URL {
@@ -1277,47 +1451,53 @@ priv fn Vm.set_obj_prop_dom_hook(mut vm: Vm, id: crimson.core.ObjId, key: str, v
         return
     }
     if dkind == 1u8 && key == "id" {
-        vm.heap.objects[idx].dom_id = vm.heap.val_to_string(val)
+        let new_id = vm.heap.val_to_string(val)
+        dom_rename_element_id(mut vm, id, new_id)
+        return
     }
     let dom_id = vm.heap.objects[idx].dom_id.clone()
     let attached = vm.heap.objects[idx].dom_attached
-    if !dom_id.is_empty() && (attached || dkind == 0u8) {
-        if key == "textContent" || key == "innerText" {
+    if !dom_id.is_empty() && (dkind == 1u8 || dkind == 0u8) {
+        if key == "width" || key == "height" {
+            let nf = vm.heap.val_to_num(val)
+            let dim_s = if std.f64.is_finite(nf) && nf >= 0.0 {
+                let d_u = std.f64.trunc(nf).to_u64()
+                vm.heap.set_prop(id, key, .Num { v: d_u.to_f64() })
+                "$d_u"
+            } else {
+                vm.heap.val_to_string(val)
+            }
+            vm_dom_set_attr(mut vm, dom_id, key, dim_s)
+            if attached {
+                vm.mutations.push(.SetAttrById { element_id: dom_id, name: key.clone(), value: dim_s })
+            }
+        } else if key == "textContent" || key == "innerText" {
             let txt = vm.heap.val_to_string(val)
             vm.dom_texts.insert(dom_id.clone(), txt.clone())
-            vm.mutations.push(.SetTextById { element_id: dom_id, text: txt })
+            if attached || dkind == 0u8 {
+                vm.mutations.push(.SetTextById { element_id: dom_id, text: txt })
+            }
         } else if key == "innerHTML" {
             let html = vm.heap.val_to_string(val)
             vm.dom_htmls.insert(dom_id.clone(), html.clone())
-            vm.mutations.push(.SetHtmlById { element_id: dom_id, html })
+            if attached || dkind == 0u8 {
+                vm.mutations.push(.SetHtmlById { element_id: dom_id, html })
+            }
         } else if key == "value" {
             let v_s = vm.heap.val_to_string(val)
             vm.dom_values.insert(dom_id.clone(), v_s.clone())
-            vm.mutations.push(.SetAttrById { element_id: dom_id, name: "value", value: v_s })
+            if attached || dkind == 0u8 {
+                vm.mutations.push(.SetAttrById { element_id: dom_id, name: "value", value: v_s })
+            }
         } else if key == "className" {
             let cls_s = vm.heap.val_to_string(val)
             let tokens = parse_class_tokens(cls_s)
             vm.dom_classes.insert(dom_id.clone(), move tokens)
-            vm.mutations.push(.SetAttrById { element_id: dom_id, name: "class", value: cls_s })
+            if attached || dkind == 0u8 {
+                vm.mutations.push(.SetAttrById { element_id: dom_id, name: "class", value: cls_s })
+            }
         }
     }
-}
-
-priv fn parse_id_selector(raw: str) -> Option<str> {
-    let s = raw.trim()
-    if s.len() < 2u64 || s.byte(0u64) != 35u8 { return .None }
-    let n = s.len()
-    let i: u64 = 1u64
-    while i < n {
-        let b = s.byte(i)
-        if crimson.core.is_ascii_whitespace(b) || b == 46u8 || b == 91u8 || b == 58u8
-            || b == 44u8 || b == 62u8 || b == 43u8 || b == 126u8 {
-            break
-        }
-        i += 1u64
-    }
-    if i <= 1u64 { return .None }
-    .Some(s[1..i].clone())
 }
 
 priv fn Vm.invoke_val(mut vm: Vm, callee: JsVal, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
@@ -1395,6 +1575,12 @@ priv fn Vm.construct_val(mut vm: Vm, callee: JsVal, call_args: Vec<JsVal>, depth
                     if nid == NAT_BIGINT {
                         vm.throw_error("TypeError", "BigInt is not a constructor")
                         return .Undefined
+                    }
+                    if nid == NAT_DATE {
+                        return construct_date(mut vm, call_args, depth)
+                    }
+                    if nid == NAT_INTL_NUMFMT {
+                        return construct_intl_numfmt(mut vm, call_args, depth)
                     }
                     return call_native_fn(mut vm, nid, .Undefined, call_args, depth)
                 }
@@ -1539,21 +1725,29 @@ priv fn Vm.call_method_on(
             if id == vm.doc_oid {
                 if method == "getElementById" && !call_args.is_empty() {
                     let elem_id_str = vm.heap.val_to_string(call_args[0u64])
-                    let handle = vm.heap.alloc_dom_object(elem_id_str, 1u8, "", true)
-                    return .Obj { id: handle }
+                    if dom_is_removed_id(vm, elem_id_str) {
+                        return .Null
+                    }
+                    if dom_find_node_idx(vm, elem_id_str) is .Some(_) {
+                        return .Obj { id: dom_make_element_handle(mut vm, elem_id_str) }
+                    }
+                    if vm.has_seeded_tree {
+                        return .Null
+                    }
+                    let _ = dom_ensure_node(mut vm, elem_id_str, elem_id_str, "", .AttachedExisting)
+                    return .Obj { id: dom_make_element_handle(mut vm, elem_id_str) }
                 }
                 if method == "querySelector" && !call_args.is_empty() {
                     let sel = vm.heap.val_to_string(call_args[0u64])
-                    if parse_id_selector(sel) is .Some(elem_id_str) {
-                        let handle = vm.heap.alloc_dom_object(elem_id_str, 1u8, "", true)
-                        return .Obj { id: handle }
-                    }
-                    return .Null
+                    return dom_query_selector_one(mut vm, .None, sel)
+                }
+                if method == "querySelectorAll" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_all(mut vm, .None, sel)
                 }
                 if method == "createElement" && !call_args.is_empty() {
                     let tag = vm.heap.val_to_string(call_args[0u64])
-                    let handle = vm.heap.alloc_dom_object("", 1u8, tag, false)
-                    return .Obj { id: handle }
+                    return .Obj { id: dom_create_element_handle(mut vm, tag) }
                 }
                 if method == "addEventListener" {
                     vm_add_event_listener(mut vm, "document", call_args)
@@ -1579,14 +1773,17 @@ priv fn Vm.call_method_on(
             if id.is_some() && id.index() < vm.heap.objects.len() {
                 let oi = id.index()
                 let dkind = vm.heap.objects[oi].dom_kind
-                let dom_id = vm.heap.objects[oi].dom_id.clone()
+                let dom_id = dom_effective_id(vm, id)
+                let dom_attached = dom_effective_attached(vm, id)
                 if dkind == 2u8 {
                     if method == "add" && !dom_id.is_empty() {
                         for av in call_args {
                             let cname = vm.heap.val_to_string(av)
                             if !cname.is_empty() {
                                 let _ = vm_dom_add_class(mut vm, dom_id, cname)
-                                vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: cname })
+                                if dom_attached {
+                                    vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: cname })
+                                }
                             }
                         }
                         return .Undefined
@@ -1596,7 +1793,9 @@ priv fn Vm.call_method_on(
                             let cname = vm.heap.val_to_string(av)
                             if !cname.is_empty() {
                                 let _ = vm_dom_remove_class(mut vm, dom_id, cname)
-                                vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: cname })
+                                if dom_attached {
+                                    vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: cname })
+                                }
                             }
                         }
                         return .Undefined
@@ -1616,24 +1815,32 @@ priv fn Vm.call_method_on(
                             if force {
                                 if !has_cls {
                                     let _ = vm_dom_add_class(mut vm, dom_id, cname)
-                                    vm.mutations.push(.AddClassById { element_id: dom_id, class_name: cname })
+                                    if dom_attached {
+                                        vm.mutations.push(.AddClassById { element_id: dom_id, class_name: cname })
+                                    }
                                 }
                                 return .Bool { v: true }
                             } else {
                                 if has_cls {
                                     let _ = vm_dom_remove_class(mut vm, dom_id, cname)
-                                    vm.mutations.push(.RemoveClassById { element_id: dom_id, class_name: cname })
+                                    if dom_attached {
+                                        vm.mutations.push(.RemoveClassById { element_id: dom_id, class_name: cname })
+                                    }
                                 }
                                 return .Bool { v: false }
                             }
                         }
                         if has_cls {
                             let _ = vm_dom_remove_class(mut vm, dom_id, cname)
-                            vm.mutations.push(.RemoveClassById { element_id: dom_id, class_name: cname })
+                            if dom_attached {
+                                vm.mutations.push(.RemoveClassById { element_id: dom_id, class_name: cname })
+                            }
                             return .Bool { v: false }
                         } else {
                             let _ = vm_dom_add_class(mut vm, dom_id, cname)
-                            vm.mutations.push(.AddClassById { element_id: dom_id, class_name: cname })
+                            if dom_attached {
+                                vm.mutations.push(.AddClassById { element_id: dom_id, class_name: cname })
+                            }
                             return .Bool { v: true }
                         }
                     }
@@ -1643,8 +1850,10 @@ priv fn Vm.call_method_on(
                         if vm_dom_has_class(vm, dom_id, old_c) {
                             let _ = vm_dom_remove_class(mut vm, dom_id, old_c)
                             let _ = vm_dom_add_class(mut vm, dom_id, new_c)
-                            vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: old_c })
-                            vm.mutations.push(.AddClassById { element_id: dom_id, class_name: new_c })
+                            if dom_attached {
+                                vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: old_c })
+                                vm.mutations.push(.AddClassById { element_id: dom_id, class_name: new_c })
+                            }
                             return .Bool { v: true }
                         }
                         return .Bool { v: false }
@@ -1655,24 +1864,47 @@ priv fn Vm.call_method_on(
                     return .Undefined
                 }
                 if dkind == 3u8 {
+                    let is_temp = dom_effective_is_temp(vm, id)
                     if method == "setProperty" && call_args.len() >= 2u64 && !dom_id.is_empty() {
                         let prop = vm.heap.val_to_string(call_args[0u64])
                         let val_s = vm.heap.val_to_string(call_args[1u64])
                         vm_dom_set_style(mut vm, dom_id, prop, val_s)
-                        vm.mutations.push(.SetStyleById { element_id: dom_id, property: prop, value: val_s })
+                        if dom_attached {
+                            if is_temp || prop.starts_with("--") {
+                                vm.mutations.push(.SetStyleProp { target_id: dom_id, prop, value: val_s })
+                            } else {
+                                vm.mutations.push(.SetStyleById { element_id: dom_id, property: prop, value: val_s })
+                            }
+                        }
                     } else if method == "getPropertyValue" && !call_args.is_empty() && !dom_id.is_empty() {
                         let prop = vm.heap.val_to_string(call_args[0u64])
                         if vm_dom_get_style(vm, dom_id, prop) is .Some(sv) {
                             return vm.heap.intern_str(sv)
                         }
                         return vm.heap.intern_str("")
+                    } else if method == "removeProperty" && !call_args.is_empty() && !dom_id.is_empty() {
+                        let prop = vm.heap.val_to_string(call_args[0u64])
+                        let prev = vm_dom_remove_style(mut vm, dom_id, prop)
+                        if dom_attached {
+                            vm.mutations.push(.SetStyleProp { target_id: dom_id, prop, value: "" })
+                        }
+                        return vm.heap.intern_str(prev)
                     }
                     return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "getContext" && !call_args.is_empty() {
+                    let kind_s = crimson.core.ascii_lower(vm.heap.val_to_string(call_args[0u64]))
+                    if kind_s == "2d" {
+                        return canvas_create_or_get_context_2d(mut vm, id)
+                    }
+                    return .Null
                 }
                 if (dkind == 1u8 || !dom_id.is_empty()) && method == "setAttribute" && call_args.len() >= 2u64 {
                     let aname = vm.heap.val_to_string(call_args[0u64])
                     let aval = vm.heap.val_to_string(call_args[1u64])
-                    if aname == "id" { vm.heap.objects[oi].dom_id = aval.clone() }
+                    if aname == "id" {
+                        dom_rename_element_id(mut vm, id, aval)
+                    }
                     let cur_dom_id = vm.heap.objects[oi].dom_id.clone()
                     if !cur_dom_id.is_empty() {
                         vm_dom_set_attr(mut vm, cur_dom_id, aname, aval)
@@ -1690,6 +1922,9 @@ priv fn Vm.call_method_on(
                 }
                 if (dkind == 1u8 || !dom_id.is_empty()) && method == "getAttribute" && !call_args.is_empty() {
                     let aname = vm.heap.val_to_string(call_args[0u64])
+                    if aname == "id" && vm.heap.objects[oi].dom_is_temp {
+                        return .Null
+                    }
                     if vm_dom_get_attr(vm, dom_id, aname) is .Some(av) {
                         return vm.heap.intern_str(av)
                     }
@@ -1697,6 +1932,9 @@ priv fn Vm.call_method_on(
                 }
                 if (dkind == 1u8 || !dom_id.is_empty()) && method == "hasAttribute" && !call_args.is_empty() {
                     let aname = vm.heap.val_to_string(call_args[0u64])
+                    if aname == "id" && vm.heap.objects[oi].dom_is_temp {
+                        return .Bool { v: false }
+                    }
                     return .Bool { v: vm_dom_get_attr(vm, dom_id, aname).is_some() }
                 }
                 if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeAttribute" && !call_args.is_empty() {
@@ -1717,26 +1955,29 @@ priv fn Vm.call_method_on(
                     return .Undefined
                 }
                 if (dkind == 1u8 || !dom_id.is_empty()) && (method == "appendChild" || method == "append") && !call_args.is_empty() {
-                    if !dom_id.is_empty() && call_args[0u64] is .Obj { id: cid } && cid.is_some() && cid.index() < vm.heap.objects.len() {
-                        let ci = cid.index()
-                        let raw_tag = vm.heap.objects[ci].dom_tag.clone()
-                        let tag = if raw_tag.is_empty() { "div" } else { raw_tag }
-                        let child_id = vm.heap.objects[ci].dom_id.clone()
-                        let tc = vm.heap.get_prop(cid, "textContent")
-                        let text = if !(tc is .Undefined) {
-                            vm.heap.val_to_string(tc)
-                        } else {
-                            let it = vm.heap.get_prop(cid, "innerText")
-                            if !(it is .Undefined) { vm.heap.val_to_string(it) } else { "" }
-                        }
-                        if !child_id.is_empty() && !text.is_empty() {
-                            vm.dom_texts.insert(child_id.clone(), text.clone())
-                        }
-                        vm.heap.objects[ci].dom_attached = true
-                        vm.mutations.push(.AppendTextElement { parent_id: dom_id, tag, id: child_id, text })
+                    if call_args[0u64] is .Obj { id: cid } {
+                        return dom_append_child_op(mut vm, id, cid)
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "remove" {
+                    dom_remove_element_op(mut vm, id)
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeChild" && !call_args.is_empty() {
+                    if call_args[0u64] is .Obj { id: cid } {
+                        dom_remove_element_op(mut vm, cid)
                         return .Obj { id: cid }
                     }
                     return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "querySelector" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_one(mut vm, .Some(dom_id), sel)
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "querySelectorAll" && !call_args.is_empty() {
+                    let sel = vm.heap.val_to_string(call_args[0u64])
+                    return dom_query_selector_all(mut vm, .Some(dom_id), sel)
                 }
 
                 let okind = vm.heap.objects[oi].obj_kind
@@ -1822,8 +2063,25 @@ priv fn Vm.call_method_on(
                         return vm.invoke_val(fn_v, recv, call_args, depth + 1u64)
                     }
                     let sr = call_set_method(mut vm, id, method, call_args, depth)
-                    if !(sr is .Undefined) || method == "clear" || method == "forEach" {
+                    if vm.has_exception || !(sr is .Undefined) || method == "clear" || method == "forEach" {
                         return sr
+                    }
+                }
+                if okind == OBJ_CANVAS_CTX2D {
+                    return call_canvas_ctx_method(mut vm, id, method, call_args)
+                }
+                if okind == OBJ_DATE {
+                    let dr = call_date_method(mut vm, id, method)
+                    if vm.has_exception || !(dr is .Undefined) {
+                        return dr
+                    }
+                }
+                if okind == OBJ_INTL_NUMFMT {
+                    if method == "format" {
+                        return call_intl_numfmt_format(mut vm, recv, call_args, depth)
+                    }
+                    if method == "resolvedOptions" {
+                        return call_intl_numfmt_resolved_options(mut vm, id)
                     }
                 }
                 if okind == OBJ_REGEXP {
@@ -3940,6 +4198,9 @@ priv fn Vm.new() -> Vm {
     let float64_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
     let url_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
     let url_search_params_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let date_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let intl_numfmt_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let canvas_ctx_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
 
     heap.set_prop_non_enum(object_proto_oid, "hasOwnProperty", .NativeFn { id: NAT_OBJ_HAS_OWN })
     heap.set_prop_non_enum(object_proto_oid, "toString", .NativeFn { id: NAT_OBJ_TO_STRING })
@@ -3973,6 +4234,26 @@ priv fn Vm.new() -> Vm {
     heap.set_sym_prop_non_enum(data_view_proto_oid, SYM_TO_STRING_TAG, dv_tag)
     heap.set_sym_prop_non_enum(url_proto_oid, SYM_TO_STRING_TAG, url_tag)
     heap.set_sym_prop_non_enum(url_search_params_proto_oid, SYM_TO_STRING_TAG, usp_tag)
+    let date_tag = heap.intern_str("Date")
+    let nf_tag = heap.intern_str("Intl.NumberFormat")
+    let ctx2d_tag = heap.intern_str("CanvasRenderingContext2D")
+    heap.set_sym_prop_non_enum(date_proto_oid, SYM_TO_STRING_TAG, date_tag)
+    heap.set_sym_prop_non_enum(intl_numfmt_proto_oid, SYM_TO_STRING_TAG, nf_tag)
+    heap.set_sym_prop_non_enum(canvas_ctx_proto_oid, SYM_TO_STRING_TAG, ctx2d_tag)
+    heap.set_prop_non_enum(set_proto_oid, "union", .NativeFn { id: NAT_SET_UNION })
+    heap.set_prop_non_enum(set_proto_oid, "intersection", .NativeFn { id: NAT_SET_INTERSECTION })
+    heap.set_prop_non_enum(set_proto_oid, "difference", .NativeFn { id: NAT_SET_DIFFERENCE })
+    heap.set_prop_non_enum(set_proto_oid, "symmetricDifference", .NativeFn { id: NAT_SET_SYM_DIFF })
+    heap.set_prop_non_enum(set_proto_oid, "isSubsetOf", .NativeFn { id: NAT_SET_IS_SUBSET })
+    heap.set_prop_non_enum(set_proto_oid, "isSupersetOf", .NativeFn { id: NAT_SET_IS_SUPERSET })
+    heap.set_prop_non_enum(set_proto_oid, "isDisjointFrom", .NativeFn { id: NAT_SET_IS_DISJOINT })
+    heap.set_prop_non_enum(date_proto_oid, "valueOf", .NativeFn { id: NAT_DATE_VALUE_OF })
+    heap.set_prop_non_enum(date_proto_oid, "getTime", .NativeFn { id: NAT_DATE_VALUE_OF })
+    heap.set_prop_non_enum(date_proto_oid, "toString", .NativeFn { id: NAT_DATE_TO_STRING })
+    heap.set_prop_non_enum(date_proto_oid, "toISOString", .NativeFn { id: NAT_DATE_TO_ISO })
+    heap.set_prop_non_enum(date_proto_oid, "toJSON", .NativeFn { id: NAT_DATE_TO_JSON })
+    heap.set_prop_non_enum(map_proto_oid, "has", .NativeFn { id: NAT_MAP_HAS })
+    heap.set_prop_non_enum(map_proto_oid, "keys", .NativeFn { id: NAT_MAP_KEYS })
 
     let ta_protos: Vec<(crimson.core.ObjId, f64, str)> = [
         (int8_proto_oid, 1.0, "Int8Array")
@@ -4015,6 +4296,9 @@ priv fn Vm.new() -> Vm {
     let perf_oid = heap.alloc_object_with_proto(false, object_proto_oid)
     let reflect_oid = heap.alloc_object_with_proto(false, object_proto_oid)
     let local_storage_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let intl_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let intl_tag = heap.intern_str("Intl")
+    heap.set_sym_prop_non_enum(intl_oid, SYM_TO_STRING_TAG, intl_tag)
 
     let object_oid = heap.alloc_native_fn_object(NAT_OBJECT, func_proto_oid)
     let array_oid = heap.alloc_native_fn_object(NAT_ARRAY, func_proto_oid)
@@ -4049,6 +4333,8 @@ priv fn Vm.new() -> Vm {
     let float64_oid = heap.alloc_native_fn_object(NAT_FLOAT64_ARRAY, func_proto_oid)
     let url_oid = heap.alloc_native_fn_object(NAT_URL, func_proto_oid)
     let url_search_params_oid = heap.alloc_native_fn_object(NAT_URL_SEARCH_PARAMS, func_proto_oid)
+    let date_oid = heap.alloc_native_fn_object(NAT_DATE, func_proto_oid)
+    let intl_numfmt_oid = heap.alloc_native_fn_object(NAT_INTL_NUMFMT, func_proto_oid)
 
     // Wire `.prototype` <-> `.constructor`
     heap.set_prop_non_enum(object_oid, "prototype", .Obj { id: object_proto_oid })
@@ -4089,6 +4375,14 @@ priv fn Vm.new() -> Vm {
     heap.set_prop_non_enum(url_proto_oid, "toJSON", .NativeFn { id: NAT_URL_TO_STRING })
     heap.set_prop_non_enum(url_search_params_oid, "prototype", .Obj { id: url_search_params_proto_oid })
     heap.set_prop_non_enum(url_search_params_proto_oid, "constructor", .Obj { id: url_search_params_oid })
+    heap.set_prop_non_enum(date_oid, "prototype", .Obj { id: date_proto_oid })
+    heap.set_prop_non_enum(date_proto_oid, "constructor", .Obj { id: date_oid })
+    heap.set_prop_non_enum(date_oid, "now", .NativeFn { id: NAT_DATE_NOW })
+    heap.set_prop_non_enum(date_oid, "parse", .NativeFn { id: NAT_DATE_PARSE })
+    heap.set_prop_non_enum(date_oid, "UTC", .NativeFn { id: NAT_DATE_UTC })
+    heap.set_prop_non_enum(intl_numfmt_oid, "prototype", .Obj { id: intl_numfmt_proto_oid })
+    heap.set_prop_non_enum(intl_numfmt_proto_oid, "constructor", .Obj { id: intl_numfmt_oid })
+    heap.set_prop_non_enum(intl_oid, "NumberFormat", .Obj { id: intl_numfmt_oid })
 
     let ta_ctors: Vec<(crimson.core.ObjId, crimson.core.ObjId, f64)> = [
         (int8_oid, int8_proto_oid, 1.0)
@@ -4246,6 +4540,11 @@ priv fn Vm.new() -> Vm {
     heap.env_define(global_env_id, "Float64Array", .Obj { id: float64_oid })
     heap.env_define(global_env_id, "URL", .Obj { id: url_oid })
     heap.env_define(global_env_id, "URLSearchParams", .Obj { id: url_search_params_oid })
+    heap.env_define(global_env_id, "Date", .Obj { id: date_oid })
+    heap.env_define(global_env_id, "Intl", .Obj { id: intl_oid })
+    heap.env_define(global_env_id, "fetch", .NativeFn { id: NAT_FETCH })
+    heap.env_define(global_env_id, "atob", .NativeFn { id: NAT_ATOB })
+    heap.env_define(global_env_id, "btoa", .NativeFn { id: NAT_BTOA })
     heap.env_define(global_env_id, "structuredClone", .NativeFn { id: NAT_STRUCTURED_CLONE })
     heap.env_define(global_env_id, "setTimeout", .NativeFn { id: NAT_SET_TIMEOUT })
     heap.env_define(global_env_id, "clearTimeout", .NativeFn { id: NAT_CLEAR_TIMEOUT })
@@ -4318,6 +4617,10 @@ priv fn Vm.new() -> Vm {
         url_proto_oid
         url_search_params_proto_oid
         local_storage_oid
+        date_proto_oid
+        intl_oid
+        intl_numfmt_proto_oid
+        canvas_ctx_proto_oid
         has_exception: false
         exception_val: .Undefined
         steps: 0u64
@@ -4339,6 +4642,19 @@ priv fn Vm.new() -> Vm {
         cancelled_in_tick: []
         local_storage: Map.new<str, str>()
         local_storage_keys: []
+        canvas_states: []
+        turn_canvas_batches: []
+        canvas_batches: []
+        pending_fetches: []
+        in_flight_fetches: []
+        next_fetch_id: 1u64
+        dom_nodes: []
+        dom_node_index: Map.new<str, u64>()
+        removed_dom_ids: []
+        next_dom_temp_id: 1u64
+        has_seeded_tree: false
+        intl_numfmts: []
+        date_now_base_ms: DATE_DEFAULT_EPOCH_MS
     }
 }
 

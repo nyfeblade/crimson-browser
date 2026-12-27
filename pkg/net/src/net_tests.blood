@@ -1122,3 +1122,576 @@ test "resolve_url and redirects resolve protocol-relative URLs cleanly while pre
         assert r_ok.status == 200u16 && r_ok.body_text() == "PNGDATA"
     }
 }
+
+// ============================================================================
+// Phase 6 Track C Tests: Form Encoders, Full HTTP Methods, RFC 9110 Redirects,
+// Cookie Persistence Across Redirects, Decompression, & SSRF Guards
+// ============================================================================
+
+priv fn t_req_body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Empty => ""
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? ""
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+    }
+}
+
+test "encode_form_urlencoded encodes spaces as plus, preserves unreserved chars, and handles empty fields" {
+    assert encode_form_urlencoded([]) == ""
+    let basic = encode_form_urlencoded([
+        FormField { name: "q", value: "hello world" }
+        FormField { name: "safe", value: "AZaz09-._~" }
+    ])
+    assert basic == "q=hello+world&safe=AZaz09-._~"
+
+    let empties = encode_form_urlencoded([
+        FormField { name: "empty_val", value: "" }
+        FormField { name: "", value: "empty_key" }
+        FormField { name: "", value: "" }
+    ])
+    assert empties == "empty_val=&=empty_key&="
+}
+
+test "encode_form_urlencoded percent-encodes punctuation and UTF-8 bytes with uppercase hex" {
+    let punct = encode_form_urlencoded([
+        FormField { name: "expr", value: "a&b=c+d%20/e?f#g:h;i" }
+        FormField { name: "lines", value: "r1\r\nr2" }
+    ])
+    assert punct == "expr=a%26b%3Dc%2Bd%2520%2Fe%3Ff%23g%3Ah%3Bi&lines=r1%0D%0Ar2"
+
+    let utf8 = encode_form_urlencoded([
+        FormField { name: "city", value: "Café" }
+        FormField { name: "price", value: "€10" }
+    ])
+    assert utf8 == "city=Caf%C3%A9&price=%E2%82%AC10"
+}
+
+test "encode_multipart_form frames text and file parts cleanly with proper boundary and headers" {
+    let (ct, body) = encode_multipart_form([
+        MultipartPart { name: "title", filename: "", content_type: "", data: "Crimson Phase 6" }
+        MultipartPart { name: "upload", filename: "notes.txt", content_type: "text/plain", data: "Hello file!" }
+    ], "----CrimsonTestBoundary")
+
+    assert ct == "multipart/form-data; boundary=----CrimsonTestBoundary"
+    let expected = "------CrimsonTestBoundary\r\n"
+    expected.push("Content-Disposition: form-data; name=\"title\"\r\n")
+    expected.push("\r\n")
+    expected.push("Crimson Phase 6\r\n")
+    expected.push("------CrimsonTestBoundary\r\n")
+    expected.push("Content-Disposition: form-data; name=\"upload\"; filename=\"notes.txt\"\r\n")
+    expected.push("Content-Type: text/plain\r\n")
+    expected.push("\r\n")
+    expected.push("Hello file!\r\n")
+    expected.push("------CrimsonTestBoundary--\r\n")
+    assert body == expected
+
+    // Empty parts list still emits valid closing boundary delimiter
+    let (empty_ct, empty_body) = encode_multipart_form([], "B0")
+    assert empty_ct == "multipart/form-data; boundary=B0"
+    assert empty_body == "--B0--\r\n"
+}
+
+test "encode_multipart_form strips CRLF and quotes from names, filenames, content_type, and boundary" {
+    let (ct, body) = encode_multipart_form([
+        MultipartPart {
+            name: "field\"\r\nX-Injected: 1"
+            filename: "bad\"\r\nContent-Type: text/html\n.txt"
+            content_type: "text/plain\r\nX-Evil: yes"
+            data: "payload"
+        }
+    ], "B1\r\n; evil=\"x\"")
+
+    assert !ct.contains("\r")
+    assert !ct.contains("\n")
+    assert !ct.contains("\"")
+    assert ct == "multipart/form-data; boundary=B1evil=x"
+
+    // Header lines must NOT contain injected headers or broken quotes
+    assert !body.contains("\r\nX-Injected:")
+    assert !body.contains("\r\nX-Evil:")
+    assert body.contains("name=\"fieldX-Injected: 1\"; filename=\"badContent-Type: text/html.txt\"\r\n")
+    assert body.contains("Content-Type: text/plainX-Evil: yes\r\n")
+    assert body.contains("\r\n\r\npayload\r\n")
+
+    // Empty/invalid boundary falls back to safe non-empty default boundary
+    let (def_ct, def_body) = encode_multipart_form([], " \r\n\" ")
+    assert def_ct.starts_with("multipart/form-data; boundary=")
+    assert def_ct.len() > "multipart/form-data; boundary=".len()
+    assert def_body.ends_with("--\r\n")
+}
+
+test "apply_redirect_semantics enforces RFC 9110 for 301 and 302 (POST -> GET, others preserved)" {
+    // 301 on POST -> GET with body and content_type cleared
+    let t301_post = apply_redirect_semantics(301u16, "POST", "a=1", "application/x-www-form-urlencoded")
+    assert t301_post == RedirectTransition { method: "GET", body: "", content_type: "", body_cleared: true }
+
+    // 302 on lowercase post -> GET with body and content_type cleared
+    let t302_post = apply_redirect_semantics(302u16, "post", "{\"k\":1}", "application/json")
+    assert t302_post == RedirectTransition { method: "GET", body: "", content_type: "", body_cleared: true }
+
+    // 301/302 on PUT/DELETE/PATCH/HEAD preserve original method and payload
+    let t301_put = apply_redirect_semantics(301u16, "PUT", "data", "text/plain")
+    assert t301_put == RedirectTransition { method: "PUT", body: "data", content_type: "text/plain", body_cleared: false }
+
+    let t302_head = apply_redirect_semantics(302u16, "HEAD", "", "")
+    assert t302_head == RedirectTransition { method: "HEAD", body: "", content_type: "", body_cleared: false }
+}
+
+test "apply_redirect_semantics enforces RFC 9110 for 303 (non-GET/HEAD -> GET, HEAD preserved)" {
+    let t_post = apply_redirect_semantics(303u16, "POST", "a=1", "application/x-www-form-urlencoded")
+    assert t_post == RedirectTransition { method: "GET", body: "", content_type: "", body_cleared: true }
+
+    let t_put = apply_redirect_semantics(303u16, "PUT", "{\"x\":1}", "application/json")
+    assert t_put == RedirectTransition { method: "GET", body: "", content_type: "", body_cleared: true }
+
+    let t_del = apply_redirect_semantics(303u16, "DELETE", "id=9", "text/plain")
+    assert t_del == RedirectTransition { method: "GET", body: "", content_type: "", body_cleared: true }
+
+    let t_patch = apply_redirect_semantics(303u16, "PATCH", "op=add", "application/json")
+    assert t_patch == RedirectTransition { method: "GET", body: "", content_type: "", body_cleared: true }
+
+    let t_head = apply_redirect_semantics(303u16, "HEAD", "", "")
+    assert t_head == RedirectTransition { method: "HEAD", body: "", content_type: "", body_cleared: true }
+}
+
+test "apply_redirect_semantics enforces RFC 9110 for 307 and 308 (preserves method, body, content_type)" {
+    let t307_post = apply_redirect_semantics(307u16, "POST", "k=v", "application/x-www-form-urlencoded")
+    assert t307_post == RedirectTransition {
+        method: "POST"
+        body: "k=v"
+        content_type: "application/x-www-form-urlencoded"
+        body_cleared: false
+    }
+
+    let t308_put = apply_redirect_semantics(308u16, "PUT", "{\"v\":2}", "application/json")
+    assert t308_put == RedirectTransition {
+        method: "PUT"
+        body: "{\"v\":2}"
+        content_type: "application/json"
+        body_cleared: false
+    }
+
+    let t307_patch = apply_redirect_semantics(307u16, "patch", "diff", "text/plain")
+    assert t307_patch == RedirectTransition {
+        method: "PATCH"
+        body: "diff"
+        content_type: "text/plain"
+        body_cleared: false
+    }
+
+    let t308_del = apply_redirect_semantics(308u16, "DELETE", "reason=stale", "text/plain")
+    assert t308_del == RedirectTransition {
+        method: "DELETE"
+        body: "reason=stale"
+        content_type: "text/plain"
+        body_cleared: false
+    }
+}
+
+test "fetch_method and post_url block SSRF targets (localhost, loopback, metadata, private IPs, file) with zero requests" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        assert fetch_method("POST", "http://localhost:8080/login", RequestBody.new("a=1", "text/plain"), mut jar).is_err()
+        assert fetch_method("POST", "http://127.0.0.1/secret", RequestBody.new("a=1", "text/plain"), mut jar).is_err()
+        assert fetch_method("PUT", "http://169.254.169.254/latest/meta-data/", RequestBody.empty(), mut jar).is_err()
+        assert fetch_method("DELETE", "http://10.0.0.1/admin", RequestBody.empty(), mut jar).is_err()
+        assert fetch_method("PATCH", "http://192.168.1.1/cfg", RequestBody.empty(), mut jar).is_err()
+        assert fetch_method("HEAD", "http://172.16.0.5/status", RequestBody.empty(), mut jar).is_err()
+        assert fetch_method("GET", "http://[::1]/internal", RequestBody.empty(), mut jar).is_err()
+        assert post_url("file:///etc/passwd", "x=1", "text/plain").is_err()
+        assert post_url("http://127.0.0.1:9000/api", "{}", "application/json").is_err()
+        assert post_form("http://169.254.169.254/token", [FormField { name: "k", value: "v" }], mut jar).is_err()
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Unsupported / injected HTTP methods rejected before network I/O
+        assert fetch_method("TRACE", "https://api.example/x", RequestBody.empty(), mut jar).is_err()
+        assert fetch_method("", "https://api.example/x", RequestBody.empty(), mut jar).is_err()
+        assert fetch_method("POST\r\nX-Bad: 1", "https://api.example/x", RequestBody.empty(), mut jar).is_err()
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "fetch_method supports POST, PUT, DELETE, PATCH, and HEAD end-to-end" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/items", 201u16, "created")
+        http.ClientStubCtrl.on_put("/items/1", 200u16, "replaced")
+        http.ClientStubCtrl.on_patch("/items/1", 200u16, "patched")
+        http.ClientStubCtrl.on_delete("/items/1", 204u16, "")
+        http.ClientStubCtrl.on_head("/items/1", 200u16)
+
+        let jar = CookieJar.new()
+        let .Ok(r_post) = fetch_method("POST", "https://api.example/items", RequestBody.new("{\"n\":1}", "application/json"), mut jar) else { assert false; return }
+        assert r_post.status == 201u16 && r_post.body_text() == "created"
+
+        let .Ok(r_put) = fetch_method("PUT", "https://api.example/items/1", RequestBody.new("{\"n\":2}", "application/json"), mut jar) else { assert false; return }
+        assert r_put.status == 200u16 && r_put.body_text() == "replaced"
+
+        let .Ok(r_patch) = fetch_method("PATCH", "https://api.example/items/1", RequestBody.new("{\"n\":3}", "application/merge-patch+json"), mut jar) else { assert false; return }
+        assert r_patch.status == 200u16 && r_patch.body_text() == "patched"
+
+        let .Ok(r_del) = fetch_method("DELETE", "https://api.example/items/1", RequestBody.empty(), mut jar) else { assert false; return }
+        assert r_del.status == 204u16
+
+        let .Ok(r_head) = fetch_method("HEAD", "https://api.example/items/1", RequestBody.empty(), mut jar) else { assert false; return }
+        assert r_head.status == 200u16 && r_head.body.is_empty()
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5u64
+        assert reqs[0u64].method == http.Method.Post && t_req_body_text(reqs[0u64]) == "{\"n\":1}"
+        assert reqs[1u64].method == http.Method.Put && t_req_body_text(reqs[1u64]) == "{\"n\":2}"
+        assert reqs[2u64].method == http.Method.Patch && (reqs[2u64].headers.get("content-type") ?? "") == "application/merge-patch+json"
+        assert reqs[3u64].method == http.Method.Delete
+        assert reqs[4u64].method == http.Method.Head
+        assert (reqs[0u64].headers.get("accept-encoding") ?? "") == "gzip, deflate, br"
+    }
+}
+
+test "fetch_method enforces 301/302/303 redirect rewrite to GET and clears body and Content-Type" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+
+        // POST -> 302 -> GET (clears body & Content-Type)
+        let h302 = make_stub_headers([HeaderPair { name: "Location", value: "/done-302" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/submit-302" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move h302, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/done-302", 200u16, "After 302")
+        let .Ok(r302) = fetch_method("POST", "https://forms.example/submit-302", RequestBody.new("a=1&b=2", "application/x-www-form-urlencoded"), mut jar) else { assert false; return }
+        assert r302.status == 200u16 && r302.body_text() == "After 302"
+
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 2u64
+        assert reqs1[0u64].method == http.Method.Post
+        assert t_req_body_text(reqs1[0u64]) == "a=1&b=2"
+        assert (reqs1[0u64].headers.get("content-type") ?? "") == "application/x-www-form-urlencoded"
+        assert reqs1[1u64].method == http.Method.Get
+        assert t_req_body_text(reqs1[1u64]) == ""
+        assert reqs1[1u64].headers.get("content-type").is_none()
+
+        // PUT -> 303 -> GET (non-GET/HEAD rewritten to GET, body & Content-Type cleared)
+        http.ClientStubCtrl.clear_requests()
+        let h303 = make_stub_headers([HeaderPair { name: "Location", value: "/done-303" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Put)
+            matcher: http.StubMatch.Exact { path: "/put-303" }
+            reply: http.StubReply.Ok { status: 303u16, headers: move h303, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/done-303", 200u16, "After 303")
+        let .Ok(r303) = fetch_method("PUT", "https://forms.example/put-303", RequestBody.new("{\"x\":9}", "application/json"), mut jar) else { assert false; return }
+        assert r303.status == 200u16 && r303.body_text() == "After 303"
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2u64
+        assert reqs2[0u64].method == http.Method.Put
+        assert reqs2[1u64].method == http.Method.Get
+        assert t_req_body_text(reqs2[1u64]) == ""
+        assert reqs2[1u64].headers.get("content-type").is_none()
+
+        // HEAD -> 303 -> stays HEAD per RFC 9110 §15.4.4
+        http.ClientStubCtrl.clear_requests()
+        let h303_head = make_stub_headers([HeaderPair { name: "Location", value: "/head-final" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Head)
+            matcher: http.StubMatch.Exact { path: "/head-303" }
+            reply: http.StubReply.Ok { status: 303u16, headers: move h303_head, body: [] }
+        })
+        http.ClientStubCtrl.on_head("/head-final", 200u16)
+        let .Ok(r_head) = fetch_method("HEAD", "https://forms.example/head-303", RequestBody.empty(), mut jar) else { assert false; return }
+        assert r_head.status == 200u16
+        let reqs3 = http.ClientStubCtrl.requests()
+        assert reqs3.len() == 2u64
+        assert reqs3[0u64].method == http.Method.Head
+        assert reqs3[1u64].method == http.Method.Head
+    }
+}
+
+test "fetch_method preserves method, body, and Content-Type across 307 and 308 redirects" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+
+        // POST -> 307 -> POST (exact body & Content-Type preserved)
+        let h307 = make_stub_headers([HeaderPair { name: "Location", value: "/v2/submit" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/v1/submit" }
+            reply: http.StubReply.Ok { status: 307u16, headers: move h307, body: [] }
+        })
+        http.ClientStubCtrl.on_post("/v2/submit", 200u16, "POST preserved")
+        let .Ok(r307) = fetch_method("POST", "https://api.example/v1/submit", RequestBody.new("{\"ok\":1}", "application/json"), mut jar) else { assert false; return }
+        assert r307.status == 200u16 && r307.body_text() == "POST preserved"
+        let reqs1 = http.ClientStubCtrl.requests()
+        assert reqs1.len() == 2u64
+        assert reqs1[1u64].method == http.Method.Post
+        assert t_req_body_text(reqs1[1u64]) == "{\"ok\":1}"
+        assert (reqs1[1u64].headers.get("content-type") ?? "") == "application/json"
+
+        // PUT -> 308 -> PUT (exact body & Content-Type preserved)
+        http.ClientStubCtrl.clear_requests()
+        let h308 = make_stub_headers([HeaderPair { name: "Location", value: "/v2/resource" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Put)
+            matcher: http.StubMatch.Exact { path: "/v1/resource" }
+            reply: http.StubReply.Ok { status: 308u16, headers: move h308, body: [] }
+        })
+        http.ClientStubCtrl.on_put("/v2/resource", 200u16, "PUT preserved")
+        let .Ok(r308) = fetch_method("PUT", "https://api.example/v1/resource", RequestBody.new("body-v2", "text/plain"), mut jar) else { assert false; return }
+        assert r308.status == 200u16 && r308.body_text() == "PUT preserved"
+        let reqs2 = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2u64
+        assert reqs2[1u64].method == http.Method.Put
+        assert t_req_body_text(reqs2[1u64]) == "body-v2"
+        assert (reqs2[1u64].headers.get("content-type") ?? "") == "text/plain"
+    }
+}
+
+test "post_form encodes fields, persists Set-Cookie on 303 redirect hop, and blocks redirect SSRF and downgrade" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let login_redir = make_stub_headers([
+            HeaderPair { name: "Location", value: "/dashboard" }
+            HeaderPair { name: "Set-Cookie", value: "auth=sid42; Path=/; Secure" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/login" }
+            reply: http.StubReply.Ok { status: 303u16, headers: move login_redir, body: [] }
+        })
+        let dash_hdrs = make_stub_headers([
+            HeaderPair { name: "Set-Cookie", value: "prefs=compact; Path=/; Secure" }
+            HeaderPair { name: "Content-Type", value: "text/html" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/dashboard" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move dash_hdrs, body: std.bytes.of_str("<h1>Welcome</h1>") }
+        })
+
+        let .Ok(resp) = post_form("https://app.example/login", [
+            FormField { name: "user", value: "luke horn" }
+            FormField { name: "note", value: "a&b" }
+        ], mut jar) else { assert false; return }
+        assert resp.status == 200u16 && resp.body_text() == "<h1>Welcome</h1>"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0u64].method == http.Method.Post
+        assert (reqs[0u64].headers.get("content-type") ?? "") == "application/x-www-form-urlencoded"
+        assert t_req_body_text(reqs[0u64]) == "user=luke+horn&note=a%26b"
+        assert reqs[1u64].method == http.Method.Get
+        assert (reqs[1u64].headers.get("cookie") ?? "") == "auth=sid42"
+        assert jar.len() == 2u64
+
+        // Redirect from POST to private IP MUST be blocked
+        http.ClientStubCtrl.clear_requests()
+        let evil_redir = make_stub_headers([HeaderPair { name: "Location", value: "http://169.254.169.254/latest/meta-data/" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/evil-bounce" }
+            reply: http.StubReply.Ok { status: 307u16, headers: move evil_redir, body: [] }
+        })
+        assert post_url("https://app.example/evil-bounce", "k=v", "text/plain").is_err()
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // HTTPS -> HTTP downgrade redirect on POST MUST be blocked
+        http.ClientStubCtrl.clear_requests()
+        let down_redir = make_stub_headers([HeaderPair { name: "Location", value: "http://app.example/insecure" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/downgrade-post" }
+            reply: http.StubReply.Ok { status: 307u16, headers: move down_redir, body: [] }
+        })
+        assert post_url("https://app.example/downgrade-post", "secret=1", "text/plain").is_err()
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "post_url automatically decompresses gzip response bodies" {
+    provide { http.Client.Stub(.empty()) } {
+        let plain = "Compressed POST JSON response: {\"status\":\"ok\",\"items\":[1,2,3]}"
+        let gz = t_make_gzip(std.bytes.of_str(plain).view_of())
+        let hdrs = make_stub_headers([
+            HeaderPair { name: "Content-Type", value: "application/json" }
+            HeaderPair { name: "Content-Encoding", value: "gzip" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/api/echo" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move hdrs, body: move gz }
+        })
+        let .Ok(resp) = post_url("https://api.example/api/echo", "{\"ping\":true}", "application/json") else {
+            assert false
+            return
+        }
+        assert resp.status == 200u16
+        assert resp.body_text() == plain
+    }
+}
+
+test "fetch_method chained redirect 307 then 303 preserves POST on hop 1, switches to GET on hop 2, and chains cookies" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let h1 = make_stub_headers([
+            HeaderPair { name: "Location", value: "/step2" }
+            HeaderPair { name: "Set-Cookie", value: "c1=hop1; Path=/; Secure" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/step1" }
+            reply: http.StubReply.Ok { status: 307u16, headers: move h1, body: [] }
+        })
+        let h2 = make_stub_headers([
+            HeaderPair { name: "Location", value: "/final" }
+            HeaderPair { name: "Set-Cookie", value: "c2=hop2; Path=/; Secure" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/step2" }
+            reply: http.StubReply.Ok { status: 303u16, headers: move h2, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/final", 200u16, "Chain Complete")
+
+        let .Ok(resp) = fetch_method("POST", "https://chain.example/step1", RequestBody.new("payload=1", "application/x-www-form-urlencoded"), mut jar) else {
+            assert false
+            return
+        }
+        assert resp.status == 200u16 && resp.body_text() == "Chain Complete"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        // Hop 1 (307): POST + body + Content-Type + c1 cookie
+        assert reqs[1u64].method == http.Method.Post
+        assert t_req_body_text(reqs[1u64]) == "payload=1"
+        assert (reqs[1u64].headers.get("content-type") ?? "") == "application/x-www-form-urlencoded"
+        assert (reqs[1u64].headers.get("cookie") ?? "").contains("c1=hop1")
+        // Hop 2 (303): GET + empty body + no Content-Type + both c1 and c2 cookies
+        assert reqs[2u64].method == http.Method.Get
+        assert t_req_body_text(reqs[2u64]) == ""
+        assert reqs[2u64].headers.get("content-type").is_none()
+        let final_cookie = reqs[2u64].headers.get("cookie") ?? ""
+        assert final_cookie.contains("c1=hop1") && final_cookie.contains("c2=hop2")
+    }
+}
+
+test "fetch_method handles 301 POST rewrite to GET and preserves custom Content-Type stripping on redirect" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let h301 = make_stub_headers([HeaderPair { name: "Location", value: "/after-301" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/old-post" }
+            reply: http.StubReply.Ok { status: 301u16, headers: move h301, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/after-301", 200u16, "Moved")
+
+        let opts = RequestOptions {
+            method: "POST"
+            headers: [
+                HeaderPair { name: "Content-Type", value: "application/json" }
+                HeaderPair { name: "Proxy-Authorization", value: "Basic secret" }
+            ]
+            body: std.bytes.of_str("{\"a\":1}")
+            content_type: "application/json"
+        }
+        let resp = fetch_with_options("https://origin-a.example/old-post", opts, mut jar)
+        assert resp.status == 200u16 && resp.body_text() == "Moved"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1u64].method == http.Method.Get
+        assert t_req_body_text(reqs[1u64]) == ""
+        assert reqs[1u64].headers.get("content-type").is_none()
+    }
+}
+
+test "fetch_with_options strips Proxy-Authorization and Authorization on cross-origin redirect" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let xh = make_stub_headers([HeaderPair { name: "Location", value: "https://origin-b.example/target" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/start-x" }
+            reply: http.StubReply.Ok { status: 302u16, headers: move xh, body: [] }
+        })
+        http.ClientStubCtrl.on_get("/target", 200u16, "OK")
+
+        let opts = RequestOptions {
+            headers: [
+                HeaderPair { name: "Authorization", value: "Bearer tok1" }
+                HeaderPair { name: "Proxy-Authorization", value: "Basic tok2" }
+                HeaderPair { name: "X-Custom", value: "keep-me" }
+            ]
+        }
+        let resp = fetch_with_options("https://origin-a.example/start-x", opts, mut jar)
+        assert resp.status == 200u16
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[1u64].headers.get("authorization").is_none()
+        assert reqs[1u64].headers.get("proxy-authorization").is_none()
+        assert (reqs[1u64].headers.get("x-custom") ?? "") == "keep-me"
+    }
+}
+
+test "fetch_method enforces max redirect hop cap on infinite redirect loops" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        let lh = make_stub_headers([HeaderPair { name: "Location", value: "/inf" }])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Post)
+            matcher: http.StubMatch.Exact { path: "/inf" }
+            reply: http.StubReply.Ok { status: 307u16, headers: move lh, body: [] }
+        })
+        let res = fetch_method("POST", "https://loop.example/inf", RequestBody.new("x=1", "text/plain"), mut jar)
+        assert res.is_err()
+        assert http.ClientStubCtrl.request_count() == 11u64
+    }
+}
+
+test "post_url submits multipart form payload cleanly with boundary Content-Type" {
+    provide { http.Client.Stub(.empty()) } {
+        let (ct, body) = encode_multipart_form([
+            MultipartPart { name: "desc", filename: "", content_type: "", data: "Avatar upload" }
+            MultipartPart { name: "file", filename: "a.txt", content_type: "text/plain", data: "hello" }
+        ], "CRIMSONBND99")
+        http.ClientStubCtrl.on_post("/upload", 201u16, "uploaded")
+
+        let .Ok(resp) = post_url("https://files.example/upload", body, ct) else {
+            assert false
+            return
+        }
+        assert resp.status == 201u16 && resp.body_text() == "uploaded"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert (reqs[0u64].headers.get("content-type") ?? "") == "multipart/form-data; boundary=CRIMSONBND99"
+        assert t_req_body_text(reqs[0u64]).contains("filename=\"a.txt\"")
+        assert t_req_body_text(reqs[0u64]).ends_with("--CRIMSONBND99--\r\n")
+    }
+}
+
+test "fetch_method returns HTTP 4xx/5xx responses as Ok with status and decompresses deflate responses" {
+    provide { http.Client.Stub(.empty()) } {
+        let jar = CookieJar.new()
+        http.ClientStubCtrl.on_post("/missing", 404u16, "not found")
+        let .Ok(r404) = fetch_method("POST", "https://api.example/missing", RequestBody.empty(), mut jar) else {
+            assert false
+            return
+        }
+        assert r404.status == 404u16 && r404.body_text() == "not found"
+
+        let msg = "Deflated PUT response payload from Crimson Phase 6!"
+        let z_bytes = std.compress.deflate.deflate_zlib(std.bytes.of_str(msg).view_of())
+        let hdrs = make_stub_headers([
+            HeaderPair { name: "Content-Type", value: "text/plain" }
+            HeaderPair { name: "Content-Encoding", value: "deflate" }
+        ])
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Put)
+            matcher: http.StubMatch.Exact { path: "/deflated" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move hdrs, body: move z_bytes }
+        })
+        let .Ok(r_def) = fetch_method("PUT", "https://api.example/deflated", RequestBody.new("in", "text/plain"), mut jar) else {
+            assert false
+            return
+        }
+        assert r_def.status == 200u16 && r_def.body_text() == msg
+    }
+}

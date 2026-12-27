@@ -31,6 +31,10 @@ pub struct LayoutBox {
     pub svg_markup: str = ""
     pub scroll_width: f32 = 0.0
     pub scroll_height: f32 = 0.0
+    pub is_canvas: bool = false
+    pub sticky_min_y: f32 = 0.0
+    pub sticky_max_y: f32 = 0.0
+    pub has_sticky_bounds: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -68,6 +72,8 @@ priv struct LayoutOverrides {
     collapse_border_left: bool = false
     collapse_border_right: bool = false
     collapse_border_bottom: bool = false
+    suppress_auto_margins: bool = false
+    ignore_explicit_height: bool = false
 }
 
 @derive(Copy)
@@ -100,6 +106,10 @@ priv fn alloc_box(mut boxes: Vec<LayoutBox>, styles: crimson.css.StyleTable, nod
         svg_markup: ""
         scroll_width: 0.0
         scroll_height: 0.0
+        is_canvas: false
+        sticky_min_y: 0.0
+        sticky_max_y: 0.0
+        has_sticky_bounds: false
     })
     id
 }
@@ -140,6 +150,10 @@ priv fn shift_subtree(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId, dx: f32
     boxes[idx].padding_rect = boxes[idx].padding_rect.offset(dx, dy)
     boxes[idx].border_rect = boxes[idx].border_rect.offset(dx, dy)
     boxes[idx].margin_rect = boxes[idx].margin_rect.offset(dx, dy)
+    if boxes[idx].has_sticky_bounds {
+        boxes[idx].sticky_min_y += dy
+        boxes[idx].sticky_max_y += dy
+    }
     let rn = boxes[idx].text_runs.len()
     for i in 0..rn {
         boxes[idx].text_runs[i].x += dx
@@ -575,6 +589,11 @@ priv fn estimate_content_min_max_width(doc: crimson.dom.Document, styles: crimso
             if tag == "svg" {
                 let aw = parse_html_dim(doc.get_attr(id, "width") ?? "0")
                 let iw = if aw > 0.0 { aw + extra } else { 32.0 + extra }
+                return (iw, iw)
+            }
+            if tag == "canvas" {
+                let aw = parse_html_dim(doc.get_attr(id, "width") ?? "0")
+                let iw = if aw > 0.0 { aw + extra } else { 300.0 + extra }
                 return (iw, iw)
             }
             if tag == "input" || tag == "textarea" || tag == "select" || tag == "button" {
@@ -1933,8 +1952,14 @@ priv fn layout_node_with_floats(
     if ov.collapse_border_right { st.border_right = 0.0 }
     if ov.collapse_border_bottom { st.border_bottom = 0.0 }
     if ov.collapse_border_left { st.border_left = 0.0 }
+    if ov.ignore_explicit_height { st.height = .Auto }
 
     let tag = doc.nodes[node_id.index()].tag.clone()
+    // CSS 2.1 §8.3: vertical margins do not apply to non-replaced `display: inline` boxes (e.g. `li { display: inline }`)
+    if st.display is .Inline && !is_inline_atomic_tag(tag) {
+        st.margin_top = 0.0
+        st.margin_bottom = 0.0
+    }
     let box_id = alloc_box(mut boxes, styles, node_id, tag, st)
     let horiz_extra = st.padding_left + st.padding_right + st.border_left + st.border_right
     let vert_extra = st.padding_top + st.padding_bottom + st.border_top + st.border_bottom
@@ -1964,7 +1989,7 @@ priv fn layout_node_with_floats(
     // Compute horizontal position (including `margin: 0 auto` centering!)
     let margin_l = st.margin_left
     let outer_border_w = cw + horiz_extra
-    if !ov.has_forced_bw {
+    if !ov.has_forced_bw && !ov.suppress_auto_margins {
         if st.margin_left_auto && st.margin_right_auto && outer_border_w < avail_w {
             margin_l = (avail_w - outer_border_w) * 0.5
         } else if st.margin_left_auto && outer_border_w < avail_w {
@@ -2049,6 +2074,50 @@ priv fn layout_node_with_floats(
             nat_h
         }
         let final_h = if ov.has_forced_bh { crimson.core.max_f32(0.0, ov.forced_bh - vert_extra) } else { resolve_height(st, ih, avail_h) }
+        set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
+        return box_id
+    }
+
+    if tag == "canvas" {
+        boxes[box_id.index()].is_canvas = true
+        boxes[box_id.index()].img_src = "crimson-canvas:${node_id.index()}"
+        let attr_w = parse_html_dim(doc.get_attr(node_id, "width") ?? "0")
+        let attr_h = parse_html_dim(doc.get_attr(node_id, "height") ?? "0")
+        let nat_w = if attr_w > 0.0 { attr_w } else { 300.0 }
+        let nat_h = if attr_h > 0.0 { attr_h } else { 150.0 }
+        let final_w = if ov.has_forced_bw || has_ar_width {
+            cw
+        } else if st.width.is_auto() {
+            let iw = if height_is_definite(st.height, avail_h) {
+                let h_res = resolve_height(st, nat_h, avail_h)
+                if st.aspect_ratio > 0.0 {
+                    aspect_ratio_content_w(st, h_res)
+                } else {
+                    h_res * (nat_w / nat_h)
+                }
+            } else {
+                nat_w
+            }
+            clamp_content_width(st, crimson.core.min_f32(cw, iw), avail_w)
+        } else {
+            cw
+        }
+        let ih = if st.height.is_auto() {
+            if st.aspect_ratio > 0.0 {
+                aspect_ratio_content_h(st, final_w)
+            } else if !st.width.is_auto() || ov.has_forced_bw {
+                final_w * (nat_h / nat_w)
+            } else {
+                nat_h
+            }
+        } else {
+            nat_h
+        }
+        let final_h = if ov.has_forced_bh {
+            crimson.core.max_f32(0.0, ov.forced_bh - vert_extra)
+        } else {
+            resolve_height(st, ih, avail_h)
+        }
         set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
         return box_id
     }
@@ -2247,7 +2316,7 @@ priv fn layout_node_with_floats(
             max_used_w = cw
         }
     } else if st.display is .Flex {
-        let (fh, fw) = layout_flex_container(doc, styles, fonts, mut boxes, box_id, st, kids, cx, cy, cw, child_avail_h, def_h_opt, child_ctx, mut abs_kids, depth)
+        let (fh, fw) = layout_flex_container(doc, styles, fonts, mut boxes, box_id, st, kids, cx, cy, cw, child_avail_h, avail_h, def_h_opt, child_ctx, mut abs_kids, depth)
         content_h = fh
         max_used_w = fw
     } else {
@@ -2313,7 +2382,7 @@ priv fn layout_node_with_floats(
         resolve_height(st, eff_content_h, avail_h)
     }
     set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
-    if !ov.has_forced_bw && st.margin_left_auto && st.margin_right_auto && final_w < cw {
+    if !ov.has_forced_bw && !ov.suppress_auto_margins && st.margin_left_auto && st.margin_right_auto && final_w < cw {
         let final_outer = final_w + horiz_extra
         if final_outer < avail_w {
             let want_ml = (avail_w - final_outer) * 0.5
@@ -2412,6 +2481,24 @@ priv fn apply_transforms(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId) {
     }
 }
 
+priv fn populate_sticky_bounds(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId) {
+    if id.is_none() || id.index() >= boxes.len() { return }
+    let idx = id.index()
+    let p_min_y = boxes[idx].content_rect.y
+    let p_max_y = boxes[idx].content_rect.bottom()
+    let kids = boxes[idx].children.clone()
+    for k in kids {
+        if k.is_some() && k.index() < boxes.len() {
+            if boxes[k.index()].style.position is .Sticky {
+                boxes[k.index()].sticky_min_y = p_min_y
+                boxes[k.index()].sticky_max_y = p_max_y
+                boxes[k.index()].has_sticky_bounds = true
+            }
+            populate_sticky_bounds(mut boxes, k)
+        }
+    }
+}
+
 /// Lay out `doc` with `styles` and TrueType `fonts` into a viewport of `(viewport_w, viewport_h)`.
 pub fn layout_document_with_fonts(doc: crimson.dom.Document, styles: crimson.css.StyleTable, fonts: crimson.font.FontSet, viewport_w: f32, viewport_h: f32) -> LayoutTree {
     let boxes: Vec<LayoutBox> = []
@@ -2428,6 +2515,7 @@ pub fn layout_document_with_fonts(doc: crimson.dom.Document, styles: crimson.css
     let root = layout_node_with_floats(doc, styles, fonts, mut boxes, start_node, 0.0, 0.0, viewport_w, viewport_h, false, ctx, LayoutOverrides {}, mut root_floats, 0u64)
     if root.is_some() {
         apply_transforms(mut boxes, root)
+        populate_sticky_bounds(mut boxes, root)
     }
     let content_h = if root.is_some() && root.index() < boxes.len() {
         let (_, overflow_b) = measure_content_overflow_extent(boxes, root, 0u64)

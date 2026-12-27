@@ -1,0 +1,305 @@
+/// Queued host `fetch(url, init?)` bridge (strictly `caps: []`, zero `unsafe`):
+/// queues outgoing HTTP requests as `PendingFetch` records and returns real JS `Promise`s
+/// that the host resolves or rejects via `JsSession.resolve_fetch` / `JsSession.reject_fetch`.
+namespace crimson.js
+
+@derive(Eq, Show)
+pub struct PendingFetch {
+    pub id: u64
+    pub url: str
+    pub method: str
+    pub body: str
+    pub content_type: str
+}
+
+priv struct InFlightFetch {
+    id: u64
+    url: str
+    promise_oid: crimson.core.ObjId
+}
+
+priv fn clone_pending_fetch(f: PendingFetch) -> PendingFetch {
+    PendingFetch {
+        id: f.id
+        url: f.url.clone()
+        method: f.method.clone()
+        body: f.body.clone()
+        content_type: f.content_type.clone()
+    }
+}
+
+priv fn http_status_text(status: u16) -> str {
+    if status == 200u16 { return "OK" }
+    if status == 201u16 { return "Created" }
+    if status == 202u16 { return "Accepted" }
+    if status == 204u16 { return "No Content" }
+    if status == 206u16 { return "Partial Content" }
+    if status == 301u16 { return "Moved Permanently" }
+    if status == 302u16 { return "Found" }
+    if status == 304u16 { return "Not Modified" }
+    if status == 307u16 { return "Temporary Redirect" }
+    if status == 308u16 { return "Permanent Redirect" }
+    if status == 400u16 { return "Bad Request" }
+    if status == 401u16 { return "Unauthorized" }
+    if status == 403u16 { return "Forbidden" }
+    if status == 404u16 { return "Not Found" }
+    if status == 405u16 { return "Method Not Allowed" }
+    if status == 408u16 { return "Request Timeout" }
+    if status == 409u16 { return "Conflict" }
+    if status == 422u16 { return "Unprocessable Entity" }
+    if status == 429u16 { return "Too Many Requests" }
+    if status == 500u16 { return "Internal Server Error" }
+    if status == 502u16 { return "Bad Gateway" }
+    if status == 503u16 { return "Service Unavailable" }
+    if status == 504u16 { return "Gateway Timeout" }
+    ""
+}
+
+priv fn extract_content_type_from_headers(mut vm: Vm, headers_val: JsVal, depth: u64) -> str {
+    let h_oid = match headers_val {
+        .Obj { id } => id
+        _ => return ""
+    }
+    if h_oid.is_none() || h_oid.index() >= vm.heap.objects.len() { return "" }
+    let hi = h_oid.index()
+    if vm.heap.objects[hi].obj_kind == OBJ_MAP {
+        let n = vm.heap.objects[hi].map_keys.len()
+        for i in 0..n {
+            let ks = vm.heap.val_to_string(vm.heap.objects[hi].map_keys[i])
+            if crimson.core.ascii_lower(ks) == "content-type" {
+                return vm.heap.val_to_string(vm.heap.objects[hi].map_vals[i])
+            }
+        }
+        return ""
+    }
+    if vm.heap.objects[hi].is_array {
+        let n = vm.heap.objects[hi].elements.len()
+        for i in 0..n {
+            let pair = vm.heap.objects[hi].elements[i]
+            if pair is .Obj { id: poid } && poid.is_some() && poid.index() < vm.heap.objects.len()
+                && vm.heap.objects[poid.index()].is_array && vm.heap.objects[poid.index()].elements.len() >= 2u64 {
+                let ks = vm.heap.val_to_string(vm.heap.objects[poid.index()].elements[0u64])
+                if crimson.core.ascii_lower(ks) == "content-type" {
+                    return vm.heap.val_to_string(vm.heap.objects[poid.index()].elements[1u64])
+                }
+            }
+        }
+        return ""
+    }
+    let keys = vm_own_keys(mut vm, h_oid, depth + 1u64)
+    if vm.has_exception { return "" }
+    for k in keys {
+        if k.is_sym { continue }
+        if crimson.core.ascii_lower(k.name) == "content-type" {
+            let v = vm_get_property(mut vm, headers_val, k, headers_val, depth + 1u64)
+            if vm.has_exception { return "" }
+            return vm.heap.val_to_string(v)
+        }
+    }
+    ""
+}
+
+priv fn call_fetch_global(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    if args.is_empty() {
+        let err = make_error_obj(mut vm, "TypeError", [vm.heap.intern_str("Failed to execute 'fetch': 1 argument required")])
+        vm_reject_promise(mut vm, p_oid, err)
+        return .Obj { id: p_oid }
+    }
+    let url = vm.heap.val_to_string(args[0u64])
+    let method = "GET"
+    let body = ""
+    let content_type = ""
+    if args.len() >= 2u64 && args[1u64] is .Obj { id: init_oid } && init_oid.is_some()
+        && init_oid.index() < vm.heap.objects.len() {
+        let init_v = args[1u64]
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: p_oid })
+        vm.temp_roots.push(init_v)
+        let m_v = vm_get_property(mut vm, init_v, PropKey.from_str("method"), init_v, depth + 1u64)
+        if !vm.has_exception && !(m_v is .Undefined) && !(m_v is .Null) {
+            let ms = vm.heap.val_to_string(m_v).trim()
+            if !ms.is_empty() {
+                method = ascii_upper_str(ms)
+            }
+        }
+        if !vm.has_exception {
+            let b_v = vm_get_property(mut vm, init_v, PropKey.from_str("body"), init_v, depth + 1u64)
+            if !vm.has_exception && !(b_v is .Undefined) && !(b_v is .Null) {
+                body = vm.heap.val_to_string(b_v)
+            }
+        }
+        if !vm.has_exception {
+            let h_v = vm_get_property(mut vm, init_v, PropKey.from_str("headers"), init_v, depth + 1u64)
+            if !vm.has_exception && !(h_v is .Undefined) && !(h_v is .Null) {
+                content_type = extract_content_type_from_headers(mut vm, h_v, depth + 1u64)
+            }
+        }
+        vm_truncate_temp_roots(mut vm, saved)
+        if vm.has_exception {
+            let err = vm.exception_val
+            vm.has_exception = false
+            vm.exception_val = .Undefined
+            vm_reject_promise(mut vm, p_oid, err)
+            return .Obj { id: p_oid }
+        }
+    }
+
+    let fid = vm.next_fetch_id
+    vm.next_fetch_id += 1u64
+    vm.pending_fetches.push(PendingFetch {
+        id: fid
+        url: url.clone()
+        method
+        body
+        content_type
+    })
+    vm.in_flight_fetches.push(InFlightFetch {
+        id: fid
+        url
+        promise_oid: p_oid
+    })
+    .Obj { id: p_oid }
+}
+
+priv fn call_response_text(mut vm: Vm, this_val: JsVal) -> JsVal {
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    let body_v: JsVal = if this_val is .Obj { id: roid } && roid.is_some() && roid.index() < vm.heap.objects.len() {
+        let bv = vm.heap.get_prop(roid, "__body")
+        if bv is .Str { .. } { bv } else { vm.heap.intern_str("") }
+    } else {
+        vm.heap.intern_str("")
+    }
+    vm_resolve_promise(mut vm, p_oid, body_v)
+    .Obj { id: p_oid }
+}
+
+priv fn call_response_json(mut vm: Vm, this_val: JsVal) -> JsVal {
+    let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    let body_s = if this_val is .Obj { id: roid } && roid.is_some() && roid.index() < vm.heap.objects.len() {
+        vm.heap.val_to_string(vm.heap.get_prop(roid, "__body"))
+    } else {
+        ""
+    }
+    match parse_json_str_val(mut vm, body_s) {
+        .Ok(parsed) => vm_resolve_promise(mut vm, p_oid, parsed)
+        .Err(msg) => {
+            let err = make_error_obj(mut vm, "SyntaxError", [vm.heap.intern_str(msg)])
+            vm_reject_promise(mut vm, p_oid, err)
+        }
+    }
+    .Obj { id: p_oid }
+}
+
+priv fn pop_in_flight_fetch(mut vm: Vm, id: u64) -> Option<(crimson.core.ObjId, str)> {
+    let found: Option<(crimson.core.ObjId, str)> = .None
+    let next: Vec<InFlightFetch> = []
+    for entry in vm.in_flight_fetches {
+        if entry.id == id && found.is_none() {
+            found = .Some((entry.promise_oid, entry.url.clone()))
+        } else {
+            next.push(InFlightFetch {
+                id: entry.id
+                url: entry.url.clone()
+                promise_oid: entry.promise_oid
+            })
+        }
+    }
+    vm.in_flight_fetches = move next
+    found
+}
+
+/// Drain and return all queued `fetch()` requests awaiting host network dispatch.
+pub fn JsSession.take_pending_fetches(mut sess: JsSession) -> Vec<PendingFetch> {
+    let out: Vec<PendingFetch> = []
+    for f in sess.vm.pending_fetches {
+        out.push(clone_pending_fetch(f))
+    }
+    sess.vm.pending_fetches.clear()
+    out
+}
+
+/// Returns `true` if one or more queued `fetch()` requests are waiting to be taken by the host.
+pub fn JsSession.has_pending_fetches(sess: JsSession) -> bool {
+    !sess.vm.pending_fetches.is_empty()
+}
+
+/// Resolve an in-flight `fetch()` promise by `id` with a JS `Response` object (`.ok`, `.status`,
+/// `.statusText`, `.url`, `.text()`, `.json()`), drain microtasks, and return the turn's `EvalResult`.
+pub fn JsSession.resolve_fetch(
+    mut sess: JsSession
+    id: u64
+    status: u16
+    body: str
+    ok: bool
+) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.turn_canvas_batches.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    let gc_runs_before = sess.vm.heap.gc_runs
+    let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
+
+    if pop_in_flight_fetch(mut sess.vm, id) is .Some((p_oid, url_s)) {
+        let resp_oid = sess.vm.heap.alloc_object_with_proto(false, sess.vm.object_proto_oid)
+        let st_v = sess.vm.heap.intern_str(http_status_text(status))
+        let url_v = sess.vm.heap.intern_str(url_s)
+        let body_v = sess.vm.heap.intern_str(body)
+        let text_fn = sess.vm.heap.alloc_bound_fn_object(
+            .NativeFn { id: NAT_RESPONSE_TEXT }
+            .Obj { id: resp_oid }
+            []
+            sess.vm.func_proto_oid
+        )
+        let json_fn = sess.vm.heap.alloc_bound_fn_object(
+            .NativeFn { id: NAT_RESPONSE_JSON }
+            .Obj { id: resp_oid }
+            []
+            sess.vm.func_proto_oid
+        )
+        sess.vm.heap.set_prop(resp_oid, "ok", .Bool { v: ok })
+        sess.vm.heap.set_prop(resp_oid, "status", .Num { v: status.to_f64() })
+        sess.vm.heap.set_prop(resp_oid, "statusText", st_v)
+        sess.vm.heap.set_prop(resp_oid, "url", url_v)
+        sess.vm.heap.set_prop_non_enum(resp_oid, "__body", body_v)
+        sess.vm.heap.set_prop(resp_oid, "text", .Obj { id: text_fn })
+        sess.vm.heap.set_prop(resp_oid, "json", .Obj { id: json_fn })
+
+        let saved = sess.vm.temp_roots.len()
+        sess.vm.temp_roots.push(.Obj { id: p_oid })
+        sess.vm.temp_roots.push(.Obj { id: resp_oid })
+        vm_resolve_promise(mut sess.vm, p_oid, .Obj { id: resp_oid })
+        vm_drain_microtasks(mut sess.vm)
+        vm_truncate_temp_roots(mut sess.vm, saved)
+    }
+
+    finish_turn_result(mut sess.vm, .Undefined, .None, gc_runs_before, gc_reclaimed_before)
+}
+
+/// Reject an in-flight `fetch()` promise by `id` with a `TypeError(reason)`, drain microtasks,
+/// and return the turn's `EvalResult`.
+pub fn JsSession.reject_fetch(mut sess: JsSession, id: u64, reason: str) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.turn_canvas_batches.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    let gc_runs_before = sess.vm.heap.gc_runs
+    let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
+
+    if pop_in_flight_fetch(mut sess.vm, id) is .Some((p_oid, _)) {
+        let msg_v = sess.vm.heap.intern_str(reason)
+        let err = make_error_obj(mut sess.vm, "TypeError", [msg_v])
+        let saved = sess.vm.temp_roots.len()
+        sess.vm.temp_roots.push(.Obj { id: p_oid })
+        sess.vm.temp_roots.push(err)
+        vm_reject_promise(mut sess.vm, p_oid, err)
+        vm_drain_microtasks(mut sess.vm)
+        vm_truncate_temp_roots(mut sess.vm, saved)
+    }
+
+    finish_turn_result(mut sess.vm, .Undefined, .None, gc_runs_before, gc_reclaimed_before)
+}

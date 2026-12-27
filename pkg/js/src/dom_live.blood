@@ -1,0 +1,1031 @@
+/// Live DOM tree registry, `dataset` (`data-*` <-> camelCase) helpers, dynamic DOM mutations
+/// (`createElement`, `appendChild`, `remove`, `removeChild`), and CSS selector querying
+/// (`querySelector` / `querySelectorAll`) — strictly `caps: []`, zero `unsafe`.
+namespace crimson.js
+
+/// Rich DOM element snapshot entry for seeding full document structure (tags, parent/child
+/// links, classes, attributes, text/value, and host `node_id`) into `JsSession`.
+pub struct DomNodeSnapshot {
+    pub id: str
+    pub node_id: u64 = 0u64
+    pub tag: str
+    pub parent_id: str = ""
+    pub text: str = ""
+    pub value: str = ""
+    pub classes: str = ""
+    pub attrs: Vec<(str, str)> = []
+}
+
+priv struct DomNodeRecord {
+    key: str
+    html_id: str
+    node_id: u64
+    tag: str
+    parent_key: str
+    children: Vec<str>
+    attached: bool
+    removed: bool
+    is_temp: bool
+}
+
+@derive(Copy)
+priv enum DomAttachKind {
+    AttachedExisting
+    DetachedTemp
+}
+
+// ============================================================================
+// `dataset` (`data-*` <-> camelCase) Conversions
+// ============================================================================
+
+priv fn dataset_prop_to_attr(prop: str) -> str {
+    let n = prop.len()
+    let buf = std.bytes.Bytes.with_capacity(n + 8u64)
+    buf.push_byte(100u8) // d
+    buf.push_byte(97u8)  // a
+    buf.push_byte(116u8) // t
+    buf.push_byte(97u8)  // a
+    buf.push_byte(45u8)  // -
+    for i in 0..n {
+        let b = prop.byte(i)
+        if crimson.core.is_ascii_upper(b) {
+            buf.push_byte(45u8)
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? "data-$prop"
+}
+
+priv fn attr_to_dataset_prop(attr: str) -> Option<str> {
+    if !attr.starts_with("data-") { return .None }
+    let n = attr.len()
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 5u64
+    while i < n {
+        let b = attr.byte(i)
+        if b == 45u8 && i + 1u64 < n && crimson.core.is_ascii_lower(attr.byte(i + 1u64)) {
+            buf.push_byte(attr.byte(i + 1u64) - 32u8)
+            i += 2u64
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    .Some(buf.to_str() ?? "")
+}
+
+priv fn dom_dataset_keys(vm: Vm, dom_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if dom_id.is_empty() { return out }
+    if vm.dom_attrs.get_view_str(dom_id) is .Some(pairs) {
+        for p in pairs {
+            let (k, _) = p
+            if attr_to_dataset_prop(k) is .Some(prop) {
+                out.push(prop)
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Live DOM Node Registry Helpers
+// ============================================================================
+
+priv fn dom_find_node_idx(vm: Vm, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    if vm.dom_node_index.get_view_str(key) is .Some(idx_v) {
+        let idx = idx_v.to_owned()
+        if idx < vm.dom_nodes.len() {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn dom_lookup_node_id(vm: Vm, key: str) -> u64 {
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        return vm.dom_nodes[idx].node_id
+    }
+    0u64
+}
+
+priv fn dom_is_removed_id(vm: Vm, id: str) -> bool {
+    for r in vm.removed_dom_ids {
+        if r == id { return true }
+    }
+    false
+}
+
+priv fn dom_unmark_removed_id(mut vm: Vm, id: str) {
+    if vm.removed_dom_ids.is_empty() { return }
+    let next: Vec<str> = []
+    for r in vm.removed_dom_ids {
+        if r != id { next.push(r.clone()) }
+    }
+    vm.removed_dom_ids = move next
+}
+
+priv fn dom_ensure_node(
+    mut vm: Vm
+    key: str
+    html_id: str
+    tag: str
+    mode: DomAttachKind
+) -> u64 {
+    let lower_tag = crimson.core.ascii_lower(tag)
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        if !lower_tag.is_empty() && vm.dom_nodes[idx].tag.is_empty() {
+            vm.dom_nodes[idx].tag = lower_tag
+        }
+        if !html_id.is_empty() && vm.dom_nodes[idx].html_id.is_empty() {
+            vm.dom_nodes[idx].html_id = html_id.clone()
+        }
+        return idx
+    }
+    let idx = vm.dom_nodes.len()
+    let (attached, is_temp) = match mode {
+        .AttachedExisting => (true, false)
+        .DetachedTemp => (false, true)
+    }
+    vm.dom_nodes.push(DomNodeRecord {
+        key: key.clone()
+        html_id: html_id.clone()
+        node_id: 0u64
+        tag: lower_tag
+        parent_key: ""
+        children: []
+        attached
+        removed: false
+        is_temp
+    })
+    vm.dom_node_index.insert(key.clone(), idx)
+    idx
+}
+
+priv fn dom_link_child_in_registry(mut vm: Vm, parent_key: str, child_key: str) {
+    if parent_key.is_empty() || child_key.is_empty() || parent_key == child_key { return }
+    let p_idx = dom_ensure_node(mut vm, parent_key, parent_key, "", .AttachedExisting)
+    let c_idx = dom_ensure_node(mut vm, child_key, child_key, "", .AttachedExisting)
+    let old_parent = vm.dom_nodes[c_idx].parent_key.clone()
+    if !old_parent.is_empty() && old_parent != parent_key {
+        if dom_find_node_idx(vm, old_parent) is .Some(op_idx) {
+            let filtered: Vec<str> = []
+            for ch in vm.dom_nodes[op_idx].children {
+                if ch != child_key { filtered.push(ch.clone()) }
+            }
+            vm.dom_nodes[op_idx].children = move filtered
+        }
+    }
+    vm.dom_nodes[c_idx].parent_key = parent_key.clone()
+    let already = for ch in vm.dom_nodes[p_idx].children {
+        if ch == child_key { break true }
+    } else {
+        false
+    }
+    if !already {
+        vm.dom_nodes[p_idx].children.push(child_key.clone())
+    }
+}
+
+priv fn dom_make_element_handle(mut vm: Vm, key: str) -> crimson.core.ObjId {
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        let tag = vm.dom_nodes[idx].tag.clone()
+        let attached = vm.dom_nodes[idx].attached
+        let is_temp = vm.dom_nodes[idx].is_temp
+        let oid = vm.heap.alloc_dom_object(key, 1u8, tag, attached)
+        vm.heap.objects[oid.index()].dom_is_temp = is_temp
+        return oid
+    }
+    vm.heap.alloc_dom_object(key, 1u8, "", true)
+}
+
+priv fn dom_create_element_handle(mut vm: Vm, tag: str) -> crimson.core.ObjId {
+    let tid = vm.next_dom_temp_id
+    vm.next_dom_temp_id += 1u64
+    let key = "__el_$tid"
+    let _ = dom_ensure_node(mut vm, key, "", tag, .DetachedTemp)
+    let oid = vm.heap.alloc_dom_object(key, 1u8, tag, false)
+    vm.heap.objects[oid.index()].dom_is_temp = true
+    oid
+}
+
+priv fn dom_effective_id(vm: Vm, oid: crimson.core.ObjId) -> str {
+    if oid.is_none() || oid.index() >= vm.heap.objects.len() { return "" }
+    let oi = oid.index()
+    let owner = vm.heap.objects[oi].owner_oid
+    if owner.is_some() && owner.index() < vm.heap.objects.len() {
+        return vm.heap.objects[owner.index()].dom_id.clone()
+    }
+    vm.heap.objects[oi].dom_id.clone()
+}
+
+priv fn dom_effective_attached(vm: Vm, oid: crimson.core.ObjId) -> bool {
+    if oid.is_none() || oid.index() >= vm.heap.objects.len() { return false }
+    let oi = oid.index()
+    let owner = vm.heap.objects[oi].owner_oid
+    if owner.is_some() && owner.index() < vm.heap.objects.len() {
+        return vm.heap.objects[owner.index()].dom_attached
+    }
+    vm.heap.objects[oi].dom_attached
+}
+
+priv fn dom_effective_is_temp(vm: Vm, oid: crimson.core.ObjId) -> bool {
+    if oid.is_none() || oid.index() >= vm.heap.objects.len() { return false }
+    let oi = oid.index()
+    let owner = vm.heap.objects[oi].owner_oid
+    if owner.is_some() && owner.index() < vm.heap.objects.len() {
+        return vm.heap.objects[owner.index()].dom_is_temp
+    }
+    vm.heap.objects[oi].dom_is_temp
+}
+
+priv fn dom_rename_element_id(mut vm: Vm, obj_oid: crimson.core.ObjId, new_id: str) {
+    if obj_oid.is_none() || obj_oid.index() >= vm.heap.objects.len() { return }
+    let oi = obj_oid.index()
+    let old_key = vm.heap.objects[oi].dom_id.clone()
+    if new_id.is_empty() || old_key == new_id {
+        if !new_id.is_empty() {
+            vm.heap.objects[oi].dom_is_temp = false
+        }
+        return
+    }
+    let was_temp = vm.heap.objects[oi].dom_is_temp
+    if was_temp && !old_key.is_empty() {
+        // Migrate all live state maps from old temp key to new explicit HTML id
+        if vm.dom_texts.get_view_str(old_key) is .Some(t) {
+            let owned = t.to_owned()
+            let _ = vm.dom_texts.remove(old_key)
+            vm.dom_texts.insert(new_id.clone(), owned)
+        }
+        if vm.dom_htmls.get_view_str(old_key) is .Some(h) {
+            let owned = h.to_owned()
+            let _ = vm.dom_htmls.remove(old_key)
+            vm.dom_htmls.insert(new_id.clone(), owned)
+        }
+        if vm.dom_values.get_view_str(old_key) is .Some(v) {
+            let owned = v.to_owned()
+            let _ = vm.dom_values.remove(old_key)
+            vm.dom_values.insert(new_id.clone(), owned)
+        }
+        if vm.dom_classes.get_view_str(old_key) is .Some(cl) {
+            let copy: Vec<str> = []
+            for c in cl { copy.push(c.clone()) }
+            let _ = vm.dom_classes.remove(old_key)
+            vm.dom_classes.insert(new_id.clone(), move copy)
+        }
+        if vm.dom_attrs.get_view_str(old_key) is .Some(al) {
+            let copy: Vec<(str, str)> = []
+            for p in al {
+                let (k, v) = p
+                copy.push((k.clone(), v.clone()))
+            }
+            let _ = vm.dom_attrs.remove(old_key)
+            vm.dom_attrs.insert(new_id.clone(), move copy)
+        }
+        if vm.dom_styles.get_view_str(old_key) is .Some(sl) {
+            let copy: Vec<(str, str)> = []
+            for p in sl {
+                let (k, v) = p
+                copy.push((k.clone(), v.clone()))
+            }
+            let _ = vm.dom_styles.remove(old_key)
+            vm.dom_styles.insert(new_id.clone(), move copy)
+        }
+        if dom_find_node_idx(vm, old_key) is .Some(nidx) {
+            let pkey = vm.dom_nodes[nidx].parent_key.clone()
+            let child_keys: Vec<str> = []
+            for ch in vm.dom_nodes[nidx].children { child_keys.push(ch.clone()) }
+            vm.dom_nodes[nidx].key = new_id.clone()
+            vm.dom_nodes[nidx].html_id = new_id.clone()
+            vm.dom_nodes[nidx].is_temp = false
+            let _ = vm.dom_node_index.remove(old_key)
+            vm.dom_node_index.insert(new_id.clone(), nidx)
+            if !pkey.is_empty() {
+                if dom_find_node_idx(vm, pkey) is .Some(pidx) {
+                    for ci in 0..vm.dom_nodes[pidx].children.len() {
+                        if vm.dom_nodes[pidx].children[ci] == old_key {
+                            vm.dom_nodes[pidx].children[ci] = new_id.clone()
+                        }
+                    }
+                }
+            }
+            for ck in child_keys {
+                if dom_find_node_idx(vm, ck) is .Some(cidx) {
+                    vm.dom_nodes[cidx].parent_key = new_id.clone()
+                }
+            }
+        }
+    } else if dom_find_node_idx(vm, old_key) is .Some(nidx) {
+        vm.dom_nodes[nidx].html_id = new_id.clone()
+    }
+    vm.heap.objects[oi].dom_id = new_id.clone()
+    vm.heap.objects[oi].dom_is_temp = false
+    dom_unmark_removed_id(mut vm, new_id)
+}
+
+priv fn dom_node_has_extra_state(vm: Vm, key: str) -> bool {
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        if !vm.dom_nodes[idx].children.is_empty() { return true }
+    }
+    if vm.dom_classes.get_view_str(key) is .Some(cl) {
+        if !cl.is_empty() { return true }
+    }
+    if vm.dom_attrs.get_view_str(key) is .Some(al) {
+        if !al.is_empty() { return true }
+    }
+    if vm.dom_styles.get_view_str(key) is .Some(sl) {
+        if !sl.is_empty() { return true }
+    }
+    if vm.dom_htmls.get_view_str(key) is .Some(h) {
+        if !h.is_empty() { return true }
+    }
+    if vm.dom_values.get_view_str(key) is .Some(v) {
+        if !v.is_empty() { return true }
+    }
+    false
+}
+
+priv fn dom_flush_attached_subtree(mut vm: Vm, parent_key: str, child_key: str, depth: u64) {
+    if depth > 64u64 { return }
+    let tag = if dom_find_node_idx(vm, child_key) is .Some(idx) {
+        vm.dom_nodes[idx].attached = true
+        vm.dom_nodes[idx].removed = false
+        let t = vm.dom_nodes[idx].tag.clone()
+        if t.is_empty() { "div" } else { t }
+    } else {
+        "div"
+    }
+    vm.mutations.push(.CreateElement { temp_id: child_key.clone(), tag })
+    if dom_find_node_idx(vm, child_key) is .Some(idx) {
+        let hid = vm.dom_nodes[idx].html_id.clone()
+        if !hid.is_empty() && !vm.dom_nodes[idx].is_temp {
+            vm.mutations.push(.SetAttrById { element_id: child_key.clone(), name: "id", value: hid })
+        }
+    }
+    if vm.dom_attrs.get_view_str(child_key) is .Some(al) {
+        let copy: Vec<(str, str)> = []
+        for p in al {
+            let (k, v) = p
+            copy.push((k.clone(), v.clone()))
+        }
+        for p in copy {
+            let (k, v) = p
+            if k != "id" && k != "class" && k != "value" {
+                vm.mutations.push(.SetAttrById { element_id: child_key.clone(), name: k.clone(), value: v.clone() })
+            }
+        }
+    }
+    if vm.dom_classes.get_view_str(child_key) is .Some(cl) {
+        let copy: Vec<str> = []
+        for c in cl { copy.push(c.clone()) }
+        for c in copy {
+            vm.mutations.push(.AddClassById { element_id: child_key.clone(), class_name: c.clone() })
+        }
+    }
+    if vm.dom_styles.get_view_str(child_key) is .Some(sl) {
+        let copy: Vec<(str, str)> = []
+        for p in sl {
+            let (k, v) = p
+            copy.push((k.clone(), v.clone()))
+        }
+        for p in copy {
+            let (k, v) = p
+            vm.mutations.push(.SetStyleProp { target_id: child_key.clone(), prop: k.clone(), value: v.clone() })
+        }
+    }
+    if vm.dom_htmls.get_view_str(child_key) is .Some(h) {
+        let hs = h.to_owned()
+        if !hs.is_empty() {
+            vm.mutations.push(.SetHtmlById { element_id: child_key.clone(), html: hs })
+        }
+    } else if vm.dom_texts.get_view_str(child_key) is .Some(t) {
+        let ts = t.to_owned()
+        if !ts.is_empty() {
+            vm.mutations.push(.SetTextById { element_id: child_key.clone(), text: ts })
+        }
+    }
+    if vm.dom_values.get_view_str(child_key) is .Some(v) {
+        let vs = v.to_owned()
+        if !vs.is_empty() {
+            vm.mutations.push(.SetAttrById { element_id: child_key.clone(), name: "value", value: vs })
+        }
+    }
+
+    let child_kids: Vec<str> = []
+    if dom_find_node_idx(vm, child_key) is .Some(idx) {
+        for ch in vm.dom_nodes[idx].children {
+            child_kids.push(ch.clone())
+        }
+    }
+    for ck in child_kids {
+        dom_flush_attached_subtree(mut vm, child_key, ck, depth + 1u64)
+    }
+    vm.mutations.push(.AppendChild { parent_id: parent_key.clone(), child_id: child_key.clone() })
+}
+
+priv fn dom_append_child_op(
+    mut vm: Vm
+    parent_oid: crimson.core.ObjId
+    child_oid: crimson.core.ObjId
+) -> JsVal {
+    if parent_oid.is_none() || parent_oid.index() >= vm.heap.objects.len() { return .Undefined }
+    if child_oid.is_none() || child_oid.index() >= vm.heap.objects.len() { return .Undefined }
+    let pi = parent_oid.index()
+    let ci = child_oid.index()
+    let parent_key = vm.heap.objects[pi].dom_id.clone()
+    let child_key = vm.heap.objects[ci].dom_id.clone()
+    if parent_key.is_empty() || child_key.is_empty() { return .Undefined }
+
+    let raw_tag = vm.heap.objects[ci].dom_tag.clone()
+    let tag = if raw_tag.is_empty() { "div" } else { raw_tag }
+    let parent_attached = vm.heap.objects[pi].dom_attached
+    let was_attached = vm.heap.objects[ci].dom_attached
+    let child_is_temp = vm.heap.objects[ci].dom_is_temp
+
+    // Sync own textContent/innerText property onto vm.dom_texts if set while detached
+    let tc = vm.heap.get_own_prop(child_oid, "textContent")
+    let text = if tc is .Some(tcv) && !(tcv is .Undefined) {
+        vm.heap.val_to_string(tcv)
+    } else {
+        let it = vm.heap.get_own_prop(child_oid, "innerText")
+        if it is .Some(itv) && !(itv is .Undefined) {
+            vm.heap.val_to_string(itv)
+        } else if vm.dom_texts.get_view_str(child_key) is .Some(tv) {
+            tv.to_owned()
+        } else {
+            ""
+        }
+    }
+    if !text.is_empty() {
+        vm.dom_texts.insert(child_key.clone(), text.clone())
+    }
+
+    let _ = dom_ensure_node(mut vm, parent_key, parent_key, vm.heap.objects[pi].dom_tag, .AttachedExisting)
+    if dom_find_node_idx(vm, child_key).is_none() {
+        let mode = if child_is_temp { DomAttachKind.DetachedTemp } else { DomAttachKind.AttachedExisting }
+        let hid = if child_is_temp { "" } else { child_key.clone() }
+        let _ = dom_ensure_node(mut vm, child_key, hid, tag, mode)
+    }
+    dom_link_child_in_registry(mut vm, parent_key, child_key)
+
+    if !parent_attached {
+        return .Obj { id: child_oid }
+    }
+
+    if was_attached {
+        if dom_find_node_idx(vm, child_key) is .Some(cidx) {
+            vm.dom_nodes[cidx].attached = true
+            vm.dom_nodes[cidx].removed = false
+        }
+        vm.mutations.push(.AppendChild { parent_id: parent_key, child_id: child_key })
+        return .Obj { id: child_oid }
+    }
+
+    // Newly attaching element: preserve backwards-compatible AppendTextElement for simple
+    // id-only text elements, and emit structured CreateElement + props + AppendChild otherwise.
+    if !child_is_temp && !dom_node_has_extra_state(vm, child_key) {
+        if dom_find_node_idx(vm, child_key) is .Some(cidx) {
+            vm.dom_nodes[cidx].attached = true
+            vm.dom_nodes[cidx].removed = false
+        }
+        vm.heap.objects[ci].dom_attached = true
+        vm.mutations.push(.AppendTextElement { parent_id: parent_key, tag, id: child_key, text })
+        return .Obj { id: child_oid }
+    }
+
+    vm.heap.objects[ci].dom_attached = true
+    dom_flush_attached_subtree(mut vm, parent_key, child_key, 0u64)
+    .Obj { id: child_oid }
+}
+
+priv fn dom_mark_subtree_removed(mut vm: Vm, key: str, depth: u64) {
+    if depth > 64u64 || key.is_empty() { return }
+    if !dom_is_removed_id(vm, key) {
+        vm.removed_dom_ids.push(key.clone())
+    }
+    let kids: Vec<str> = []
+    if dom_find_node_idx(vm, key) is .Some(idx) {
+        let hid = vm.dom_nodes[idx].html_id.clone()
+        if !hid.is_empty() && !dom_is_removed_id(vm, hid) {
+            vm.removed_dom_ids.push(hid)
+        }
+        vm.dom_nodes[idx].removed = true
+        vm.dom_nodes[idx].attached = false
+        vm.dom_nodes[idx].parent_key = ""
+        for ch in vm.dom_nodes[idx].children {
+            kids.push(ch.clone())
+        }
+        vm.dom_nodes[idx].children.clear()
+    }
+    for ck in kids {
+        dom_mark_subtree_removed(mut vm, ck, depth + 1u64)
+    }
+}
+
+priv fn dom_remove_element_op(mut vm: Vm, target_oid: crimson.core.ObjId) {
+    if target_oid.is_none() || target_oid.index() >= vm.heap.objects.len() { return }
+    let ti = target_oid.index()
+    let target_key = vm.heap.objects[ti].dom_id.clone()
+    if target_key.is_empty() { return }
+    let was_attached = vm.heap.objects[ti].dom_attached
+    if dom_find_node_idx(vm, target_key) is .Some(idx) {
+        let pkey = vm.dom_nodes[idx].parent_key.clone()
+        if !pkey.is_empty() {
+            if dom_find_node_idx(vm, pkey) is .Some(pidx) {
+                let next_ch: Vec<str> = []
+                for ch in vm.dom_nodes[pidx].children {
+                    if ch != target_key { next_ch.push(ch.clone()) }
+                }
+                vm.dom_nodes[pidx].children = move next_ch
+            }
+        }
+    }
+    dom_mark_subtree_removed(mut vm, target_key, 0u64)
+    vm.heap.objects[ti].dom_attached = false
+    if was_attached {
+        vm.mutations.push(.RemoveNode { target_id: target_key })
+    }
+}
+
+/// Seed a full live DOM element tree (tags, parent-child links, classes, attributes, text, values,
+/// and `node_id`s) into this session so `querySelector`, `querySelectorAll`, `dataset`, and
+/// `<canvas>` dimensions/node IDs reflect the live host document.
+pub fn JsSession.seed_dom_tree(mut sess: JsSession, nodes: Vec<DomNodeSnapshot>) {
+    sess.vm.has_seeded_tree = true
+    for n in nodes {
+        let key = if !n.id.is_empty() {
+            n.id.clone()
+        } else if n.node_id != 0u64 {
+            "__node_${n.node_id}"
+        } else {
+            let tid = sess.vm.next_dom_temp_id
+            sess.vm.next_dom_temp_id += 1u64
+            "__seed_$tid"
+        }
+        let idx = dom_ensure_node(mut sess.vm, key, n.id, n.tag, .AttachedExisting)
+        sess.vm.dom_nodes[idx].node_id = n.node_id
+        sess.vm.dom_nodes[idx].tag = crimson.core.ascii_lower(n.tag)
+        sess.vm.dom_nodes[idx].html_id = n.id.clone()
+        sess.vm.dom_nodes[idx].attached = true
+        sess.vm.dom_nodes[idx].removed = false
+        sess.vm.dom_nodes[idx].is_temp = n.id.is_empty()
+        dom_unmark_removed_id(mut sess.vm, key)
+        if !n.text.is_empty() {
+            sess.vm.dom_texts.insert(key.clone(), n.text.clone())
+        }
+        if !n.value.is_empty() {
+            sess.vm.dom_values.insert(key.clone(), n.value.clone())
+        }
+        if !n.classes.is_empty() {
+            let tokens = parse_class_tokens(n.classes)
+            sess.vm.dom_classes.insert(key.clone(), move tokens)
+        }
+        for pair in n.attrs {
+            let (ak, av) = pair
+            vm_dom_set_attr(mut sess.vm, key, ak, av)
+        }
+        if !n.parent_id.is_empty() {
+            dom_link_child_in_registry(mut sess.vm, n.parent_id, key)
+        }
+    }
+}
+
+// ============================================================================
+// CSS Selector Parser & Matcher (`querySelector` / `querySelectorAll`)
+// Supports: `#id`, `.class`, `tag`, `tag.class`, `[attr]`, `[attr=val]`,
+// `[attr^=val]`, `[attr$=val]`, `[attr*=val]`, `[attr~=val]`, comma lists,
+// descendant (`parent child`), and direct child (`parent > child`).
+// ============================================================================
+
+@derive(Copy, Eq)
+priv enum AttrMatchOp {
+    Exists
+    Exact
+    Prefix
+    Suffix
+    Substring
+    Word
+}
+
+priv struct AttrSelector {
+    name: str
+    op: AttrMatchOp
+    value: str
+}
+
+priv struct CompoundSelector {
+    tag: str
+    id: str
+    classes: Vec<str>
+    attrs: Vec<AttrSelector>
+    invalid: bool
+}
+
+@derive(Copy, Eq)
+priv enum Combinator {
+    Descendant
+    DirectChild
+}
+
+priv struct SelectorStep {
+    compound: CompoundSelector
+    combinator_from_prev: Combinator
+}
+
+priv struct ComplexSelector {
+    steps: Vec<SelectorStep>
+    invalid: bool
+}
+
+priv fn is_sel_ident_byte(b: u8) -> bool {
+    crimson.core.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b >= 128u8
+}
+
+priv fn split_selector_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let start: u64 = 0u64
+    let in_sq = false
+    let in_dq = false
+    let bracket_depth: u64 = 0u64
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+        } else if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if b == 91u8 {
+                bracket_depth += 1u64
+            } else if b == 93u8 && bracket_depth > 0u64 {
+                bracket_depth -= 1u64
+            } else if b == 44u8 && bracket_depth == 0u64 {
+                out.push(raw[start..i].trim().clone())
+                start = i + 1u64
+            }
+        }
+    }
+    if start <= n {
+        out.push(raw[start..n].trim().clone())
+    }
+    out
+}
+
+priv fn parse_compound_at(s: str, start: u64) -> (CompoundSelector, u64) {
+    let n = s.len()
+    let i = start
+    let tag = ""
+    let id = ""
+    let classes: Vec<str> = []
+    let attrs: Vec<AttrSelector> = []
+    let parsed_any = false
+
+    // Optional tag or '*'
+    if i < n {
+        let b = s.byte(i)
+        if b == 42u8 {
+            tag = "*"
+            i += 1u64
+            parsed_any = true
+        } else if crimson.core.is_ascii_alpha(b) || b == 95u8 {
+            let t0 = i
+            while i < n && is_sel_ident_byte(s.byte(i)) { i += 1u64 }
+            tag = crimson.core.ascii_lower(s[t0..i].clone())
+            parsed_any = true
+        }
+    }
+
+    while i < n {
+        let b = s.byte(i)
+        if crimson.core.is_ascii_whitespace(b) || b == 62u8 {
+            break
+        }
+        if b == 35u8 {
+            // #id
+            i += 1u64
+            let id0 = i
+            while i < n && is_sel_ident_byte(s.byte(i)) { i += 1u64 }
+            if i == id0 {
+                return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+            }
+            id = s[id0..i].clone()
+            parsed_any = true
+        } else if b == 46u8 {
+            // .class
+            i += 1u64
+            let c0 = i
+            while i < n && is_sel_ident_byte(s.byte(i)) { i += 1u64 }
+            if i == c0 {
+                return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+            }
+            classes.push(s[c0..i].clone())
+            parsed_any = true
+        } else if b == 91u8 {
+            // [attr], [attr=val], [attr="val"], [attr^=val], etc.
+            i += 1u64
+            while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+            let a0 = i
+            while i < n && is_sel_ident_byte(s.byte(i)) { i += 1u64 }
+            if i == a0 {
+                return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+            }
+            let aname = crimson.core.ascii_lower(s[a0..i].clone())
+            while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+            if i < n && s.byte(i) == 93u8 {
+                i += 1u64
+                attrs.push(AttrSelector { name: aname, op: .Exists, value: "" })
+                parsed_any = true
+            } else {
+                let op: AttrMatchOp = .Exact
+                if i < n && s.byte(i) == 61u8 {
+                    i += 1u64
+                } else if i + 1u64 < n && s.byte(i + 1u64) == 61u8 {
+                    let ob = s.byte(i)
+                    if ob == 94u8 { op = .Prefix }
+                    else if ob == 36u8 { op = .Suffix }
+                    else if ob == 42u8 { op = .Substring }
+                    else if ob == 126u8 { op = .Word }
+                    else {
+                        return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+                    }
+                    i += 2u64
+                } else {
+                    return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+                }
+                while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+                let aval = ""
+                if i < n && (s.byte(i) == 34u8 || s.byte(i) == 39u8) {
+                    let quote = s.byte(i)
+                    i += 1u64
+                    let v0 = i
+                    while i < n && s.byte(i) != quote { i += 1u64 }
+                    aval = s[v0..i].clone()
+                    if i < n && s.byte(i) == quote { i += 1u64 }
+                } else {
+                    let v0 = i
+                    while i < n && !crimson.core.is_ascii_whitespace(s.byte(i)) && s.byte(i) != 93u8 {
+                        i += 1u64
+                    }
+                    aval = s[v0..i].clone()
+                }
+                while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+                if i >= n || s.byte(i) != 93u8 {
+                    return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+                }
+                i += 1u64
+                attrs.push(AttrSelector { name: aname, op, value: aval })
+                parsed_any = true
+            }
+        } else {
+            return (CompoundSelector { tag: "", id: "", classes: [], attrs: [], invalid: true }, i)
+        }
+    }
+
+    (CompoundSelector {
+        tag
+        id
+        classes: move classes
+        attrs: move attrs
+        invalid: !parsed_any
+    }, i)
+}
+
+priv fn parse_complex_selector(raw: str) -> ComplexSelector {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0u64 {
+        return ComplexSelector { steps: [], invalid: true }
+    }
+    let steps: Vec<SelectorStep> = []
+    let i: u64 = 0u64
+    let next_comb: Combinator = .Descendant
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let (comp, next_i) = parse_compound_at(s, i)
+        if comp.invalid {
+            return ComplexSelector { steps: [], invalid: true }
+        }
+        steps.push(SelectorStep {
+            compound: move comp
+            combinator_from_prev: next_comb
+        })
+        i = next_i
+        let saw_ws = false
+        while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) {
+            saw_ws = true
+            i += 1u64
+        }
+        if i < n && s.byte(i) == 62u8 {
+            next_comb = .DirectChild
+            i += 1u64
+            while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) { i += 1u64 }
+            if i >= n {
+                return ComplexSelector { steps: [], invalid: true }
+            }
+        } else if i < n {
+            if !saw_ws {
+                return ComplexSelector { steps: [], invalid: true }
+            }
+            next_comb = .Descendant
+        }
+    }
+    ComplexSelector { steps: move steps, invalid: steps.is_empty() }
+}
+
+priv fn attr_matches_selector(vm: Vm, node: DomNodeRecord, sel: AttrSelector) -> bool {
+    let actual_opt: Option<str> = if sel.name == "id" {
+        if node.html_id.is_empty() { .None } else { .Some(node.html_id.clone()) }
+    } else {
+        vm_dom_get_attr(vm, node.key, sel.name)
+    }
+    let .Some(actual) = actual_opt else {
+        return false
+    }
+    match sel.op {
+        .Exists => true
+        .Exact => actual == sel.value
+        .Prefix => !sel.value.is_empty() && actual.starts_with(sel.value)
+        .Suffix => !sel.value.is_empty() && actual.ends_with(sel.value)
+        .Substring => !sel.value.is_empty() && actual.contains(sel.value)
+        .Word => {
+            if sel.value.is_empty() { return false }
+            let words = parse_class_tokens(actual)
+            for w in words {
+                if w == sel.value { break true }
+            } else {
+                false
+            }
+        }
+    }
+}
+
+priv fn node_matches_compound(vm: Vm, node: DomNodeRecord, comp: CompoundSelector) -> bool {
+    if comp.invalid { return false }
+    if !comp.tag.is_empty() && comp.tag != "*" {
+        if node.tag != comp.tag { return false }
+    }
+    if !comp.id.is_empty() {
+        if node.html_id != comp.id { return false }
+    }
+    for cls in comp.classes {
+        if !vm_dom_has_class(vm, node.key, cls) { return false }
+    }
+    for attr in comp.attrs {
+        if !attr_matches_selector(vm, node, attr) { return false }
+    }
+    true
+}
+
+priv fn node_matches_complex_at(
+    vm: Vm
+    node_idx: u64
+    sel: ComplexSelector
+    step_idx: u64
+) -> bool {
+    if node_idx >= vm.dom_nodes.len() || step_idx >= sel.steps.len() { return false }
+    if !node_matches_compound(vm, vm.dom_nodes[node_idx], sel.steps[step_idx].compound) {
+        return false
+    }
+    if step_idx == 0u64 { return true }
+    let comb = sel.steps[step_idx].combinator_from_prev
+    match comb {
+        .DirectChild => {
+            let pkey = vm.dom_nodes[node_idx].parent_key
+            if dom_find_node_idx(vm, pkey) is .Some(pidx) {
+                return node_matches_complex_at(vm, pidx, sel, step_idx - 1u64)
+            }
+            false
+        }
+        .Descendant => {
+            let cur_key = vm.dom_nodes[node_idx].parent_key.clone()
+            let guard: u64 = 0u64
+            while !cur_key.is_empty() && guard < 128u64 {
+                guard += 1u64
+                if dom_find_node_idx(vm, cur_key) is .Some(pidx) {
+                    if node_matches_complex_at(vm, pidx, sel, step_idx - 1u64) {
+                        return true
+                    }
+                    cur_key = vm.dom_nodes[pidx].parent_key.clone()
+                } else {
+                    break
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn is_descendant_of(vm: Vm, node_idx: u64, ancestor_key: str) -> bool {
+    let cur = vm.dom_nodes[node_idx].parent_key.clone()
+    let guard: u64 = 0u64
+    while !cur.is_empty() && guard < 128u64 {
+        if cur == ancestor_key { return true }
+        guard += 1u64
+        if dom_find_node_idx(vm, cur) is .Some(pidx) {
+            cur = vm.dom_nodes[pidx].parent_key.clone()
+        } else {
+            break
+        }
+    }
+    false
+}
+
+@derive(Copy)
+priv enum DomQueryLimit {
+    FirstOnly
+    AllMatches
+}
+
+priv fn dom_query_matching_keys(
+    vm: Vm
+    scope_key: Option<str>
+    selector: str
+    limit: DomQueryLimit
+) -> Vec<str> {
+    let parts = split_selector_list(selector)
+    let parsed: Vec<ComplexSelector> = []
+    for part in parts {
+        if part.is_empty() { continue }
+        let cs = parse_complex_selector(part)
+        if !cs.invalid {
+            parsed.push(move cs)
+        }
+    }
+    let out: Vec<str> = []
+    if parsed.is_empty() { return out }
+
+    let total = vm.dom_nodes.len()
+    for i in 0..total {
+        if vm.dom_nodes[i].removed { continue }
+        if scope_key is .Some(sk) {
+            if !is_descendant_of(vm, i, sk) { continue }
+        } else if !vm.dom_nodes[i].attached {
+            continue
+        }
+        let matched = for cs in parsed {
+            let last_step = cs.steps.len() - 1u64
+            if node_matches_complex_at(vm, i, cs, last_step) { break true }
+        } else {
+            false
+        }
+        if matched {
+            out.push(vm.dom_nodes[i].key.clone())
+            if limit is .FirstOnly { return out }
+        }
+    }
+    out
+}
+
+priv fn is_pure_id_selector(raw: str) -> Option<str> {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != 35u8 { return .None }
+    let n = s.len()
+    for i in 1..n {
+        if !is_sel_ident_byte(s.byte(i)) { return .None }
+    }
+    .Some(s[1..n].clone())
+}
+
+priv fn dom_query_selector_one(mut vm: Vm, scope_key: Option<str>, selector: str) -> JsVal {
+    let hits = dom_query_matching_keys(vm, scope_key, selector, .FirstOnly)
+    if !hits.is_empty() {
+        return .Obj { id: dom_make_element_handle(mut vm, hits[0u64]) }
+    }
+    // Backwards-compatible fallback for unseeded `#id` queries in standalone JS snippets
+    if scope_key.is_none() && !vm.has_seeded_tree {
+        if is_pure_id_selector(selector) is .Some(elem_id) {
+            if !dom_is_removed_id(vm, elem_id) {
+                let _ = dom_ensure_node(mut vm, elem_id, elem_id, "", .AttachedExisting)
+                return .Obj { id: dom_make_element_handle(mut vm, elem_id) }
+            }
+        }
+    }
+    .Null
+}
+
+priv fn dom_query_selector_all(mut vm: Vm, scope_key: Option<str>, selector: str) -> JsVal {
+    let hits = dom_query_matching_keys(vm, scope_key, selector, .AllMatches)
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: arr })
+    if hits.is_empty() && scope_key.is_none() && !vm.has_seeded_tree {
+        if is_pure_id_selector(selector) is .Some(elem_id) {
+            if !dom_is_removed_id(vm, elem_id) {
+                let _ = dom_ensure_node(mut vm, elem_id, elem_id, "", .AttachedExisting)
+                let h = dom_make_element_handle(mut vm, elem_id)
+                vm.heap.objects[arr.index()].elements.push(.Obj { id: h })
+            }
+        }
+    } else {
+        for key in hits {
+            let h = dom_make_element_handle(mut vm, key)
+            vm.heap.objects[arr.index()].elements.push(.Obj { id: h })
+        }
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    .Obj { id: arr }
+}

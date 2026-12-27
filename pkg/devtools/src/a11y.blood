@@ -1,0 +1,326 @@
+/// DevTools Accessibility Auditor (`crimson.devtools`): checks WCAG / ARIA baseline rules
+/// (`img-alt`, `form-label`, `doc-title`, `html-lang`, `heading-order`, `empty-link`, `duplicate-id`)
+/// and formats scored reports out of 100. Pure `caps: []`, zero `unsafe`.
+namespace crimson.devtools
+
+@derive(Copy, Eq, Show)
+pub enum A11ySeverity {
+    Error
+    Warning
+    Info
+}
+
+@derive(Eq, Show)
+pub struct A11yIssue {
+    pub severity: A11ySeverity
+    pub rule: str
+    pub node: crimson.core.NodeId
+    pub message: str
+}
+
+pub struct A11yReport {
+    pub issues: Vec<A11yIssue>
+    pub errors: u64
+    pub warnings: u64
+    pub score: u8
+}
+
+priv struct A11yAuditState {
+    issues: Vec<A11yIssue>
+    label_for_ids: Map<str, u64>
+    seen_ids: Map<str, u64>
+    html_node: crimson.core.NodeId
+    head_node: crimson.core.NodeId
+    title_node: crimson.core.NodeId
+    has_nonempty_title: bool
+    prev_heading: u8
+    h1_count: u64
+}
+
+priv fn a11y_has_nonempty_attr(doc: crimson.dom.Document, id: crimson.core.NodeId, name: str) -> bool {
+    let .Some(val) = doc.get_attr(id, name) else { return false }
+    !val.trim().is_empty()
+}
+
+priv fn a11y_has_ancestor_tag(doc: crimson.dom.Document, id: crimson.core.NodeId, target_tag: str) -> bool {
+    if !doc.is_valid(id) { return false }
+    let cur = doc.nodes[id.index()].parent
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 256u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element && crimson.core.ascii_lower(doc.nodes[idx].tag) == target_tag {
+            return true
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn a11y_heading_level(tag: str) -> u8 {
+    if tag == "h1" { return 1u8 }
+    if tag == "h2" { return 2u8 }
+    if tag == "h3" { return 3u8 }
+    if tag == "h4" { return 4u8 }
+    if tag == "h5" { return 5u8 }
+    if tag == "h6" { return 6u8 }
+    0u8
+}
+
+priv fn a11y_is_exempt_input_type(raw_type: str) -> bool {
+    let t = crimson.core.ascii_lower(raw_type.trim())
+    t == "hidden" || t == "submit" || t == "button" || t == "reset" || t == "image"
+}
+
+priv fn a11y_has_labeled_media_descendant(doc: crimson.dom.Document, id: crimson.core.NodeId, depth: u64) -> bool {
+    if !doc.is_valid(id) || depth > 64u64 { return false }
+    let cur = doc.nodes[id.index()].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element {
+            let tag = crimson.core.ascii_lower(doc.nodes[idx].tag)
+            if tag == "img" && a11y_has_nonempty_attr(doc, cur, "alt") {
+                return true
+            }
+            if tag == "svg" && (a11y_has_nonempty_attr(doc, cur, "aria-label") || a11y_has_nonempty_attr(doc, cur, "title")) {
+                return true
+            }
+            if a11y_has_nonempty_attr(doc, cur, "aria-label") {
+                return true
+            }
+            if a11y_has_labeled_media_descendant(doc, cur, depth + 1u64) {
+                return true
+            }
+        }
+        cur = doc.nodes[idx].next_sibling
+    }
+    false
+}
+
+priv fn a11y_collect_metadata(doc: crimson.dom.Document, id: crimson.core.NodeId, mut st: A11yAuditState, depth: u64) {
+    if !doc.is_valid(id) || depth > 256u64 { return }
+    let idx = id.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = crimson.core.ascii_lower(doc.nodes[idx].tag)
+        if tag == "html" && st.html_node.is_none() {
+            st.html_node = id
+        } else if tag == "head" && st.head_node.is_none() {
+            st.head_node = id
+        } else if tag == "title" {
+            if st.title_node.is_none() { st.title_node = id }
+            if !doc.text_content(id).trim().is_empty() {
+                st.has_nonempty_title = true
+            }
+        } else if tag == "label" {
+            if doc.get_attr(id, "for") is .Some(target_id) {
+                let cleaned = target_id.trim()
+                if !cleaned.is_empty() {
+                    st.label_for_ids.insert(cleaned, 1u64)
+                }
+            }
+        }
+    }
+    let cur = doc.nodes[idx].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        a11y_collect_metadata(doc, cur, mut st, depth + 1u64)
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+}
+
+priv fn a11y_walk_audit(doc: crimson.dom.Document, id: crimson.core.NodeId, mut st: A11yAuditState, depth: u64) {
+    if !doc.is_valid(id) || depth > 256u64 { return }
+    let idx = id.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = crimson.core.ascii_lower(doc.nodes[idx].tag)
+
+        // 1. duplicate-id
+        if doc.get_attr(id, "id") is .Some(eid) {
+            if !eid.is_empty() {
+                if st.seen_ids.lookup_str(eid).is_some() {
+                    st.issues.push(A11yIssue {
+                        severity: .Error
+                        rule: "duplicate-id"
+                        node: id
+                        message: "Duplicate id=\"$eid\" found in document"
+                    })
+                } else {
+                    st.seen_ids.insert(eid, 1u64)
+                }
+            }
+        }
+
+        // 2. img-alt
+        if tag == "img" {
+            let role = crimson.core.ascii_lower((doc.get_attr(id, "role") ?? "").trim())
+            let aria_hidden = crimson.core.ascii_lower((doc.get_attr(id, "aria-hidden") ?? "").trim())
+            let decorative_role = role == "presentation" || role == "none" || aria_hidden == "true"
+            if !decorative_role && !doc.has_attribute(id, "alt") {
+                st.issues.push(A11yIssue {
+                    severity: .Error
+                    rule: "img-alt"
+                    node: id
+                    message: "<img> element is missing an alt attribute"
+                })
+            }
+        }
+
+        // 3. form-label
+        if tag == "input" || tag == "select" || tag == "textarea" {
+            let exempt = tag == "input" && a11y_is_exempt_input_type(doc.get_attr(id, "type") ?? "")
+            if !exempt {
+                let labeled_by_for = if doc.get_attr(id, "id") is .Some(fid) {
+                    !fid.is_empty() && st.label_for_ids.lookup_str(fid).is_some()
+                } else {
+                    false
+                }
+                let has_label = a11y_has_nonempty_attr(doc, id, "aria-label")
+                    || a11y_has_nonempty_attr(doc, id, "aria-labelledby")
+                    || a11y_has_nonempty_attr(doc, id, "title")
+                    || a11y_has_ancestor_tag(doc, id, "label")
+                    || labeled_by_for
+                if !has_label {
+                    st.issues.push(A11yIssue {
+                        severity: .Error
+                        rule: "form-label"
+                        node: id
+                        message: "<$tag> form control is missing an accessible label"
+                    })
+                }
+            }
+        }
+
+        // 4. heading-order
+        let lvl = a11y_heading_level(tag)
+        if lvl > 0u8 {
+            if lvl == 1u8 {
+                st.h1_count += 1u64
+                if st.h1_count > 1u64 {
+                    st.issues.push(A11yIssue {
+                        severity: .Warning
+                        rule: "heading-order"
+                        node: id
+                        message: "Multiple <h1> headings found; prefer a single primary heading"
+                    })
+                }
+            }
+            if st.prev_heading > 0u8 && lvl > st.prev_heading + 1u8 {
+                st.issues.push(A11yIssue {
+                    severity: .Warning
+                    rule: "heading-order"
+                    node: id
+                    message: "Heading level skipped from <h${st.prev_heading}> to <h${lvl}>"
+                })
+            }
+            st.prev_heading = lvl
+        }
+
+        // 5. empty-link
+        if tag == "a" && doc.has_attribute(id, "href") {
+            let has_name = !doc.text_content(id).trim().is_empty()
+                || a11y_has_nonempty_attr(doc, id, "aria-label")
+                || a11y_has_nonempty_attr(doc, id, "aria-labelledby")
+                || a11y_has_nonempty_attr(doc, id, "title")
+                || a11y_has_labeled_media_descendant(doc, id, 0u64)
+            if !has_name {
+                st.issues.push(A11yIssue {
+                    severity: .Error
+                    rule: "empty-link"
+                    node: id
+                    message: "<a href> has no accessible text, aria-label, title, or <img alt>"
+                })
+            }
+        }
+    }
+
+    let cur = doc.nodes[idx].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        a11y_walk_audit(doc, cur, mut st, depth + 1u64)
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+}
+
+/// Audit a DOM `Document` against 7 core WCAG/ARIA accessibility rules:
+/// `img-alt`, `form-label`, `doc-title`, `html-lang`, `heading-order`, `empty-link`, and `duplicate-id`.
+pub fn audit_accessibility(doc: crimson.dom.Document) -> A11yReport {
+    let st = A11yAuditState {
+        issues: []
+        label_for_ids: Map.new<str, u64>()
+        seen_ids: Map.new<str, u64>()
+        html_node: crimson.core.NodeId.none()
+        head_node: crimson.core.NodeId.none()
+        title_node: crimson.core.NodeId.none()
+        has_nonempty_title: false
+        prev_heading: 0u8
+        h1_count: 0u64
+    }
+
+    a11y_collect_metadata(doc, doc.root, mut st, 0u64)
+
+    // 6. doc-title
+    if !st.has_nonempty_title {
+        let target = if st.title_node.is_some() {
+            st.title_node
+        } else if st.head_node.is_some() {
+            st.head_node
+        } else if st.html_node.is_some() {
+            st.html_node
+        } else {
+            doc.root
+        }
+        st.issues.push(A11yIssue {
+            severity: .Error
+            rule: "doc-title"
+            node: target
+            message: "Document is missing a non-empty <title> element"
+        })
+    }
+
+    // 7. html-lang
+    if st.html_node.is_some() && !a11y_has_nonempty_attr(doc, st.html_node, "lang") {
+        st.issues.push(A11yIssue {
+            severity: .Warning
+            rule: "html-lang"
+            node: st.html_node
+            message: "<html> element is missing a non-empty lang attribute"
+        })
+    }
+
+    a11y_walk_audit(doc, doc.root, mut st, 0u64)
+
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    let infos: u64 = 0u64
+    for issue in st.issues {
+        match issue.severity {
+            .Error => { errors += 1u64 }
+            .Warning => { warnings += 1u64 }
+            .Info => { infos += 1u64 }
+        }
+    }
+    let penalty = errors * 15u64 + warnings * 5u64 + infos
+    let score = if penalty >= 100u64 { 0u8 } else { (100u64 - penalty).to_u8() }
+    A11yReport {
+        issues: move st.issues
+        errors
+        warnings
+        score
+    }
+}
+
+/// Format an `A11yReport` into a concise human-readable DevTools audit summary scored out of 100.
+pub fn format_a11y_report(report: A11yReport) -> str {
+    let out = "Accessibility Audit: ${report.score}/100 (${report.errors} errors, ${report.warnings} warnings)"
+    if report.issues.is_empty() {
+        out.push("\nNo accessibility issues found.")
+        return out
+    }
+    for issue in report.issues {
+        let tag = match issue.severity {
+            .Error => "ERROR"
+            .Warning => "WARN "
+            .Info => "INFO "
+        }
+        out.push("\n[$tag] (${issue.rule}) ${issue.message}")
+    }
+    out
+}
