@@ -1,0 +1,342 @@
+/// `crimson-browser`: Cross-platform native desktop web browser over Blood `pkg/ui`.
+/// Renders Crimson's portable pure-Blood engine framebuffer into a live GPU viewport texture
+/// while providing native desktop chrome (URL bar, Back/Forward/Reload, status bar, DevTools).
+namespace crimson.browser
+
+pub const INIT_W: f32 = 1120.0
+pub const INIT_H: f32 = 760.0
+pub const TOOLBAR_H: f32 = 48.0
+pub const STATUS_H: f32 = 26.0
+pub const DEVTOOLS_H: f32 = 180.0
+
+@derive(Eq, Show)
+pub enum Msg {
+    UrlEdited { text: str }
+    Navigate { url: str }
+    NavigateSubmit
+    Back
+    Forward
+    Reload
+    Home
+    ToggleDevTools
+    ViewportClick { x: f32, y: f32 }
+    ViewportHover { x: f32, y: f32 }
+    ViewportScroll { dy: f32 }
+    Quit
+}
+
+pub struct BrowserState {
+    pub page: crimson.engine.Page
+    pub url_input: str
+    pub history: Vec<str>
+    pub history_idx: u64
+    pub hover_url: str
+    pub status_msg: str
+    pub show_devtools: bool
+    pub pending_nav: Option<str>
+    pub frame_dirty: bool
+    pub vp_w: f32
+    pub vp_h: f32
+    pub vp_image: ui.ImageId
+    pub use_external_tex: bool
+    pub ext_slot: ui.ExternalSlot
+}
+
+priv fn viewport_size(win_w: f32, win_h: f32, show_devtools: bool) -> (f32, f32) {
+    let chrome_h = TOOLBAR_H + STATUS_H + (if show_devtools { DEVTOOLS_H } else { 0.0 })
+    let w = crimson.core.max_f32(320.0, win_w)
+    let h = crimson.core.max_f32(200.0, win_h - chrome_h)
+    (w, h)
+}
+
+priv fn load_url_into_page(target: str, w: f32, h: f32) -> crimson.engine.Page needs { std.sys.Fs, http.Client } {
+    if target.starts_with("about:") {
+        return crimson.engine.Page.load_about(target, w, h)
+    }
+    let resp = crimson.net.fetch(target)
+    if resp.error is .Some(err) {
+        let html_src = "<!DOCTYPE html><html><head><title>Error</title><style>body{padding:32px;background:#fff;color:#111;}h1{color:#dc143c;}</style></head><body><h1>Unable to load page</h1><p><strong>URL:</strong> $target</p><p>$err</p><p><a href=\"about:crimson\">Return to about:crimson</a></p></body></html>"
+        return crimson.engine.Page.load_html(target, html_src, [], w, h)
+    }
+    let html_src = resp.body_text()
+    let initial = crimson.engine.Page.load_html(resp.url, html_src, [], w, h)
+    let css_urls = initial.stylesheet_urls()
+    if css_urls.is_empty() {
+        return initial
+    }
+    let ext_css: Vec<str> = []
+    let limit = if css_urls.len() > 6u64 { 6u64 } else { css_urls.len() }
+    for i in 0..limit {
+        let cr = crimson.net.fetch(css_urls[i])
+        if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
+            ext_css.push(cr.body_text())
+        }
+    }
+    crimson.engine.Page.load_html(resp.url, html_src, ext_css, w, h)
+}
+
+priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let toolbar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(24u8, 24u8, 28u8, 1.0))
+        pad: ui.Insets.xy(10.0, 8.0)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
+    let btn_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(42u8, 42u8, 50u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(60u8, 60u8, 72u8, 1.0))
+        pressed_bg: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
+        pad: ui.Insets.xy(10.0, 5.0)
+        radius: 6.0
+    })
+    let go_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(238u8, 38u8, 78u8, 1.0))
+        pad: ui.Insets.xy(12.0, 5.0)
+        radius: 6.0
+    })
+    let status_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(20u8, 20u8, 24u8, 1.0))
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let muted = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(161u8, 161u8, 170u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let devtools_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15u8, 15u8, 20u8, 1.0))
+        pad: ui.Insets.all(10.0)
+        border_w: 1.0
+        border: .Some(t.border)
+        clip_children: true
+    })
+
+    v.col("browser_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
+
+        // Top Navigation Chrome
+        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 6.0, align: .Center, style: toolbar_style }) { mut v =>
+            v.button_styled("back", "<", btn_style, Msg.Back)
+            v.button_styled("fwd", ">", btn_style, Msg.Forward)
+            v.button_styled("reload", "R", btn_style, Msg.Reload)
+            v.button_styled("home", "Home", btn_style, Msg.Home)
+            v.field("url_bar", "URL", s.url_input, ui.FieldSpec {}, { move txt => Msg.UrlEdited { text: txt } })
+            v.button_styled("go", "Go", go_style, Msg.NavigateSubmit)
+            v.button_styled("devtools", if s.show_devtools { "Hide Dev" } else { "DevTools" }, btn_style, Msg.ToggleDevTools)
+        }
+
+        // Live Rendered Webpage Viewport
+        v.image("viewport", ui.Size { w: s.vp_w, h: s.vp_h }, s.vp_image)
+        v.on_input({ move e =>
+            match e.kind {
+                .Down { .. } => .Send(Msg.ViewportClick { x: e.x, y: e.y })
+                .Move => .Send(Msg.ViewportHover { x: e.x, y: e.y })
+                .Wheel { dy, .. } => .Send(Msg.ViewportScroll { dy: dy * 3.0 })
+                .Key { key, .. } => {
+                    if key is .Enter { .Send(Msg.NavigateSubmit) } else { .Pass }
+                }
+                _ => .Pass
+            }
+        })
+
+        // Optional DevTools Panel
+        if s.show_devtools {
+            v.col("devtools_panel", ui.Box { w: .Fill, h: .Fixed(DEVTOOLS_H), style: devtools_style }) { mut v =>
+                v.text("dev_summary", s.page.devtools_summary(), muted)
+            }
+        }
+
+        // Bottom Status Bar
+        v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, style: status_style }) { mut v =>
+            let msg_txt = if !s.hover_url.is_empty() {
+                "Link: ${s.hover_url}"
+            } else {
+                "${s.page.title}  |  ${s.status_msg}  |  Nodes: ${s.page.doc.node_count()}  Boxes: ${s.page.layout.boxes.len()}"
+            }
+            v.text("status_text", msg_txt, muted)
+        }
+    }
+}
+
+priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .UrlEdited { text } => {
+            s.url_input = text
+        }
+        .NavigateSubmit => {
+            let target = s.url_input.trim()
+            if !target.is_empty() {
+                s.pending_nav = .Some(target)
+            }
+        }
+        .Navigate { url } => {
+            s.url_input = url.clone()
+            s.pending_nav = .Some(url)
+        }
+        .Back => {
+            if s.history_idx > 0u64 {
+                s.history_idx -= 1u64
+                let prev_url = s.history[s.history_idx].clone()
+                s.url_input = prev_url.clone()
+                s.pending_nav = .Some(prev_url)
+            }
+        }
+        .Forward => {
+            if s.history_idx + 1u64 < s.history.len() {
+                s.history_idx += 1u64
+                let next_url = s.history[s.history_idx].clone()
+                s.url_input = next_url.clone()
+                s.pending_nav = .Some(next_url)
+            }
+        }
+        .Reload => {
+            s.pending_nav = .Some(s.page.url.clone())
+        }
+        .Home => {
+            s.url_input = "about:crimson"
+            s.pending_nav = .Some("about:crimson")
+        }
+        .ToggleDevTools => {
+            s.show_devtools = !s.show_devtools
+            let (nw, nh) = viewport_size(INIT_W, INIT_H, s.show_devtools)
+            s.vp_w = nw
+            s.vp_h = nh
+            s.page.resize(nw, nh)
+            s.frame_dirty = true
+        }
+        .ViewportClick { x, y } => {
+            if s.page.hit_link_at(x, y) is .Some(href) {
+                s.url_input = href.clone()
+                s.pending_nav = .Some(href)
+            }
+        }
+        .ViewportHover { x, y } => {
+            s.hover_url = s.page.hit_link_at(x, y) ?? ""
+        }
+        .ViewportScroll { dy } => {
+            s.page.scroll_by(dy)
+            s.frame_dirty = true
+        }
+        .Quit => cmds.quit()
+    }
+    move cmds
+}
+
+priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost } {
+    let fb = s.page.render()
+    if s.use_external_tex {
+        let bgra = fb.to_bgra()
+        let ok = sh.upload_external(s.ext_slot, bgra.view_of(), fb.width.to_u64(), fb.height.to_u64(), ui.PixelOrder.Bgra8)
+        if ok {
+            s.vp_image = ui.ImageId.external(s.ext_slot)
+            s.frame_dirty = false
+            return
+        }
+    }
+    let uploaded = sh.upload_image(fb.rgba.view_of(), fb.width.to_u64(), fb.height.to_u64())
+    if !uploaded.is_none() {
+        s.vp_image = uploaded
+    }
+    s.frame_dirty = false
+}
+
+pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client } {
+    let sh = ui.Window.open(INIT_W, INIT_H, "Crimson Browser", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+
+    let (vp_w, vp_h) = viewport_size(INIT_W, INIT_H, false)
+    let page = load_url_into_page(start_url, vp_w, vp_h)
+    let hist: Vec<str> = []
+    hist.push(page.url.clone())
+
+    let state = BrowserState {
+        page: move page
+        url_input: start_url.clone()
+        history: move hist
+        history_idx: 0u64
+        hover_url: ""
+        status_msg: "Ready"
+        show_devtools: false
+        pending_nav: .None
+        frame_dirty: true
+        vp_w
+        vp_h
+        vp_image: ui.ImageId.none()
+        use_external_tex: sh.has_cap(ui.CAP_EXTERNAL_TEX)
+        ext_slot: ui.ExternalSlot { raw: 1u32 }
+    }
+
+    upload_page_frame(mut state, mut sh)
+    let scene = ui.Scene.open<Msg>(128, INIT_W, INIT_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+
+    let open = true
+    let frames: u64 = 0
+    while open {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+            sh.poll_inputs_with(16u64, mut into, mut scene, mut state, text, draw_browser, on_browser_msg)
+        }
+        if !open { break }
+
+        let nav_opt: Option<str> = std.mem.replace(mut state.pending_nav, .None)
+        if nav_opt is .Some(next_url) {
+            state.status_msg = "Loading $next_url..."
+            let loaded = load_url_into_page(next_url, state.vp_w, state.vp_h)
+            let final_url = loaded.url.clone()
+            state.page = move loaded
+            state.url_input = final_url.clone()
+            state.hover_url = ""
+            state.status_msg = "Loaded"
+            // Push to history if different from current slot
+            if state.history[state.history_idx] != final_url {
+                while state.history.len() > state.history_idx + 1u64 {
+                    let _ = state.history.pop() ?? ""
+                }
+                state.history.push(final_url)
+                state.history_idx = state.history.len() - 1u64
+            }
+            state.frame_dirty = true
+            scene.invalidate()
+        }
+
+        if state.frame_dirty {
+            upload_page_frame(mut state, mut sh)
+            scene.invalidate()
+        }
+
+        let kind = scene.step_with(state, mut sh, text, draw_browser)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+            frames += 1u64
+            if max_frames > 0u64 && frames >= max_frames {
+                break
+            }
+        }
+    }
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, http.Client.Host } {
+        let args = std.os.args()
+        let start_url = "about:crimson"
+        let max_frames: u64 = 0u64
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--frames" && i + 1u64 < args.len() {
+                max_frames = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+                i += 2u64
+            } else if !args[i].starts_with("--") {
+                start_url = args[i].clone()
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        run_browser(start_url, max_frames)
+    }
+}

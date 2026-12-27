@@ -1,0 +1,181 @@
+/// Portable Browser Engine orchestrator (`crimson.engine`): zero host I/O (`caps: []`).
+namespace crimson.engine
+
+pub struct Page {
+    pub url: str
+    pub title: str
+    pub doc: crimson.dom.Document
+    pub sheets: Vec<crimson.css.Stylesheet>
+    pub styles: crimson.css.StyleTable
+    pub layout: crimson.layout.LayoutTree
+    pub scroll_y: f32
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub console_logs: Vec<str>
+    pub js_errors: Vec<str>
+}
+
+priv fn apply_js_mutations(mut doc: crimson.dom.Document, move title: str, muts: Vec<crimson.js.DomMutation>) -> str {
+    let cur_title = title
+    for m in muts {
+        match m {
+            .SetTitle { title: t } => {
+                cur_title = t.clone()
+            }
+            .SetTextById { element_id, text } => {
+                if doc.find_by_id(element_id) is .Some(nid) {
+                    doc.set_text_content(nid, text)
+                }
+            }
+            .SetAttrById { element_id, name, value } => {
+                if doc.find_by_id(element_id) is .Some(nid) {
+                    doc.set_attr(nid, name, value)
+                }
+            }
+        }
+    }
+    cur_title
+}
+
+/// Build a full laid-out `Page` from HTML source and optional external CSS stylesheets.
+pub fn Page.load_html(url: str, html_src: str, external_css: Vec<str>, viewport_w: f32, viewport_h: f32) -> Page {
+    let doc = crimson.html.parse(html_src)
+    doc.base_url = url.clone()
+    let title = doc.title()
+    if title.is_empty() { title = url.clone() }
+
+    // Execute inline <script> elements and apply resulting DOM mutations
+    let console_logs: Vec<str> = []
+    let js_errors: Vec<str> = []
+    let scripts = doc.extract_inline_scripts()
+    for sc in scripts {
+        let res = crimson.js.eval(sc)
+        for line in res.logs {
+            console_logs.push(line.clone())
+        }
+        if res.error is .Some(err) {
+            js_errors.push(err.clone())
+        }
+        title = apply_js_mutations(mut doc, move title, res.mutations)
+    }
+
+    // Parse external + inline <style> stylesheets
+    let sheets: Vec<crimson.css.Stylesheet> = []
+    for css_txt in external_css {
+        sheets.push(crimson.css.parse_stylesheet(css_txt))
+    }
+    let inline_styles = doc.extract_style_sheets()
+    for css_txt in inline_styles {
+        sheets.push(crimson.css.parse_stylesheet(css_txt))
+    }
+
+    let styles = crimson.css.compute_styles(doc, sheets)
+    let layout = crimson.layout.layout_document(doc, styles, viewport_w, viewport_h)
+    Page {
+        url: url.clone()
+        title
+        doc: move doc
+        sheets: move sheets
+        styles: move styles
+        layout: move layout
+        scroll_y: 0.0
+        viewport_w
+        viewport_h
+        console_logs: move console_logs
+        js_errors: move js_errors
+    }
+}
+
+/// Load a built-in `about:*` page (`about:crimson`, `about:test`, or fallback `about:blank`).
+pub fn Page.load_about(url: str, viewport_w: f32, viewport_h: f32) -> Page {
+    let html_src = if url == "about:test" {
+        about_test_html()
+    } else if url == "about:blank" {
+        "<!DOCTYPE html><html><head><title>Blank</title></head><body></body></html>"
+    } else {
+        about_crimson_html()
+    }
+    Page.load_html(url, html_src, [], viewport_w, viewport_h)
+}
+
+/// Extract relative/absolute stylesheet URLs referenced by `<link rel="stylesheet" href="...">`.
+pub fn Page.stylesheet_urls(page: Page) -> Vec<str> {
+    let out: Vec<str> = []
+    let base_opt = crimson.core.Url.parse(page.url)
+    let links = page.doc.find_all_tag("link")
+    for lid in links {
+        let rel = crimson.core.ascii_lower(page.doc.get_attr(lid, "rel") ?? "")
+        if rel.contains("stylesheet") {
+            if page.doc.get_attr(lid, "href") is .Some(href) {
+                if base_opt is .Some(base) {
+                    if crimson.core.Url.resolve(base, href) is .Some(resolved) {
+                        out.push(crimson.core.Url.to_string(resolved))
+                    }
+                } else {
+                    out.push(href)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn Page.resize(mut page: Page, w: f32, h: f32) {
+    if w < 32.0 || h < 32.0 { return }
+    page.viewport_w = w
+    page.viewport_h = h
+    page.layout = crimson.layout.layout_document(page.doc, page.styles, w, h)
+    let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
+    page.scroll_y = crimson.core.clamp_f32(page.scroll_y, 0.0, max_scroll)
+}
+
+pub fn Page.scroll_by(mut page: Page, dy: f32) {
+    let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
+    page.scroll_y = crimson.core.clamp_f32(page.scroll_y + dy, 0.0, max_scroll)
+}
+
+/// Render the current viewport into a portable RGBA8 `Framebuffer`.
+pub fn Page.render(page: Page) -> crimson.paint.Framebuffer {
+    let w = crimson.core.max_f32(1.0, page.viewport_w).to_u32()
+    let h = crimson.core.max_f32(1.0, page.viewport_h).to_u32()
+    let bg = if page.doc.find_first_tag("body") is .Some(bid) {
+        let bst = page.styles.get(bid)
+        if bst.bg_color.is_transparent() { crimson.core.Color.white() } else { bst.bg_color }
+    } else {
+        crimson.core.Color.white()
+    }
+    let dl = crimson.paint.build_display_list(page.layout, page.scroll_y)
+    crimson.paint.rasterize(dl, w, h, bg)
+}
+
+/// Hit-test viewport coordinates `(vx, vy)` and resolve any enclosing `<a href>` against `page.url`.
+pub fn Page.hit_link_at(page: Page, vx: f32, vy: f32) -> Option<str> {
+    let doc_y = vy + page.scroll_y
+    let .Some(hit_node) = page.layout.hit_test(vx, doc_y) else { return .None }
+    let .Some(href) = page.doc.closest_link_href(hit_node) else { return .None }
+    if href.starts_with("about:") || href.starts_with("http://") || href.starts_with("https://") || href.starts_with("file://") || href.starts_with("data:") {
+        return .Some(href)
+    }
+    if crimson.core.Url.parse(page.url) is .Some(base) {
+        if crimson.core.Url.resolve(base, href) is .Some(resolved) {
+            return .Some(crimson.core.Url.to_string(resolved))
+        }
+    }
+    .Some(href)
+}
+
+pub fn Page.devtools_summary(page: Page) -> str {
+    let out = "URL: ${page.url}\nTitle: ${page.title}\n"
+    out.push("DOM nodes: ${page.doc.node_count()} | Layout boxes: ${page.layout.boxes.len()} | Content H: ${page.layout.content_height}px | Scroll Y: ${page.scroll_y}px\n")
+    out.push("--- Console (${page.console_logs.len()}) ---\n")
+    for line in page.console_logs {
+        out.push("  > $line\n")
+    }
+    if !page.js_errors.is_empty() {
+        out.push("--- JS Errors ---\n")
+        for err in page.js_errors {
+            out.push("  ! $err\n")
+        }
+    }
+    out
+}

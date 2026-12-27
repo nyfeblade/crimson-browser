@@ -1,0 +1,303 @@
+/// WHATWG-inspired HTML5 tokenizer and error-recovering tree builder (`crimson.html`).
+namespace crimson.html
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed"
+        || tag == "hr" || tag == "img" || tag == "input" || tag == "link"
+        || tag == "meta" || tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+priv fn is_raw_text_tag(tag: str) -> bool {
+    tag == "script" || tag == "style" || tag == "textarea" || tag == "title"
+}
+
+priv fn is_p_closing_tag(tag: str) -> bool {
+    tag == "address" || tag == "article" || tag == "aside" || tag == "blockquote"
+        || tag == "div" || tag == "dl" || tag == "fieldset" || tag == "footer"
+        || tag == "form" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4"
+        || tag == "h5" || tag == "h6" || tag == "header" || tag == "hr" || tag == "main"
+        || tag == "nav" || tag == "ol" || tag == "p" || tag == "pre" || tag == "section"
+        || tag == "table" || tag == "ul"
+}
+
+priv struct Parser {
+    src: str
+    pos: u64
+    len: u64
+    doc: crimson.dom.Document
+    open_stack: Vec<crimson.core.NodeId>
+}
+
+priv fn Parser.eof(p: Parser) -> bool {
+    p.pos >= p.len
+}
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    if p.pos < p.len { p.src.byte(p.pos) } else { 0u8 }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> u8 {
+    let idx = p.pos + offset
+    if idx < p.len { p.src.byte(idx) } else { 0u8 }
+}
+
+priv fn Parser.starts_with_ci(p: Parser, lit: str) -> bool {
+    let ln = lit.len()
+    if p.pos + ln > p.len { return false }
+    for i in 0..ln {
+        if crimson.core.ascii_lower_byte(p.src.byte(p.pos + i)) != crimson.core.ascii_lower_byte(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn Parser.skip_ws(mut p: Parser) {
+    while !p.eof() && crimson.core.is_ascii_whitespace(p.peek()) {
+        p.pos += 1u64
+    }
+}
+
+priv fn Parser.current_parent(p: Parser) -> crimson.core.NodeId {
+    let n = p.open_stack.len()
+    if n == 0u64 { p.doc.root } else { p.open_stack[n - 1u64] }
+}
+
+priv fn Parser.current_tag(p: Parser) -> str {
+    let cur = p.current_parent()
+    if p.doc.is_valid(cur) { p.doc.nodes[cur.index()].tag.clone() } else { "" }
+}
+
+priv fn Parser.pop_tag(mut p: Parser, target: str) {
+    // Walk backward in open_stack to find matching tag (standard HTML5 recovery)
+    let n = p.open_stack.len()
+    let found: Option<u64> = .None
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let id = p.open_stack[i]
+        if p.doc.is_valid(id) && p.doc.nodes[id.index()].tag == target {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(idx) {
+        while p.open_stack.len() > idx {
+            let _ = p.open_stack.pop() ?? crimson.core.NodeId.none()
+        }
+    }
+}
+
+priv fn Parser.read_name(mut p: Parser) -> str {
+    let start = p.pos
+    while !p.eof() {
+        let b = p.peek()
+        if crimson.core.is_ascii_whitespace(b) || b == 62u8 || b == 47u8 || b == 61u8 {
+            break
+        }
+        p.pos += 1u64
+    }
+    crimson.core.ascii_lower(p.src[start..p.pos].clone())
+}
+
+priv fn Parser.read_attr_value(mut p: Parser) -> str {
+    p.skip_ws()
+    if p.eof() { return "" }
+    let q = p.peek()
+    if q == 34u8 || q == 39u8 {
+        p.pos += 1u64
+        let start = p.pos
+        while !p.eof() && p.peek() != q {
+            p.pos += 1u64
+        }
+        let raw = p.src[start..p.pos].clone()
+        if !p.eof() && p.peek() == q { p.pos += 1u64 }
+        return decode_entities(raw)
+    }
+    let start = p.pos
+    while !p.eof() {
+        let b = p.peek()
+        if crimson.core.is_ascii_whitespace(b) || b == 62u8 {
+            break
+        }
+        p.pos += 1u64
+    }
+    decode_entities(p.src[start..p.pos].clone())
+}
+
+priv fn Parser.read_raw_text(mut p: Parser, tag: str) -> str {
+    let close_pat = "</$tag"
+    let start = p.pos
+    while !p.eof() {
+        if p.peek() == 60u8 && p.starts_with_ci(close_pat) {
+            let after = p.peek_at(close_pat.len())
+            if after == 62u8 || crimson.core.is_ascii_whitespace(after) || after == 47u8 || after == 0u8 {
+                let raw = p.src[start..p.pos].clone()
+                // Consume through '>'
+                while !p.eof() && p.peek() != 62u8 { p.pos += 1u64 }
+                if !p.eof() { p.pos += 1u64 }
+                return raw
+            }
+        }
+        p.pos += 1u64
+    }
+    p.src[start..p.pos].clone()
+}
+
+priv fn Parser.parse_comment(mut p: Parser) {
+    // Assumes `<!--` already matched
+    p.pos += 4u64
+    let start = p.pos
+    while !p.eof() {
+        if p.peek() == 45u8 && p.peek_at(1u64) == 45u8 && p.peek_at(2u64) == 62u8 {
+            let txt = p.src[start..p.pos].clone()
+            let cid = p.doc.create_comment(txt)
+            let parent = p.current_parent()
+            p.doc.append_child(parent, cid)
+            p.pos += 3u64
+            return
+        }
+        p.pos += 1u64
+    }
+    let txt = p.src[start..p.pos].clone()
+    let cid = p.doc.create_comment(txt)
+    let parent = p.current_parent()
+    p.doc.append_child(parent, cid)
+}
+
+priv fn Parser.parse_doctype_or_decl(mut p: Parser) {
+    while !p.eof() && p.peek() != 62u8 {
+        p.pos += 1u64
+    }
+    if !p.eof() { p.pos += 1u64 }
+}
+
+priv fn Parser.parse_tag(mut p: Parser) {
+    // Current byte is '<'
+    if p.starts_with_ci("<!--") {
+        p.parse_comment()
+        return
+    }
+    if p.peek_at(1u64) == 33u8 || p.peek_at(1u64) == 63u8 {
+        p.parse_doctype_or_decl()
+        return
+    }
+    if p.peek_at(1u64) == 47u8 {
+        // Closing tag
+        p.pos += 2u64
+        let tag = p.read_name()
+        while !p.eof() && p.peek() != 62u8 { p.pos += 1u64 }
+        if !p.eof() { p.pos += 1u64 }
+        if !tag.is_empty() {
+            p.pop_tag(tag)
+        }
+        return
+    }
+
+    // Opening tag
+    p.pos += 1u64
+    let tag = p.read_name()
+    if tag.is_empty() {
+        // Stray '<' -> treat as literal text
+        let tid = p.doc.create_text("<")
+        let parent = p.current_parent()
+        p.doc.append_child(parent, tid)
+        return
+    }
+
+    // Implicit closing rules
+    let cur_tag = p.current_tag()
+    if cur_tag == "p" && is_p_closing_tag(tag) {
+        p.pop_tag("p")
+    } else if cur_tag == "li" && tag == "li" {
+        p.pop_tag("li")
+    } else if (cur_tag == "td" || cur_tag == "th") && (tag == "td" || tag == "th" || tag == "tr") {
+        p.pop_tag(cur_tag)
+    } else if cur_tag == "tr" && tag == "tr" {
+        p.pop_tag("tr")
+    } else if cur_tag == "option" && tag == "option" {
+        p.pop_tag("option")
+    }
+
+    let elem_id = p.doc.create_element(tag)
+    let self_closing = false
+
+    while !p.eof() {
+        p.skip_ws()
+        if p.eof() { break }
+        let b = p.peek()
+        if b == 62u8 {
+            p.pos += 1u64
+            break
+        }
+        if b == 47u8 {
+            self_closing = true
+            p.pos += 1u64
+            if !p.eof() && p.peek() == 62u8 {
+                p.pos += 1u64
+                break
+            }
+            continue
+        }
+        let attr_name = p.read_name()
+        if attr_name.is_empty() {
+            p.pos += 1u64
+            continue
+        }
+        p.skip_ws()
+        let attr_val = ""
+        if !p.eof() && p.peek() == 61u8 {
+            p.pos += 1u64
+            attr_val = p.read_attr_value()
+        }
+        p.doc.set_attr(elem_id, attr_name, attr_val)
+    }
+
+    let parent = p.current_parent()
+    p.doc.append_child(parent, elem_id)
+
+    if self_closing || is_void_tag(tag) {
+        return
+    }
+
+    if is_raw_text_tag(tag) {
+        let raw = p.read_raw_text(tag)
+        let decoded = if tag == "title" || tag == "textarea" { decode_entities(raw) } else { raw }
+        if !decoded.is_empty() {
+            let tid = p.doc.create_text(decoded)
+            p.doc.append_child(elem_id, tid)
+        }
+        return
+    }
+
+    p.open_stack.push(elem_id)
+}
+
+/// Parse an HTML5 document string into an arena-backed `crimson.dom.Document`.
+pub fn parse(html_src: str) -> crimson.dom.Document {
+    let p = Parser {
+        src: html_src.clone()
+        pos: 0u64
+        len: html_src.len()
+        doc: crimson.dom.Document.new()
+        open_stack: []
+    }
+    while !p.eof() {
+        if p.peek() == 60u8 {
+            p.parse_tag()
+        } else {
+            let start = p.pos
+            while !p.eof() && p.peek() != 60u8 {
+                p.pos += 1u64
+            }
+            let raw_text = p.src[start..p.pos].clone()
+            let decoded = decode_entities(raw_text)
+            if !decoded.is_empty() {
+                let tid = p.doc.create_text(decoded)
+                let parent = p.current_parent()
+                p.doc.append_child(parent, tid)
+            }
+        }
+    }
+    p.doc
+}

@@ -1,0 +1,378 @@
+/// Portable DisplayList IR, Pure-Blood Software RGBA8/BGRA8 Rasterizer, and PNG/ImageDiff bridge.
+namespace crimson.paint
+
+pub enum DisplayCommand {
+    FillRect { rect: crimson.core.Rect, color: crimson.core.Color, radius: f32 }
+    BorderRect {
+        rect: crimson.core.Rect
+        top: f32
+        right: f32
+        bottom: f32
+        left: f32
+        color: crimson.core.Color
+    }
+    DrawText {
+        text: str
+        x: f32
+        y: f32
+        w: f32
+        h: f32
+        color: crimson.core.Color
+        font: crimson.core.FontSpec
+        underline: bool
+        strike: bool
+    }
+    PushClip { rect: crimson.core.Rect }
+    PopClip
+}
+
+pub struct DisplayList {
+    pub commands: Vec<DisplayCommand>
+}
+
+pub struct Framebuffer {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+pub fn Framebuffer.new(width: u32, height: u32, clear: crimson.core.Color) -> Framebuffer {
+    let pixel_count = width.to_u64() * height.to_u64()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(pixel_count * 4u64)
+    for _ in 0..pixel_count {
+        buf.push(clear.r)
+        buf.push(clear.g)
+        buf.push(clear.b)
+        buf.push(clear.a)
+    }
+    Framebuffer { width, height, rgba: move buf }
+}
+
+/// Convert RGBA8 framebuffer into tightly packed BGRA8 for `pkg/ui` `PixelOrder.Bgra8` uploads.
+pub fn Framebuffer.to_bgra(fb: Framebuffer) -> Vec<u8> {
+    let n = fb.rgba.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0
+    while i + 3u64 < n {
+        out.push(fb.rgba[i + 2u64])
+        out.push(fb.rgba[i + 1u64])
+        out.push(fb.rgba[i])
+        out.push(fb.rgba[i + 3u64])
+        i += 4u64
+    }
+    out
+}
+
+pub fn Framebuffer.get_pixel(fb: Framebuffer, x: u32, y: u32) -> crimson.core.Color {
+    if x >= fb.width || y >= fb.height { return crimson.core.Color.transparent() }
+    let off = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    crimson.core.Color.rgba(fb.rgba[off], fb.rgba[off + 1u64], fb.rgba[off + 2u64], fb.rgba[off + 3u64])
+}
+
+priv fn blend_pixel(mut fb: Framebuffer, x: i64, y: i64, c: crimson.core.Color, clip: crimson.core.Rect) {
+    if c.a == 0u8 { return }
+    if x < 0 || y < 0 || x >= fb.width.to_i64() || y >= fb.height.to_i64() { return }
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    if fx < clip.x || fy < clip.y || fx >= clip.x + clip.w || fy >= clip.y + clip.h { return }
+    let off = (y.to_u64() * fb.width.to_u64() + x.to_u64()) * 4u64
+    if c.a == 255u8 {
+        fb.rgba[off] = c.r
+        fb.rgba[off + 1u64] = c.g
+        fb.rgba[off + 2u64] = c.b
+        fb.rgba[off + 3u64] = 255u8
+        return
+    }
+    let dst = crimson.core.Color.rgba(fb.rgba[off], fb.rgba[off + 1u64], fb.rgba[off + 2u64], fb.rgba[off + 3u64])
+    let out = crimson.core.Color.blend_over(c, dst)
+    fb.rgba[off] = out.r
+    fb.rgba[off + 1u64] = out.g
+    fb.rgba[off + 2u64] = out.b
+    fb.rgba[off + 3u64] = out.a
+}
+
+priv fn fill_rect(mut fb: Framebuffer, r: crimson.core.Rect, c: crimson.core.Color, radius: f32, clip: crimson.core.Rect) {
+    if c.a == 0u8 || r.is_empty() { return }
+    let vis = crimson.core.Rect.intersect(r, clip)
+    if vis.is_empty() { return }
+    let x0 = if vis.x < 0.0 { 0 } else { vis.x.to_i64() }
+    let y0 = if vis.y < 0.0 { 0 } else { vis.y.to_i64() }
+    let x1 = crimson.core.min_f32(fb.width.to_f32(), vis.right() + 0.5).to_i64()
+    let y1 = crimson.core.min_f32(fb.height.to_f32(), vis.bottom() + 0.5).to_i64()
+    if x1 <= x0 || y1 <= y0 { return }
+    let rad = crimson.core.min_f32(radius, crimson.core.min_f32(r.w * 0.5, r.h * 0.5))
+
+    // Fast path: opaque non-rounded rect writes directly to RGBA scanlines with zero per-pixel clipping
+    if c.a == 255u8 && rad <= 0.5 {
+        let stride = fb.width.to_u64() * 4u64
+        let y = y0
+        while y < y1 {
+            let row_base = y.to_u64() * stride
+            let off = row_base + x0.to_u64() * 4u64
+            let end_off = row_base + x1.to_u64() * 4u64
+            while off < end_off {
+                fb.rgba[off] = c.r
+                fb.rgba[off + 1u64] = c.g
+                fb.rgba[off + 2u64] = c.b
+                fb.rgba[off + 3u64] = 255u8
+                off += 4u64
+            }
+            y += 1
+        }
+        return
+    }
+
+    let rad2 = rad * rad
+    let stride = fb.width.to_u64() * 4u64
+    let lx = r.x + rad
+    let rx = r.right() - rad
+    let ty = r.y + rad
+    let by = r.bottom() - rad
+
+    let y = y0
+    while y < y1 {
+        let fy = y.to_f32() + 0.5
+        let in_corner_band = rad > 0.5 && (fy < ty || fy > by)
+        let row_base = y.to_u64() * stride
+        if !in_corner_band && c.a == 255u8 {
+            let off = row_base + x0.to_u64() * 4u64
+            let end_off = row_base + x1.to_u64() * 4u64
+            while off < end_off {
+                fb.rgba[off] = c.r
+                fb.rgba[off + 1u64] = c.g
+                fb.rgba[off + 2u64] = c.b
+                fb.rgba[off + 3u64] = 255u8
+                off += 4u64
+            }
+        } else {
+            let x = x0
+            while x < x1 {
+                let fx = x.to_f32() + 0.5
+                let inside = true
+                if in_corner_band {
+                    let dx: f32 = 0.0
+                    let dy: f32 = 0.0
+                    if fx < lx && fy < ty { dx = lx - fx; dy = ty - fy }
+                    else if fx > rx && fy < ty { dx = fx - rx; dy = ty - fy }
+                    else if fx < lx && fy > by { dx = lx - fx; dy = fy - by }
+                    else if fx > rx && fy > by { dx = fx - rx; dy = fy - by }
+                    if dx * dx + dy * dy > rad2 { inside = false }
+                }
+                if inside {
+                    let off = row_base + x.to_u64() * 4u64
+                    if c.a == 255u8 {
+                        fb.rgba[off] = c.r
+                        fb.rgba[off + 1u64] = c.g
+                        fb.rgba[off + 2u64] = c.b
+                        fb.rgba[off + 3u64] = 255u8
+                    } else {
+                        let dst = crimson.core.Color.rgba(fb.rgba[off], fb.rgba[off + 1u64], fb.rgba[off + 2u64], fb.rgba[off + 3u64])
+                        let out = crimson.core.Color.blend_over(c, dst)
+                        fb.rgba[off] = out.r
+                        fb.rgba[off + 1u64] = out.g
+                        fb.rgba[off + 2u64] = out.b
+                        fb.rgba[off + 3u64] = out.a
+                    }
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+}
+
+priv fn draw_text_run(
+    mut fb: Framebuffer
+    text: str
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+    color: crimson.core.Color
+    font: crimson.core.FontSpec
+    underline: bool
+    strike: bool
+    clip: crimson.core.Rect
+) {
+    if color.a == 0u8 || text.is_empty() { return }
+    let size = if font.size_px < 4.0 { 4.0 } else { font.size_px }
+    let glyph_h = size * 0.82
+    let top_y = y + (h - glyph_h) * 0.45
+    let cur_x = x
+
+    for cp in text.chars() {
+        let adv = crimson.core.glyph_advance_px(cp, font)
+        if cp > 32u32 {
+            let bits = glyph_bitmap_8x8(cp)
+            let glyph_w = crimson.core.max_f32(3.0, adv * 0.88)
+            let px0 = cur_x.to_i64()
+            let py0 = top_y.to_i64()
+            let pw = crimson.core.max_f32(1.0, glyph_w).to_i64()
+            let ph = crimson.core.max_f32(1.0, glyph_h).to_i64()
+
+            let dy: i64 = 0
+            while dy < ph {
+                let row = ((dy.to_f32() / glyph_h) * 8.0).to_u64()
+                let clamped_row = if row > 7u64 { 7u64 } else { row }
+                let row_bits = (bits >> ((7u64 - clamped_row) * 8u64)) & 0xFFu64
+                if row_bits != 0u64 {
+                    let italic_shift: i64 = if font.italic {
+                        (((7u64 - clamped_row).to_f32() / 7.0) * (size * 0.12)).to_i64()
+                    } else {
+                        0
+                    }
+                    let dx: i64 = 0
+                    while dx < pw {
+                        let col = ((dx.to_f32() / glyph_w) * 8.0).to_u64()
+                        let clamped_col = if col > 7u64 { 7u64 } else { col }
+                        let bit = (row_bits >> (7u64 - clamped_col)) & 1u64
+                        if bit != 0u64 {
+                            let gx = px0 + dx + italic_shift
+                            let gy = py0 + dy
+                            blend_pixel(mut fb, gx, gy, color, clip)
+                            if font.bold {
+                                blend_pixel(mut fb, gx + 1, gy, color, clip)
+                            }
+                        }
+                        dx += 1
+                    }
+                }
+                dy += 1
+            }
+        }
+        cur_x += adv
+    }
+
+    if underline {
+        let uy = top_y + glyph_h + 1.0
+        fill_rect(mut fb, crimson.core.Rect.new(x, uy, w, crimson.core.max_f32(1.0, size * 0.07)), color, 0.0, clip)
+    }
+    if strike {
+        let sy = top_y + glyph_h * 0.52
+        fill_rect(mut fb, crimson.core.Rect.new(x, sy, w, crimson.core.max_f32(1.0, size * 0.07)), color, 0.0, clip)
+    }
+}
+
+priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll_y: f32, mut cmds: Vec<DisplayCommand>) {
+    if id.is_none() || id.index() >= tree.boxes.len() { return }
+    let b = tree.boxes[id.index()]
+    let st = b.style
+    let br = b.border_rect.offset(0.0, -scroll_y)
+
+    if !st.bg_color.is_transparent() {
+        let bg = if st.opacity < 0.999 {
+            st.bg_color.with_alpha((st.bg_color.a.to_f32() * st.opacity).to_u8())
+        } else {
+            st.bg_color
+        }
+        cmds.push(.FillRect { rect: br, color: bg, radius: st.border_radius })
+    }
+
+    if st.border_top > 0.0 || st.border_right > 0.0 || st.border_bottom > 0.0 || st.border_left > 0.0 {
+        cmds.push(.BorderRect {
+            rect: br
+            top: st.border_top
+            right: st.border_right
+            bottom: st.border_bottom
+            left: st.border_left
+            color: st.border_color
+        })
+    }
+
+    let clip_pushed = st.overflow is .Hidden || st.overflow is .Scroll
+    if clip_pushed {
+        cmds.push(.PushClip { rect: b.padding_rect.offset(0.0, -scroll_y) })
+    }
+
+    for run in b.text_runs {
+        cmds.push(.DrawText {
+            text: run.text.clone()
+            x: run.x
+            y: run.y - scroll_y
+            w: run.w
+            h: run.h
+            color: run.color
+            font: run.font
+            underline: run.underline
+            strike: run.strike
+        })
+    }
+
+    for k in b.children {
+        emit_box(tree, k, scroll_y, mut cmds)
+    }
+
+    if clip_pushed {
+        cmds.push(.PopClip)
+    }
+}
+
+/// Build an ordered `DisplayList` from `tree` scrolled vertically by `scroll_y`.
+pub fn build_display_list(tree: crimson.layout.LayoutTree, scroll_y: f32) -> DisplayList {
+    let cmds: Vec<DisplayCommand> = []
+    if tree.root.is_some() {
+        emit_box(tree, tree.root, scroll_y, mut cmds)
+    }
+    DisplayList { commands: move cmds }
+}
+
+/// Rasterize `dl` into a portable RGBA8 `Framebuffer` in pure Blood.
+pub fn rasterize(dl: DisplayList, width: u32, height: u32, clear: crimson.core.Color) -> Framebuffer {
+    let fb = Framebuffer.new(width, height, clear)
+    let full_clip = crimson.core.Rect.new(0.0, 0.0, width.to_f32(), height.to_f32())
+    let clip_stack: Vec<crimson.core.Rect> = []
+    clip_stack.push(full_clip)
+
+    for cmd in dl.commands {
+        let cur_clip = clip_stack[clip_stack.len() - 1u64]
+        match cmd {
+            .FillRect { rect, color, radius } => {
+                fill_rect(mut fb, rect, color, radius, cur_clip)
+            }
+            .BorderRect { rect, top, right, bottom, left, color } => {
+                if top > 0.0 {
+                    fill_rect(mut fb, crimson.core.Rect.new(rect.x, rect.y, rect.w, top), color, 0.0, cur_clip)
+                }
+                if bottom > 0.0 {
+                    fill_rect(mut fb, crimson.core.Rect.new(rect.x, rect.bottom() - bottom, rect.w, bottom), color, 0.0, cur_clip)
+                }
+                if left > 0.0 {
+                    fill_rect(mut fb, crimson.core.Rect.new(rect.x, rect.y, left, rect.h), color, 0.0, cur_clip)
+                }
+                if right > 0.0 {
+                    fill_rect(mut fb, crimson.core.Rect.new(rect.right() - right, rect.y, right, rect.h), color, 0.0, cur_clip)
+                }
+            }
+            .DrawText { text, x, y, w, h, color, font, underline, strike } => {
+                draw_text_run(mut fb, text, x, y, w, h, color, font, underline, strike, cur_clip)
+            }
+            .PushClip { rect } => {
+                clip_stack.push(crimson.core.Rect.intersect(cur_clip, rect))
+            }
+            .PopClip => {
+                if clip_stack.len() > 1u64 {
+                    let _ = clip_stack.pop() ?? full_clip
+                }
+            }
+        }
+    }
+    fb
+}
+
+/// Encode a `Framebuffer` as a PNG byte buffer using Blood's `pkg/image`.
+pub fn encode_png(fb: Framebuffer) -> Vec<u8> fails { image.Error } {
+    let img = image.Image {
+        w: fb.width
+        h: fb.height
+        pixels: fb.rgba.clone()
+    }
+    image.png_encode(img)?
+}
+
+/// Compare two PNG images using `pkg/image`'s SIMD `image.diff`.
+pub fn diff_png_bytes(expected_png: [u8], actual_png: [u8], tolerance: u8) -> image.DiffReport fails { image.Error } {
+    let caps = image.Caps.default()
+    let exp_img = image.decode(expected_png, caps)?
+    let act_img = image.decode(actual_png, caps)?
+    image.diff(exp_img, act_img, image.DiffOptions.within(tolerance))?
+}

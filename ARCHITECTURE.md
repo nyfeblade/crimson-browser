@@ -1,0 +1,93 @@
+# Crimson Architecture
+
+**Crimson** is a portable, human-usable web browser engine written from scratch in **Blood**, architected from day one for:
+
+1. **Enjoyable human browsing** — real visual layout (BFC, IFC, Flexbox, Grid, positioning, stacking contexts), interactive DOM + ES2023 JavaScript, forms, scrolling, tabs, and DevTools (not a scraping-only headless stub).
+2. **Works anywhere** — 100% of the browser engine core (`pkg/{core,dom,html,css,layout,paint,js,engine}`) declares `caps: []` (zero host I/O, zero FFI, zero `unsafe`). It builds and tests identically on macOS, Linux, Windows, headless servers, CI, and WebAssembly.
+3. **High-parallelism multi-agent development** — clean package boundaries with narrow, frozen core data contracts so 10–15 parallel agent threads can push independent subsystems without merge contention.
+
+---
+
+## 1. Package Dependency DAG & Capability Firewall
+
+```text
+crimson.core          (caps: [])  Geometry, Color, Handles, URL, FontMetrics
+ ├── crimson.dom      (caps: [])  Arena DOM tree, Attrs, Events, Mutation log
+ │    ├── crimson.html (caps: []) WHATWG HTML5 tokenizer + tree builder
+ │    └── crimson.css  (caps: []) CSS Syntax L3, Selectors L4, Cascade, ComputedStyle
+ ├── crimson.layout   (caps: [])  Box tree, BFC/IFC/Flex/Grid/Tables, Hit-test, JSON dump
+ ├── crimson.paint    (caps: [])  DisplayList IR, Pure-Blood RGBA8 Rasterizer, Font/Image/SVG
+ ├── crimson.js       (caps: [])  ES2023 parser, bytecode compiler/VM, index-based GC
+ ├── crimson.engine   (caps: [])  Page/Frame pipeline, JS<->DOM bindings, Input, DevTools data
+ └── crimson.net      (caps: Net/Fs/Clock/Random/Process/Scheduler) HTTP/1.1+2, TLS, Brotli/Gzip, Cookies
+        ├── apps/crimson-cli      Headless PNG render, layout-rect JSON dump, SIMD image.diff oracle
+        └── apps/crimson-browser  Cross-platform native GUI (pkg/ui: Metal / Vulkan / D3D12)
+```
+
+### Capability Invariant
+* **No engine package may ever declare host capabilities.** All network fetches, file reads, timers, and OS window events cross strictly into `crimson.engine` as explicit data values (bytes, timestamps, input events) and come back out as explicit effect requests (`LoadRequest`, `TimerRequest`, `NavigationAction`, `FrameBuffer`).
+* Every engine test is **100% deterministic**, runs offline in milliseconds under `blood test`, and can be property-tested with `pkg/verify`.
+
+---
+
+## 2. Blood-Native Memory Model (Zero `unsafe`)
+
+Traditional C++ browser engines rely heavily on raw cyclic pointer graphs (`Node* parent`, `JSObject* wrapper`), which cause use-after-free bugs and clash with value-semantics ownership. Crimson uses **arena-indexed pools** across every core subsystem:
+
+### 2.1 Arena DOM (`crimson.dom`)
+* Nodes are stored contiguously in `Document.nodes: Vec<NodeSlot>`.
+* References use copyable integer handles (`NodeId { raw: u32 }`, where `0` is `NodeId.none()`).
+* Tree links (`parent`, `first_child`, `last_child`, `prev_sibling`, `next_sibling`) are `NodeId` values.
+* Benefits: zero aliasing issues, zero reference cycles, cache-friendly traversals, trivial serialization/snapshotting for DevTools and tests.
+
+### 2.2 Arena Style & Layout (`crimson.css`, `crimson.layout`)
+* `StyleSheet` rules and `ComputedStyle` values are plain value structs stored in indexed tables (`StyleTable` keyed by `NodeId`).
+* `LayoutTree` stores `LayoutBox` nodes in a flat `Vec<LayoutBox>` addressed by `BoxId`, with explicit `content_rect`, `padding_rect`, `border_rect`, `margin_rect`, plus inline `TextRun` fragments.
+* Layout emits a deterministic JSON layout-rect dump (`LayoutTree.to_json()`) so the differential oracle can compare Crimson's computed coordinates box-for-box against headless Chromium.
+
+### 2.3 Index-Based Tracing GC for JavaScript (`crimson.js`)
+* All heap-allocated JS values (Objects, Arrays, Functions, Closures, Scopes, Bound DOM Wrappers) live in flat arenas indexed by `ObjId` (`u32`).
+* `JsValue` is a compact `@derive(Copy)` value (primitives inline + `ObjId` handles; interned string handles `StrId`).
+* Garbage collection is a **pure-Blood mark-and-sweep collector** operating over integer IDs and a `Vec<bool>` mark bitset — **zero raw pointers, zero `std.Unsafe`**.
+* Because DOM nodes are also indexed by `NodeId`, cross-boundary JS ↔ DOM reference cycles (e.g., DOM node → event listener closure → DOM node) are traced uniformly in a single mark phase.
+* **Execution tier:** Bytecode compiler + stack/register bytecode VM (QuickJS / early LibJS style). No JIT in Phases 1–4 — maximizing Test262 spec compliance and simplicity.
+
+---
+
+## 3. Portable "Works Anywhere" Rendering Pipeline
+
+Crimson separates **what to draw** from **where it is shown**:
+
+1. **`crimson.paint.DisplayList`:** Ordered paint commands (`FillRect`, `RoundedRect`, `Border`, `Text`, `Image`, `PushClip`, `PopClip`, `PushOpacity`, `PopOpacity`) sorted by CSS stacking context (`z-index` + paint order).
+2. **`crimson.paint.Rasterizer` (Pure Blood):**
+   * Renders any `DisplayList` deterministically into a tightly packed `Framebuffer` (`RGBA8` or `BGRA8`) in pure Blood.
+   * Uses a pluggable `FontMetrics` / glyph rasterizer interface: starts with a crisp embedded pure-Blood bitmap/vector font (zero external font dependencies, works identically on any OS/CI/Wasm), with a clean upgrade slot for a pure-Blood TrueType/OpenType/WOFF2 outline rasterizer (`pkg/font` in Phase 3/4).
+   * Decodes PNG, JPEG, GIF, WebP via Blood's `pkg/image` and renders SVG via Blood's `pkg/svg`.
+3. **Dual Frontends Sharing the Exact Same Pixels:**
+   * **`apps/crimson-cli`:** Renders pages to PNG via `pkg/image`, compares against golden/Chromium PNGs via `image.diff`, dumps DOM/layout JSON, and evaluates JS. Works on any terminal or CI server with zero display server.
+   * **`apps/crimson-browser`:** Opens a cross-platform native desktop window via Blood's `pkg/ui` (Metal on macOS, Vulkan/wgpu on Linux, D3D12 on Windows). Browser chrome (URL bar, tabs, Back/Forward/Reload, status bar, DevTools drawer) uses native `pkg/ui` widgets; the webpage viewport uploads Crimson's rendered framebuffer to a GPU texture (`upload_external` / `upload_image`) and forwards pointer, click, wheel, and keyboard events straight to `crimson.engine`.
+
+Because both headless tests and the live GUI display the **exact same `Framebuffer`**, visual regressions caught by `image.diff` match 1-to-1 with what humans see on screen.
+
+---
+
+## 4. Verification Oracles (Convergence Engine)
+
+High-throughput agent swarms only converge when gated by automated, unforgiving oracles:
+
+| Subsystem | Automated Oracle | Gate Rule |
+|---|---|---|
+| `crimson.html` | `html5lib-tests` tokenizer & tree-construction suites | Pass count strictly monotonic |
+| `crimson.css` | WPT `css-syntax`, `selectors`, `css-cascade`, `css-variables` | Pass count strictly monotonic |
+| `crimson.layout` | Headless Chromium layout-rect JSON diff (`tools/oracle`) + WPT `css-flexbox`/`css-grid` | Max box delta shrinking, zero regressions |
+| `crimson.paint` | `crimson-cli --diff-png` using SIMD `image.diff` against Chromium screenshots | Pixel mismatch % strictly decreasing |
+| `crimson.js` | **Test262** runner via `crimson-cli --eval-js` | Pass count strictly monotonic |
+| `crimson.engine` | Top-100 real-world site smoke corpus (no panic, renders, links clickable) | Zero crashes / hangs |
+
+---
+
+## 5. Security Posture (Honest Boundaries)
+
+Crimson is engineered first as a **fast, enjoyable, portable human browsing experiment**:
+* Blood's `pkg/http` / `pkg/tls` are explicitly **early pre-alpha and unaudited**. Do **not** enter banking credentials or sensitive secrets into Crimson until audited TLS and OS process sandboxing land.
+* Basic web hygiene *is* implemented as part of normal browsing compatibility: same-origin checks, `HttpOnly`/`Secure` cookie flags, bounded allocations/recursion depths to prevent runaway OOM crashes on hostile pages.

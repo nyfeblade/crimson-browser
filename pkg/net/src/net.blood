@@ -1,0 +1,132 @@
+/// Network, file, and data URL fetcher (`crimson.net`) backed by Blood `pkg/http` & `pkg/brotli`.
+namespace crimson.net
+
+pub struct FetchResponse {
+    pub url: str
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+    pub error: Option<str>
+}
+
+pub fn FetchResponse.body_text(resp: FetchResponse) -> str {
+    std.text.from_utf8_slice(resp.body.view_of()) ?? ""
+}
+
+priv fn decode_body(move raw: Vec<u8>, content_encoding: str) -> Vec<u8> {
+    let enc = crimson.core.ascii_lower(content_encoding.trim())
+    if enc.contains("br") {
+        let dec = try { brotli.decompress(raw.view_of(), brotli.DEFAULT_MAX_OUT)? }
+        if dec is .Ok(v) { return v }
+    }
+    if enc.contains("gzip") {
+        let dec = try { std.compress.gzip.decompress(raw.view_of(), std.compress.gzip.DEFAULT_MAX_OUT)? }
+        if dec is .Ok(v) { return v }
+    }
+    if enc.contains("deflate") {
+        let dec = try { std.compress.deflate.inflate_zlib(raw.view_of(), std.compress.deflate.Options.default())? }
+        if dec is .Ok(v) { return v }
+    }
+    if enc.contains("zstd") {
+        let dec = try { std.compress.zstd.decompress(raw.view_of(), 64u64 * 1024u64 * 1024u64)? }
+        if dec is .Ok(v) { return v }
+    }
+    raw
+}
+
+priv fn parse_data_url(raw_url: str) -> FetchResponse {
+    let comma = try { raw_url.find(",")? }
+    if comma is .Ok(ci) {
+        let meta = raw_url[5..ci].clone()
+        let payload = raw_url[ci + 1..raw_url.len()].clone()
+        let bytes = std.bytes.of_str(payload)
+        return FetchResponse {
+            url: raw_url.clone()
+            status: 200u16
+            content_type: if meta.is_empty() { "text/html" } else { meta }
+            body: move bytes
+            error: .None
+        }
+    }
+    FetchResponse {
+        url: raw_url.clone()
+        status: 400u16
+        content_type: "text/plain"
+        body: []
+        error: .Some("Malformed data: URL")
+    }
+}
+
+/// Fetch `raw_url` (supports `http://`, `https://`, `file://`, and `data:`) using `http.Client` and `std.sys.Fs`.
+pub fn fetch(raw_url: str) -> FetchResponse needs { std.sys.Fs, http.Client } {
+    let trimmed = raw_url.trim()
+    if trimmed.starts_with("data:") {
+        return parse_data_url(trimmed)
+    }
+    if trimmed.starts_with("file://") || trimmed.starts_with("/") {
+        let path = if trimmed.starts_with("file://") { trimmed[7..trimmed.len()].clone() } else { trimmed.clone() }
+        let read_res = try { std.sys.Fs.read(path)? }
+        match move read_res {
+            .Ok(bytes) => return FetchResponse {
+                url: "file://$path"
+                status: 200u16
+                content_type: "text/html"
+                body: move bytes
+                error: .None
+            }
+            .Err(e) => return FetchResponse {
+                url: trimmed
+                status: 404u16
+                content_type: "text/plain"
+                body: []
+                error: .Some("Failed to read file $path: $e")
+            }
+        }
+    }
+
+    let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.clone()
+    } else {
+        "https://$trimmed"
+    }
+
+    let base_req = http.ClientRequest.get(normalized)
+        .with_timeout(http.ClientTimeout { connect_ms: 10000u64, headers_ms: 15000u64, total_ms: 30000u64, idle_ms: 15000u64 })
+        .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    let req = try {
+        base_req
+            .with_header("User-Agent", "Mozilla/5.0 (compatible; Crimson/0.1; Blood)")?
+            .with_header("Accept", "text/html,application/xhtml+xml,text/css,*/*;q=0.8")?
+            .with_header("Accept-Encoding", "gzip, br, identity")?
+    } catch {
+        http.InvalidHeader.EmptyName
+        | http.InvalidHeader.BadNameByte { .. }
+        | http.InvalidHeader.BadValueByte { .. }
+        | http.InvalidHeader.EmptyBearerToken => http.ClientRequest.get(normalized)
+            .with_timeout(http.ClientTimeout { connect_ms: 10000u64, headers_ms: 15000u64, total_ms: 30000u64, idle_ms: 15000u64 })
+            .with_max_response_bytes(16u64 * 1024u64 * 1024u64)
+    }
+
+    let res = try { http.execute_with_redirects(req, http.RedirectConfig {})? }
+    match move res {
+        .Ok(resp) => {
+            let ct = resp.headers.get("content-type") ?? "text/html"
+            let enc = resp.headers.get("content-encoding") ?? ""
+            let decoded = decode_body(move resp.body, enc)
+            FetchResponse {
+                url: resp.url
+                status: resp.status
+                content_type: ct
+                body: move decoded
+                error: .None
+            }
+        }
+        .Err(err) => FetchResponse {
+            url: normalized
+            status: 0u16
+            content_type: "text/plain"
+            body: []
+            error: .Some("HTTP error: $err")
+        }
+    }
+}

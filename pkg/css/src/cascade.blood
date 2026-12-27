@@ -1,0 +1,686 @@
+/// CSS stylesheet parser, selector matcher, custom properties, and cascade (`crimson.css`).
+namespace crimson.css
+
+@derive(Eq, Show)
+pub struct Declaration {
+    pub property: str
+    pub value: str
+    pub important: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Specificity {
+    pub id: u32 = 0u32
+    pub class_attr: u32 = 0u32
+    pub tag: u32 = 0u32
+}
+
+pub fn Specificity.greater_or_eq(a: Specificity, b: Specificity) -> bool {
+    if a.id != b.id { return a.id > b.id }
+    if a.class_attr != b.class_attr { return a.class_attr > b.class_attr }
+    a.tag >= b.tag
+}
+
+pub struct Rule {
+    pub selectors: Vec<str>
+    pub declarations: Vec<Declaration>
+}
+
+pub struct Stylesheet {
+    pub rules: Vec<Rule>
+}
+
+pub struct StyleTable {
+    pub styles: Vec<ComputedStyle>
+}
+
+pub fn StyleTable.get(table: StyleTable, id: crimson.core.NodeId) -> ComputedStyle {
+    if id.is_some() && id.index() < table.styles.len() {
+        table.styles[id.index()]
+    } else {
+        ComputedStyle {}
+    }
+}
+
+priv fn strip_comments(src: str) -> str {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if i + 1u64 < n && src.byte(i) == 47u8 && src.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 }
+        } else {
+            out.push_byte(src.byte(i))
+            i += 1u64
+        }
+    }
+    out.to_str() ?? src.clone()
+}
+
+pub fn parse_declarations(block: str) -> Vec<Declaration> {
+    let out: Vec<Declaration> = []
+    let parts = block.split(";")
+    for raw_decl in parts {
+        let d = raw_decl.trim()
+        if d.is_empty() { continue }
+        let colon = try { d.find(":")? }
+        if colon is .Ok(ci) {
+            let prop = crimson.core.ascii_lower(d[0..ci].trim())
+            let val = d[ci + 1..d.len()].trim()
+            let important = false
+            let lower_val = crimson.core.ascii_lower(val)
+            if lower_val.ends_with("!important") {
+                important = true
+                val = val[0..val.len() - 10u64].trim()
+            }
+            if !prop.is_empty() && !val.is_empty() {
+                out.push(Declaration { property: prop, value: val, important })
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_stylesheet(raw_css: str) -> Stylesheet {
+    let src = strip_comments(raw_css)
+    let rules: Vec<Rule> = []
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(src.byte(i)) { i += 1u64 }
+        if i >= n { break }
+
+        // Skip @-rules for now (unwrap simple @media screen { ... })
+        if src.byte(i) == 64u8 {
+            let at_start = i
+            while i < n && src.byte(i) != 123u8 && src.byte(i) != 59u8 { i += 1u64 }
+            if i < n && src.byte(i) == 59u8 {
+                i += 1u64
+                continue
+            }
+            let header = crimson.core.ascii_lower(src[at_start..i].trim())
+            if i < n && src.byte(i) == 123u8 {
+                i += 1u64
+                let body_start = i
+                let depth: u64 = 1
+                while i < n && depth > 0u64 {
+                    if src.byte(i) == 123u8 { depth += 1u64 }
+                    else if src.byte(i) == 125u8 { depth -= 1u64 }
+                    i += 1u64
+                }
+                let body_end = if i > body_start { i - 1u64 } else { body_start }
+                if header.starts_with("@media") && !header.contains("print") {
+                    let inner = parse_stylesheet(src[body_start..body_end].clone())
+                    for r in inner.rules {
+                        let sels_copy: Vec<str> = []
+                        for s in r.selectors { sels_copy.push(s.clone()) }
+                        let decls_copy: Vec<Declaration> = []
+                        for d in r.declarations {
+                            decls_copy.push(Declaration { property: d.property.clone(), value: d.value.clone(), important: d.important })
+                        }
+                        rules.push(Rule { selectors: move sels_copy, declarations: move decls_copy })
+                    }
+                }
+            }
+            continue
+        }
+
+        let sel_start = i
+        while i < n && src.byte(i) != 123u8 { i += 1u64 }
+        if i >= n { break }
+        let sel_raw = src[sel_start..i].trim()
+        i += 1u64
+        let body_start = i
+        let depth: u64 = 1
+        while i < n && depth > 0u64 {
+            if src.byte(i) == 123u8 { depth += 1u64 }
+            else if src.byte(i) == 125u8 { depth -= 1u64 }
+            i += 1u64
+        }
+        let body_end = if i > body_start { i - 1u64 } else { body_start }
+        let decls = parse_declarations(src[body_start..body_end].clone())
+        let sels: Vec<str> = []
+        for s in sel_raw.split(",") {
+            let ts = s.trim()
+            if !ts.is_empty() { sels.push(ts) }
+        }
+        if !sels.is_empty() && !decls.is_empty() {
+            rules.push(Rule { selectors: move sels, declarations: move decls })
+        }
+    }
+    Stylesheet { rules: move rules }
+}
+
+priv fn matches_simple(doc: crimson.dom.Document, id: crimson.core.NodeId, raw_simple: str) -> (bool, Specificity) {
+    let spec = Specificity {}
+    if !doc.is_valid(id) { return (false, spec) }
+    let idx = id.index()
+    if !(doc.nodes[idx].kind is .Element) { return (false, spec) }
+    let s = raw_simple.trim()
+    if s.is_empty() { return (false, spec) }
+    if s == "*" { return (true, spec) }
+
+    // Strip unsupported pseudo-classes gracefully (:hover doesn't match by default; :root matches html)
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 35u8 {
+            // #id
+            i += 1u64
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 { i += 1u64 }
+            let want_id = s[start..i].clone()
+            spec.id += 1u32
+            let .Some(got) = doc.get_attr(id, "id") else { return (false, spec) }
+            if got != want_id { return (false, spec) }
+        } else if b == 46u8 {
+            // .class
+            i += 1u64
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 { i += 1u64 }
+            let want_cls = s[start..i].clone()
+            spec.class_attr += 1u32
+            if !doc.has_class(id, want_cls) { return (false, spec) }
+        } else if b == 91u8 {
+            // [attr] or [attr=val]
+            i += 1u64
+            let start = i
+            while i < n && s.byte(i) != 93u8 { i += 1u64 }
+            let inner = s[start..i].trim()
+            if i < n { i += 1u64 }
+            spec.class_attr += 1u32
+            let eq = try { inner.find("=")? }
+            if eq is .Ok(ei) {
+                let aname = inner[0..ei].trim()
+                let aval = inner[ei + 1..inner.len()].trim().replace("\"", "").replace("'", "")
+                let .Some(got) = doc.get_attr(id, aname) else { return (false, spec) }
+                if got != aval { return (false, spec) }
+            } else {
+                if doc.get_attr(id, inner).is_none() { return (false, spec) }
+            }
+        } else if b == 58u8 {
+            // :pseudo
+            i += 1u64
+            if i < n && s.byte(i) == 58u8 { i += 1u64 }
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 { i += 1u64 }
+            let pseudo = crimson.core.ascii_lower(s[start..i].clone())
+            spec.class_attr += 1u32
+            if pseudo == "root" {
+                if doc.nodes[idx].tag != "html" { return (false, spec) }
+            } else if pseudo == "link" || pseudo == "any-link" {
+                if doc.nodes[idx].tag != "a" || doc.get_attr(id, "href").is_none() { return (false, spec) }
+            } else if pseudo == "first-child" {
+                if doc.nodes[idx].prev_sibling.is_some() { return (false, spec) }
+            } else if pseudo == "last-child" {
+                if doc.nodes[idx].next_sibling.is_some() { return (false, spec) }
+            } else {
+                return (false, spec)
+            }
+        } else {
+            // Tag name
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 { i += 1u64 }
+            let want_tag = crimson.core.ascii_lower(s[start..i].clone())
+            if want_tag != "*" {
+                spec.tag += 1u32
+                if doc.nodes[idx].tag != want_tag { return (false, spec) }
+            }
+        }
+    }
+    (true, spec)
+}
+
+/// Match a complex selector (descendant ` ` and direct-child `>` combinators) right-to-left.
+pub fn matches_selector(doc: crimson.dom.Document, id: crimson.core.NodeId, selector: str) -> Option<Specificity> {
+    let norm = selector.replace(">", " > ")
+    let raw_tokens = norm.split(" ")
+    let tokens: Vec<str> = []
+    for t in raw_tokens {
+        let tt = t.trim()
+        if !tt.is_empty() { tokens.push(tt) }
+    }
+    if tokens.is_empty() { return .None }
+
+    let total = Specificity {}
+    let ti = tokens.len() - 1u64
+    let (ok, sp) = matches_simple(doc, id, tokens[ti])
+    if !ok { return .None }
+    total.id += sp.id
+    total.class_attr += sp.class_attr
+    total.tag += sp.tag
+
+    let cur = id
+    while ti > 0u64 {
+        ti -= 1u64
+        let direct_child = false
+        if tokens[ti] == ">" {
+            direct_child = true
+            if ti == 0u64 { return .None }
+            ti -= 1u64
+        }
+        let target = tokens[ti]
+        if direct_child {
+            let parent = doc.nodes[cur.index()].parent
+            let (pok, psp) = matches_simple(doc, parent, target)
+            if !pok { return .None }
+            total.id += psp.id
+            total.class_attr += psp.class_attr
+            total.tag += psp.tag
+            cur = parent
+        } else {
+            let anc = doc.nodes[cur.index()].parent
+            let matched = false
+            while anc.is_some() && doc.is_valid(anc) {
+                let (aok, asp) = matches_simple(doc, anc, target)
+                if aok {
+                    total.id += asp.id
+                    total.class_attr += asp.class_attr
+                    total.tag += asp.tag
+                    cur = anc
+                    matched = true
+                    break
+                }
+                anc = doc.nodes[anc.index()].parent
+            }
+            if !matched { return .None }
+        }
+    }
+    .Some(total)
+}
+
+priv fn parse_four_edges(val: str, parent_font_px: f32) -> (f32, f32, f32, f32, bool, bool) {
+    let raw_parts = val.split(" ")
+    let parts: Vec<str> = []
+    for p in raw_parts {
+        let tp = p.trim()
+        if !tp.is_empty() { parts.push(tp) }
+    }
+    let vals: Vec<f32> = []
+    let autos: Vec<bool> = []
+    for p in parts {
+        if crimson.core.ascii_lower(p) == "auto" {
+            vals.push(0.0)
+            autos.push(true)
+        } else if parse_length(p, parent_font_px) is .Some(l) {
+            vals.push(Length.resolve_px(l, 0.0, 0.0))
+            autos.push(false)
+        }
+    }
+    let n = vals.len()
+    if n == 1u64 {
+        (vals[0u64], vals[0u64], vals[0u64], vals[0u64], autos[0u64], autos[0u64])
+    } else if n == 2u64 {
+        (vals[0u64], vals[1u64], vals[0u64], vals[1u64], autos[1u64], autos[1u64])
+    } else if n == 3u64 {
+        (vals[0u64], vals[1u64], vals[2u64], vals[1u64], autos[1u64], autos[1u64])
+    } else if n >= 4u64 {
+        (vals[0u64], vals[1u64], vals[2u64], vals[3u64], autos[3u64], autos[1u64])
+    } else {
+        (0.0, 0.0, 0.0, 0.0, false, false)
+    }
+}
+
+priv fn resolve_var(val: str, vars: Map<str, str>) -> str {
+    let trimmed = val.trim()
+    if !trimmed.starts_with("var(") || !trimmed.ends_with(")") {
+        return trimmed
+    }
+    let inner = trimmed[4..trimmed.len() - 1u64].trim()
+    let comma = try { inner.find(",")? }
+    let var_name = if comma is .Ok(ci) { inner[0..ci].trim() } else { inner.clone() }
+    let fallback = if comma is .Ok(ci) { inner[ci + 1..inner.len()].trim() } else { "" }
+    vars.lookup(var_name) ?? fallback
+}
+
+priv fn apply_decl(mut st: ComputedStyle, prop: str, raw_val: str, parent_font_px: f32, vars: Map<str, str>) -> ComputedStyle {
+    let val = resolve_var(raw_val, vars)
+    let lv = crimson.core.ascii_lower(val)
+    if prop == "display" {
+        if lv == "none" { st.display = .None }
+        else if lv == "block" { st.display = .Block }
+        else if lv == "inline" { st.display = .Inline }
+        else if lv == "inline-block" { st.display = .InlineBlock }
+        else if lv == "flex" || lv == "inline-flex" { st.display = .Flex }
+    } else if prop == "position" {
+        if lv == "static" { st.position = .Static }
+        else if lv == "relative" { st.position = .Relative }
+        else if lv == "absolute" { st.position = .Absolute }
+        else if lv == "fixed" { st.position = .Fixed }
+    } else if prop == "box-sizing" {
+        if lv == "border-box" { st.box_sizing = .BorderBox }
+        else if lv == "content-box" { st.box_sizing = .ContentBox }
+    } else if prop == "overflow" || prop == "overflow-x" || prop == "overflow-y" {
+        if lv == "hidden" { st.overflow = .Hidden }
+        else if lv == "scroll" || lv == "auto" { st.overflow = .Scroll }
+        else { st.overflow = .Visible }
+    } else if prop == "width" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.width = l }
+    } else if prop == "height" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.height = l }
+    } else if prop == "min-width" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.min_width = l }
+    } else if prop == "max-width" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.max_width = l }
+    } else if prop == "min-height" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.min_height = l }
+    } else if prop == "max-height" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.max_height = l }
+    } else if prop == "margin" {
+        let (t, r, b, l, la, ra) = parse_four_edges(val, parent_font_px)
+        st.margin_top = t
+        st.margin_right = r
+        st.margin_bottom = b
+        st.margin_left = l
+        st.margin_left_auto = la
+        st.margin_right_auto = ra
+    } else if prop == "margin-top" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.margin_top = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "margin-right" {
+        if lv == "auto" { st.margin_right_auto = true; st.margin_right = 0.0 }
+        else if parse_length(val, parent_font_px) is .Some(l) { st.margin_right_auto = false; st.margin_right = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "margin-bottom" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.margin_bottom = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "margin-left" {
+        if lv == "auto" { st.margin_left_auto = true; st.margin_left = 0.0 }
+        else if parse_length(val, parent_font_px) is .Some(l) { st.margin_left_auto = false; st.margin_left = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "padding" {
+        let (t, r, b, l, _, _) = parse_four_edges(val, parent_font_px)
+        st.padding_top = t
+        st.padding_right = r
+        st.padding_bottom = b
+        st.padding_left = l
+    } else if prop == "padding-top" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.padding_top = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "padding-right" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.padding_right = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "padding-bottom" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.padding_bottom = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "padding-left" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.padding_left = Length.resolve_px(l, 0.0, 0.0) }
+    } else if prop == "border" {
+        for part in val.split(" ") {
+            let tp = part.trim()
+            if tp.is_empty() { continue }
+            if parse_color(tp) is .Some(c) {
+                st.border_color = c
+            } else if parse_length(tp, parent_font_px) is .Some(l) {
+                let px = Length.resolve_px(l, 0.0, 0.0)
+                st.border_top = px
+                st.border_right = px
+                st.border_bottom = px
+                st.border_left = px
+            }
+        }
+    } else if prop == "border-top" || prop == "border-right" || prop == "border-bottom" || prop == "border-left" {
+        for part in val.split(" ") {
+            let tp = part.trim()
+            if tp.is_empty() { continue }
+            if parse_color(tp) is .Some(c) {
+                st.border_color = c
+            } else if parse_length(tp, parent_font_px) is .Some(l) {
+                let px = Length.resolve_px(l, 0.0, 0.0)
+                if prop == "border-top" { st.border_top = px }
+                else if prop == "border-right" { st.border_right = px }
+                else if prop == "border-bottom" { st.border_bottom = px }
+                else { st.border_left = px }
+            }
+        }
+    } else if prop == "border-color" {
+        if parse_color(val) is .Some(c) { st.border_color = c }
+    } else if prop == "border-width" {
+        if parse_length(val, parent_font_px) is .Some(l) {
+            let px = Length.resolve_px(l, 0.0, 0.0)
+            st.border_top = px
+            st.border_right = px
+            st.border_bottom = px
+            st.border_left = px
+        }
+    } else if prop == "border-radius" {
+        if parse_length(val, parent_font_px) is .Some(l) {
+            st.border_radius = Length.resolve_px(l, 0.0, 0.0)
+        }
+    } else if prop == "background-color" || prop == "background" {
+        if parse_color(val) is .Some(c) {
+            st.bg_color = c
+        } else {
+            for part in val.split(" ") {
+                if parse_color(part.trim()) is .Some(c) {
+                    st.bg_color = c
+                    break
+                }
+            }
+        }
+    } else if prop == "color" {
+        if parse_color(val) is .Some(c) { st.color = c }
+    } else if prop == "opacity" {
+        let f = (std.num.parse_f64(lv) ?? 1.0).to_f32()
+        st.opacity = crimson.core.clamp_f32(f, 0.0, 1.0)
+    } else if prop == "font-size" {
+        if parse_length(val, parent_font_px) is .Some(l) {
+            let px = Length.resolve_px(l, parent_font_px, 16.0)
+            if px > 1.0 { st.font_size = px }
+        }
+    } else if prop == "font-weight" {
+        if lv == "bold" || lv == "bolder" || lv == "600" || lv == "700" || lv == "800" || lv == "900" {
+            st.font_bold = true
+        } else if lv == "normal" || lv == "400" || lv == "300" {
+            st.font_bold = false
+        }
+    } else if prop == "font-style" {
+        st.font_italic = lv == "italic" || lv == "oblique"
+    } else if prop == "font-family" {
+        st.font_mono = lv.contains("mono") || lv.contains("courier") || lv.contains("consolas") || lv.contains("menlo")
+    } else if prop == "line-height" {
+        if parse_length(val, st.font_size) is .Some(l) {
+            let px = Length.resolve_px(l, st.font_size, 0.0)
+            st.line_height = if px > 0.0 && px < 4.0 { px * st.font_size } else { px }
+        }
+    } else if prop == "text-align" {
+        if lv == "center" { st.text_align = .Center }
+        else if lv == "right" { st.text_align = .Right }
+        else { st.text_align = .Left }
+    } else if prop == "text-decoration" || prop == "text-decoration-line" {
+        st.text_underline = lv.contains("underline")
+        st.text_strike = lv.contains("line-through")
+    } else if prop == "white-space" {
+        if lv == "pre" || lv == "pre-wrap" { st.white_space = .Pre }
+        else if lv == "nowrap" { st.white_space = .NoWrap }
+        else { st.white_space = .Normal }
+    } else if prop == "flex-direction" {
+        st.flex_direction = if lv == "column" || lv == "column-reverse" { .Column } else { .Row }
+    } else if prop == "justify-content" {
+        if lv == "center" { st.justify_content = .Center }
+        else if lv == "flex-end" || lv == "end" { st.justify_content = .FlexEnd }
+        else if lv == "space-between" { st.justify_content = .SpaceBetween }
+        else if lv == "space-around" { st.justify_content = .SpaceAround }
+        else { st.justify_content = .FlexStart }
+    } else if prop == "align-items" {
+        if lv == "center" { st.align_items = .Center }
+        else if lv == "flex-start" || lv == "start" { st.align_items = .FlexStart }
+        else if lv == "flex-end" || lv == "end" { st.align_items = .FlexEnd }
+        else { st.align_items = .Stretch }
+    } else if prop == "flex-wrap" {
+        st.flex_wrap = lv == "wrap" || lv == "wrap-reverse"
+    } else if prop == "flex-grow" || prop == "flex" {
+        let first = val.split(" ")[0u64].trim()
+        st.flex_grow = (std.num.parse_f64(first) ?? 0.0).to_f32()
+    } else if prop == "gap" || prop == "column-gap" || prop == "row-gap" {
+        if parse_length(val, parent_font_px) is .Some(l) {
+            st.gap = Length.resolve_px(l, 0.0, 0.0)
+        }
+    } else if prop == "top" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.top = l }
+    } else if prop == "left" {
+        if parse_length(val, parent_font_px) is .Some(l) { st.left = l }
+    } else if prop == "z-index" {
+        let zi = std.num.parse_i64(lv) ?? 0
+        st.z_index = zi.to_i32()
+    }
+    st
+}
+
+priv struct MatchedDecl {
+    prop: str
+    val: str
+    spec: Specificity
+    important: bool
+    order: u64
+}
+
+priv fn matched_wins(cand: MatchedDecl, cur: MatchedDecl) -> bool {
+    if cand.important != cur.important { return cand.important }
+    if cand.spec.id != cur.spec.id { return cand.spec.id > cur.spec.id }
+    if cand.spec.class_attr != cur.spec.class_attr { return cand.spec.class_attr > cur.spec.class_attr }
+    if cand.spec.tag != cur.spec.tag { return cand.spec.tag > cur.spec.tag }
+    cand.order >= cur.order
+}
+
+/// Compute cascaded & inherited styles for every node in `doc`.
+pub fn compute_styles(doc: crimson.dom.Document, sheets: Vec<Stylesheet>) -> StyleTable {
+    let n = doc.nodes.len()
+    let styles: Vec<ComputedStyle> = Vec.filled<ComputedStyle>(n, ComputedStyle {})
+    // Collect root-level custom properties (--var) from :root / html / body rules
+    let vars = Map.new<str, str>()
+    for sh in sheets {
+        for r in sh.rules {
+            for d in r.declarations {
+                if d.property.starts_with("--") {
+                    vars.insert(d.property.clone(), d.value.clone())
+                }
+            }
+        }
+    }
+
+    // Compute top-down via stack (pre-order guarantees parent computed before child)
+    let stack: Vec<crimson.core.NodeId> = []
+    stack.push(doc.root)
+    while !stack.is_empty() {
+        let id = stack.pop() ?? crimson.core.NodeId.none()
+        if !doc.is_valid(id) { continue }
+        let idx = id.index()
+        let parent_id = doc.nodes[idx].parent
+        let parent_st = if parent_id.is_some() && doc.is_valid(parent_id) {
+            styles[parent_id.index()]
+        } else {
+            ComputedStyle { display: .Block }
+        }
+
+        let st = ComputedStyle.inherit_from(parent_st)
+        if doc.nodes[idx].kind is .Document {
+            st.display = .Block
+        } else if doc.nodes[idx].kind is .Element {
+            st = apply_ua_defaults(mut st, doc.nodes[idx].tag)
+            let matched: Vec<MatchedDecl> = []
+            let ord: u64 = 0
+            for sh in sheets {
+                for r in sh.rules {
+                    let best: Option<Specificity> = .None
+                    for sel in r.selectors {
+                        if matches_selector(doc, id, sel) is .Some(sp) {
+                            if best is .Some(prev) {
+                                if Specificity.greater_or_eq(sp, prev) { best = .Some(sp) }
+                            } else {
+                                best = .Some(sp)
+                            }
+                        }
+                    }
+                    if best is .Some(sp) {
+                        for d in r.declarations {
+                            ord += 1u64
+                            if d.property.starts_with("--") {
+                                vars.insert(d.property.clone(), d.value.clone())
+                            } else {
+                                matched.push(MatchedDecl {
+                                    prop: d.property.clone()
+                                    val: d.value.clone()
+                                    spec: sp
+                                    important: d.important
+                                    order: ord
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            // Inline style="" gets highest specificity
+            if doc.get_attr(id, "style") is .Some(inline_css) {
+                let idecls = parse_declarations(inline_css)
+                let inline_spec = Specificity { id: 10000u32, class_attr: 0u32, tag: 0u32 }
+                for d in idecls {
+                    ord += 1u64
+                    if d.property.starts_with("--") {
+                        vars.insert(d.property.clone(), d.value.clone())
+                    } else {
+                        matched.push(MatchedDecl {
+                            prop: d.property.clone()
+                            val: d.value.clone()
+                            spec: inline_spec
+                            important: d.important
+                            order: ord
+                        })
+                    }
+                }
+            }
+
+            // Pick winning declaration per property (stable O(k^2) for small per-element match lists)
+            let winners: Vec<MatchedDecl> = []
+            for m in matched {
+                let replaced = false
+                let wn = winners.len()
+                for wi in 0..wn {
+                    if winners[wi].prop == m.prop {
+                        if matched_wins(m, winners[wi]) {
+                            winners[wi] = MatchedDecl {
+                                prop: m.prop.clone()
+                                val: m.val.clone()
+                                spec: m.spec
+                                important: m.important
+                                order: m.order
+                            }
+                        }
+                        replaced = true
+                        break
+                    }
+                }
+                if !replaced {
+                    winners.push(MatchedDecl {
+                        prop: m.prop.clone()
+                        val: m.val.clone()
+                        spec: m.spec
+                        important: m.important
+                        order: m.order
+                    })
+                }
+            }
+
+            // Apply font-size first so `em` units resolve against updated font size
+            for w in winners {
+                if w.prop == "font-size" {
+                    st = apply_decl(mut st, w.prop, w.val, parent_st.font_size, vars)
+                }
+            }
+            for w in winners {
+                if w.prop != "font-size" {
+                    st = apply_decl(mut st, w.prop, w.val, st.font_size, vars)
+                }
+            }
+        }
+        styles[idx] = st
+
+        // Push children in reverse so first child pops first
+        let kids = doc.children(id)
+        let k = kids.len()
+        while k > 0u64 {
+            k -= 1u64
+            stack.push(kids[k])
+        }
+    }
+
+    StyleTable { styles: move styles }
+}

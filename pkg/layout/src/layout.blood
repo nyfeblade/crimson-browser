@@ -1,0 +1,758 @@
+/// CSS Layout Engine (`crimson.layout`): Block, Inline/Word-Wrap, Flexbox, Hit-Testing, and JSON rect dump.
+namespace crimson.layout
+
+pub struct TextFragment {
+    pub node: crimson.core.NodeId
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub color: crimson.core.Color
+    pub font: crimson.core.FontSpec
+    pub underline: bool
+    pub strike: bool
+}
+
+pub struct LayoutBox {
+    pub id: crimson.core.BoxId
+    pub node: crimson.core.NodeId
+    pub tag: str
+    pub style: crimson.css.ComputedStyle
+    pub content_rect: crimson.core.Rect
+    pub padding_rect: crimson.core.Rect
+    pub border_rect: crimson.core.Rect
+    pub margin_rect: crimson.core.Rect
+    pub children: Vec<crimson.core.BoxId>
+    pub text_runs: Vec<TextFragment>
+}
+
+pub struct LayoutTree {
+    pub boxes: Vec<LayoutBox>
+    pub root: crimson.core.BoxId
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub content_height: f32
+}
+
+priv struct InlineItem {
+    node: crimson.core.NodeId
+    text: str
+    style: crimson.css.ComputedStyle
+    is_break: bool
+}
+
+priv fn alloc_box(mut boxes: Vec<LayoutBox>, node: crimson.core.NodeId, tag: str, st: crimson.css.ComputedStyle) -> crimson.core.BoxId {
+    let idx = boxes.len()
+    let id = crimson.core.BoxId.from_index(idx)
+    boxes.push(LayoutBox {
+        id
+        node
+        tag: tag.clone()
+        style: st
+        content_rect: crimson.core.Rect.zero()
+        padding_rect: crimson.core.Rect.zero()
+        border_rect: crimson.core.Rect.zero()
+        margin_rect: crimson.core.Rect.zero()
+        children: []
+        text_runs: []
+    })
+    id
+}
+
+priv fn set_box_rects(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId, cx: f32, cy: f32, cw: f32, ch: f32) {
+    let idx = id.index()
+    let st = boxes[idx].style
+    let content = crimson.core.Rect.new(cx, cy, cw, ch)
+    let pad = crimson.core.Rect.new(
+        cx - st.padding_left
+        cy - st.padding_top
+        cw + st.padding_left + st.padding_right
+        ch + st.padding_top + st.padding_bottom
+    )
+    let border = crimson.core.Rect.new(
+        pad.x - st.border_left
+        pad.y - st.border_top
+        pad.w + st.border_left + st.border_right
+        pad.h + st.border_top + st.border_bottom
+    )
+    let margin = crimson.core.Rect.new(
+        border.x - st.margin_left
+        border.y - st.margin_top
+        border.w + st.margin_left + st.margin_right
+        border.h + st.margin_top + st.margin_bottom
+    )
+    boxes[idx].content_rect = content
+    boxes[idx].padding_rect = pad
+    boxes[idx].border_rect = border
+    boxes[idx].margin_rect = margin
+}
+
+priv fn shift_subtree(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId, dx: f32, dy: f32) {
+    if id.is_none() || id.index() >= boxes.len() { return }
+    if dx == 0.0 && dy == 0.0 { return }
+    let idx = id.index()
+    boxes[idx].content_rect = boxes[idx].content_rect.offset(dx, dy)
+    boxes[idx].padding_rect = boxes[idx].padding_rect.offset(dx, dy)
+    boxes[idx].border_rect = boxes[idx].border_rect.offset(dx, dy)
+    boxes[idx].margin_rect = boxes[idx].margin_rect.offset(dx, dy)
+    let rn = boxes[idx].text_runs.len()
+    for i in 0..rn {
+        boxes[idx].text_runs[i].x += dx
+        boxes[idx].text_runs[i].y += dy
+    }
+    let kids = boxes[idx].children.clone()
+    for k in kids {
+        shift_subtree(mut boxes, k, dx, dy)
+    }
+}
+
+priv fn collect_inline_items(doc: crimson.dom.Document, styles: crimson.css.StyleTable, node_id: crimson.core.NodeId, mut out: Vec<InlineItem>, depth: u64) {
+    if !doc.is_valid(node_id) || depth > 128u64 { return }
+    let idx = node_id.index()
+    let st = styles.get(node_id)
+    if st.display is .None { return }
+
+    match doc.nodes[idx].kind {
+        .Text => {
+            let txt = if st.white_space is .Pre {
+                doc.nodes[idx].text.clone()
+            } else {
+                crimson.core.collapse_whitespace(doc.nodes[idx].text)
+            }
+            if !txt.is_empty() {
+                out.push(InlineItem { node: node_id, text: txt, style: st, is_break: false })
+            }
+        }
+        .Element => {
+            if doc.nodes[idx].tag == "br" {
+                out.push(InlineItem { node: node_id, text: "", style: st, is_break: true })
+                return
+            }
+            let kids = doc.children(node_id)
+            for k in kids {
+                collect_inline_items(doc, styles, k, mut out, depth + 1u64)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Lay out a sequence of inline items into wrapped `TextFragment` lines inside `[x, x + max_w]`,
+/// returning the total height consumed and max line width used.
+priv fn layout_inline_items(items: Vec<InlineItem>, x: f32, start_y: f32, max_w: f32, align: crimson.css.TextAlign, mut runs: Vec<TextFragment>) -> (f32, f32) {
+    let cur_x = x
+    let cur_y = start_y
+    let line_h: f32 = 0.0
+    let max_line_w: f32 = 0.0
+    let line_start_idx = runs.len()
+    let any_content = false
+
+    for item in items {
+        let font = item.style.font_spec()
+        let lh = if item.style.line_height > 0.0 {
+            item.style.line_height
+        } else {
+            crimson.core.line_height_px(font)
+        }
+        if item.is_break {
+            // Finish current line
+            let used_w = cur_x - x
+            if used_w > max_line_w { max_line_w = used_w }
+            align_line(mut runs, line_start_idx, used_w, max_w, align)
+            cur_x = x
+            cur_y += if line_h > 0.0 { line_h } else { lh }
+            line_h = 0.0
+            line_start_idx = runs.len()
+            any_content = true
+            continue
+        }
+
+        if item.style.white_space is .Pre {
+            let lines = item.text.split("\n")
+            let ln_count = lines.len()
+            for li in 0..ln_count {
+                let seg = lines[li]
+                if !seg.is_empty() {
+                    let m = crimson.core.measure_text(seg, font)
+                    runs.push(TextFragment {
+                        node: item.node
+                        text: seg.clone()
+                        x: cur_x
+                        y: cur_y
+                        w: m.width
+                        h: lh
+                        color: item.style.color
+                        font
+                        underline: item.style.text_underline
+                        strike: item.style.text_strike
+                    })
+                    cur_x += m.width
+                    if lh > line_h { line_h = lh }
+                    any_content = true
+                }
+                if li + 1u64 < ln_count {
+                    let used_w = cur_x - x
+                    if used_w > max_line_w { max_line_w = used_w }
+                    cur_x = x
+                    cur_y += if line_h > 0.0 { line_h } else { lh }
+                    line_h = 0.0
+                    line_start_idx = runs.len()
+                }
+            }
+            continue
+        }
+
+        // Normal word-wrapping inline flow
+        let space_w = crimson.core.glyph_advance_px(32u32, font)
+        let words = item.text.split(" ")
+        let wn = words.len()
+        for wi in 0..wn {
+            let word = words[wi]
+            let need_leading_space = wi > 0u64 && cur_x > x
+            if word.is_empty() {
+                // Leading/trailing space between sibling inline spans
+                if wi == 0u64 && wn > 1u64 && cur_x > x && cur_x + space_w <= x + max_w {
+                    cur_x += space_w
+                }
+                continue
+            }
+            let wm = crimson.core.measure_text(word, font)
+            let prefix_w: f32 = if need_leading_space { space_w } else { 0.0 }
+            if !(item.style.white_space is .NoWrap) && cur_x > x && cur_x + prefix_w + wm.width > x + max_w {
+                let used_w = cur_x - x
+                if used_w > max_line_w { max_line_w = used_w }
+                align_line(mut runs, line_start_idx, used_w, max_w, align)
+                cur_x = x
+                cur_y += if line_h > 0.0 { line_h } else { lh }
+                line_h = 0.0
+                line_start_idx = runs.len()
+                prefix_w = 0.0
+            }
+            cur_x += prefix_w
+            // Coalesce adjacent words on the same line from the same node & style into one TextFragment
+            // for faster layout, faster painting, and cleaner bounding-box diffs.
+            let merged = false
+            if runs.len() > line_start_idx {
+                let last_idx = runs.len() - 1u64
+                if runs[last_idx].node == item.node && runs[last_idx].y == cur_y && runs[last_idx].font == font && runs[last_idx].color == item.style.color {
+                    if prefix_w > 0.0 {
+                        runs[last_idx].text.push(" ")
+                        runs[last_idx].w += prefix_w
+                    }
+                    runs[last_idx].text.push(word)
+                    runs[last_idx].w += wm.width
+                    merged = true
+                }
+            }
+            if !merged {
+                runs.push(TextFragment {
+                    node: item.node
+                    text: word.clone()
+                    x: cur_x
+                    y: cur_y
+                    w: wm.width
+                    h: lh
+                    color: item.style.color
+                    font
+                    underline: item.style.text_underline
+                    strike: item.style.text_strike
+                })
+            }
+            cur_x += wm.width
+            if lh > line_h { line_h = lh }
+            any_content = true
+        }
+        // Preserve trailing space for subsequent inline sibling (e.g. `hello <a href>world</a>`)
+        if item.text.ends_with(" ") && cur_x > x && cur_x + space_w <= x + max_w {
+            cur_x += space_w
+        }
+    }
+
+    let final_w = cur_x - x
+    if final_w > max_line_w { max_line_w = final_w }
+    align_line(mut runs, line_start_idx, final_w, max_w, align)
+    let total_h = if any_content { (cur_y - start_y) + line_h } else { 0.0 }
+    (total_h, max_line_w)
+}
+
+priv fn align_line(mut runs: Vec<TextFragment>, start_idx: u64, used_w: f32, max_w: f32, align: crimson.css.TextAlign) {
+    let end_idx = runs.len()
+    if end_idx <= start_idx || used_w >= max_w { return }
+    let shift: f32 = match align {
+        .Left => 0.0
+        .Center => (max_w - used_w) * 0.5
+        .Right => max_w - used_w
+    }
+    if shift <= 0.0 { return }
+    for i in start_idx..end_idx {
+        runs[i].x += shift
+    }
+}
+
+priv fn is_block_level(doc: crimson.dom.Document, styles: crimson.css.StyleTable, id: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(id) { return false }
+    if !(doc.nodes[id.index()].kind is .Element) { return false }
+    let st = styles.get(id)
+    match st.display {
+        .Block => true
+        .Flex => true
+        .InlineBlock => true
+        _ => false
+    }
+}
+
+priv fn resolve_width(st: crimson.css.ComputedStyle, avail_w: f32) -> f32 {
+    let horiz_extra = st.padding_left + st.padding_right + st.border_left + st.border_right
+    let outer_w = crimson.core.max_f32(0.0, avail_w - st.margin_left - st.margin_right)
+    let cw = match st.width {
+        .Auto => crimson.core.max_f32(0.0, outer_w - horiz_extra)
+        .Px { v } => if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, v - horiz_extra) } else { v }
+        .Percent { v } => {
+            let raw = avail_w * (v / 100.0)
+            if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, raw - horiz_extra) } else { raw }
+        }
+    }
+    if !st.max_width.is_auto() {
+        let mw = st.max_width.resolve_px(avail_w, cw)
+        let cap = if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, mw - horiz_extra) } else { mw }
+        if cw > cap { cw = cap }
+    }
+    if !st.min_width.is_auto() {
+        let mn = st.min_width.resolve_px(avail_w, cw)
+        let floor_w = if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, mn - horiz_extra) } else { mn }
+        if cw < floor_w { cw = floor_w }
+    }
+    cw
+}
+
+priv fn resolve_height(st: crimson.css.ComputedStyle, intrinsic_h: f32, parent_h: f32) -> f32 {
+    let vert_extra = st.padding_top + st.padding_bottom + st.border_top + st.border_bottom
+    let ch = match st.height {
+        .Auto => intrinsic_h
+        .Px { v } => if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, v - vert_extra) } else { v }
+        .Percent { v } => {
+            let raw = parent_h * (v / 100.0)
+            if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, raw - vert_extra) } else { raw }
+        }
+    }
+    if !st.min_height.is_auto() {
+        let mn = st.min_height.resolve_px(parent_h, ch)
+        let floor_h = if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, mn - vert_extra) } else { mn }
+        if ch < floor_h { ch = floor_h }
+    }
+    if !st.max_height.is_auto() {
+        let mx = st.max_height.resolve_px(parent_h, ch)
+        let cap = if st.box_sizing is .BorderBox { crimson.core.max_f32(0.0, mx - vert_extra) } else { mx }
+        if ch > cap { ch = cap }
+    }
+    ch
+}
+
+priv fn layout_node(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    mut boxes: Vec<LayoutBox>
+    node_id: crimson.core.NodeId
+    avail_x: f32
+    avail_y: f32
+    avail_w: f32
+    avail_h: f32
+    shrink_to_fit: bool
+    depth: u64
+) -> crimson.core.BoxId {
+    if !doc.is_valid(node_id) || depth > 128u64 {
+        return crimson.core.BoxId.none()
+    }
+    let st = styles.get(node_id)
+    if st.display is .None {
+        return crimson.core.BoxId.none()
+    }
+
+    let tag = doc.nodes[node_id.index()].tag.clone()
+    let box_id = alloc_box(mut boxes, node_id, tag, st)
+    let horiz_extra = st.padding_left + st.padding_right + st.border_left + st.border_right
+    let cw = resolve_width(st, avail_w)
+
+    // Compute horizontal position (including `margin: 0 auto` centering!)
+    let margin_l = st.margin_left
+    let outer_border_w = cw + horiz_extra
+    if st.margin_left_auto && st.margin_right_auto && outer_border_w < avail_w {
+        margin_l = (avail_w - outer_border_w) * 0.5
+    } else if st.margin_left_auto && outer_border_w < avail_w {
+        margin_l = avail_w - outer_border_w - st.margin_right
+    }
+
+    let cx = avail_x + margin_l + st.border_left + st.padding_left
+    let cy = avail_y + st.margin_top + st.border_top + st.padding_top
+
+    // Apply relative offset if `position: relative`
+    if st.position is .Relative {
+        if !st.left.is_auto() { cx += st.left.resolve_px(avail_w, 0.0) }
+        if !st.top.is_auto() { cy += st.top.resolve_px(avail_h, 0.0) }
+    }
+
+    let kids = doc.children(node_id)
+    let content_h: f32 = 0.0
+    let max_used_w: f32 = 0.0
+
+    if st.display is .Flex {
+        // Flexbox layout (Row and Column)
+        let is_row = st.flex_direction is .Row
+        let visible_kids: Vec<crimson.core.NodeId> = []
+        for k in kids {
+            if !doc.is_valid(k) { continue }
+            let kst = styles.get(k)
+            if kst.display is .None { continue }
+            if doc.nodes[k.index()].kind is .Text {
+                if crimson.core.collapse_whitespace(doc.nodes[k.index()].text).trim().is_empty() {
+                    continue
+                }
+            }
+            if doc.nodes[k.index()].kind is .Comment { continue }
+            visible_kids.push(k)
+        }
+        let vn = visible_kids.len()
+        if vn > 0u64 {
+            if is_row {
+                let total_gap = st.gap * (vn - 1u64).to_f32()
+                let total_grow: f32 = 0.0
+                for vk in visible_kids {
+                    let kst = styles.get(vk)
+                    total_grow += kst.flex_grow
+                }
+                let flex_boxes: Vec<crimson.core.BoxId> = []
+                let cursor_x = cx
+                let cursor_y = cy
+                let row_h: f32 = 0.0
+                let base_slot_w = if total_grow > 0.0 {
+                    crimson.core.max_f32(40.0, (cw - total_gap) / vn.to_f32())
+                } else {
+                    crimson.core.max_f32(40.0, cw)
+                }
+
+                for vi in 0..vn {
+                    let vk = visible_kids[vi]
+                    let kst = styles.get(vk)
+                    let item_avail_w = if !kst.width.is_auto() {
+                        kst.width.resolve_px(cw, base_slot_w) + kst.margin_left + kst.margin_right
+                    } else if total_grow > 0.0 && kst.flex_grow > 0.0 {
+                        crimson.core.max_f32(40.0, (cw - total_gap) * (kst.flex_grow / total_grow))
+                    } else {
+                        base_slot_w
+                    }
+                    let want_shrink = kst.width.is_auto() && kst.flex_grow <= 0.0
+                    let kb = layout_node(doc, styles, mut boxes, vk, cursor_x, cursor_y, item_avail_w, avail_h, want_shrink, depth + 1u64)
+                    if kb.is_none() { continue }
+                    let kw = boxes[kb.index()].margin_rect.w
+                    let kh = boxes[kb.index()].margin_rect.h
+                    // Wrap to next row if `flex-wrap: wrap`
+                    if st.flex_wrap && cursor_x > cx && (cursor_x - cx) + kw > cw + 0.5 {
+                        cursor_y += row_h + st.gap
+                        let dx = cx - boxes[kb.index()].margin_rect.x
+                        let dy = cursor_y - boxes[kb.index()].margin_rect.y
+                        shift_subtree(mut boxes, kb, dx, dy)
+                        cursor_x = cx + kw + st.gap
+                        row_h = kh
+                    } else {
+                        cursor_x += kw + st.gap
+                        if kh > row_h { row_h = kh }
+                    }
+                    flex_boxes.push(kb)
+                    boxes[box_id.index()].children.push(kb)
+                }
+
+                // Apply justify-content for single-row non-wrapped flex
+                if !st.flex_wrap && !flex_boxes.is_empty() {
+                    let used_w: f32 = 0.0
+                    for fb in flex_boxes {
+                        used_w += boxes[fb.index()].margin_rect.w
+                    }
+                    used_w += st.gap * (flex_boxes.len() - 1u64).to_f32()
+                    let free_w = crimson.core.max_f32(0.0, cw - used_w)
+                    if free_w > 0.5 {
+                        match st.justify_content {
+                            .Center => {
+                                let shift = free_w * 0.5
+                                for fb in flex_boxes { shift_subtree(mut boxes, fb, shift, 0.0) }
+                            }
+                            .FlexEnd => {
+                                for fb in flex_boxes { shift_subtree(mut boxes, fb, free_w, 0.0) }
+                            }
+                            .SpaceBetween => {
+                                if flex_boxes.len() > 1u64 {
+                                    let extra = free_w / (flex_boxes.len() - 1u64).to_f32()
+                                    for fi in 1..flex_boxes.len() {
+                                        shift_subtree(mut boxes, flex_boxes[fi], extra * fi.to_f32(), 0.0)
+                                    }
+                                }
+                            }
+                            .SpaceAround => {
+                                let step = free_w / flex_boxes.len().to_f32()
+                                for fi in 0..flex_boxes.len() {
+                                    shift_subtree(mut boxes, flex_boxes[fi], step * (fi.to_f32() + 0.5), 0.0)
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    // Apply align-items vertically (including Stretch for equal-height flex cards!)
+                    for fb in flex_boxes {
+                        let bh = boxes[fb.index()].margin_rect.h
+                        if bh < row_h {
+                            match st.align_items {
+                                .Stretch => {
+                                    let kst = boxes[fb.index()].style
+                                    if kst.height.is_auto() {
+                                        let delta = row_h - bh
+                                        boxes[fb.index()].content_rect.h += delta
+                                        boxes[fb.index()].padding_rect.h += delta
+                                        boxes[fb.index()].border_rect.h += delta
+                                        boxes[fb.index()].margin_rect.h += delta
+                                    }
+                                }
+                                .Center => shift_subtree(mut boxes, fb, 0.0, (row_h - bh) * 0.5)
+                                .FlexEnd => shift_subtree(mut boxes, fb, 0.0, row_h - bh)
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+                content_h = (cursor_y - cy) + row_h
+                max_used_w = crimson.core.min_f32(cw, crimson.core.max_f32(0.0, cursor_x - cx))
+            } else {
+                // Flex column
+                let cursor_y = cy
+                for vi in 0..vn {
+                    let vk = visible_kids[vi]
+                    let kb = layout_node(doc, styles, mut boxes, vk, cx, cursor_y, cw, avail_h, false, depth + 1u64)
+                    if kb.is_none() { continue }
+                    let mh = boxes[kb.index()].margin_rect.h
+                    let mw = boxes[kb.index()].margin_rect.w
+                    if mw > max_used_w { max_used_w = mw }
+                    cursor_y += mh
+                    if vi + 1u64 < vn { cursor_y += st.gap }
+                    boxes[box_id.index()].children.push(kb)
+                }
+                content_h = cursor_y - cy
+            }
+        }
+    } else {
+        // Normal Block / InlineBlock flow: interleave inline runs and block children cleanly
+        let cursor_y = cy
+        let pending_inline: Vec<InlineItem> = []
+
+        for k in kids {
+            if !doc.is_valid(k) { continue }
+            let kst = styles.get(k)
+            if kst.display is .None { continue }
+            if doc.nodes[k.index()].kind is .Comment { continue }
+
+            if is_block_level(doc, styles, k) {
+                // Flush pending inline items first
+                if !pending_inline.is_empty() {
+                    let runs: Vec<TextFragment> = []
+                    let (ih, iw) = layout_inline_items(pending_inline, cx, cursor_y, cw, st.text_align, mut runs)
+                    pending_inline = []
+                    if ih > 0.0 {
+                        cursor_y += ih
+                        if iw > max_used_w { max_used_w = iw }
+                        for r in runs {
+                            boxes[box_id.index()].text_runs.push(TextFragment {
+                                node: r.node
+                                text: r.text.clone()
+                                x: r.x
+                                y: r.y
+                                w: r.w
+                                h: r.h
+                                color: r.color
+                                font: r.font
+                                underline: r.underline
+                                strike: r.strike
+                            })
+                        }
+                    }
+                }
+                let child_shrink = kst.display is .InlineBlock && kst.width.is_auto()
+                let kb = layout_node(doc, styles, mut boxes, k, cx, cursor_y, cw, avail_h, child_shrink, depth + 1u64)
+                if kb.is_some() {
+                    let mh = boxes[kb.index()].margin_rect.h
+                    let mw = boxes[kb.index()].margin_rect.w
+                    if mw > max_used_w { max_used_w = mw }
+                    cursor_y += mh
+                    boxes[box_id.index()].children.push(kb)
+                }
+            } else {
+                collect_inline_items(doc, styles, k, mut pending_inline, 0u64)
+            }
+        }
+
+        // Flush remaining inline items
+        if !pending_inline.is_empty() {
+            let runs: Vec<TextFragment> = []
+            let (ih, iw) = layout_inline_items(pending_inline, cx, cursor_y, cw, st.text_align, mut runs)
+            if ih > 0.0 {
+                cursor_y += ih
+                if iw > max_used_w { max_used_w = iw }
+                for r in runs {
+                    boxes[box_id.index()].text_runs.push(TextFragment {
+                        node: r.node
+                        text: r.text.clone()
+                        x: r.x
+                        y: r.y
+                        w: r.w
+                        h: r.h
+                        color: r.color
+                        font: r.font
+                        underline: r.underline
+                        strike: r.strike
+                    })
+                }
+            }
+        }
+
+        // Handle replaced/leaf elements like <input value="..."> or <button> with text
+        if boxes[box_id.index()].children.is_empty() && boxes[box_id.index()].text_runs.is_empty() {
+            if tag == "input" {
+                let val_txt = doc.get_attr(node_id, "value") ?? (doc.get_attr(node_id, "placeholder") ?? "")
+                let font = st.font_spec()
+                let m = crimson.core.measure_text(val_txt, font)
+                let lh = crimson.core.line_height_px(font)
+                if !val_txt.is_empty() {
+                    boxes[box_id.index()].text_runs.push(TextFragment {
+                        node: node_id
+                        text: val_txt
+                        x: cx
+                        y: cy
+                        w: m.width
+                        h: lh
+                        color: st.color
+                        font
+                        underline: false
+                        strike: false
+                    })
+                }
+                max_used_w = crimson.core.max_f32(140.0, m.width)
+                cursor_y = cy + lh
+            } else if tag == "img" {
+                let w_attr = doc.get_attr(node_id, "width") ?? "0"
+                let h_attr = doc.get_attr(node_id, "height") ?? "0"
+                let iw = (std.num.parse_f64(w_attr) ?? 0.0).to_f32()
+                let ih = (std.num.parse_f64(h_attr) ?? 0.0).to_f32()
+                if iw > 0.0 { max_used_w = iw }
+                if ih > 0.0 { cursor_y = cy + ih }
+            }
+        }
+
+        content_h = cursor_y - cy
+    }
+
+    let final_w = if shrink_to_fit && st.width.is_auto() && max_used_w > 0.0 {
+        crimson.core.min_f32(cw, max_used_w)
+    } else {
+        cw
+    }
+    let final_h = resolve_height(st, content_h, avail_h)
+    set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
+    box_id
+}
+
+/// Lay out `doc` with `styles` into a viewport of `(viewport_w, viewport_h)`.
+pub fn layout_document(doc: crimson.dom.Document, styles: crimson.css.StyleTable, viewport_w: f32, viewport_h: f32) -> LayoutTree {
+    let boxes: Vec<LayoutBox> = []
+    let start_node = doc.find_first_tag("body") ?? (doc.find_first_tag("html") ?? doc.root)
+    let root = layout_node(doc, styles, mut boxes, start_node, 0.0, 0.0, viewport_w, viewport_h, false, 0u64)
+    let content_h = if root.is_some() && root.index() < boxes.len() {
+        crimson.core.max_f32(viewport_h, boxes[root.index()].margin_rect.bottom())
+    } else {
+        viewport_h
+    }
+    LayoutTree {
+        boxes: move boxes
+        root
+        viewport_w
+        viewport_h
+        content_height: content_h
+    }
+}
+
+priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, py: f32) -> Option<crimson.core.NodeId> {
+    if id.is_none() || id.index() >= tree.boxes.len() { return .None }
+    let b = tree.boxes[id.index()]
+    // Check children in reverse paint order (topmost child wins)
+    let cn = b.children.len()
+    let ci = cn
+    while ci > 0u64 {
+        ci -= 1u64
+        if hit_test_box(tree, b.children[ci], px, py) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+    // Check text fragments (so links inside a paragraph return the exact text/<a> descendant)
+    let rn = b.text_runs.len()
+    let ri = rn
+    while ri > 0u64 {
+        ri -= 1u64
+        let run = b.text_runs[ri]
+        let r = crimson.core.Rect.new(run.x, run.y, run.w, run.h)
+        if r.contains(px, py) {
+            return .Some(run.node)
+        }
+    }
+    if b.border_rect.contains(px, py) {
+        return .Some(b.node)
+    }
+    .None
+}
+
+/// Hit-test a document coordinate `(px, py)` (in scrolled page space) and return the deepest matching `NodeId`.
+pub fn LayoutTree.hit_test(tree: LayoutTree, px: f32, py: f32) -> Option<crimson.core.NodeId> {
+    hit_test_box(tree, tree.root, px, py)
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_box_json(tree: LayoutTree, id: crimson.core.BoxId, mut out: std.bytes.Bytes) {
+    if id.is_none() || id.index() >= tree.boxes.len() { return }
+    let b = tree.boxes[id.index()]
+    let r = b.border_rect
+    out.push_str("{\"tag\":\"${escape_json_str(b.tag)}\",\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h},\"runs\":[")
+    let rn = b.text_runs.len()
+    for ri in 0..rn {
+        if ri > 0u64 { out.push_str(",") }
+        let run = b.text_runs[ri]
+        out.push_str("{\"text\":\"${escape_json_str(run.text)}\",\"x\":${run.x},\"y\":${run.y},\"w\":${run.w},\"h\":${run.h}}")
+    }
+    out.push_str("],\"children\":[")
+    let cn = b.children.len()
+    for ci in 0..cn {
+        if ci > 0u64 { out.push_str(",") }
+        write_box_json(tree, b.children[ci], mut out)
+    }
+    out.push_str("]}")
+}
+
+/// Serialize computed layout rectangles to JSON for differential comparison against Chromium.
+pub fn LayoutTree.to_json(tree: LayoutTree) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"viewport\":{\"w\":${tree.viewport_w},\"h\":${tree.viewport_h}},\"content_height\":${tree.content_height},\"root\":")
+    if tree.root.is_some() {
+        write_box_json(tree, tree.root, mut out)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str("}")
+    out.to_str() ?? "{}"
+}
