@@ -1,0 +1,572 @@
+/// Pure-Blood HTML5 `<canvas>` 2D JS Recording API (`canvas.getContext("2d")`):
+/// records 2D drawing state & path/shape/transform/text commands into per-canvas
+/// `CanvasDrawBatch` records for host rasterization in `crimson.canvas` — zero unsafe, `caps: []`.
+namespace crimson.js
+
+@derive(Eq, Show)
+pub enum CanvasOp {
+    SetFillStyle { color: str }
+    SetStrokeStyle { color: str }
+    SetLineWidth { width: f32 }
+    SetGlobalAlpha { alpha: f32 }
+    SetFont { font: str }
+    SetTextAlign { align: str }
+    FillRect { x: f32, y: f32, w: f32, h: f32 }
+    StrokeRect { x: f32, y: f32, w: f32, h: f32 }
+    ClearRect { x: f32, y: f32, w: f32, h: f32 }
+    BeginPath
+    ClosePath
+    MoveTo { x: f32, y: f32 }
+    LineTo { x: f32, y: f32 }
+    QuadraticCurveTo { cpx: f32, cpy: f32, x: f32, y: f32 }
+    BezierCurveTo { cp1x: f32, cp1y: f32, cp2x: f32, cp2y: f32, x: f32, y: f32 }
+    Arc { x: f32, y: f32, r: f32, start_angle: f32, end_angle: f32, ccw: bool }
+    Rect { x: f32, y: f32, w: f32, h: f32 }
+    RoundRect { x: f32, y: f32, w: f32, h: f32, r: f32 }
+    Fill
+    Stroke
+    Save
+    Restore
+    Translate { x: f32, y: f32 }
+    Scale { x: f32, y: f32 }
+    Rotate { angle: f32 }
+    FillText { text: str, x: f32, y: f32 }
+    StrokeText { text: str, x: f32, y: f32 }
+}
+
+pub struct CanvasDrawBatch {
+    pub element_id: str
+    pub node_id: u64
+    pub width: f32
+    pub height: f32
+    pub ops: Vec<CanvasOp>
+}
+
+priv struct CanvasStyleSnapshot {
+    fill_style: str
+    stroke_style: str
+    line_width: f32
+    global_alpha: f32
+    font: str
+    text_align: str
+}
+
+priv struct CanvasCtxState {
+    last_fill_style: str
+    last_stroke_style: str
+    last_line_width: f32
+    last_global_alpha: f32
+    last_font: str
+    last_text_align: str
+    saved_stack: Vec<CanvasStyleSnapshot>
+}
+
+priv fn clone_canvas_op(op: CanvasOp) -> CanvasOp {
+    match op {
+        .SetFillStyle { color } => .SetFillStyle { color: color.clone() }
+        .SetStrokeStyle { color } => .SetStrokeStyle { color: color.clone() }
+        .SetLineWidth { width } => .SetLineWidth { width }
+        .SetGlobalAlpha { alpha } => .SetGlobalAlpha { alpha }
+        .SetFont { font } => .SetFont { font: font.clone() }
+        .SetTextAlign { align } => .SetTextAlign { align: align.clone() }
+        .FillRect { x, y, w, h } => .FillRect { x, y, w, h }
+        .StrokeRect { x, y, w, h } => .StrokeRect { x, y, w, h }
+        .ClearRect { x, y, w, h } => .ClearRect { x, y, w, h }
+        .BeginPath => .BeginPath
+        .ClosePath => .ClosePath
+        .MoveTo { x, y } => .MoveTo { x, y }
+        .LineTo { x, y } => .LineTo { x, y }
+        .QuadraticCurveTo { cpx, cpy, x, y } => .QuadraticCurveTo { cpx, cpy, x, y }
+        .BezierCurveTo { cp1x, cp1y, cp2x, cp2y, x, y } => .BezierCurveTo { cp1x, cp1y, cp2x, cp2y, x, y }
+        .Arc { x, y, r, start_angle, end_angle, ccw } => .Arc { x, y, r, start_angle, end_angle, ccw }
+        .Rect { x, y, w, h } => .Rect { x, y, w, h }
+        .RoundRect { x, y, w, h, r } => .RoundRect { x, y, w, h, r }
+        .Fill => .Fill
+        .Stroke => .Stroke
+        .Save => .Save
+        .Restore => .Restore
+        .Translate { x, y } => .Translate { x, y }
+        .Scale { x, y } => .Scale { x, y }
+        .Rotate { angle } => .Rotate { angle }
+        .FillText { text, x, y } => .FillText { text: text.clone(), x, y }
+        .StrokeText { text, x, y } => .StrokeText { text: text.clone(), x, y }
+    }
+}
+
+priv fn clone_canvas_batch(b: CanvasDrawBatch) -> CanvasDrawBatch {
+    let ops: Vec<CanvasOp> = []
+    for op in b.ops {
+        ops.push(clone_canvas_op(op))
+    }
+    CanvasDrawBatch {
+        element_id: b.element_id.clone()
+        node_id: b.node_id
+        width: b.width
+        height: b.height
+        ops: move ops
+    }
+}
+
+priv fn canvas_parse_dim_attr(raw: str, fallback: f32) -> f32 {
+    let v = parse_js_num_str(raw)
+    if std.f64.is_finite(v) && v >= 0.0 {
+        std.f64.trunc(v).to_f32()
+    } else {
+        fallback
+    }
+}
+
+priv fn canvas_get_dim(vm: Vm, canvas_oid: crimson.core.ObjId, attr: str, fallback: f32) -> f32 {
+    if canvas_oid.is_none() || canvas_oid.index() >= vm.heap.objects.len() {
+        return fallback
+    }
+    if vm.heap.get_own_prop(canvas_oid, attr) is .Some(v) {
+        let nf = vm.heap.val_to_num(v)
+        if std.f64.is_finite(nf) && nf >= 0.0 {
+            return std.f64.trunc(nf).to_f32()
+        }
+    }
+    let dom_id = vm.heap.objects[canvas_oid.index()].dom_id
+    if !dom_id.is_empty() {
+        if vm_dom_get_attr(vm, dom_id, attr) is .Some(raw) {
+            return canvas_parse_dim_attr(raw, fallback)
+        }
+    }
+    fallback
+}
+
+priv fn canvas_get_element_info(vm: Vm, canvas_oid: crimson.core.ObjId) -> (str, u64, f32, f32) {
+    if canvas_oid.is_none() || canvas_oid.index() >= vm.heap.objects.len() {
+        return ("", 0u64, 300.0, 150.0)
+    }
+    let dom_id = vm.heap.objects[canvas_oid.index()].dom_id
+    let node_id = dom_lookup_node_id(vm, dom_id)
+    let w = canvas_get_dim(vm, canvas_oid, "width", 300.0)
+    let h = canvas_get_dim(vm, canvas_oid, "height", 150.0)
+    (dom_id.clone(), node_id, w, h)
+}
+
+priv fn push_op_to_batch_list(
+    mut batches: Vec<CanvasDrawBatch>
+    element_id: str
+    node_id: u64
+    width: f32
+    height: f32
+    move op: CanvasOp
+) {
+    let bn = batches.len()
+    for i in 0..bn {
+        if batches[i].element_id == element_id {
+            batches[i].width = width
+            batches[i].height = height
+            if node_id != 0u64 {
+                batches[i].node_id = node_id
+            }
+            batches[i].ops.push(move op)
+            return
+        }
+    }
+    batches.push(CanvasDrawBatch {
+        element_id: element_id.clone()
+        node_id
+        width
+        height
+        ops: [move op]
+    })
+}
+
+priv fn canvas_record_op(mut vm: Vm, ctx_oid: crimson.core.ObjId, op: CanvasOp) {
+    if ctx_oid.is_none() || ctx_oid.index() >= vm.heap.objects.len() { return }
+    let canvas_oid = vm.heap.objects[ctx_oid.index()].owner_oid
+    let (eid, nid, w, h) = canvas_get_element_info(vm, canvas_oid)
+    let op_turn = clone_canvas_op(op)
+    let op_acc = clone_canvas_op(op)
+    push_op_to_batch_list(mut vm.turn_canvas_batches, eid, nid, w, h, move op_turn)
+    push_op_to_batch_list(mut vm.canvas_batches, eid, nid, w, h, move op_acc)
+}
+
+priv fn canvas_create_or_get_context_2d(mut vm: Vm, canvas_oid: crimson.core.ObjId) -> JsVal {
+    if canvas_oid.is_none() || canvas_oid.index() >= vm.heap.objects.len() { return .Null }
+    if vm.heap.get_own_prop(canvas_oid, "__ctx2d") is .Some(existing) {
+        if existing is .Obj { .. } {
+            return existing
+        }
+    }
+    let state_id = vm.canvas_states.len().to_u32()
+    vm.canvas_states.push(CanvasCtxState {
+        last_fill_style: "#000000"
+        last_stroke_style: "#000000"
+        last_line_width: 1.0
+        last_global_alpha: 1.0
+        last_font: "10px sans-serif"
+        last_text_align: "start"
+        saved_stack: []
+    })
+    let ctx_oid = vm.heap.alloc_canvas_ctx_object(canvas_oid, state_id, vm.canvas_ctx_proto_oid)
+    let black_v = vm.heap.intern_str("#000000")
+    let font_v = vm.heap.intern_str("10px sans-serif")
+    let align_v = vm.heap.intern_str("start")
+    vm.heap.set_prop(ctx_oid, "fillStyle", black_v)
+    vm.heap.set_prop(ctx_oid, "strokeStyle", black_v)
+    vm.heap.set_prop(ctx_oid, "lineWidth", .Num { v: 1.0 })
+    vm.heap.set_prop(ctx_oid, "globalAlpha", .Num { v: 1.0 })
+    vm.heap.set_prop(ctx_oid, "font", font_v)
+    vm.heap.set_prop(ctx_oid, "textAlign", align_v)
+    vm.heap.set_prop(ctx_oid, "canvas", .Obj { id: canvas_oid })
+    vm.heap.set_prop_non_enum(canvas_oid, "__ctx2d", .Obj { id: ctx_oid })
+    .Obj { id: ctx_oid }
+}
+
+priv fn canvas_sync_state(mut vm: Vm, ctx_oid: crimson.core.ObjId) {
+    if ctx_oid.is_none() || ctx_oid.index() >= vm.heap.objects.len() { return }
+    let sid = vm.heap.objects[ctx_oid.index()].aux_id.to_u64()
+    if sid >= vm.canvas_states.len() { return }
+
+    let fill_s = vm.heap.val_to_string(vm.heap.get_prop(ctx_oid, "fillStyle"))
+    if fill_s != vm.canvas_states[sid].last_fill_style {
+        vm.canvas_states[sid].last_fill_style = fill_s.clone()
+        canvas_record_op(mut vm, ctx_oid, .SetFillStyle { color: fill_s })
+    }
+
+    let stroke_s = vm.heap.val_to_string(vm.heap.get_prop(ctx_oid, "strokeStyle"))
+    if stroke_s != vm.canvas_states[sid].last_stroke_style {
+        vm.canvas_states[sid].last_stroke_style = stroke_s.clone()
+        canvas_record_op(mut vm, ctx_oid, .SetStrokeStyle { color: stroke_s })
+    }
+
+    let lw_f = vm.heap.val_to_num(vm.heap.get_prop(ctx_oid, "lineWidth"))
+    if std.f64.is_finite(lw_f) && lw_f > 0.0 {
+        let lw = lw_f.to_f32()
+        if lw != vm.canvas_states[sid].last_line_width {
+            vm.canvas_states[sid].last_line_width = lw
+            canvas_record_op(mut vm, ctx_oid, .SetLineWidth { width: lw })
+        }
+    }
+
+    let ga_f = vm.heap.val_to_num(vm.heap.get_prop(ctx_oid, "globalAlpha"))
+    if std.f64.is_finite(ga_f) && ga_f >= 0.0 && ga_f <= 1.0 {
+        let ga = ga_f.to_f32()
+        if ga != vm.canvas_states[sid].last_global_alpha {
+            vm.canvas_states[sid].last_global_alpha = ga
+            canvas_record_op(mut vm, ctx_oid, .SetGlobalAlpha { alpha: ga })
+        }
+    }
+
+    let font_s = vm.heap.val_to_string(vm.heap.get_prop(ctx_oid, "font"))
+    if font_s != vm.canvas_states[sid].last_font {
+        vm.canvas_states[sid].last_font = font_s.clone()
+        canvas_record_op(mut vm, ctx_oid, .SetFont { font: font_s })
+    }
+
+    let align_s = vm.heap.val_to_string(vm.heap.get_prop(ctx_oid, "textAlign"))
+    if align_s != vm.canvas_states[sid].last_text_align {
+        vm.canvas_states[sid].last_text_align = align_s.clone()
+        canvas_record_op(mut vm, ctx_oid, .SetTextAlign { align: align_s })
+    }
+}
+
+priv fn canvas_arg_f64(vm: Vm, args: Vec<JsVal>, idx: u64, fallback: f64) -> f64 {
+    if idx < args.len() && !(args[idx] is .Undefined) {
+        vm.heap.val_to_num(args[idx])
+    } else {
+        fallback
+    }
+}
+
+priv fn canvas_parse_font_size_px(font: str) -> f32 {
+    let n = font.len()
+    let i: u64 = 0u64
+    while i < n {
+        if crimson.core.is_ascii_digit(font.byte(i)) {
+            let start = i
+            while i < n && (crimson.core.is_ascii_digit(font.byte(i)) || font.byte(i) == 46u8) {
+                i += 1u64
+            }
+            if i + 1u64 < n && font.byte(i) == 112u8 && font.byte(i + 1u64) == 120u8 {
+                let num_s = font[start..i].clone()
+                let sz = std.num.parse_f64(num_s) ?? 0.0
+                if sz > 0.0 {
+                    return sz.to_f32()
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    10.0
+}
+
+priv fn call_canvas_ctx_method(
+    mut vm: Vm
+    ctx_oid: crimson.core.ObjId
+    method: str
+    args: Vec<JsVal>
+) -> JsVal {
+    if ctx_oid.is_none() || ctx_oid.index() >= vm.heap.objects.len() { return .Undefined }
+    let sid = vm.heap.objects[ctx_oid.index()].aux_id.to_u64()
+
+    if method == "fillRect" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let w = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let h = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(w) && std.f64.is_finite(h) {
+            canvas_sync_state(mut vm, ctx_oid)
+            canvas_record_op(mut vm, ctx_oid, .FillRect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "strokeRect" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let w = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let h = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(w) && std.f64.is_finite(h) {
+            canvas_sync_state(mut vm, ctx_oid)
+            canvas_record_op(mut vm, ctx_oid, .StrokeRect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "clearRect" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let w = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let h = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(w) && std.f64.is_finite(h) {
+            canvas_record_op(mut vm, ctx_oid, .ClearRect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "beginPath" {
+        canvas_record_op(mut vm, ctx_oid, .BeginPath)
+        return .Undefined
+    }
+    if method == "closePath" {
+        canvas_record_op(mut vm, ctx_oid, .ClosePath)
+        return .Undefined
+    }
+    if method == "moveTo" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_record_op(mut vm, ctx_oid, .MoveTo { x: x.to_f32(), y: y.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "lineTo" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_record_op(mut vm, ctx_oid, .LineTo { x: x.to_f32(), y: y.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "quadraticCurveTo" {
+        let cpx = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let cpy = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let x = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        if std.f64.is_finite(cpx) && std.f64.is_finite(cpy) && std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_record_op(mut vm, ctx_oid, .QuadraticCurveTo {
+                cpx: cpx.to_f32(), cpy: cpy.to_f32(), x: x.to_f32(), y: y.to_f32()
+            })
+        }
+        return .Undefined
+    }
+    if method == "bezierCurveTo" {
+        let cp1x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let cp1y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let cp2x = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let cp2y = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        let x = canvas_arg_f64(vm, args, 4u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 5u64, std.f64.NAN)
+        if std.f64.is_finite(cp1x) && std.f64.is_finite(cp1y)
+            && std.f64.is_finite(cp2x) && std.f64.is_finite(cp2y)
+            && std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_record_op(mut vm, ctx_oid, .BezierCurveTo {
+                cp1x: cp1x.to_f32(), cp1y: cp1y.to_f32(),
+                cp2x: cp2x.to_f32(), cp2y: cp2y.to_f32(),
+                x: x.to_f32(), y: y.to_f32()
+            })
+        }
+        return .Undefined
+    }
+    if method == "arc" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let r = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let sa = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        let ea = canvas_arg_f64(vm, args, 4u64, std.f64.NAN)
+        let ccw = if args.len() >= 6u64 { vm.heap.is_truthy(args[5u64]) } else { false }
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(r)
+            && std.f64.is_finite(sa) && std.f64.is_finite(ea) {
+            if r < 0.0 {
+                vm_throw_error(mut vm, "RangeError", "The radius provided is negative")
+                return .Undefined
+            }
+            canvas_record_op(mut vm, ctx_oid, .Arc {
+                x: x.to_f32(), y: y.to_f32(), r: r.to_f32(),
+                start_angle: sa.to_f32(), end_angle: ea.to_f32(), ccw
+            })
+        }
+        return .Undefined
+    }
+    if method == "rect" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let w = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let h = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(w) && std.f64.is_finite(h) {
+            canvas_record_op(mut vm, ctx_oid, .Rect { x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "roundRect" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let w = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        let h = canvas_arg_f64(vm, args, 3u64, std.f64.NAN)
+        let r_f: f64 = if args.len() >= 5u64 && !(args[4u64] is .Undefined) {
+            if args[4u64] is .Obj { id: roid } && roid.is_some() && roid.index() < vm.heap.objects.len()
+                && vm.heap.objects[roid.index()].is_array && !vm.heap.objects[roid.index()].elements.is_empty() {
+                vm.heap.val_to_num(vm.heap.objects[roid.index()].elements[0u64])
+            } else {
+                vm.heap.val_to_num(args[4u64])
+            }
+        } else {
+            0.0
+        }
+        if std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(w)
+            && std.f64.is_finite(h) && std.f64.is_finite(r_f) {
+            let rv = if r_f < 0.0 { 0.0 } else { r_f.to_f32() }
+            canvas_record_op(mut vm, ctx_oid, .RoundRect {
+                x: x.to_f32(), y: y.to_f32(), w: w.to_f32(), h: h.to_f32(), r: rv
+            })
+        }
+        return .Undefined
+    }
+    if method == "fill" {
+        canvas_sync_state(mut vm, ctx_oid)
+        canvas_record_op(mut vm, ctx_oid, .Fill)
+        return .Undefined
+    }
+    if method == "stroke" {
+        canvas_sync_state(mut vm, ctx_oid)
+        canvas_record_op(mut vm, ctx_oid, .Stroke)
+        return .Undefined
+    }
+    if method == "save" {
+        canvas_sync_state(mut vm, ctx_oid)
+        if sid < vm.canvas_states.len() {
+            let snap = CanvasStyleSnapshot {
+                fill_style: vm.canvas_states[sid].last_fill_style.clone()
+                stroke_style: vm.canvas_states[sid].last_stroke_style.clone()
+                line_width: vm.canvas_states[sid].last_line_width
+                global_alpha: vm.canvas_states[sid].last_global_alpha
+                font: vm.canvas_states[sid].last_font.clone()
+                text_align: vm.canvas_states[sid].last_text_align.clone()
+            }
+            vm.canvas_states[sid].saved_stack.push(move snap)
+        }
+        canvas_record_op(mut vm, ctx_oid, .Save)
+        return .Undefined
+    }
+    if method == "restore" {
+        if sid < vm.canvas_states.len() && !vm.canvas_states[sid].saved_stack.is_empty() {
+            let snap = vm.canvas_states[sid].saved_stack.pop() ?? CanvasStyleSnapshot {
+                fill_style: "#000000"
+                stroke_style: "#000000"
+                line_width: 1.0
+                global_alpha: 1.0
+                font: "10px sans-serif"
+                text_align: "start"
+            }
+            vm.canvas_states[sid].last_fill_style = snap.fill_style.clone()
+            vm.canvas_states[sid].last_stroke_style = snap.stroke_style.clone()
+            vm.canvas_states[sid].last_line_width = snap.line_width
+            vm.canvas_states[sid].last_global_alpha = snap.global_alpha
+            vm.canvas_states[sid].last_font = snap.font.clone()
+            vm.canvas_states[sid].last_text_align = snap.text_align.clone()
+            let fv = vm.heap.intern_str(snap.fill_style)
+            let sv = vm.heap.intern_str(snap.stroke_style)
+            let fnv = vm.heap.intern_str(snap.font)
+            let av = vm.heap.intern_str(snap.text_align)
+            vm.heap.set_prop(ctx_oid, "fillStyle", fv)
+            vm.heap.set_prop(ctx_oid, "strokeStyle", sv)
+            vm.heap.set_prop(ctx_oid, "lineWidth", .Num { v: snap.line_width.to_f64() })
+            vm.heap.set_prop(ctx_oid, "globalAlpha", .Num { v: snap.global_alpha.to_f64() })
+            vm.heap.set_prop(ctx_oid, "font", fnv)
+            vm.heap.set_prop(ctx_oid, "textAlign", av)
+        }
+        canvas_record_op(mut vm, ctx_oid, .Restore)
+        return .Undefined
+    }
+    if method == "translate" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_record_op(mut vm, ctx_oid, .Translate { x: x.to_f32(), y: y.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "scale" {
+        let x = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_record_op(mut vm, ctx_oid, .Scale { x: x.to_f32(), y: y.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "rotate" {
+        let angle = canvas_arg_f64(vm, args, 0u64, std.f64.NAN)
+        if std.f64.is_finite(angle) {
+            canvas_record_op(mut vm, ctx_oid, .Rotate { angle: angle.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "fillText" {
+        if args.len() < 3u64 { return .Undefined }
+        let text = vm.heap.val_to_string(args[0u64])
+        let x = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_sync_state(mut vm, ctx_oid)
+            canvas_record_op(mut vm, ctx_oid, .FillText { text, x: x.to_f32(), y: y.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "strokeText" {
+        if args.len() < 3u64 { return .Undefined }
+        let text = vm.heap.val_to_string(args[0u64])
+        let x = canvas_arg_f64(vm, args, 1u64, std.f64.NAN)
+        let y = canvas_arg_f64(vm, args, 2u64, std.f64.NAN)
+        if std.f64.is_finite(x) && std.f64.is_finite(y) {
+            canvas_sync_state(mut vm, ctx_oid)
+            canvas_record_op(mut vm, ctx_oid, .StrokeText { text, x: x.to_f32(), y: y.to_f32() })
+        }
+        return .Undefined
+    }
+    if method == "measureText" {
+        let text = if args.is_empty() { "" } else { vm.heap.val_to_string(args[0u64]) }
+        let font_s = vm.heap.val_to_string(vm.heap.get_prop(ctx_oid, "font"))
+        let sz = canvas_parse_font_size_px(font_s)
+        let spec = crimson.core.FontSpec.default()
+        spec.size_px = sz
+        let metrics = crimson.core.measure_text(text, spec)
+        let obj = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        vm.heap.set_prop(obj, "width", .Num { v: metrics.width.to_f64() })
+        return .Obj { id: obj }
+    }
+    .Undefined
+}
+
+/// Drain and return all accumulated `<canvas>` 2D draw batches recorded in this session
+/// since the last call to `take_canvas_batches`.
+pub fn JsSession.take_canvas_batches(mut sess: JsSession) -> Vec<CanvasDrawBatch> {
+    let out: Vec<CanvasDrawBatch> = []
+    for b in sess.vm.canvas_batches {
+        out.push(clone_canvas_batch(b))
+    }
+    sess.vm.canvas_batches.clear()
+    out
+}
