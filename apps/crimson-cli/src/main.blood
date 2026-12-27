@@ -203,9 +203,8 @@ priv fn load_page(target: str, mut fonts: crimson.font.FontSet, mut cache: crims
         let ext_css: Vec<str> = []
         let css_limit = if css_urls.len() > 32u64 { 32u64 } else { css_urls.len() }
         for i in 0..css_limit {
-            let cr = crimson.net.fetch_cached(css_urls[i], mut cache)
-            if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
-                ext_css.push(cr.body_text())
+            if crimson.net.fetch_stylesheet_with_imports(css_urls[i], 4u64, mut cache) is .Ok(inlined_css) {
+                ext_css.push(inlined_css)
             }
         }
         let ext_js: Vec<str> = []
@@ -589,6 +588,216 @@ priv fn run_mcp_stdio() needs { http.Client, std.sys.Stdio } {
     }
 }
 
+priv fn hash_hex_fnv(bytes: [u8]) -> str {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..bytes.len() {
+        h = (h ^ bytes[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0..16u64 {
+        let nib = ((h >> shift) & 15u64)
+        out.push_byte(hex_chars.byte(nib))
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+priv fn write_worker_resp(resp: crimson.ipc.WorkerResponse) -> bool needs { std.sys.Stdio } {
+    let wire = crimson.ipc.encode_worker_response(resp)
+    match try { std.sys.Stdio.write_out(wire.view_of())? } {
+        .Ok(()) => true
+        .Err(_) => false
+    }
+}
+
+/// Headless isolated multi-process renderer worker (`crimson-cli --renderer-worker`).
+/// Speaks CRC32-framed `crimson.ipc.WorkerRequest` / `WorkerResponse` packets over stdin/stdout.
+priv fn run_renderer_worker() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let decoder = crimson.ipc.WorkerStreamDecoder.new()
+    let fonts = crimson.font.FontSet.empty()
+    let cur_page: Option<crimson.engine.Page> = .None
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+
+    loop {
+        let quit_now = false
+        loop {
+            match decoder.next_packet_for(.Broker) {
+                .NeedMore => break
+                .Error(err) => {
+                    let _ = write_worker_resp(.Error { code: 400u32, message: err })
+                    return 1u8
+                }
+                .Packet { packet: .Response(_), .. } => {
+                    let _ = write_worker_resp(.Error { code: 403u32, message: "unexpected WorkerResponse from broker" })
+                    return 1u8
+                }
+                .Packet { packet: .Request(req), .. } => {
+                    match req {
+                        .Ping(seq) => {
+                            if !write_worker_resp(.Pong(seq)) { return 1u8 }
+                        }
+                        .Navigate { url, html, css, viewport_w, viewport_h, .. } => {
+                            let t0 = std.sys.Clock.now()
+                            let ext_css: Vec<str> = []
+                            if !css.trim().is_empty() { ext_css.push(css) }
+                            let p = crimson.engine.Page.load_full(url, html, ext_css, [], fonts, viewport_w.to_f32(), viewport_h.to_f32())
+                            let t1 = std.sys.Clock.now()
+                            let elapsed_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+                            let resp = crimson.ipc.WorkerResponse.Navigated {
+                                title: p.title.clone()
+                                node_count: p.doc.node_count().to_u32()
+                                box_count: p.layout.boxes.len().to_u32()
+                                elapsed_us
+                            }
+                            cur_page = .Some(move p)
+                            if !write_worker_resp(resp) { return 1u8 }
+                        }
+                        .EvalJs { expr } => {
+                            let page_opt = std.mem.replace(mut cur_page, .None)
+                            match move page_opt {
+                                .None => {
+                                    if !write_worker_resp(.Error { code: 404u32, message: "no page loaded in worker" }) { return 1u8 }
+                                }
+                                .Some(p) => {
+                                    let res = p.eval_in_session(expr, fonts)
+                                    let is_err = res.error.is_some()
+                                    let val_txt = if res.error is .Some(e) { e } else { res.value }
+                                    cur_page = .Some(move p)
+                                    if !write_worker_resp(.JsResult { value: val_txt, is_error: is_err }) { return 1u8 }
+                                }
+                            }
+                        }
+                        .RenderPng { width, height } => {
+                            let page_opt = std.mem.replace(mut cur_page, .None)
+                            match move page_opt {
+                                .None => {
+                                    if !write_worker_resp(.Error { code: 404u32, message: "no page loaded in worker" }) { return 1u8 }
+                                }
+                                .Some(p) => {
+                                    p.resize_with_fonts(width.to_f32(), height.to_f32(), fonts)
+                                    let fb = p.render_scaled(1.0, mut fonts)
+                                    let hex = hash_hex_fnv(fb.rgba.view_of())
+                                    let resp = crimson.ipc.WorkerResponse.Rendered {
+                                        width: fb.width
+                                        height: fb.height
+                                        byte_len: fb.rgba.len()
+                                        hash_hex: hex
+                                    }
+                                    cur_page = .Some(move p)
+                                    if !write_worker_resp(resp) { return 1u8 }
+                                }
+                            }
+                        }
+                        .ExtractMarkdown => {
+                            let page_opt = std.mem.replace(mut cur_page, .None)
+                            match move page_opt {
+                                .None => {
+                                    if !write_worker_resp(.Error { code: 404u32, message: "no page loaded in worker" }) { return 1u8 }
+                                }
+                                .Some(p) => {
+                                    let md = crimson.extract.to_markdown(p.doc)
+                                    cur_page = .Some(move p)
+                                    if !write_worker_resp(.Markdown { text: md }) { return 1u8 }
+                                }
+                            }
+                        }
+                        .Shutdown => {
+                            let _ = write_worker_resp(.AckShutdown)
+                            quit_now = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if quit_now { break }
+        chunk.clear()
+        match try { std.sys.Stdio.read_in(mut chunk)? } {
+            .Ok(nread) => {
+                if nread == 0u64 { break }
+                decoder.push(chunk.view_of())
+            }
+            .Err(_) => break
+        }
+    }
+    0u8
+}
+
+/// Spawn a real OS-sandboxed `--renderer-worker` child process and verify end-to-end CRC32 IPC round-trip.
+priv fn run_worker_check(worker_bin: str, target: str) -> u8 needs { std.sys.Fs, http.Client, std.sys.Process, std.sys.Stdio } {
+    let cache = crimson.net.ResourceCache.default()
+    let (url, html_src) = load_html_only(target, mut cache)
+    let target_os = if std.os.target_os() == 1u8 {
+        crimson.sandbox.TargetOs.MacOs
+    } else if std.os.target_os() == 2u8 {
+        crimson.sandbox.TargetOs.Windows
+    } else {
+        crimson.sandbox.TargetOs.LinuxX86_64
+    }
+    let spec = crimson.sandbox.build_sandbox_spawn_spec(target_os, .Renderer, worker_bin, url)
+    let proc_res = crimson.net.SandboxedWorkerProcess.spawn(spec, 10000u64)
+    let .Ok(proc) = move proc_res else {
+        std.sys.Stdio.eprintln("crimson-cli worker-check: failed to spawn sandboxed worker '$worker_bin'")
+        return 1u8
+    }
+
+    let ok_all = true
+    let report = std.bytes.Bytes.new()
+    report.push_str("Sandbox: ${spec.program} (origin=${spec.origin}, policy=${spec.policy_descriptor.len()} bytes)\n")
+
+    match proc.round_trip(.Ping(9001u64)) {
+        .Ok(.Pong(seq)) => report.push_str("Ping   : ok (seq=$seq)\n")
+        _ => {
+            report.push_str("Ping   : FAILED\n")
+            ok_all = false
+        }
+    }
+
+    match proc.round_trip(.Navigate { url: url.clone(), html: html_src, css: "", viewport_w: 1024u32, viewport_h: 680u32, dpr: 1.0 }) {
+        .Ok(.Navigated { title, node_count, box_count, elapsed_us }) => {
+            report.push_str("Nav    : \"$title\" ($node_count nodes, $box_count boxes, ${elapsed_us}us)\n")
+        }
+        _ => {
+            report.push_str("Nav    : FAILED\n")
+            ok_all = false
+        }
+    }
+
+    match proc.round_trip(.EvalJs { expr: "21 * 2" }) {
+        .Ok(.JsResult { value, is_error }) => {
+            report.push_str("EvalJs : $value (error=$is_error)\n")
+        }
+        _ => {
+            report.push_str("EvalJs : FAILED\n")
+            ok_all = false
+        }
+    }
+
+    match proc.round_trip(.RenderPng { width: 640u32, height: 400u32 }) {
+        .Ok(.Rendered { width, height, byte_len, hash_hex }) => {
+            report.push_str("Render : ${width}x${height} (${byte_len} bytes, fnv=$hash_hex)\n")
+        }
+        _ => {
+            report.push_str("Render : FAILED\n")
+            ok_all = false
+        }
+    }
+
+    match proc.round_trip(.Shutdown) {
+        .Ok(.AckShutdown) => report.push_str("Stop   : AckShutdown\n")
+        _ => {
+            report.push_str("Stop   : FAILED\n")
+            ok_all = false
+        }
+    }
+
+    let _ = proc.close()
+    let _ = std.sys.Stdio.write_out(report.to_str() ?? "") ?? ()
+    if ok_all { 0u8 } else { 1u8 }
+}
+
 priv fn usage() -> str {
     """
 crimson-cli — Crimson Browser Engine Headless CLI, Extractor & Oracle
@@ -616,6 +825,8 @@ Usage:
   crimson-cli diff     <expected.png> <actual.png> [tolerance]
   crimson-cli mcp                                   (JSON-RPC 2.0 MCP server over stdio)
   crimson-cli cdp                                   (Chrome DevTools Protocol / BiDi over stdio)
+  crimson-cli --renderer-worker                     (CRC32 binary IPC multi-process renderer worker)
+  crimson-cli worker-check <bin> [url|about:crimson] (verify live OS-sandboxed child worker IPC)
 """
 }
 
@@ -627,6 +838,14 @@ pub fn main() -> u8 {
             return 2u8
         }
         let cmd = args[0u64]
+        if cmd == "--renderer-worker" {
+            return run_renderer_worker()
+        }
+        if cmd == "worker-check" {
+            let bin_path = if args.len() >= 2u64 { args[1u64] } else { "./bin/crimson-cli" }
+            let tgt = if args.len() >= 3u64 { args[2u64] } else { "about:crimson" }
+            return run_worker_check(bin_path, tgt)
+        }
         if cmd == "mcp" {
             run_mcp_stdio()
             return 0u8

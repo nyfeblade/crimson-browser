@@ -21,6 +21,8 @@ pub struct Page {
     pub canvas_batches: Vec<crimson.js.CanvasDrawBatch> = []
     pub last_dl: Option<crimson.paint.DisplayList> = .None
     pub last_scale: f32 = 0.0
+    pub keyframes: Vec<crimson.css.CssKeyframesRule> = []
+    pub has_active_animations: bool = false
 }
 
 priv fn resolve_dom_target_with_temps(
@@ -170,6 +172,74 @@ priv fn apply_js_mutations(mut doc: crimson.dom.Document, move title: str, muts:
     cur_title
 }
 
+priv fn sync_js_shadow_updates(mut doc: crimson.dom.Document, mut sess: crimson.js.JsSession) -> bool {
+    let updates = sess.drain_shadow_updates()
+    if updates.is_empty() { return false }
+    let changed = false
+    for upd in updates {
+        let host_opt: Option<crimson.core.NodeId> = if !upd.host_id.is_empty() {
+            if doc.find_by_id(upd.host_id) is .Some(nid) {
+                .Some(nid)
+            } else {
+                let by_idx = crimson.core.NodeId.from_index(upd.host_node_id)
+                if doc.is_valid(by_idx) { .Some(by_idx) } else { .None }
+            }
+        } else {
+            let by_idx = crimson.core.NodeId.from_index(upd.host_node_id)
+            if doc.is_valid(by_idx) { .Some(by_idx) } else { .None }
+        }
+        if host_opt is .Some(host) {
+            let mode = if crimson.core.ascii_lower(upd.mode.trim()) == "closed" {
+                crimson.dom.ShadowMode.Closed
+            } else {
+                crimson.dom.ShadowMode.Open
+            }
+            let sr_opt: Option<crimson.core.NodeId> = if doc.shadow_root_of(host) is .Some(existing_sr) {
+                .Some(existing_sr)
+            } else {
+                doc.attach_shadow(host, mode)
+            }
+            if sr_opt is .Some(sr) {
+                doc.clear_children(sr)
+                if !upd.html.is_empty() {
+                    let frag = crimson.html.parse_fragment(upd.html, "div")
+                    clone_subtree_into(frag, frag.root, mut doc, sr, 0u64)
+                }
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn collect_all_keyframes(sheets: Vec<crimson.css.Stylesheet>) -> Vec<crimson.css.CssKeyframesRule> {
+    let out: Vec<crimson.css.CssKeyframesRule> = []
+    for sh in sheets {
+        for kf in sh.keyframes {
+            let stops_copy: Vec<crimson.css.CssKeyframeStop> = []
+            for st in kf.stops {
+                let decls_copy: Vec<crimson.css.Declaration> = []
+                for d in st.decls {
+                    decls_copy.push(crimson.css.Declaration {
+                        property: d.property.clone()
+                        value: d.value.clone()
+                        important: d.important
+                    })
+                }
+                stops_copy.push(crimson.css.CssKeyframeStop {
+                    offset: st.offset
+                    decls: move decls_copy
+                })
+            }
+            out.push(crimson.css.CssKeyframesRule {
+                name: kf.name.clone()
+                stops: move stops_copy
+            })
+        }
+    }
+    out
+}
+
 priv fn node_js_key(doc: crimson.dom.Document, nid: crimson.core.NodeId) -> str {
     if !doc.is_valid(nid) { return "" }
     if doc.get_attr(nid, "id") is .Some(el_id) {
@@ -289,7 +359,8 @@ pub fn Page.load_full(
         for b in res.canvas_batches { canvas_batches.push(clone_canvas_batch(b)) }
         let had_muts = !res.mutations.is_empty()
         title = apply_js_mutations(mut doc, move title, res.mutations)
-        if had_muts { seed_js_dom_snapshot(doc, title, mut js_session) }
+        let had_shadow = sync_js_shadow_updates(mut doc, mut js_session)
+        if had_muts || had_shadow { seed_js_dom_snapshot(doc, title, mut js_session) }
     }
     let script_nodes = doc.find_all_tag("script")
     let mod_idx: u64 = 0u64
@@ -320,7 +391,8 @@ pub fn Page.load_full(
         for b in res.canvas_batches { canvas_batches.push(clone_canvas_batch(b)) }
         let had_muts = !res.mutations.is_empty()
         title = apply_js_mutations(mut doc, move title, res.mutations)
-        if had_muts { seed_js_dom_snapshot(doc, title, mut js_session) }
+        let had_shadow = sync_js_shadow_updates(mut doc, mut js_session)
+        if had_muts || had_shadow { seed_js_dom_snapshot(doc, title, mut js_session) }
     }
 
     // Parse external + inline <style> stylesheets
@@ -333,7 +405,9 @@ pub fn Page.load_full(
         sheets.push(crimson.css.parse_stylesheet(css_txt))
     }
 
+    let keyframes = collect_all_keyframes(sheets)
     let styles = crimson.css.compute_styles_vp(doc, sheets, viewport_w, viewport_h)
+    let has_active_animations = crimson.css.style_table_has_active_animations(styles, keyframes)
     let layout = crimson.layout.layout_document_with_fonts(doc, styles, fonts, viewport_w, viewport_h)
     let images = crimson.paint.ImageBank.new()
     rasterize_inline_svgs(layout, mut images)
@@ -359,6 +433,8 @@ pub fn Page.load_full(
         js_gc_runs: gc_runs
         js_gc_reclaimed: gc_reclaimed
         canvas_batches: move canvas_batches
+        keyframes: move keyframes
+        has_active_animations
     }
 }
 
@@ -643,6 +719,39 @@ pub fn Page.reject_fetch(mut page: Page, id: u64, reason: str, fonts: crimson.fo
     changed
 }
 
+/// Build the current viewport `DisplayList` and page canvas background color for GPU/tiled compositing.
+pub fn Page.build_display_list(page: Page) -> (crimson.paint.DisplayList, crimson.core.Color) {
+    let bg = page_canvas_bg(page)
+    let dl = crimson.paint.build_display_list_with_doc(page.layout, page.doc, page.styles, page.scroll_y)
+    (move dl, bg)
+}
+
+/// Evaluate active CSS `@keyframes` animations at `elapsed_ms` (zero cost on static pages).
+/// Returns `true` if any animated styles changed and a repaint is needed.
+pub fn Page.tick_css_animations(mut page: Page, elapsed_ms: f64, fonts: crimson.font.FontSet) -> bool {
+    if !page.has_active_animations || page.keyframes.is_empty() {
+        return false
+    }
+    let next_styles = crimson.css.compute_styles_vp(page.doc, page.sheets, page.viewport_w, page.viewport_h)
+    let applied = crimson.css.apply_animations_to_style_table(mut next_styles, page.keyframes, elapsed_ms)
+    if !applied {
+        return false
+    }
+    page.styles = move next_styles
+    page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, page.viewport_w, page.viewport_h)
+    true
+}
+
+/// Export serialized IndexedDB state from this page's `JsSession` for host persistence.
+pub fn Page.export_idb_json(page: Page) -> str {
+    page.js_session.export_idb_json()
+}
+
+/// Import serialized IndexedDB state into this page's `JsSession`.
+pub fn Page.import_idb_json(mut page: Page, json_str: str) -> Result<(), str> {
+    page.js_session.import_idb_json(json_str)
+}
+
 /// Zero-allocation render straight into reusable `fb` (RGBA8 or native BGRA8) + overlay scrollbar.
 pub fn Page.render_into(
     page: Page
@@ -728,6 +837,7 @@ pub fn Page.hit_link_at(page: Page, vx: f32, vy: f32) -> Option<str> {
 
 priv fn relayout_after_dom_change(mut page: Page, fonts: crimson.font.FontSet) {
     page.styles = crimson.css.compute_styles_vp(page.doc, page.sheets, page.viewport_w, page.viewport_h)
+    page.has_active_animations = crimson.css.style_table_has_active_animations(page.styles, page.keyframes)
     page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, page.viewport_w, page.viewport_h)
     rasterize_inline_svgs(page.layout, mut page.images)
 }
@@ -892,12 +1002,14 @@ priv fn apply_eval_result_to_page(mut page: Page, move res: crimson.js.EvalResul
     }
     let next_title = apply_js_mutations(mut page.doc, page.title.clone(), res.mutations)
     page.title = next_title
+    let had_shadow = sync_js_shadow_updates(mut page.doc, mut page.js_session)
+    if had_shadow { changed = true }
     if has_canvas {
         let cf = crimson.font.FontSet.empty()
         let _ = replay_canvas_batches(page.doc, res.canvas_batches, mut cf, mut page.images)
         for b in res.canvas_batches { page.canvas_batches.push(clone_canvas_batch(b)) }
     }
-    if has_muts {
+    if has_muts || had_shadow {
         seed_js_dom_snapshot(page.doc, page.title, mut page.js_session)
     }
     changed
@@ -925,12 +1037,13 @@ pub fn Page.eval_in_session(mut page: Page, script: str, fonts: crimson.font.Fon
     if res.error is .Some(err) { page.js_errors.push(err.clone()) }
     let next_title = apply_js_mutations(mut page.doc, page.title.clone(), res.mutations)
     page.title = next_title
+    let had_shadow = sync_js_shadow_updates(mut page.doc, mut page.js_session)
     if has_canvas {
         let cf = crimson.font.FontSet.empty()
         let _ = replay_canvas_batches(page.doc, res.canvas_batches, mut cf, mut page.images)
         for b in res.canvas_batches { page.canvas_batches.push(clone_canvas_batch(b)) }
     }
-    if has_muts {
+    if has_muts || had_shadow {
         seed_js_dom_snapshot(page.doc, page.title, mut page.js_session)
         relayout_after_dom_change(mut page, fonts)
     }

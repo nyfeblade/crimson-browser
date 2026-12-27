@@ -170,6 +170,10 @@ pub struct BrowserState {
     pub vp_image: ui.ImageId
     pub use_external_tex: bool
     pub ext_slot: ui.ExternalSlot
+    pub compositor: crimson.gpu.FrameCompositor
+    pub last_comp_stats: crimson.gpu.FrameCompositeStats
+    pub anim_start_ns: u64 = 0u64
+    pub last_anim_tick_ns: u64 = 0u64
 }
 
 priv struct LoadedPageResult {
@@ -541,7 +545,8 @@ priv fn load_response_into_page(
         for i in 0..css_limit {
             let cr = fetch_human_cached(css_urls[i], mut cache, mut jar, mut net_log)
             if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
-                let body_css = cr.body_text()
+                let raw_css = cr.body_text()
+                let body_css = crimson.net.inline_css_imports(css_urls[i], raw_css, 4u64, mut cache)
                 css_sources.push(CssSourcePair { base_url: css_urls[i].clone(), css_text: body_css.clone() })
                 ext_css.push(body_css)
             }
@@ -748,6 +753,7 @@ priv fn reflow_active_tab(mut s: BrowserState) {
     if s.show_find {
         refresh_find_matches(mut s)
     }
+    s.compositor.invalidate()
     s.frame_dirty = true
 }
 
@@ -908,14 +914,24 @@ priv fn draw_devtools_drawer(
                     csp_active: cur_tab.csp_active
                     cross_origin_isolated: cur_tab.cross_origin_isolated
                 })
+                let comp_txt = crimson.devtools.format_compositor_telemetry(crimson.devtools.CompositorTelemetrySummary {
+                    total_tiles: s.last_comp_stats.total_tiles
+                    dirty_tiles: s.last_comp_stats.dirty_tiles
+                    repainted_tiles: s.last_comp_stats.dirty_tiles
+                    active_animations: if cur_tab.page.has_active_animations { 1u32 } else { 0u32 }
+                    worker_sandbox_mode: "caps:[]+gpu-tiled"
+                    wasm_instances: 0u32
+                    frame_time_us: s.perf.last_us
+                })
                 v.row("net_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
                     v.text("net_stats", "Cache: ${s.cache.hits}H/${s.cache.misses}M | Cookies: ${s.jar.len()} | Total: $total_sz | Paint: $last_ms (avg $avg_ms, ~${fps_i} FPS) | $wf_info", accent)
                     v.button_box("net_clr", "Clear", .Fixed(54.0), .Fixed(22.0), small_btn, Msg.NetworkClear)
                 }
                 v.text("net_perf_sec", "$js_perf  |  $sec_txt", muted)
+                v.text("net_comp", comp_txt, muted)
                 let nlines = s.net_log.format_lines()
                 let ntotal = nlines.len()
-                let nstart = if ntotal > 7u64 { ntotal - 7u64 } else { 0u64 }
+                let nstart = if ntotal > 6u64 { ntotal - 6u64 } else { 0u64 }
                 let net_txt = ""
                 if ntotal == 0u64 {
                     net_txt = "No network requests recorded yet (navigate to an HTTP/HTTPS page to inspect live requests)."
@@ -1657,18 +1673,24 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
     let ti = s.active_tab
     let want_bgra = s.use_external_tex
     let eff_scale = s.dpi_scale * crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
-    // Measure actual zero-allocation BGRA8/RGBA8 render latency in microseconds
+    let w = crimson.core.max_f32(1.0, s.tabs[ti].page.viewport_w).to_u32()
+    let h = crimson.core.max_f32(1.0, s.tabs[ti].page.viewport_h).to_u32()
+    let (dl, bg) = s.tabs[ti].page.build_display_list()
+    // Measure incremental 256x256 tiled compositor latency in microseconds
     let t0 = std.sys.Clock.now()
-    if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
+    let stats = if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
         let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
-        s.tabs[ti].page.render_into(eff_scale, want_bgra, mut wf, mut s.fb)
+        let st = s.compositor.composite_frame_with_bg(dl, mut s.fb, mut wf, s.tabs[ti].page.images, w, h, eff_scale, bg, want_bgra)
         s.tabs[ti].web_fonts = move wf
+        st
     } else {
-        s.tabs[ti].page.render_into(eff_scale, want_bgra, mut s.fonts, mut s.fb)
+        s.compositor.composite_frame_with_bg(dl, mut s.fb, mut s.fonts, s.tabs[ti].page.images, w, h, eff_scale, bg, want_bgra)
     }
+    crimson.paint.draw_scrollbar(mut s.fb, s.tabs[ti].page.viewport_w, s.tabs[ti].page.viewport_h, s.tabs[ti].page.layout.content_height, s.tabs[ti].page.scroll_y, eff_scale, want_bgra)
     let t1 = std.sys.Clock.now()
     let paint_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
     s.perf.record(paint_us)
+    s.last_comp_stats = stats
 
     if want_bgra {
         let ok = sh.upload_external(s.ext_slot, s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64(), ui.PixelOrder.Bgra8)
@@ -1751,6 +1773,10 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
         vp_image: ui.ImageId.none()
         use_external_tex: sh.has_cap(ui.CAP_EXTERNAL_TEX)
         ext_slot: ui.ExternalSlot { raw: 1u32 }
+        compositor: crimson.gpu.FrameCompositor.new()
+        last_comp_stats: crimson.gpu.FrameCompositeStats {}
+        anim_start_ns: std.sys.Clock.now()
+        last_anim_tick_ns: 0u64
     }
 
     upload_page_frame(mut state, mut sh)
@@ -1816,6 +1842,9 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             if state.show_find {
                 refresh_find_matches(mut state)
             }
+            state.compositor.invalidate()
+            state.anim_start_ns = std.sys.Clock.now()
+            state.last_anim_tick_ns = 0u64
             state.frame_dirty = true
             scene.invalidate()
         }
@@ -1845,6 +1874,9 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             state.tabs[ti].status_msg = "Loaded"
             state.dom_scroll = 0u64
             state.styles_scroll = 0u64
+            state.compositor.invalidate()
+            state.anim_start_ns = std.sys.Clock.now()
+            state.last_anim_tick_ns = 0u64
             state.frame_dirty = true
             scene.invalidate()
         }
@@ -1886,6 +1918,30 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             }
             if ticked {
                 state.frame_dirty = true
+            }
+        }
+
+        // Advance live 60 FPS CSS `@keyframes` animations ONLY when the active page has running animations
+        if state.tabs[cur_ti].page.has_active_animations {
+            let now_ns = std.sys.Clock.now()
+            if state.last_anim_tick_ns == 0u64 || now_ns >= state.last_anim_tick_ns + 16_000_000u64 {
+                let elapsed_ms = if now_ns >= state.anim_start_ns {
+                    ((now_ns - state.anim_start_ns) / 1_000_000u64).to_f64()
+                } else {
+                    0.0
+                }
+                let anim_changed = if state.tabs[cur_ti].has_web_fonts && !state.tabs[cur_ti].reader_mode {
+                    let wf = std.mem.replace(mut state.tabs[cur_ti].web_fonts, crimson.font.FontSet.empty())
+                    let r = state.tabs[cur_ti].page.tick_css_animations(elapsed_ms, wf)
+                    state.tabs[cur_ti].web_fonts = move wf
+                    r
+                } else {
+                    state.tabs[cur_ti].page.tick_css_animations(elapsed_ms, state.fonts)
+                }
+                state.last_anim_tick_ns = now_ns
+                if anim_changed {
+                    state.frame_dirty = true
+                }
             }
         }
 

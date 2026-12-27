@@ -4,13 +4,13 @@
 
 **A blazing-fast, insanely light, cross-platform human web browser engine written completely from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**164,500+ lines** of pure Blood across **193 modular source files** and **26 packages**. Zero `unsafe`. Zero C/C++ FFI. **23 capability-firewalled (`caps: []`)** core packages — including pure-Blood **WebAssembly 1.0 VM (`pkg/wasm`)**, **GPU Layer Compositor & WebGPU IR (`pkg/gpu`)**, **JS Hidden Classes / Inline Caches / Bytecode Optimizer / ES Modules / SPA Web Globals (`pkg/js`)**, **WebAudio DSP & FLAC/H.264/VP9/AV1 (`pkg/media`)**, **live OpenType `GSUB`/`GPOS` + `COLR` Color Emoji + Arabic/Devanagari/UAX #9 BiDi/CJK Kinsoku layout (`pkg/font`, `pkg/shaper`, `pkg/layout`)**, **dirty-rect incremental paint + 2D transforms + CSS filters & backdrop-filter (`pkg/paint`)**, **Shadow DOM + IndexedDB + RFC 6455 WebSocket + Streams (`pkg/webapi`)**, and **Site Isolation + CRC32 Framed IPC + HSTS/CSP L3 (`pkg/ipc`, `pkg/sandbox`)** — verified live on **10 real production websites** (**Blood-lang.org, Rust-lang.org, MDN Web Docs, arXiv, Ziglang.org, Python Docs, Hacker News, Wikipedia, GitHub, and Lobsters**).
+**183,450+ lines** of pure Blood across **229 modular source files** and **26 packages**. Zero `unsafe`. Zero C/C++ FFI. **23 capability-firewalled (`caps: []`)** core packages — including native **JS↔WebAssembly 1.0 (`WebAssembly.validate`/`compile`/`instantiate`/`Memory` over `pkg/wasm`)**, **Stateful 256×256 Tiled GPU Compositor & WebGPU IR (`pkg/gpu`)**, **JS Hidden Classes / Inline Caches / Bytecode Optimizer / ES Modules / SPA Web Globals + `attachShadow` + `customElements` + `indexedDB` + `WebSocket` (`pkg/js`)**, **Live 60 FPS CSS `@keyframes` & Recursive CSS `@import` (`pkg/css`, `pkg/net`)**, **Shadow DOM `<slot>` Flat-Tree Layout & `:host` Scoped CSS (`pkg/dom`, `pkg/layout`)**, **Bilinear Image Sampling + Arbitrary-Angle/Conic Gradients + Dirty-Rect Paint (`pkg/paint`)**, **Unified Media Auto-Decode + WebAudio DSP (`pkg/media`)**, **OpenType `GSUB`/`GPOS` + `COLR` Color Emoji + 1000-UPM AA Unicode Fallback Glyphs + BiDi/CJK (`pkg/font`, `pkg/shaper`)**, and **Real OS-Sandboxed Multi-Process `--renderer-worker` over CRC32 Binary IPC (`pkg/ipc`, `pkg/sandbox`)** — verified live on **10 real production websites** (**Blood-lang.org, Rust-lang.org, MDN Web Docs, Python Docs, arXiv, Ziglang.org, Hacker News, Wikipedia, GitHub, and Lobsters**).
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-164.5K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-183.4K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C372%2F1%2C372-16a34a?style=flat-square)](.github/workflows/ci.yml)
-[![Conformance](https://img.shields.io/badge/Test262%20%7C%20html5lib%20%7C%20WPT%20%7C%20Wasm-337%2F337-16a34a?style=flat-square)](tools/conformance/scorecard.py)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C453%2F1%2C453-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Conformance](https://img.shields.io/badge/Test262%20%7C%20html5lib%20%7C%20WPT%20%7C%20Wasm-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(23%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
@@ -39,8 +39,18 @@
   </tr>
   <tr>
     <td width="50%">
+      <img src="docs/screenshots/live-python.png" alt="Live production https://docs.python.org/3/ rendered at 2x Retina by Crimson" />
+      <br /><sub><b>Live Web — Python Docs (Sphinx):</b> Real <code>docs.python.org/3/</code> via recursive CSS <code>@import url("basic.css")</code>, dark-mode form controls, horizontal Sphinx navbar &amp; 2-column docs grid.</sub>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/live-ziglang.png" alt="Live production https://ziglang.org/ rendered at 2x Retina by Crimson" />
+      <br /><sub><b>Live Web — ziglang.org:</b> Pure-Blood 1000-UPM analytical AA Unicode fallback glyphs (crisp <code>⚡</code> lightning bolts &amp; arrows with zero tofu), nav bar &amp; typography.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
       <img src="docs/screenshots/live-arxiv.png" alt="Live production https://arxiv.org/abs/1706.03762 rendered at 2x Retina by Crimson" />
-      <br /><sub><b>Live Web — arXiv (Attention Is All You Need):</b> Full academic paper abstract, submission history, and right access/citation sidebar at 2× Retina.</sub>
+      <br /><sub><b>Live Web — arXiv (Attention Is All You Need):</b> Full academic abstract, submission history, and overlap-free inline-block browse sidebar (<code>&lt; prev | next &gt;</code>) at 2× Retina.</sub>
     </td>
     <td width="50%">
       <img src="docs/screenshots/canvas-js.png" alt="Live HTML5 Canvas 2D bar chart, Bezier curve, arc, and TrueType text rendered from JS getContext(2d) in pure Blood" />
@@ -105,18 +115,18 @@
 
 **Crimson** is a human-first, from-scratch **Blood browser engine** engineered to be stupidly fast, radically light on RAM and CPU, portable across every desktop OS, and structurally hardened from line one:
 
-- **Daily-Driver Multi-Tab Human Desktop Browser (`crimson-browser` — 7.01 MB):**
-  - Native GPU presentation on **macOS (Metal)**, **Linux (Vulkan/wgpu + Wayland/XCB)**, and **Windows (Direct3D 12)** with auto-detected `1x`–`3x` HiDPI scaling, `Cmd`/`Ctrl` shortcuts, and multi-distro + `.ttc` + `./fonts/*.ttf` font discovery.
-  - **Find-in-Page (`Cmd/Ctrl+F`)**, **Smooth Page Zoom (`Cmd/Ctrl++`/`-`/`0`)**, **Bookmarks bar & star toggle (`Cmd/Ctrl+D`/`B`)**, **One-Click Reader Mode**, **Smart Omnibox**, **live `[HTTPS|HSTS|CSP]` security indicator**, **live `<form>` GET/POST + `multipart/form-data` submission, `<details>`/`<summary>` toggling, `<select>` option cycling, `Tab` focus navigation, persistent `JsSession` (`<canvas>` 2D, `<script type="module">`, `fetch()`, `addEventListener`, `setTimeout`, `localStorage`, live DevTools Console DOM mutations)**, live **`@font-face` WOFF2/WOFF/TTF** web fonts, **`gzip`/`deflate`/`br`** HTTP decompression, `data:` URI & `srcset` Retina images, RFC 6265 cookies, `Cache-Control`/`ETag`/`304`, and **Tabbed Visual DevTools** (`Elements | Styles + Box Model | Live Console ES2025 REPL | Network + JS IC/Shape Profiler & Transport Security | Audit (A11y) | History`).
-- **Complete Modern Web Engine (23 strictly `caps: []` pure-Blood packages, 193 modular files):**
-  - **ES2025 Persistent Bytecode VM + Inline Caches & ES Modules (`pkg/js`, 34K LOC across 11 modular files):** Hidden Classes/Shapes (`shapes.blood`), Monomorphic/Polymorphic Inline Caches (`ic.blood`), Bytecode Constant-Folding/Peephole/Superop Optimizer (`optimizer.blood`), ES Modules (`import`/`export`/re-exports/cycles in `modules.blood`), live `<canvas>` 2D & host-queued `fetch()`, full SPA Web Platform Globals (`Event`, `CustomEvent`, `EventTarget`, `AbortController`/`AbortSignal`, `TextEncoder`/`TextDecoder`, `Headers`/`FormData`/`Request`/`Response`, `crypto.randomUUID`/`getRandomValues`, `queueMicrotask`, `location`/`history`, `MutationObserver`, `URL`/`URLSearchParams`, `Date`, `Intl.NumberFormat`, `atob`/`btoa`, `structuredClone`), plus `class`/`extends`/`super`, `#private`, `Symbol`, Generators, `Proxy`/`Reflect`, `WeakMap`/`WeakSet`, `BigInt`, `TypedArray`/`DataView`, ES2025 `Set`/Collection methods, `RegExp` lookaheads + named groups, and frame-suspending `async`/`await`.
-  - **Pure-Blood WebAssembly 1.0 VM (`pkg/wasm`):** Binary `.wasm` decoder, validator, linear memory, globals, indirect tables, and sandboxed stack interpreter — `33/33` real `.wasm` binary spec checks passing (`crimson-cli wasm`).
-  - **WHATWG HTML5 (`pkg/html`, 5 modular files):** Streaming O(N) tokenizer, full 23-insertion-mode tree builder, foster parenting, Adoption Agency Algorithm, `<template>`, `<base href>`, `<meta charset/refresh>`, Windows-1252/Latin-1 UTF-8 transcoder, SVG/MathML foreign content, and the complete **2,125-entry** WHATWG named entity table.
-  - **Web Platform DOM & APIs (`pkg/dom`, `pkg/webapi`):** Live `createElement`/`appendChild`/`remove`/`dataset`/`style.setProperty`, Shadow DOM `<slot>` composition + Custom Elements, IndexedDB (key ranges, cursors, unique indexes, rollback transactions), WHATWG Streams (`tee`/`pipe_to`), CORS evaluator, `MutationObserver`, `Range`/`Selection`, `DocumentFragment`, O(1) `id_index`, `:has()`/`querySelectorAll`, capture→target→bubble Events, `HistoryStack`, `WebStorage`, and `TimerQueue`.
-  - **CSS Cascade L5, Color 4, CSSOM & Layout (`pkg/css`, `pkg/cssom`, `pkg/layout`, 15 modular files):** True `@layer` (+ `!important` reversal), CSS Nesting `&`, `@supports`, `@container`, `:has()`, `::before`/`::after`, `@keyframes` + `animation` shorthand parsing, Color 4/5 (`oklch`/`oklab`/`lab`/`lch`/`hwb`/`color-mix`), Media Queries L4 `or`/`calc()`, `display: contents` flattening, named Grid lines (`[content-start]`) & `min-content`/`max-content`/`fit-content` tracks, Grid L2 (`grid-template-areas`, `minmax`, dense auto-placement), multi-line & column Flexbox §4.5/`inline-flex`, `object-fit`, `background-size`/`repeat`/`position`, per-corner `border-radius`, `accent-color`, `text-align: justify`, CSS counters, live **UAX #9 BiDi / Arabic / Devanagari / UAX #14 CJK Kinsoku & Emoji ZWJ** inline text shaping, `position: sticky`, and `getBoundingClientRect`/`hit_text_offset`.
-  - **Dirty-Rect Paint, GPU Compositor IR, SVG 1.1, Canvas2D, OpenType & Media (`pkg/paint`, `pkg/gpu`, `pkg/canvas`, `pkg/font`, `pkg/woff2`, `pkg/shaper`, `pkg/media`):** Pixel-exact dirty-rect incremental paint (`Page.render_incremental`) + 256×256 `TileCache` + `Mat4` 3D transforms + `AnimationTimeline` + validated WebGPU Command-Buffer IR, live 2D `rotate`/`scale` rasterization, `filter: grayscale/invert/contrast/saturate/blur`, `backdrop-filter: blur()`, `mix-blend-mode`, pure-Blood `COLR`/`CPAL` color emoji glyph blitting, OpenType `GSUB`/`GPOS` + WOFF 2.0/Brotli + `.ttc` + CFF, SVG 1.1, full HTML5 `Canvas2D`, WebAudio DSP graph + Radix-2 FFT, FLAC/WAV/QOA/IMA-ADPCM, and H.264/VP9/AV1 bitstream parsers + YUV→RGBA.
-  - **Protocols & Multi-Process Security (`pkg/http2`, `pkg/net`, `pkg/ipc`, `pkg/sandbox`):** Pure-Blood **GZIP/DEFLATE/Brotli** HTTP decompression, `POST`/`PUT`/`DELETE` + `multipart/form-data`, per-hop SSRF & RFC 9110 redirects, HPACK+Huffman, HTTP/2 streams, RFC 6455 WebSocket + SHA-1, wired **HSTS / CSP L3 / Mixed-Content L2 / COOP / COEP / CORP** transport security (`SecurityContext`), CRC32 framed IPC v2 + triple-buffered framebuffer ring, Site-Isolation `ProcessPool`, and 16 OS sandbox profiles (macOS Seatbelt / Linux Landlock+seccomp / Windows AppContainer).
-- **Headless CLI, Interactive Agent Refs, CDP/BiDi & Visual Oracle (`crimson-cli` — 6.28 MB, 4.1× smaller than `blood-browser`):** **~13–22 µs** zero-paint Markdown, Readability `article`, `structured` (OpenGraph/Twitter/JSON-LD/RSS/Security Meta), `a11y` accessibility auditor, `wasm` runner, `refs` / `refs-json` (laid-out `@e1..@eN` interactive refs + snapshot diffing), `ax` JSON, semantic `chunks`, `tables`, `batch` runner, full transport-independent **CDP & WebDriver BiDi** server, SSRF-hardened zero-filesystem **MCP** server, and Chromium visual diff oracle (`oracle.py diff-chromium` / `diff-all`).
+- **Daily-Driver Multi-Tab Human Desktop Browser (`crimson-browser` — 7.44 MB):**
+  - Native GPU presentation on **macOS (Metal)**, **Linux (Vulkan/wgpu + Wayland/XCB)**, and **Windows (Direct3D 12)** with auto-detected `1x`–`3x` HiDPI scaling, stateful 256×256 tiled `FrameCompositor`, live **60 FPS CSS `@keyframes` animation loop** (zero idle CPU on static pages), recursive CSS `@import` stylesheet resolution, `Cmd`/`Ctrl` shortcuts, and multi-distro + `.ttc` + `./fonts/*.ttf` font discovery.
+  - **Find-in-Page (`Cmd/Ctrl+F`)**, **Smooth Page Zoom (`Cmd/Ctrl++`/`-`/`0`)**, **Bookmarks bar & star toggle (`Cmd/Ctrl+D`/`B`)**, **One-Click Reader Mode**, **Smart Omnibox**, **live `[HTTPS|HSTS|CSP]` security indicator**, **live `<form>` GET/POST + `multipart/form-data` submission, `<details>`/`<summary>` toggling, `<select>` option cycling, `Tab` focus navigation, persistent `JsSession` (native `WebAssembly.instantiate`, `attachShadow`, `customElements`, `indexedDB`, `WebSocket`, `<canvas>` 2D, `<script type="module">`, `fetch()`, `addEventListener`, `setTimeout`, `localStorage`, live DevTools Console DOM mutations)**, live **`@font-face` WOFF2/WOFF/TTF** web fonts, **`gzip`/`deflate`/`br`** HTTP decompression, `data:` URI & `srcset` Retina images, RFC 6265 cookies, `Cache-Control`/`ETag`/`304`, and **Tabbed Visual DevTools** (`Elements | Styles + Box Model | Live Console ES2025 REPL | Network + Tiled Compositor & JS IC/Shape Profiler & Transport Security | Audit (A11y) | History`).
+- **Complete Modern Web Engine (23 strictly `caps: []` pure-Blood packages, 229 modular files):**
+  - **ES2025 Persistent Bytecode VM + Native JS↔Wasm + Inline Caches & ES Modules (`pkg/js`, 41.4K LOC):** Native `WebAssembly.validate`/`Module`/`compile`/`Instance`/`instantiate`/`Memory`/`Global`/`Table` + `i64`↔`BigInt` over `pkg/wasm`, `attachShadow`/`ShadowRoot`, `HTMLElement`/`customElements`, `indexedDB`, `new WebSocket(url)`, Hidden Classes/Shapes, Monomorphic/Polymorphic Inline Caches, Bytecode Optimizer, ES Modules, ES2025 `Promise.try`/`Iterator` helpers/`RegExp.escape`/`Error.isError`/`Math.sumPrecise`/`Float16Array`, plus full SPA Web Platform Globals (`EventTarget`, `AbortController`, `TextEncoder`/`TextDecoder`, `Headers`/`FormData`/`Request`/`Response`, `crypto.randomUUID`, `location`/`history`, `MutationObserver`, `Canvas2D`, `fetch()`).
+  - **Pure-Blood WebAssembly 1.0 VM (`pkg/wasm`, 6.0K LOC):** Binary `.wasm` decoder, validator, linear memory, globals, indirect tables, closure-free resumable `WasmSandbox`, and sandboxed stack interpreter — **`74/74`** real `.wasm` + JS-interop spec checks passing (`crimson-cli wasm`).
+  - **WHATWG HTML5 (`pkg/html`, 8.9K LOC):** Streaming O(N) tokenizer, full 23-insertion-mode tree builder, foster parenting, Adoption Agency Algorithm, `<template>`, `<base href>`, `<meta charset/refresh>`, Windows-1252/Latin-1 UTF-8 transcoder, SVG/MathML foreign content, and the complete **2,125-entry** WHATWG named entity table (**`100/100`** html5lib checks).
+  - **Web Platform DOM & APIs (`pkg/dom`, `pkg/webapi`):** Live `createElement`/`appendChild`/`remove`/`dataset`/`style.setProperty`, live Shadow DOM `<slot>` flat-tree composition + `:host` scoped CSS + Custom Elements, IndexedDB (key ranges, cursors, unique indexes, rollback transactions), WHATWG Streams (`tee`/`pipe_to`), CORS evaluator, `MutationObserver`, `Range`/`Selection`, `DocumentFragment`, O(1) `id_index`, `:has()`/`querySelectorAll`, capture→target→bubble Events, `HistoryStack`, `WebStorage`, and `TimerQueue`.
+  - **CSS Cascade L5, Color 4, `@import`, `@keyframes` & Layout (`pkg/css`, `pkg/cssom`, `pkg/layout`):** Recursive `@import` parsing (`url()`, media, `layer()`, `supports()`), live W3C cubic-bezier/`steps()` `@keyframes` style evaluator, Shadow DOM `:host` & `<slot>` flat-tree layout, space-separated `rgb(R G B / A)` & Color 4/5 (`oklch`/`oklab`/`color-mix`), `@layer`, CSS Nesting `&`, `@supports`, `@container`, `:has()`, Media Queries L4 `or`/`calc()`, `display: contents`, named Grid lines & `min/max/fit-content` tracks, Flexbox §4.5/`inline-flex`, CSS 2.1 §10.8.1 inline-block baseline alignment, live **UAX #9 BiDi / Arabic / Devanagari / UAX #14 CJK Kinsoku & Emoji ZWJ** shaping (**`120/120`** WPT Layout checks).
+  - **Tiled GPU Compositor, Bilinear Paint, Canvas2D, OpenType & Media (`pkg/gpu`, `pkg/paint`, `pkg/canvas`, `pkg/font`, `pkg/woff2`, `pkg/shaper`, `pkg/media`):** Stateful 256×256 tiled `FrameCompositor` + `DamageTracker` + `Mat4` 3D + validated WebGPU Command-Buffer IR, premultiplied 2×2 bilinear image sampling, arbitrary-angle `linear-gradient` & `conic-gradient`, `box-shadow` spread, `TransformOrigin2D` 2D `rotate`/`scale`, `filter`/`backdrop-filter`/`mix-blend-mode`, `COLR`/`CPAL` color emoji + 1000-UPM analytical AA Unicode symbol fallback glyphs (`⚡→←•✓` with zero tofu), Canvas2D `draw_image`/shadows/conic/`ellipse`/`lineDash`, and unified `decode_audio_auto` (WAV/FLAC/QOA/IMA-ADPCM) + WebAudio DSP/FFT + `AnimatedImageTimeline`.
+  - **Protocols, Live WebSocket, Persistent Storage & Multi-Process Sandbox (`pkg/http2`, `pkg/net`, `pkg/ipc`, `pkg/sandbox`):** Recursive `@import` stylesheet fetcher, live RFC 6455 `ws://`/`wss://` client, atomic disk-backed `OriginStorageStore` (5 MB/origin quota), GZIP/DEFLATE/Brotli, `POST`/`PUT`/`DELETE` + `multipart/form-data`, per-hop SSRF guard, HPACK+HTTP/2, wired **HSTS / CSP L3 / Mixed-Content L2 / COOP / COEP / CORP**, CRC32 binary `WorkerProtocol` (`WorkerRequest`/`WorkerResponse`), and live OS-sandboxed `--renderer-worker` execution (verified under strict macOS Seatbelt `(deny default)` + Linux/Windows specs).
+- **Headless CLI, Interactive Agent Refs, Multi-Process Worker & Visual Oracle (`crimson-cli` — 6.69 MB, 3.9× smaller than `blood-browser`):** **`13 µs`** zero-paint Markdown, Readability `article`, `structured`, `a11y`, `wasm`, `--renderer-worker` + `worker-check`, `refs`/`refs-json` (`@e1..@eN` + diff), `ax` JSON, `chunks`, `tables`, `batch`, **CDP & WebDriver BiDi**, SSRF-hardened **MCP**, and Chromium visual diff oracle.
 
 ---
 
@@ -126,12 +136,12 @@ Measured on Apple Silicon (single core, `--release`, 100 iterations on `about:cr
 
 | Pipeline Stage | Latency (Single Core) | Throughput (Single Core) |
 |---|---:|---:|
-| HTML5 Parse (full 23-mode WHATWG tree-builder) | **84–116 µs** | ~8,600–11,900 pages/s |
-| Zero-Paint Markdown Extraction | **13–22 µs** | ~45,400–76,900 pages/s |
-| Full Parse + Persistent ES2025/SPA VM + CSS L5 + Grid/Table Layout | **1.03 ms** | ~966 pages/s |
-| 0-Alloc Software Paint 1× (`1024×680` BGRA8, kerned TTF) | **1.32 ms** | **755 FPS** |
-| 0-Alloc Software Paint 2× (`2048×1360` Retina BGRA8, kerned TTF) | **4.04–4.37 ms** | **229–248 FPS** |
-| Full End-to-End 1× (HTML → ES2025 JS → CSS → Layout → BGRA8 Frame) | **2.36 ms** | **424 pages/s** |
+| HTML5 Parse (full 23-mode WHATWG tree-builder) | **88 µs** | ~11,360 pages/s |
+| Zero-Paint Markdown Extraction | **13 µs** | ~76,900 pages/s |
+| Full Parse + Persistent ES2025/Wasm/SPA VM + CSS L5 + Layout | **942 µs** | ~1,060 pages/s |
+| 0-Alloc Software Paint 1× (`1024×680` BGRA8, kerned TTF) | **1.31 ms** | **765 FPS** |
+| 0-Alloc Software Paint 2× (`2048×1360` Retina BGRA8, kerned TTF) | **4.09 ms** | **245 FPS** |
+| Full End-to-End 1× (HTML → ES2025/Wasm → CSS → Layout → BGRA8 Frame) | **2.25 ms** | **445 pages/s** |
 
 Reproduce locally anytime:
 
@@ -154,15 +164,18 @@ export PATH="$HOME/.blood/bin:$PATH"
 git clone https://github.com/nyfeblade/crimson-browser.git
 cd crimson-browser
 
-# Verify typecheck, 1,372 memory-scrubbed tests, and zero-finding lint
+# Verify typecheck, 1,453 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
 blood check
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood lint
 
-# Build release binaries (6.28 MB CLI + 7.01 MB native desktop browser)
+# Build release binaries (6.69 MB CLI + 7.44 MB native desktop browser)
 blood build apps/crimson-cli --release -o bin/crimson-cli
 blood build apps/crimson-browser --release -o bin/crimson-browser
+
+# Verify live OS-sandboxed multi-process renderer worker over CRC32 binary IPC
+./bin/crimson-cli worker-check "$PWD/bin/crimson-cli" about:crimson
 ```
 
 ### Launch the Desktop Browser
@@ -188,11 +201,8 @@ blood build apps/crimson-browser --release -o bin/crimson-browser
 python3 tools/oracle/oracle.py smoke
 python3 tools/oracle/oracle.py diff-all 960 600
 
-# Run official TC39 Test262, html5lib, WPT Layout & WebAssembly 1.0 conformance suites (337/337)
-python3 tools/conformance/run_test262.py --self-check
-python3 tools/conformance/run_html5lib.py --self-check
-python3 tools/conformance/run_wpt.py --self-check
-python3 tools/conformance/run_wasm_spec.py --self-check
+# Run official TC39 Test262, html5lib, WPT Layout & WebAssembly 1.0 conformance suites (515/515)
+python3 tools/conformance/scorecard.py --conformance
 ```
 
 ---
@@ -217,7 +227,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [SWARM_PLAYB
 - [x] **Phase 6 (`v0.6.0`) — Live HTML5 `<canvas>` 2D, Host `fetch()`, Real-Web Layout Parity & A11y Audit (117,791 LOC, 858 scrubbed tests, 138/138 conformance):** Live JS `<canvas>` 2D, queued `fetch()`, HTTP `POST`/`PUT`/`DELETE` + `multipart/form-data`, `display: contents` + named Grid lines + Flexbox §4.5 + Media Queries L4, Windows-1252 transcoder, DevTools Box Model & Accessibility Auditor — visually verified across 10 production websites.
 - [x] **Phase 7 (`v0.7.0`) — All 6 Chromium-75% Core Pillars (154,073 LOC, 26 packages, 1,194 scrubbed tests):** Pure-Blood **WebAssembly 1.0 VM (`pkg/wasm`)**, **GPU Compositor & WebGPU IR (`pkg/gpu`)**, **JS Hidden Classes / Inline Caches / Bytecode Optimizer / ES Modules (`pkg/js`)**, **OpenType `GSUB`/`GPOS` + `COLR`/`CPAL` + Arabic/Devanagari/BiDi (`pkg/font`, `pkg/shaper`)**, **Shadow DOM + IndexedDB + WebSocket + Streams (`pkg/webapi`)**, **WebAudio DSP + FLAC/H.264/VP9/AV1 (`pkg/media`)**, **CSS `filter`/`backdrop-filter`/`mix-blend-mode` (`pkg/paint`)**, and **Site Isolation + CRC32 Framed IPC v2 + HSTS/CSP L3 (`pkg/ipc`, `pkg/sandbox`)**.
 - [x] **Phase 8 (`v0.8.0`) — Codebase Modularity, Live Engine Wiring & 337/337 Conformance (164,573 LOC across 193 modular files, 1,372 scrubbed tests, 337/337 conformance):** Refactored `pkg/js`, `pkg/css`, `pkg/layout`, and `pkg/html` into crisp modular files (<92 KB each); wired live UAX #9 BiDi / Arabic / Devanagari / CJK Kinsoku shaping directly into inline layout; wired pixel-exact dirty-rect incremental paint (`Page.render_incremental`), 2D `rotate`/`scale` rasterization, and `COLR`/`CPAL` color emoji blitting; added full SPA Web Globals + `<script type="module">` execution; fixed MDN top-nav flex/grid overlap; wired live HSTS/CSP/JS IC profiler telemetry into `crimson-browser`; scaled conformance to `337/337` (including 33 real `.wasm` binary tests) with green Linux & macOS CI.
-- [ ] **Phase 9 (`v0.9.0`) — Full Runtime Wiring & Multi-Process Workers:** Recursive CSS `@import` stylesheet fetching, live 60 FPS `@keyframes` animation loop + incremental dirty-rect GUI presentation, JS `WebAssembly.instantiate` bridge, live ShadowRoot CSS scoping & `<slot>` layout flattening, live IndexedDB persistence & WebSocket transport, and OS-sandboxed `--renderer-worker` multi-process execution.
+- [x] **Phase 9 (`v0.9.0`) — Live JS↔Wasm, CSS `@import`, Shadow DOM Layout, 60 FPS `@keyframes` & OS-Sandboxed Worker (183,451 LOC across 229 files, 1,453 scrubbed tests, 515/515 conformance):** Native JS `WebAssembly.validate`/`compile`/`instantiate`/`Memory` over `pkg/wasm`, JS `attachShadow`/`customElements`/`indexedDB`/`WebSocket` + ES2025 `Promise.try`/`Iterator`/`Math.sumPrecise`/`Float16Array`, recursive CSS `@import` fetching (fixing `docs.python.org/3/`), Shadow DOM `<slot>` flat-tree layout & `:host` scoped CSS, live 60 FPS CSS `@keyframes` ticker + stateful 256×256 tiled `FrameCompositor` in `crimson-browser`, bilinear image scaling & arbitrary-angle/conic gradients, 1000-UPM AA Unicode fallback glyphs (`ziglang.org` `⚡`), arXiv inline-block fix, live RFC 6455 `ws://`/`wss://` TCP/TLS client, atomic disk-backed `OriginStorageStore`, and verified macOS Seatbelt `(deny default)` multi-process `--renderer-worker` over CRC32 binary IPC.
+- [ ] **Phase 10 (`v0.10.0`) — Deep SPA & Browsing Context Parity (~71% Ladybird):** Nested `<iframe>` + `postMessage`, dedicated `Web Workers`, live `IntersectionObserver`/`ResizeObserver`/`MutationObserver`, `getComputedStyle()` + live CSSOM `insertRule` restyle, dynamic `<script src>`, `XMLHttpRequest`, and official upstream Test262/WPT batch grinding.
 
 ---
 
