@@ -1,0 +1,786 @@
+/// Web Security Policy Engine (`crimson.http2`, pure `caps: []`, zero `unsafe`):
+/// - Full CSP Level 3 parser & evaluator (directives, fallbacks, `'self'`, `'none'`,
+///   `'unsafe-inline'`, case-sensitive `'nonce-...'` & SHA-256 `'sha256-...'`, scheme sources,
+///   and wildcard host expressions `*.example.com`)
+/// - RFC 6797 HSTS policy store (`HstsTable` with `includeSubDomains` and `http://` -> `https://` upgrade)
+/// - Fetch-standard CORS preflight & response validator (`cors_check_response`, `cors_check_preflight`)
+/// - RFC 6265bis `SameSite` policy evaluator
+namespace crimson.http2
+
+// ============================================================================
+// Pure-Blood SHA-256 (FIPS 180-4) for CSP Level 3 `'sha256-...'` Verification
+// ============================================================================
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+priv fn sha256_k() -> [u32; 64] {
+    [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32
+    ]
+}
+
+/// Pure-Blood FIPS 180-4 SHA-256 digest.
+pub fn sha256_digest(data: [u8]) -> [u8; 32] {
+    let orig_bits: u64 = data.len() * 8u64
+    let rem = (data.len() + 9u64) % 64u64
+    let pad_zeros = if rem == 0u64 { 0u64 } else { 64u64 - rem }
+    let msg: Vec<u8> = Vec.with_capacity<u8>(data.len() + 9u64 + pad_zeros)
+    msg.push_bytes(data)
+    msg.push(0x80u8)
+    for _ in 0..pad_zeros {
+        msg.push(0u8)
+    }
+    msg.push(((orig_bits >> 56u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 48u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 40u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 32u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 24u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 16u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bits >> 8u64) & 0xFFu64).to_u8())
+    msg.push((orig_bits & 0xFFu64).to_u8())
+
+    let k = sha256_k()
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32
+    ]
+    let w: [u32; 64] = [0u32; 64]
+
+    let off: u64 = 0u64
+    while off < msg.len() {
+        for t in 0..16u64 {
+            let p = off + t * 4u64
+            w[t] = (msg[p].to_u32() << 24u32)
+                | (msg[p + 1u64].to_u32() << 16u32)
+                | (msg[p + 2u64].to_u32() << 8u32)
+                | msg[p + 3u64].to_u32()
+        }
+        for t in 16..64u64 {
+            let s0 = rotr32(w[t - 15u64], 7u32) ^ rotr32(w[t - 15u64], 18u32) ^ (w[t - 15u64] >> 3u32)
+            let s1 = rotr32(w[t - 2u64], 17u32) ^ rotr32(w[t - 2u64], 19u32) ^ (w[t - 2u64] >> 10u32)
+            w[t] = add32(add32(add32(w[t - 16u64], s0), w[t - 7u64]), s1)
+        }
+        let a = h[0u64]
+        let b = h[1u64]
+        let c = h[2u64]
+        let d = h[3u64]
+        let e = h[4u64]
+        let f = h[5u64]
+        let g = h[6u64]
+        let hv = h[7u64]
+        for t in 0..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xFFFFFFFFu32) & g)
+            let t1 = add32(add32(add32(add32(hv, s1), ch), k[t]), w[t])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = add32(s0, maj)
+            hv = g
+            g = f
+            f = e
+            e = add32(d, t1)
+            d = c
+            c = b
+            b = a
+            a = add32(t1, t2)
+        }
+        h[0u64] = add32(h[0u64], a)
+        h[1u64] = add32(h[1u64], b)
+        h[2u64] = add32(h[2u64], c)
+        h[3u64] = add32(h[3u64], d)
+        h[4u64] = add32(h[4u64], e)
+        h[5u64] = add32(h[5u64], f)
+        h[6u64] = add32(h[6u64], g)
+        h[7u64] = add32(h[7u64], hv)
+        off += 64u64
+    }
+
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let word = h[i]
+        out[i * 4u64] = ((word >> 24u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 1u64] = ((word >> 16u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 2u64] = ((word >> 8u32) & 0xFFu32).to_u8()
+        out[i * 4u64 + 3u64] = (word & 0xFFu32).to_u8()
+    }
+    out
+}
+
+/// Compute the CSP Level 3 `'sha256-<base64>'` source expression for `content`.
+pub fn csp_sha256_source(content: str) -> str {
+    let raw = std.bytes.of_str(content)
+    let digest = sha256_digest(raw.view_of())
+    let dvec: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0..32u64 {
+        dvec.push(digest[i])
+    }
+    let b64 = base64_encode(dvec.view_of())
+    "'sha256-${b64}'"
+}
+
+// ============================================================================
+// Content-Security-Policy (CSP Level 3) Parser & Evaluator
+// ============================================================================
+
+/// Parsed Content-Security-Policy Level 3 directive set (`default-src`, `script-src`, `style-src`,
+/// `img-src`, `connect-src`, `font-src`, `frame-ancestors`, etc.).
+pub struct CspPolicy {
+    pub directives: Map<str, Vec<str>>
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !crimson.core.is_ascii_whitespace(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Normalize a CSP source token: lowercase directive keywords/schemes/hosts while preserving
+/// exact Base64 case for `'nonce-...'`, `'sha256-...'`, `'sha384-...'`, and `'sha512-...'`.
+priv fn normalize_csp_source(tok: str) -> str {
+    let low = crimson.core.ascii_lower(tok)
+    if low.starts_with("'nonce-") && tok.ends_with("'") && tok.len() > 8u64 {
+        return "'nonce-${tok[7..tok.len() - 1u64]}'"
+    }
+    if low.starts_with("'sha256-") && tok.ends_with("'") && tok.len() > 9u64 {
+        return "'sha256-${tok[8..tok.len() - 1u64]}'"
+    }
+    if low.starts_with("'sha384-") && tok.ends_with("'") && tok.len() > 9u64 {
+        return "'sha384-${tok[8..tok.len() - 1u64]}'"
+    }
+    if low.starts_with("'sha512-") && tok.ends_with("'") && tok.len() > 9u64 {
+        return "'sha512-${tok[8..tok.len() - 1u64]}'"
+    }
+    low
+}
+
+/// Parse a `Content-Security-Policy` header string per CSP Level 3 §2.2.1.
+/// Duplicate directives are ignored (first occurrence wins).
+pub fn CspPolicy.parse(header: str) -> CspPolicy {
+    let directives: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for part in header.split(";") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let tokens = split_ascii_ws(t)
+        if !tokens.is_empty() {
+            let name = crimson.core.ascii_lower(tokens[0u64])
+            // CSP L3 §2.2.1: ignore duplicate directive names (first one wins)
+            if directives.lookup(name).is_some() { continue }
+            let sources: Vec<str> = []
+            for i in 1..tokens.len() {
+                sources.push(normalize_csp_source(tokens[i]))
+            }
+            directives.insert(name, move sources)
+        }
+    }
+    CspPolicy { directives: move directives }
+}
+
+priv fn directive_falls_back_to_default(directive: str) -> bool {
+    directive == "script-src"
+        || directive == "style-src"
+        || directive == "img-src"
+        || directive == "connect-src"
+        || directive == "font-src"
+        || directive == "frame-src"
+        || directive == "media-src"
+        || directive == "object-src"
+        || directive == "child-src"
+        || directive == "worker-src"
+        || directive == "manifest-src"
+}
+
+/// Resolve the effective source list for `directive`, applying CSP L3 `default-src` fallback
+/// (except for non-fetch directives like `frame-ancestors`, `base-uri`, and `form-action`).
+pub fn CspPolicy.effective_sources(p: CspPolicy, directive: str) -> Option<Vec<str>> {
+    let low = crimson.core.ascii_lower(directive.trim())
+    if p.directives.lookup(low) is .Some(srcs) {
+        let out: Vec<str> = []
+        for i in 0..srcs.len() { out.push(srcs[i].clone()) }
+        return .Some(move out)
+    }
+    if directive_falls_back_to_default(low) {
+        if p.directives.lookup("default-src") is .Some(srcs) {
+            let out: Vec<str> = []
+            for i in 0..srcs.len() { out.push(srcs[i].clone()) }
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn is_nonce_or_hash_source(src: str) -> bool {
+    src.starts_with("'nonce-")
+        || src.starts_with("'sha256-")
+        || src.starts_with("'sha384-")
+        || src.starts_with("'sha512-")
+}
+
+/// Evaluate whether an inline script/style is permitted by `directive` given optional `nonce`
+/// and inline `content` (verified cryptographically against `'sha256-...'` expressions).
+pub fn CspPolicy.allows_inline(p: CspPolicy, directive: str, nonce: str, content: str) -> bool {
+    let .Some(sources) = p.effective_sources(directive) else {
+        return true
+    }
+    if sources.is_empty() { return false }
+    let has_none = false
+    let has_unsafe_inline = false
+    let has_nonce_or_hash = false
+    let nonce_token = if !nonce.is_empty() { "'nonce-${nonce}'" } else { "" }
+    let computed_hash = if !content.is_empty() { csp_sha256_source(content) } else { "" }
+
+    for i in 0..sources.len() {
+        let s = sources[i]
+        if s == "'none'" { has_none = true }
+        else if s == "'unsafe-inline'" { has_unsafe_inline = true }
+        else if is_nonce_or_hash_source(s) {
+            has_nonce_or_hash = true
+            if !nonce_token.is_empty() && s == nonce_token {
+                return true
+            }
+            if !computed_hash.is_empty() && s == computed_hash {
+                return true
+            }
+        }
+    }
+    if has_none { return false }
+    // CSP L3 §6.7.2: `'unsafe-inline'` is ignored if any nonce or hash source is present
+    has_unsafe_inline && !has_nonce_or_hash
+}
+
+/// Check whether inline scripts without a nonce/hash are permitted (`script-src` -> `default-src`).
+pub fn CspPolicy.allows_inline_script(p: CspPolicy) -> bool {
+    p.allows_inline("script-src", "", "")
+}
+
+/// Check whether inline styles without a nonce/hash are permitted (`style-src` -> `default-src`).
+pub fn CspPolicy.allows_inline_style(p: CspPolicy) -> bool {
+    p.allows_inline("style-src", "", "")
+}
+
+priv fn is_scheme_source(expr: str) -> bool {
+    if expr.len() < 2u64 || !expr.ends_with(":") { return false }
+    if !crimson.core.is_ascii_alpha(expr.byte(0u64)) { return false }
+    for i in 1..expr.len() - 1u64 {
+        let b = expr.byte(i)
+        if !(crimson.core.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_first_byte(s: str, target: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn csp_host_matches(pattern_host: str, target_host: str) -> bool {
+    if pattern_host == "*" { return true }
+    if pattern_host.starts_with("*.") {
+        let suffix = pattern_host[2..pattern_host.len()].clone()
+        if suffix.is_empty() || target_host.len() <= suffix.len() {
+            return false
+        }
+        let dot_pos = target_host.len() - suffix.len() - 1u64
+        return target_host.byte(dot_pos) == 46u8 && target_host.ends_with(suffix)
+    }
+    pattern_host == target_host
+}
+
+priv fn csp_path_matches(pattern_path: str, target_path: str) -> bool {
+    if pattern_path.is_empty() { return true }
+    if pattern_path.ends_with("/") {
+        return target_path.starts_with(pattern_path)
+    }
+    target_path == pattern_path
+}
+
+priv fn csp_scheme_compatible(source_scheme: str, target_scheme: str, page_scheme: str) -> bool {
+    if !source_scheme.is_empty() {
+        if source_scheme == target_scheme { return true }
+        // CSP L3 §6.7.2.4: http matches https upgrade; ws matches wss
+        if source_scheme == "http" && target_scheme == "https" { return true }
+        if source_scheme == "ws" && target_scheme == "wss" { return true }
+        return false
+    }
+    // No explicit scheme in host-source: must match page scheme (or secure upgrade)
+    if target_scheme == page_scheme { return true }
+    if page_scheme == "http" && (target_scheme == "https" || target_scheme == "wss") { return true }
+    if page_scheme == "https" && target_scheme == "wss" { return true }
+    false
+}
+
+priv fn csp_host_source_matches(expr: str, target: crimson.core.Url, page: crimson.core.Url) -> bool {
+    if expr.is_empty() || expr.starts_with("'") { return false }
+    let rest = expr.clone()
+    let src_scheme = ""
+    let sep = try { rest.find("://")? }
+    if sep is .Ok(si) {
+        src_scheme = rest[0..si].clone()
+        rest = rest[si + 3..rest.len()].clone()
+    }
+    if !csp_scheme_compatible(src_scheme, target.scheme, page.scheme) {
+        return false
+    }
+
+    let (host_port, src_path) = if find_first_byte(rest, 47u8) is .Some(slash_i) {
+        (rest[0..slash_i].clone(), rest[slash_i..rest.len()].clone())
+    } else {
+        (rest, "")
+    }
+
+    let src_host = host_port.clone()
+    let src_port_wild = false
+    let src_port: u16 = 0u16
+    if find_first_byte(host_port, 58u8) is .Some(ci) {
+        src_host = host_port[0..ci].clone()
+        let pstr = host_port[ci + 1..host_port.len()].clone()
+        if pstr == "*" {
+            src_port_wild = true
+        } else {
+            let parsed = std.num.parse_u64(pstr) ?? 0u64
+            if parsed == 0u64 || parsed > 65535u64 { return false }
+            src_port = parsed.to_u16()
+        }
+    }
+
+    if !csp_host_matches(src_host, target.host) {
+        return false
+    }
+
+    if !src_port_wild {
+        let target_eff_port = crimson.core.Url.effective_port(target)
+        let expected_port = if src_port != 0u16 {
+            src_port
+        } else if !src_scheme.is_empty() {
+            crimson.core.Url.default_port(src_scheme)
+        } else {
+            crimson.core.Url.default_port(target.scheme)
+        }
+        if expected_port != 0u16 && target_eff_port != expected_port {
+            return false
+        }
+    }
+
+    csp_path_matches(src_path, target.path)
+}
+
+priv fn csp_source_matches_url(expr: str, target: crimson.core.Url, page: crimson.core.Url) -> bool {
+    if expr == "'none'" { return false }
+    if expr == "*" {
+        // CSP L3: wildcard `*` matches network schemes, never data:/blob:/filesystem:
+        return target.scheme == "http" || target.scheme == "https" || target.scheme == "ws" || target.scheme == "wss"
+    }
+    if expr == "'self'" {
+        if target.host != page.host { return false }
+        let same_scheme = target.scheme == page.scheme
+            || (page.scheme == "http" && (target.scheme == "https" || target.scheme == "wss"))
+            || (page.scheme == "https" && target.scheme == "wss")
+        if !same_scheme { return false }
+        let tport = crimson.core.Url.effective_port(target)
+        let pport = crimson.core.Url.effective_port(page)
+        if target.scheme == page.scheme {
+            return tport == pport
+        }
+        return tport == crimson.core.Url.default_port(target.scheme)
+    }
+    if is_scheme_source(expr) {
+        let scheme = expr[0..expr.len() - 1u64].clone()
+        return target.scheme == scheme
+    }
+    if expr.starts_with("'") {
+        return false
+    }
+    csp_host_source_matches(expr, target, page)
+}
+
+/// Evaluate whether `resource_url` is permitted by CSP `directive` on a page with `page_origin`.
+pub fn CspPolicy.allows_url(p: CspPolicy, directive: str, resource_url: str, page_origin: str) -> bool {
+    let .Some(sources) = p.effective_sources(directive) else {
+        return true
+    }
+    if sources.is_empty() { return false }
+    let .Some(target) = crimson.core.Url.parse(resource_url) else { return false }
+    let .Some(page) = crimson.core.Url.parse(page_origin) else { return false }
+
+    for i in 0..sources.len() {
+        if sources[i] == "'none'" { return false }
+    }
+    for i in 0..sources.len() {
+        if csp_source_matches_url(sources[i], target, page) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn CspPolicy.allows_script_url(p: CspPolicy, resource_url: str, page_origin: str) -> bool {
+    p.allows_url("script-src", resource_url, page_origin)
+}
+
+pub fn CspPolicy.allows_style_url(p: CspPolicy, resource_url: str, page_origin: str) -> bool {
+    p.allows_url("style-src", resource_url, page_origin)
+}
+
+pub fn CspPolicy.allows_img_url(p: CspPolicy, resource_url: str, page_origin: str) -> bool {
+    p.allows_url("img-src", resource_url, page_origin)
+}
+
+pub fn CspPolicy.allows_connect_url(p: CspPolicy, resource_url: str, page_origin: str) -> bool {
+    p.allows_url("connect-src", resource_url, page_origin)
+}
+
+pub fn CspPolicy.allows_font_url(p: CspPolicy, resource_url: str, page_origin: str) -> bool {
+    p.allows_url("font-src", resource_url, page_origin)
+}
+
+pub fn CspPolicy.allows_frame_ancestor(p: CspPolicy, ancestor_origin: str, page_origin: str) -> bool {
+    p.allows_url("frame-ancestors", ancestor_origin, page_origin)
+}
+
+// ============================================================================
+// RFC 6797: HSTS Policy Store (`HstsTable`)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct HstsEntry {
+    pub host: str
+    pub expires_at: u64
+    pub include_subdomains: bool
+    pub preload: bool
+}
+
+pub struct HstsTable {
+    priv entries: Map<str, HstsEntry>
+}
+
+pub fn HstsTable.new() -> HstsTable {
+    HstsTable { entries: Map.new<str, HstsEntry>() }
+}
+
+/// Create an HSTS store seeded with well-known high-value preloaded domains.
+pub fn HstsTable.with_preloaded() -> HstsTable {
+    let tbl = HstsTable.new()
+    let seeds: Vec<str> = [
+        "google.com", "github.com", "cloudflare.com", "chromium.org", "mozilla.org", "wikipedia.org"
+    ]
+    for i in 0..seeds.len() {
+        let h = seeds[i]
+        tbl.entries.insert(h.clone(), HstsEntry {
+            host: h.clone()
+            expires_at: 0u64
+            include_subdomains: true
+            preload: true
+        })
+    }
+    tbl
+}
+
+priv fn normalize_hsts_host(host: str) -> str {
+    let h = crimson.core.ascii_lower(host.trim())
+    let end = h.len()
+    while end > 0u64 && h.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    h[0..end].clone()
+}
+
+priv fn is_ip_literal_host(host: str) -> bool {
+    if host.is_empty() { return true }
+    if host.contains(":") || host.starts_with("[") { return true }
+    // Check dotted numeric IPv4 literal
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !crimson.core.is_ascii_digit(b) && b != 46u8 {
+            break false
+        }
+    } else {
+        true
+    }
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 && t.byte(0u64) == 34u8 && t.byte(t.len() - 1u64) == 34u8 {
+        return t[1..t.len() - 1u64].clone()
+    }
+    t
+}
+
+/// Parse and apply an RFC 6797 `Strict-Transport-Security` response header for `host`.
+/// Ignores headers received over non-HTTPS transports or IP literals. `max-age=0` removes entry.
+/// Returns `true` if the header was valid and processed.
+pub fn HstsTable.process_header(
+    mut table: HstsTable
+    host: str
+    is_https: bool
+    header_val: str
+    now_secs: u64
+) -> bool {
+    if !is_https { return false }
+    let norm = normalize_hsts_host(host)
+    if norm.is_empty() || is_ip_literal_host(norm) { return false }
+
+    let has_max_age = false
+    let max_age: u64 = 0u64
+    let include_subdomains = false
+    let preload = false
+
+    for part in header_val.split(";") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        if find_first_byte(t, 61u8) is .Some(eq) {
+            let dk = crimson.core.ascii_lower(t[0..eq].trim())
+            let dv = strip_quotes(t[eq + 1..t.len()].trim())
+            if dk == "max-age" {
+                if has_max_age { return false }
+                let parsed: Option<u64> = try { std.num.parse_u64(dv)? }
+                let .Some(secs) = parsed else { return false }
+                has_max_age = true
+                max_age = secs
+            }
+        } else {
+            let dk = crimson.core.ascii_lower(t)
+            if dk == "includesubdomains" {
+                include_subdomains = true
+            } else if dk == "preload" {
+                preload = true
+            }
+        }
+    }
+
+    if !has_max_age { return false }
+    if max_age == 0u64 {
+        let _ = table.entries.remove(norm)
+        return true
+    }
+    let expires_at = if now_secs <= 0xFFFFFFFFFFFFFFFFu64 - max_age { now_secs + max_age } else { 0xFFFFFFFFFFFFFFFFu64 }
+    table.entries.insert(norm.clone(), HstsEntry {
+        host: norm
+        expires_at
+        include_subdomains
+        preload
+    })
+    true
+}
+
+/// Check whether `host` requires HTTPS upgrade at `now_secs` (checking exact host + parent `includeSubDomains`).
+pub fn HstsTable.should_upgrade(table: HstsTable, host: str, now_secs: u64) -> bool {
+    let norm = normalize_hsts_host(host)
+    if norm.is_empty() || is_ip_literal_host(norm) { return false }
+
+    if table.entries.lookup(norm) is .Some(e) {
+        if e.preload || now_secs < e.expires_at {
+            return true
+        }
+    }
+
+    // Walk superdomains for `includeSubDomains`
+    let cur = norm
+    while find_first_byte(cur, 46u8) is .Some(dot) {
+        if dot + 1u64 >= cur.len() { break }
+        cur = cur[dot + 1..cur.len()].clone()
+        if table.entries.lookup(cur) is .Some(pe) {
+            if pe.include_subdomains && (pe.preload || now_secs < pe.expires_at) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Upgrade an `http://` URL to `https://` when its host is covered by an active HSTS policy.
+pub fn HstsTable.upgrade_url(table: HstsTable, raw_url: str, now_secs: u64) -> str {
+    let .Some(u) = crimson.core.Url.parse(raw_url) else { return raw_url.clone() }
+    if u.scheme != "http" { return raw_url.clone() }
+    if !table.should_upgrade(u.host, now_secs) { return raw_url.clone() }
+    let upgraded = crimson.core.Url {
+        scheme: "https"
+        host: u.host
+        port: if u.port == 80u16 { 0u16 } else { u.port }
+        path: u.path
+        query: u.query
+        fragment: u.fragment
+    }
+    crimson.core.Url.to_string(upgraded)
+}
+
+// ============================================================================
+// Fetch Standard CORS Preflight & Response Validator
+// ============================================================================
+
+/// Check whether a CORS response `Access-Control-Allow-Origin` permits `request_origin`.
+pub fn cors_allows_origin(allow_origin: str, request_origin: str, with_credentials: bool) -> bool {
+    let a = allow_origin.trim()
+    if a.is_empty() { return false }
+    if a == "*" { return !with_credentials }
+    a == request_origin.trim()
+}
+
+@derive(Eq, Show)
+pub struct CorsRequest {
+    pub origin: str
+    pub method: str = "GET"
+    pub headers: Vec<str> = []
+    pub with_credentials: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CorsResponseHeaders {
+    pub allow_origin: str = ""
+    pub allow_credentials: bool = false
+    pub allow_methods: str = ""
+    pub allow_headers: str = ""
+    pub expose_headers: str = ""
+    pub max_age: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub enum CorsVerdict {
+    Allowed
+    Denied { reason: str }
+}
+
+/// Fetch Standard CORS-safelisted request methods (`GET`, `HEAD`, `POST`).
+pub fn cors_is_safelisted_method(method: str) -> bool {
+    let m = crimson.core.ascii_lower(method.trim())
+    m == "get" || m == "head" || m == "post"
+}
+
+/// Fetch Standard CORS-safelisted request headers.
+pub fn cors_is_safelisted_header(name: str) -> bool {
+    let n = crimson.core.ascii_lower(name.trim())
+    n == "accept" || n == "accept-language" || n == "content-language" || n == "content-type" || n == "range"
+}
+
+priv fn csv_contains_ci(list: str, needle_lower: str) -> bool {
+    for part in list.split(",") {
+        if crimson.core.ascii_lower(part.trim()) == needle_lower {
+            return true
+        }
+    }
+    false
+}
+
+priv fn csv_contains_exact(list: str, needle: str) -> bool {
+    for part in list.split(",") {
+        if part.trim() == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate a CORS response (`Access-Control-Allow-Origin` & `Access-Control-Allow-Credentials`).
+pub fn cors_check_response(req: CorsRequest, resp: CorsResponseHeaders) -> CorsVerdict {
+    let origin = req.origin.trim()
+    let ao = resp.allow_origin.trim()
+    if origin.is_empty() || ao.is_empty() {
+        return .Denied { reason: "Missing Origin or Access-Control-Allow-Origin header" }
+    }
+    if req.with_credentials {
+        if ao == "*" {
+            return .Denied { reason: "Wildcard Access-Control-Allow-Origin '*' is forbidden with credentials" }
+        }
+        if ao != origin {
+            return .Denied { reason: "Access-Control-Allow-Origin mismatch" }
+        }
+        if !resp.allow_credentials {
+            return .Denied { reason: "Missing Access-Control-Allow-Credentials: true" }
+        }
+        return .Allowed
+    }
+    if ao == "*" || ao == origin {
+        return .Allowed
+    }
+    .Denied { reason: "Access-Control-Allow-Origin does not permit request origin" }
+}
+
+/// Validate a CORS preflight (`OPTIONS`) response against requested method, custom headers,
+/// credentials mode, and Fetch wildcard restrictions (including `Authorization` never covered by `*`).
+pub fn cors_check_preflight(req: CorsRequest, resp: CorsResponseHeaders) -> CorsVerdict {
+    let base = cors_check_response(req, resp)
+    if base != .Allowed {
+        return base
+    }
+
+    // Method check (Fetch §4.9 step 7)
+    let method_trim = req.method.trim()
+    if !cors_is_safelisted_method(method_trim) {
+        let wildcard_method = !req.with_credentials && csv_contains_exact(resp.allow_methods, "*")
+        if !wildcard_method && !csv_contains_ci(resp.allow_methods, crimson.core.ascii_lower(method_trim)) {
+            return .Denied { reason: "Method '${method_trim}' not permitted by Access-Control-Allow-Methods" }
+        }
+    }
+
+    // Request headers check (Fetch §4.9 step 8)
+    let wildcard_headers = !req.with_credentials && csv_contains_exact(resp.allow_headers, "*")
+    for i in 0..req.headers.len() {
+        let h = crimson.core.ascii_lower(req.headers[i].trim())
+        if h.is_empty() || cors_is_safelisted_header(h) { continue }
+        // Fetch spec: `authorization` is NEVER covered by wildcard `*` in Access-Control-Allow-Headers
+        let allowed_by_wild = wildcard_headers && h != "authorization"
+        if !allowed_by_wild && !csv_contains_ci(resp.allow_headers, h) {
+            return .Denied { reason: "Header '${h}' not permitted by Access-Control-Allow-Headers" }
+        }
+    }
+    .Allowed
+}
+
+// ============================================================================
+// RFC 6265bis SameSite Policy Evaluator
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SameSitePolicy {
+    Strict
+    Lax
+    None
+}
+
+pub fn SameSitePolicy.parse(raw: str) -> SameSitePolicy {
+    let low = crimson.core.ascii_lower(raw.trim())
+    if low == "strict" { .Strict }
+    else if low == "none" { .None }
+    else { .Lax }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SameSiteContext {
+    pub is_cross_site: bool = false
+    pub is_top_level_get: bool = false
+    pub is_secure_transport: bool = true
+}
+
+/// Evaluate whether a cookie with `policy` may be attached under request context `ctx`.
+pub fn same_site_allows(policy: SameSitePolicy, ctx: SameSiteContext) -> bool {
+    match policy {
+        .Strict => !ctx.is_cross_site
+        .Lax => !ctx.is_cross_site || ctx.is_top_level_get
+        .None => ctx.is_secure_transport
+    }
+}

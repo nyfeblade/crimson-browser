@@ -1,0 +1,807 @@
+/// Comprehensive unit tests for `crimson.http2`:
+/// RFC 7541 HPACK + Huffman vectors, RFC 9113 HTTP/2 connection & stream state machine,
+/// RFC 6455 WebSocket codec & handshake, CSP Level 3, HSTS, CORS preflight, and SameSite.
+namespace crimson.http2
+
+priv fn from_hex(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = hex.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(hex.byte(i)) {
+            i += 1u64
+        }
+        if i + 1u64 >= n { break }
+        let hi = crimson.core.hex_val(hex.byte(i))
+        let lo = crimson.core.hex_val(hex.byte(i + 1u64))
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn bytes_eq_hex(actual: [u8], expected_hex: str) -> bool {
+    let exp = from_hex(expected_hex)
+    if actual.len() != exp.len() { return false }
+    for i in 0..actual.len() {
+        if actual[i] != exp[i] { break false }
+    } else {
+        true
+    }
+}
+
+// ============================================================================
+// RFC 7541 HPACK & Huffman Tests
+// ============================================================================
+
+test "hpack static table covers all 61 RFC 7541 entries and rejects bounds" {
+    assert hpack_static_entry(0u64).is_none()
+    assert hpack_static_entry(62u64).is_none()
+
+    assert hpack_static_entry(1u64) == .Some(HpackHeader { name: ":authority", value: "" })
+    assert hpack_static_entry(2u64) == .Some(HpackHeader { name: ":method", value: "GET" })
+    assert hpack_static_entry(3u64) == .Some(HpackHeader { name: ":method", value: "POST" })
+    assert hpack_static_entry(4u64) == .Some(HpackHeader { name: ":path", value: "/" })
+    assert hpack_static_entry(7u64) == .Some(HpackHeader { name: ":scheme", value: "https" })
+    assert hpack_static_entry(8u64) == .Some(HpackHeader { name: ":status", value: "200" })
+    assert hpack_static_entry(16u64) == .Some(HpackHeader { name: "accept-encoding", value: "gzip, deflate" })
+    assert hpack_static_entry(19u64) == .Some(HpackHeader { name: "accept", value: "" })
+    assert hpack_static_entry(31u64) == .Some(HpackHeader { name: "content-type", value: "" })
+    assert hpack_static_entry(38u64) == .Some(HpackHeader { name: "host", value: "" })
+    assert hpack_static_entry(46u64) == .Some(HpackHeader { name: "location", value: "" })
+    assert hpack_static_entry(55u64) == .Some(HpackHeader { name: "set-cookie", value: "" })
+    assert hpack_static_entry(56u64) == .Some(HpackHeader { name: "strict-transport-security", value: "" })
+    assert hpack_static_entry(61u64) == .Some(HpackHeader { name: "www-authenticate", value: "" })
+
+    for idx in 1..62u64 {
+        assert hpack_static_entry(idx).is_some()
+    }
+}
+
+test "hpack prefix integer codec matches RFC 7541 Appendix C.1 vectors" {
+    // C.1.1: Encoding 10 using a 5-bit prefix -> 0x0a
+    let b1: Vec<u8> = []
+    encode_int(mut b1, 10u64, 5u8, 0x00u8)
+    assert bytes_eq_hex(b1.view_of(), "0a")
+    assert decode_int(b1.view_of(), 0u64, 5u8) == .Some((10u64, 1u64))
+
+    // C.1.2: Encoding 1337 using a 5-bit prefix -> 1f 9a 0a
+    let b2: Vec<u8> = []
+    encode_int(mut b2, 1337u64, 5u8, 0x00u8)
+    assert bytes_eq_hex(b2.view_of(), "1f9a0a")
+    assert decode_int(b2.view_of(), 0u64, 5u8) == .Some((1337u64, 3u64))
+
+    // C.1.3: Encoding 42 starting at an octet boundary (8-bit prefix) -> 2a
+    let b3: Vec<u8> = []
+    encode_int(mut b3, 42u64, 8u8, 0x00u8)
+    assert bytes_eq_hex(b3.view_of(), "2a")
+    assert decode_int(b3.view_of(), 0u64, 8u8) == .Some((42u64, 1u64))
+
+    // Large integer round-trip + high prefix bits preserved
+    let b4: Vec<u8> = []
+    encode_int(mut b4, 1000000u64, 6u8, 0x40u8)
+    assert (b4[0u64] & 0xC0u8) == 0x40u8
+    assert decode_int(b4.view_of(), 0u64, 6u8) == .Some((1000000u64, b4.len()))
+
+    // Truncated and overflowing continuation bytes rejected cleanly
+    assert decode_int([0x1Fu8, 0x80u8], 0u64, 5u8).is_none()
+    assert decode_int([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8], 0u64, 7u8).is_none()
+}
+
+test "hpack huffman codec matches official RFC 7541 Appendix C.4 and C.6 vectors" {
+    let cases: Vec<(str, str)> = [
+        ("www.example.com", "f1e3c2e5f23a6ba0ab90f4ff")
+        ("no-cache", "a8eb10649cbf")
+        ("custom-key", "25a849e95ba97d7f")
+        ("custom-value", "25a849e95bb8e8b4bf")
+        ("302", "6402")
+        ("private", "aec3771a4b")
+        ("Mon, 21 Oct 2013 20:13:21 GMT", "d07abe941054d444a8200595040b8166e082a62d1bff")
+        ("https://www.example.com", "9d29ad171863c78f0b97c8e9ae82ae43d3")
+        ("307", "640eff")
+        ("gzip", "9bd9ab")
+        ("foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1", "94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")
+    ]
+    for i in 0..cases.len() {
+        let (plain, hex_wire) = cases[i]
+        let raw = std.bytes.of_str(plain)
+        let enc = hpack_huffman_encode(raw.view_of())
+        assert bytes_eq_hex(enc.view_of(), hex_wire)
+        let wire = from_hex(hex_wire)
+        let .Some(dec) = hpack_huffman_decode(wire.view_of()) else { assert false; return }
+        let dec_str = std.text.from_utf8_slice(dec.view_of()) ?? ""
+        assert dec_str == plain
+    }
+}
+
+test "hpack huffman round-trips all 256 byte symbols 0..255" {
+    let all_bytes: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    for b in 0..256u64 {
+        all_bytes.push(b.to_u8())
+    }
+    let enc = hpack_huffman_encode(all_bytes.view_of())
+    let .Some(dec) = hpack_huffman_decode(enc.view_of()) else { assert false; return }
+    assert dec.len() == 256u64
+    for i in 0..256u64 {
+        assert dec[i] == i.to_u8()
+    }
+}
+
+test "hpack huffman decoder enforces RFC 7541 §5.2 EOS and padding validation" {
+    // Valid empty input
+    let empty: Vec<u8> = []
+    let .Some(dec_empty) = hpack_huffman_decode(empty.view_of()) else { assert false; return }
+    assert dec_empty.is_empty()
+
+    // Padding > 7 bits (single byte 0xFF = 8 trailing 1-bits) MUST fail
+    assert hpack_huffman_decode([0xFFu8]).is_none()
+
+    // Non-1 padding bits after '0' (5-bit code 00000 + bad 3-bit pad 010 = 0x02) MUST fail
+    assert hpack_huffman_decode([0x02u8]).is_none()
+
+    // Valid '0' (00000 + 111 = 0x07) succeeds
+    assert hpack_huffman_decode([0x07u8]) == .Some([48u8])
+
+    // Explicit 30-bit EOS symbol (0x3fffffff) followed by 2 pad bits (0xFF, 0xFF, 0xFF, 0xFF) MUST fail
+    assert hpack_huffman_decode([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]).is_none()
+}
+
+test "hpack dynamic table computes RFC-exact 32+name+value sizes and performs FIFO eviction" {
+    let tbl = HpackDynamicTable.new(128u64)
+    assert tbl.len() == 0u64 && tbl.size_bytes() == 0u64
+
+    // "a":"1" -> 32 + 1 + 1 = 34 bytes
+    tbl.insert("a", "1")
+    assert tbl.size_bytes() == 34u64
+    // "bb":"22" -> 32 + 2 + 2 = 36 bytes (total 70)
+    tbl.insert("bb", "22")
+    assert tbl.size_bytes() == 70u64
+    // Newest is at dynamic index 0
+    assert tbl.get(0u64) == .Some(HpackHeader { name: "bb", value: "22" })
+    assert tbl.get(1u64) == .Some(HpackHeader { name: "a", value: "1" })
+
+    // Insert 70-byte entry: 70 + 70 = 140 > 128 -> evicts oldest ("a":"1", 34 bytes) -> 36 + 70 = 106 <= 128
+    tbl.insert("cccccccccccccccccccc", "333333333333333333")
+    assert tbl.len() == 2u64
+    assert tbl.size_bytes() == 106u64
+    assert tbl.get(1u64) == .Some(HpackHeader { name: "bb", value: "22" })
+
+    // Shrink max size to 50 -> evicts oldest until <= 50 (only newest 70 > 50, so table becomes empty)
+    tbl.set_max_size(50u64)
+    assert tbl.len() == 0u64 && tbl.size_bytes() == 0u64
+
+    // Oversized single entry empties table without error
+    tbl.insert("k", "v")
+    assert tbl.len() == 1u64
+    tbl.insert("very-long-header-name", "very-long-header-value")
+    assert tbl.len() == 0u64 && tbl.size_bytes() == 0u64
+}
+
+test "hpack decoder passes RFC 7541 Appendix C.4 Huffman request sequence" {
+    let dec = HpackDecoder.default()
+
+    // C.4.1 First Request
+    let r1 = from_hex("8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff")
+    let .Ok(h1) = dec.decode_block(r1.view_of()) else { assert false; return }
+    assert h1.len() == 4u64
+    assert h1[0u64] == HpackHeader { name: ":method", value: "GET" }
+    assert h1[1u64] == HpackHeader { name: ":scheme", value: "http" }
+    assert h1[2u64] == HpackHeader { name: ":path", value: "/" }
+    assert h1[3u64] == HpackHeader { name: ":authority", value: "www.example.com" }
+    assert dec.dynamic_table.size_bytes() == 57u64
+
+    // C.4.2 Second Request (reuses dynamic entry 62 `:authority: www.example.com`)
+    let r2 = from_hex("8286 84be 5886 a8eb 1064 9cbf")
+    let .Ok(h2) = dec.decode_block(r2.view_of()) else { assert false; return }
+    assert h2.len() == 5u64
+    assert h2[3u64] == HpackHeader { name: ":authority", value: "www.example.com" }
+    assert h2[4u64] == HpackHeader { name: "cache-control", value: "no-cache" }
+    assert dec.dynamic_table.size_bytes() == 110u64
+
+    // C.4.3 Third Request
+    let r3 = from_hex("8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf")
+    let .Ok(h3) = dec.decode_block(r3.view_of()) else { assert false; return }
+    assert h3.len() == 5u64
+    assert h3[1u64] == HpackHeader { name: ":scheme", value: "https" }
+    assert h3[2u64] == HpackHeader { name: ":path", value: "/index.html" }
+    assert h3[4u64] == HpackHeader { name: "custom-key", value: "custom-value" }
+    assert dec.dynamic_table.size_bytes() == 164u64
+}
+
+test "hpack decoder passes RFC 7541 Appendix C.6 response sequence with 256-byte table eviction" {
+    let dec = HpackDecoder.new(256u64)
+
+    // C.6.1 First Response
+    let resp1 = from_hex(
+        "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3"
+    )
+    let .Ok(h1) = dec.decode_block(resp1.view_of()) else { assert false; return }
+    assert h1.len() == 4u64
+    assert h1[0u64] == HpackHeader { name: ":status", value: "302" }
+    assert h1[1u64] == HpackHeader { name: "cache-control", value: "private" }
+    assert h1[2u64] == HpackHeader { name: "date", value: "Mon, 21 Oct 2013 20:13:21 GMT" }
+    assert h1[3u64] == HpackHeader { name: "location", value: "https://www.example.com" }
+    assert dec.dynamic_table.size_bytes() == 222u64
+
+    // C.6.2 Second Response (evicts `:status: 302`)
+    let resp2 = from_hex("4883 640e ffc1 c0bf")
+    let .Ok(h2) = dec.decode_block(resp2.view_of()) else { assert false; return }
+    assert h2[0u64] == HpackHeader { name: ":status", value: "307" }
+    assert h2[3u64] == HpackHeader { name: "location", value: "https://www.example.com" }
+    assert dec.dynamic_table.size_bytes() == 222u64
+
+    // C.6.3 Third Response (large set-cookie evicts older entries to fit 256 bytes)
+    let resp3 = from_hex(
+        "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab 77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07"
+    )
+    let .Ok(h3) = dec.decode_block(resp3.view_of()) else { assert false; return }
+    assert h3.len() == 6u64
+    assert h3[0u64] == HpackHeader { name: ":status", value: "200" }
+    assert h3[4u64] == HpackHeader { name: "content-encoding", value: "gzip" }
+    assert h3[5u64] == HpackHeader { name: "set-cookie", value: "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1" }
+    assert dec.dynamic_table.size_bytes() == 215u64
+}
+
+test "hpack encoder and decoder round-trip all representation types and size updates" {
+    let enc = HpackEncoder.new(4096u64, true)
+    let dec = HpackDecoder.new(4096u64)
+
+    let block1: Vec<u8> = []
+    enc.encode_header_with_mode(mut block1, ":method", "GET", .Incremental)
+    enc.encode_header_with_mode(mut block1, "x-custom", "alpha-value", .Incremental)
+    enc.encode_header_with_mode(mut block1, "x-temp", "no-index-val", .WithoutIndexing)
+    enc.encode_header_with_mode(mut block1, "authorization", "Bearer secret-token", .NeverIndexed)
+
+    let .Ok(d1) = dec.decode_block(block1.view_of()) else { assert false; return }
+    assert d1.len() == 4u64
+    assert d1[1u64] == HpackHeader { name: "x-custom", value: "alpha-value" }
+    assert d1[2u64] == HpackHeader { name: "x-temp", value: "no-index-val" }
+    assert d1[3u64] == HpackHeader { name: "authorization", value: "Bearer secret-token" }
+    // Only `x-custom` was inserted into dynamic table (GET was static; x-temp & authorization not indexed)
+    assert dec.dynamic_table.len() == 1u64
+
+    // Dynamic table size update propagates from encoder to decoder at start of next block
+    enc.set_max_table_size(128u64)
+    let headers2: Vec<HpackHeader> = [
+        HpackHeader.new(":method", "GET")
+        HpackHeader.new("x-custom", "alpha-value")
+    ]
+    let block2 = enc.encode_block(headers2.view_of())
+    let .Ok(d2) = dec.decode_block(block2.view_of()) else { assert false; return }
+    assert d2.len() == 2u64
+    assert d2[1u64] == HpackHeader { name: "x-custom", value: "alpha-value" }
+    assert dec.dynamic_table.max_size() == 128u64
+}
+
+test "hpack decoder rejects index 0, out-of-range index, misplaced size update, and oversize update" {
+    let dec = HpackDecoder.new(256u64)
+    // Index 0 (`0x80`) is strictly invalid
+    assert dec.decode_block([0x80u8]) == .Err(.InvalidIndex { index: 0u64 })
+    // Index 62 when dynamic table is empty is invalid
+    assert dec.decode_block([0xBEu8]) == .Err(.InvalidIndex { index: 62u64 })
+    // Dynamic table size update > max_allowed_table_size (256): encode 512 with 5-bit prefix + 0x20
+    let big_upd: Vec<u8> = []
+    encode_int(mut big_upd, 512u64, 5u8, 0x20u8)
+    assert dec.decode_block(big_upd.view_of()) == .Err(.TableSizeExceeded { requested: 512u64, limit: 256u64 })
+    // Dynamic table size update AFTER a header representation MUST fail
+    assert dec.decode_block([0x82u8, 0x20u8]) == .Err(.TableSizeUpdateMisplaced)
+}
+
+// ============================================================================
+// RFC 9113 HTTP/2 Frame & Stream State Machine Tests
+// ============================================================================
+
+test "http2 frame header codec round-trips 24-bit length, type, flags, and 31-bit stream id" {
+    let payload: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let wire = encode_frame(H2FrameHeader { length: 4u32, frame_type: 0u8, flags: 1u8, stream_id: 7u32 }, payload.view_of())
+    assert wire.len() == 13u64
+    let .Some(hdr) = decode_frame_header(wire.view_of()) else { assert false; return }
+    assert hdr.length == 4u32 && hdr.frame_type == 0u8 && hdr.flags == 1u8 && hdr.stream_id == 7u32
+    assert decode_frame_header([1u8, 2u8, 3u8]).is_none()
+}
+
+test "http2 settings exchange updates peer settings, HPACK size, and auto-queues SETTINGS_ACK" {
+    let client = H2Connection.new_client()
+    let server = H2Connection.new_server()
+
+    let custom = H2Settings {
+        header_table_size: 2048u32
+        enable_push: false
+        max_concurrent_streams: 64u32
+        initial_window_size: 32768u32
+        max_frame_size: 32768u32
+        max_header_list_size: 16384u32
+    }
+    let settings_wire = server.send_settings(custom)
+    let .Ok(evs) = client.feed_wire(settings_wire.view_of()) else { assert false; return }
+    assert evs.len() == 1u64 && evs[0u64] == .SettingsApplied
+    assert client.peer_settings.header_table_size == 2048u32
+    assert !client.peer_settings.enable_push
+    assert client.peer_settings.initial_window_size == 32768u32
+    assert client.peer_settings.max_frame_size == 32768u32
+
+    // Client auto-queued SETTINGS_ACK -> deliver back to server
+    let out = client.take_outbound()
+    assert out.len() == 1u64
+    let .Ok(ack_evs) = server.feed_wire(out[0u64].view_of()) else { assert false; return }
+    assert ack_evs.len() == 1u64 && ack_evs[0u64] == .SettingsAcked
+
+    // Invalid SETTINGS_ENABLE_PUSH=2 triggers PROTOCOL_ERROR
+    let bad_payload: Vec<u8> = [0u8, 2u8, 0u8, 0u8, 0u8, 2u8]
+    let bad_ev = client.feed_frame(
+        H2FrameHeader { length: 6u32, frame_type: H2_FRAME_SETTINGS, flags: 0u8, stream_id: 0u32 }
+        bad_payload.view_of()
+    )
+    assert bad_ev == .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Invalid SETTINGS_ENABLE_PUSH value" }
+}
+
+test "http2 client-server stream lifecycle transitions Idle -> Open -> HalfClosed -> Closed" {
+    let client = H2Connection.new_client()
+    let server = H2Connection.new_server()
+
+    let sid = client.next_stream_id()
+    assert sid == 1u32
+    assert client.stream_state(sid) == .Idle
+    assert server.stream_state(sid) == .Idle
+
+    // Client sends POST HEADERS (end_stream=false) -> Open
+    let req_hdrs: Vec<HpackHeader> = [
+        HpackHeader.new(":method", "POST")
+        HpackHeader.new(":scheme", "https")
+        HpackHeader.new(":authority", "crimson.dev")
+        HpackHeader.new(":path", "/submit")
+    ]
+    let .Ok(h_wire) = client.send_headers(sid, req_hdrs.view_of(), false) else { assert false; return }
+    assert client.stream_state(sid) == .Open
+
+    let .Ok(s_evs1) = server.feed_wire(h_wire.view_of()) else { assert false; return }
+    assert server.stream_state(sid) == .Open
+    assert s_evs1.len() == 1u64
+    if s_evs1[0u64] is .HeadersReceived { stream_id, headers, end_stream } {
+        assert stream_id == 1u32 && !end_stream && headers.len() == 4u64
+        assert headers[3u64] == HpackHeader.new(":path", "/submit")
+    } else {
+        assert false
+    }
+
+    // Client sends DATA with END_STREAM -> HalfClosedLocal on client, HalfClosedRemote on server
+    let req_body = std.bytes.of_str("hello=h2")
+    let .Ok(d_wire) = client.send_data(sid, req_body.view_of(), true) else { assert false; return }
+    assert client.stream_state(sid) == .HalfClosedLocal
+
+    let .Ok(s_evs2) = server.feed_wire(d_wire.view_of()) else { assert false; return }
+    assert server.stream_state(sid) == .HalfClosedRemote
+    assert s_evs2[0u64] == .DataReceived { stream_id: 1u32, data: std.bytes.of_str("hello=h2"), end_stream: true }
+
+    // Server sends 200 response HEADERS + DATA(END_STREAM) -> Closed on both sides
+    let resp_hdrs: Vec<HpackHeader> = [
+        HpackHeader.new(":status", "200")
+        HpackHeader.new("content-type", "text/plain")
+    ]
+    let .Ok(rh_wire) = server.send_headers(sid, resp_hdrs.view_of(), false) else { assert false; return }
+    let resp_body = std.bytes.of_str("OK")
+    let .Ok(rd_wire) = server.send_data(sid, resp_body.view_of(), true) else { assert false; return }
+    assert server.stream_state(sid) == .Closed
+
+    let .Ok(c_evs1) = client.feed_wire(rh_wire.view_of()) else { assert false; return }
+    assert c_evs1.len() == 1u64
+    let .Ok(c_evs2) = client.feed_wire(rd_wire.view_of()) else { assert false; return }
+    assert c_evs2[0u64] == .DataReceived { stream_id: 1u32, data: std.bytes.of_str("OK"), end_stream: true }
+    assert client.stream_state(sid) == .Closed
+}
+
+test "http2 HEADERS plus CONTINUATION reassembles split header block and rejects interleaving" {
+    let enc = HpackEncoder.default()
+    let hdrs: Vec<HpackHeader> = [
+        HpackHeader.new(":method", "GET")
+        HpackHeader.new(":scheme", "https")
+        HpackHeader.new(":authority", "api.crimson.dev")
+        HpackHeader.new(":path", "/v2/status")
+    ]
+    let full_block = enc.encode_block(hdrs.view_of())
+    assert full_block.len() >= 6u64
+    let mid1 = full_block.len() / 3u64
+    let mid2 = (full_block.len() * 2u64) / 3u64
+
+    let server = H2Connection.new_server()
+    let ev1 = server.feed_frame(
+        H2FrameHeader { length: mid1.to_u32(), frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_STREAM, stream_id: 1u32 }
+        full_block[0..mid1]
+    )
+    assert ev1 == .HeadersPending { stream_id: 1u32 }
+
+    let ev2 = server.feed_frame(
+        H2FrameHeader { length: (mid2 - mid1).to_u32(), frame_type: H2_FRAME_CONTINUATION, flags: 0u8, stream_id: 1u32 }
+        full_block[mid1..mid2]
+    )
+    assert ev2 == .HeadersPending { stream_id: 1u32 }
+
+    let ev3 = server.feed_frame(
+        H2FrameHeader { length: (full_block.len() - mid2).to_u32(), frame_type: H2_FRAME_CONTINUATION, flags: H2_FLAG_END_HEADERS, stream_id: 1u32 }
+        full_block[mid2..full_block.len()]
+    )
+    if ev3 is .HeadersReceived { stream_id, headers, end_stream } {
+        assert stream_id == 1u32 && end_stream && headers.len() == 4u64
+        assert headers[3u64] == HpackHeader.new(":path", "/v2/status")
+    } else {
+        assert false
+    }
+
+    // Interleaving a PING frame during an open header block MUST produce PROTOCOL_ERROR
+    let ev_open = server.feed_frame(
+        H2FrameHeader { length: mid1.to_u32(), frame_type: H2_FRAME_HEADERS, flags: 0u8, stream_id: 3u32 }
+        full_block[0..mid1]
+    )
+    assert ev_open == .HeadersPending { stream_id: 3u32 }
+    let ping_err = server.feed_frame(
+        H2FrameHeader { length: 8u32, frame_type: H2_FRAME_PING, flags: 0u8, stream_id: 0u32 }
+        [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    )
+    assert ping_err == .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Expected CONTINUATION frame for open header block" }
+}
+
+test "http2 enforces connection and per-stream flow control and WINDOW_UPDATE replenishment" {
+    let client = H2Connection.new_client()
+    let server = H2Connection.new_server()
+
+    // Shrink server initial stream window to 10 bytes
+    let small_settings = H2Settings { initial_window_size: 10u32 }
+    let sw = server.send_settings(small_settings)
+    let _ = client.feed_wire(sw.view_of())
+
+    let req_hdrs: Vec<HpackHeader> = [HpackHeader.new(":method", "POST"), HpackHeader.new(":path", "/up")]
+    let .Ok(hw) = client.send_headers(1u32, req_hdrs.view_of(), false) else { assert false; return }
+    let _ = server.feed_wire(hw.view_of())
+
+    // Sending 12 bytes exceeds 10-byte stream send window -> FLOW_CONTROL_ERROR
+    let too_big = std.bytes.of_str("0123456789AB")
+    assert client.send_data(1u32, too_big.view_of(), false) == .Err(H2_FLOW_CONTROL_ERROR)
+
+    // Sending 10 bytes succeeds and drains stream send window to 0, conn window to 65525
+    let exact10 = std.bytes.of_str("0123456789")
+    let .Ok(dw) = client.send_data(1u32, exact10.view_of(), false) else { assert false; return }
+    assert client.stream_send_window(1u32) == .Some(0)
+    assert client.conn_send_window == H2_DEFAULT_WINDOW_SIZE - 10
+
+    let _ = server.feed_wire(dw.view_of())
+    assert server.stream_recv_window(1u32) == .Some(0)
+    assert server.conn_recv_window == H2_DEFAULT_WINDOW_SIZE - 10
+
+    // Server sends WINDOW_UPDATE (+20 on stream 1 and +10 on connection)
+    let .Ok(wu_stream) = server.send_window_update(1u32, 20u32) else { assert false; return }
+    let .Ok(wu_conn) = server.send_window_update(0u32, 10u32) else { assert false; return }
+    let _ = client.feed_wire(wu_stream.view_of())
+    let _ = client.feed_wire(wu_conn.view_of())
+    assert client.stream_send_window(1u32) == .Some(20)
+    assert client.conn_send_window == H2_DEFAULT_WINDOW_SIZE
+
+    // Now sending 12 bytes succeeds
+    assert client.send_data(1u32, too_big.view_of(), true).is_ok()
+
+    // Zero increment WINDOW_UPDATE is a PROTOCOL_ERROR
+    let zero_wu = encode_frame(
+        H2FrameHeader { length: 4u32, frame_type: H2_FRAME_WINDOW_UPDATE, flags: 0u8, stream_id: 0u32 }
+        [0u8, 0u8, 0u8, 0u8]
+    )
+    let .Ok(z_evs) = client.feed_wire(zero_wu.view_of()) else { assert false; return }
+    assert z_evs[0u64] == .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Connection WINDOW_UPDATE increment 0" }
+}
+
+test "http2 PING queues PING_ACK, RST_STREAM closes stream, and GOAWAY refuses newer streams" {
+    let client = H2Connection.new_client()
+    let server = H2Connection.new_server()
+
+    // PING -> PING_ACK auto-queued with identical opaque bytes
+    let ping_data: [u8; 8] = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8]
+    let ping_wire = encode_ping_frame(ping_data, false)
+    let .Ok(pevs) = server.feed_wire(ping_wire.view_of()) else { assert false; return }
+    assert pevs[0u64] == .PingReceived { opaque: ping_data, is_ack: false }
+    let acks = server.take_outbound()
+    assert acks.len() == 1u64
+    let .Ok(cevs) = client.feed_wire(acks[0u64].view_of()) else { assert false; return }
+    assert cevs[0u64] == .PingReceived { opaque: ping_data, is_ack: true }
+
+    // Open stream 1 then reset it via RST_STREAM
+    let req_hdrs: Vec<HpackHeader> = [HpackHeader.new(":method", "GET"), HpackHeader.new(":path", "/")]
+    let .Ok(hw) = client.send_headers(1u32, req_hdrs.view_of(), false) else { assert false; return }
+    let _ = server.feed_wire(hw.view_of())
+    let .Ok(rst_wire) = server.send_rst_stream(1u32, H2_CANCEL) else { assert false; return }
+    let .Ok(revs) = client.feed_wire(rst_wire.view_of()) else { assert false; return }
+    assert revs[0u64] == .StreamReset { stream_id: 1u32, error_code: H2_CANCEL }
+    assert client.stream_state(1u32) == .Closed
+
+    // Server sends GOAWAY(last_stream_id=1) -> client refuses opening stream 3
+    let dbg = std.bytes.of_str("draining")
+    let goaway_wire = server.send_goaway(1u32, H2_NO_ERROR, dbg.view_of())
+    let .Ok(gevs) = client.feed_wire(goaway_wire.view_of()) else { assert false; return }
+    assert gevs[0u64] == .GoAwayReceived { last_stream_id: 1u32, error_code: H2_NO_ERROR, debug_data: std.bytes.of_str("draining") }
+    assert client.send_headers(3u32, req_hdrs.view_of(), true) == .Err(H2_REFUSED_STREAM)
+}
+
+test "http2 enforces max_frame_size and stream-ID monotonicity and parity" {
+    let server = H2Connection.new_server()
+
+    // Frame exceeding default max_frame_size (16384) -> FRAME_SIZE_ERROR
+    let huge: Vec<u8> = Vec.with_capacity<u8>(16385u64)
+    for _ in 0..16385u64 { huge.push(0u8) }
+    let fsz_ev = server.feed_frame(
+        H2FrameHeader { length: 16385u32, frame_type: H2_FRAME_DATA, flags: 0u8, stream_id: 1u32 }
+        huge.view_of()
+    )
+    assert fsz_ev == .ConnectionError { error_code: H2_FRAME_SIZE_ERROR, message: "Frame payload exceeds local max_frame_size" }
+
+    // Peer-initiated even stream ID (2) on server -> PROTOCOL_ERROR
+    let enc = HpackEncoder.default()
+    let blk = enc.encode_block([HpackHeader.new(":method", "GET")])
+    let even_ev = server.feed_frame(
+        H2FrameHeader { length: blk.len().to_u32(), frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 2u32 }
+        blk.view_of()
+    )
+    assert even_ev == .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Invalid peer stream ID parity" }
+
+    // Open stream 5, then attempt stream 3 (non-monotonic!) -> PROTOCOL_ERROR
+    let ok5 = server.feed_frame(
+        H2FrameHeader { length: blk.len().to_u32(), frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 5u32 }
+        blk.view_of()
+    )
+    assert ok5 is .HeadersReceived { .. }
+    let mono_ev = server.feed_frame(
+        H2FrameHeader { length: blk.len().to_u32(), frame_type: H2_FRAME_HEADERS, flags: H2_FLAG_END_HEADERS, stream_id: 3u32 }
+        blk.view_of()
+    )
+    assert mono_ev == .ConnectionError { error_code: H2_PROTOCOL_ERROR, message: "Non-monotonic peer stream ID" }
+}
+
+// ============================================================================
+// RFC 6455 WebSocket Frame Codec, Fragmentation & Handshake Tests
+// ============================================================================
+
+test "websocket Sec-WebSocket-Accept matches RFC 6455 §1.3 official vector" {
+    let accept = ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ws_verify_accept_key("dGhlIHNhbXBsZSBub25jZQ==", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert !ws_verify_accept_key("dGhlIHNhbXBsZSBub25jZQ==", "wrong-accept-value")
+    assert !ws_verify_accept_key("", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+}
+
+test "websocket encodes and decodes masked frames across 7-bit, 16-bit, and 64-bit payload lengths" {
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+
+    // 1. 7-bit length (5 bytes "Hello") — matches RFC 6455 §5.7 masked example!
+    let f7 = WsFrame.text("Hello", .Some(mask))
+    let w7 = ws_encode_frame(f7)
+    assert bytes_eq_hex(w7.view_of(), "818537fa213d7f9f4d5158")
+    let .Ok((d7, n7)) = ws_decode_frame(w7.view_of()) else { assert false; return }
+    assert n7 == w7.len() && d7.fin && d7.masked && d7.opcode == .Text
+    assert (std.text.from_utf8_slice(d7.payload.view_of()) ?? "") == "Hello"
+
+    // 2. 16-bit extended length (300 bytes)
+    let p16: Vec<u8> = Vec.with_capacity<u8>(300u64)
+    for i in 0..300u64 { p16.push((i & 0xFFu64).to_u8()) }
+    let f16 = WsFrame.binary(p16.view_of(), .Some(mask))
+    let w16 = ws_encode_frame(f16)
+    assert (w16[1u64] & 0x7Fu8) == 126u8
+    let .Ok((d16, n16)) = ws_decode_frame(w16.view_of()) else { assert false; return }
+    assert n16 == w16.len() && d16.payload.len() == 300u64 && d16.payload[299u64] == 43u8
+
+    // 3. 64-bit extended length (66000 bytes)
+    let p64: Vec<u8> = Vec.with_capacity<u8>(66000u64)
+    for i in 0..66000u64 { p64.push(((i * 7u64) & 0xFFu64).to_u8()) }
+    let f64 = WsFrame.binary(p64.view_of(), .None)
+    let w64 = ws_encode_frame(f64)
+    assert (w64[1u64] & 0x7Fu8) == 127u8
+    let .Ok((d64, n64)) = ws_decode_frame(w64.view_of()) else { assert false; return }
+    assert n64 == w64.len() && d64.payload.len() == 66000u64 && d64.payload[65999u64] == p64[65999u64]
+}
+
+test "websocket assembler reassembles fragmented text with interleaved Ping control frame" {
+    let asm = WsMessageAssembler.default()
+
+    let frag1 = WsFrame {
+        fin: false
+        rsv: 0u8
+        opcode: .Text
+        masked: false
+        mask_key: [0u8; 4]
+        payload: std.bytes.of_str("Hel")
+    }
+    assert asm.push_frame(frag1) == .NeedMore
+
+    // RFC 6455 §5.4: Ping interleaved inside fragmented text message MUST be delivered immediately
+    let ping = WsFrame.ping(std.bytes.of_str("hb").view_of(), .None)
+    assert asm.push_frame(ping) == .Complete { msg: .Ping { payload: std.bytes.of_str("hb") } }
+
+    let frag2 = WsFrame {
+        fin: false
+        rsv: 0u8
+        opcode: .Continuation
+        masked: false
+        mask_key: [0u8; 4]
+        payload: std.bytes.of_str("lo ")
+    }
+    assert asm.push_frame(frag2) == .NeedMore
+
+    let frag3 = WsFrame {
+        fin: true
+        rsv: 0u8
+        opcode: .Continuation
+        masked: false
+        mask_key: [0u8; 4]
+        payload: std.bytes.of_str("Crimson!")
+    }
+    assert asm.push_frame(frag3) == .Complete { msg: .Text { text: "Hello Crimson!" } }
+}
+
+test "websocket close frame codec round-trips status code and UTF-8 reason" {
+    let cf = WsFrame.close(1000u16, "normal shutdown", .Some([1u8, 2u8, 3u8, 4u8]))
+    let wire = ws_encode_frame(cf)
+    let .Ok((dec, _)) = ws_decode_frame(wire.view_of()) else { assert false; return }
+    let asm = WsMessageAssembler.default()
+    assert asm.push_frame(dec) == .Complete { msg: .Close { code: 1000u16, reason: "normal shutdown" } }
+
+    let empty_close: Vec<u8> = []
+    assert ws_parse_close_payload(empty_close.view_of()) == .Ok((1005u16, ""))
+}
+
+test "websocket rejects RSV non-zero, fragmented control frames, oversized control frames, and stray continuation" {
+    // RSV1 set -> ReservedBitsNonZero
+    assert ws_decode_frame([0xC1u8, 0x00u8]) == .Err(.ReservedBitsNonZero)
+    // Fragmented Ping (FIN=0, opcode=9) -> FragmentedControlFrame
+    assert ws_decode_frame([0x09u8, 0x00u8]) == .Err(.FragmentedControlFrame)
+    // Ping with 126-byte length -> ControlPayloadTooLarge
+    assert ws_decode_frame([0x89u8, 0x7Eu8, 0x00u8, 0x7Eu8]) == .Err(.ControlPayloadTooLarge)
+    // Reserved opcode 0x3 -> InvalidOpcode
+    assert ws_decode_frame([0x83u8, 0x00u8]) == .Err(.InvalidOpcode { raw: 3u8 })
+
+    // Continuation with no active fragmented message -> UnexpectedContinuation
+    let asm = WsMessageAssembler.default()
+    let stray = WsFrame { fin: true, rsv: 0u8, opcode: .Continuation, masked: false, mask_key: [0u8; 4], payload: [] }
+    assert asm.push_frame(stray) == .Error { err: .UnexpectedContinuation }
+}
+
+// ============================================================================
+// Web Security Policy Engine Tests (CSP Level 3, HSTS, CORS, SameSite)
+// ============================================================================
+
+test "csp level 3 evaluates directives, default-src fallback, self, none, schemes, wildcards, and frame-ancestors" {
+    let page = "https://app.example.com/index.html"
+    let p = CspPolicy.parse(
+        "default-src 'self'; script-src 'self' https://*.cdn.example.com/js/; img-src 'self' data: https:; connect-src https://api.example.com:8443; font-src 'none'; frame-ancestors 'self' https://partner.example.org"
+    )
+
+    // script-src: self + wildcard subdomain with path prefix `/js/`
+    assert p.allows_script_url("https://app.example.com/main.js", page)
+    assert p.allows_script_url("https://v1.cdn.example.com/js/bundle.js", page)
+    assert p.allows_script_url("https://a.b.cdn.example.com/js/mod/x.js", page)
+    assert !p.allows_script_url("https://cdn.example.com/js/bundle.js", page)
+    assert !p.allows_script_url("https://v1.cdn.example.com/other/bundle.js", page)
+    assert !p.allows_script_url("http://v1.cdn.example.com/js/bundle.js", page)
+    assert !p.allows_script_url("https://evil-cdn.example.com/js/x.js", page)
+
+    // style-src falls back to default-src ('self')
+    assert p.allows_style_url("https://app.example.com/app.css", page)
+    assert !p.allows_style_url("https://evil.test/steal.css", page)
+
+    // img-src allows self, data:, and any https:
+    assert p.allows_img_url("data:image/png;base64,AAAA", page)
+    assert p.allows_img_url("https://images.other.net/pic.webp", page)
+    assert !p.allows_img_url("http://images.other.net/pic.webp", page)
+
+    // connect-src checks explicit port 8443
+    assert p.allows_connect_url("https://api.example.com:8443/v1", page)
+    assert !p.allows_connect_url("https://api.example.com/v1", page)
+
+    // font-src 'none' denies everything including self
+    assert !p.allows_font_url("https://app.example.com/font.woff2", page)
+
+    // frame-ancestors allows self and partner, denies evil; also verify NO fallback to default-src when absent
+    assert p.allows_frame_ancestor("https://app.example.com/", page)
+    assert p.allows_frame_ancestor("https://partner.example.org/", page)
+    assert !p.allows_frame_ancestor("https://clickjacker.test/", page)
+
+    let no_fa = CspPolicy.parse("default-src 'none'")
+    assert no_fa.allows_frame_ancestor("https://any.example/", page)
+}
+
+test "csp level 3 enforces case-sensitive nonces, real SHA-256 hashes, and disables unsafe-inline with nonces" {
+    let strict = CspPolicy.parse("default-src 'self'; script-src 'self'")
+    assert !strict.allows_inline_script()
+    let lax = CspPolicy.parse("script-src 'self' 'unsafe-inline'")
+    assert lax.allows_inline_script()
+
+    // Case-sensitive nonce + CSP L3 rule: presence of nonce disables `'unsafe-inline'`
+    let nonced = CspPolicy.parse("script-src 'unsafe-inline' 'nonce-AbC123XyZ'")
+    assert !nonced.allows_inline_script()
+    assert nonced.allows_inline("script-src", "AbC123XyZ", "console.log(1)")
+    assert !nonced.allows_inline("script-src", "abc123xyz", "console.log(1)")
+
+    // Genuine SHA-256 cryptographic hash match
+    let script_body = "console.log('crimson');"
+    let expected_hash = csp_sha256_source(script_body)
+    let hashed = CspPolicy.parse("script-src 'self' ${expected_hash}")
+    assert !hashed.allows_inline_script()
+    assert hashed.allows_inline("script-src", "", script_body)
+    assert !hashed.allows_inline("script-src", "", "console.log('tampered');")
+}
+
+test "csp level 3 ignores duplicate directives so first directive wins" {
+    let p = CspPolicy.parse("script-src 'none'; script-src 'unsafe-inline' *")
+    assert !p.allows_inline_script()
+    assert !p.allows_script_url("https://example.com/a.js", "https://example.com/")
+}
+
+test "hsts table enforces max-age, includeSubDomains, expiry, removal, and http-to-https upgrades" {
+    let hsts = HstsTable.new()
+
+    // STS header over plain HTTP MUST be ignored (RFC 6797 §8.1)
+    assert !hsts.process_header("bank.example", false, "max-age=31536000; includeSubDomains", 1000u64)
+    assert !hsts.should_upgrade("bank.example", 1000u64)
+
+    // STS header for IP literal MUST be ignored
+    assert !hsts.process_header("127.0.0.1", true, "max-age=31536000", 1000u64)
+
+    // Valid HTTPS STS header with includeSubDomains
+    assert hsts.process_header("bank.example", true, "max-age=3600; includeSubDomains", 1000u64)
+    assert hsts.should_upgrade("bank.example", 1000u64)
+    assert hsts.should_upgrade("api.bank.example", 2500u64)
+    assert hsts.should_upgrade("a.b.bank.example", 4599u64)
+    // Expired at 1000 + 3600 = 4600
+    assert !hsts.should_upgrade("bank.example", 4600u64)
+    assert !hsts.should_upgrade("api.bank.example", 4600u64)
+
+    // Automatic http:// -> https:// upgrade (drops default :80, preserves path/query)
+    assert hsts.upgrade_url("http://api.bank.example:80/login?next=1", 2000u64) == "https://api.bank.example/login?next=1"
+    assert hsts.upgrade_url("http://other.example/page", 2000u64) == "http://other.example/page"
+
+    // max-age=0 deletes entry immediately
+    assert hsts.process_header("bank.example", true, "max-age=0", 2000u64)
+    assert !hsts.should_upgrade("bank.example", 2000u64)
+
+    // Preloaded table upgrades preloaded domains + subdomains
+    let pre = HstsTable.with_preloaded()
+    assert pre.should_upgrade("docs.github.com", 9999999999u64)
+    assert pre.upgrade_url("http://github.com/crimson", 9999999999u64) == "https://github.com/crimson"
+}
+
+test "cors validator checks origins, credentials, wildcard rules, preflight methods, and Authorization restriction" {
+    // Simple origin check backwards compatibility
+    assert cors_allows_origin("*", "https://example.com", false)
+    assert !cors_allows_origin("*", "https://example.com", true)
+    assert cors_allows_origin("https://example.com", "https://example.com", true)
+
+    // Response check with credentials requires exact origin + allow_credentials=true
+    let cred_req = CorsRequest { origin: "https://app.example", method: "PUT", headers: ["X-Api-Key"], with_credentials: true }
+    assert cors_check_response(cred_req, CorsResponseHeaders { allow_origin: "*", allow_credentials: true }) != .Allowed
+    assert cors_check_response(cred_req, CorsResponseHeaders { allow_origin: "https://app.example", allow_credentials: false }) != .Allowed
+    assert cors_check_response(cred_req, CorsResponseHeaders { allow_origin: "https://app.example", allow_credentials: true }) == .Allowed
+
+    // Preflight with credentials must explicitly list PUT and X-Api-Key (wildcard `*` rejected with credentials)
+    assert cors_check_preflight(
+        cred_req
+        CorsResponseHeaders { allow_origin: "https://app.example", allow_credentials: true, allow_methods: "*", allow_headers: "*" }
+    ) != .Allowed
+    assert cors_check_preflight(
+        cred_req
+        CorsResponseHeaders { allow_origin: "https://app.example", allow_credentials: true, allow_methods: "GET, PUT, DELETE", allow_headers: "Content-Type, X-Api-Key" }
+    ) == .Allowed
+
+    // Fetch standard: Authorization header is NEVER covered by `Access-Control-Allow-Headers: *`
+    let auth_req = CorsRequest { origin: "https://app.example", method: "DELETE", headers: ["Authorization", "X-Custom"], with_credentials: false }
+    assert cors_check_preflight(
+        auth_req
+        CorsResponseHeaders { allow_origin: "*", allow_methods: "*", allow_headers: "*" }
+    ) != .Allowed
+    assert cors_check_preflight(
+        auth_req
+        CorsResponseHeaders { allow_origin: "*", allow_methods: "*", allow_headers: "*, Authorization" }
+    ) == .Allowed
+}
+
+test "samesite policy evaluator enforces Strict, Lax, and None rules" {
+    assert same_site_allows(.Strict, SameSiteContext { is_cross_site: false })
+    assert !same_site_allows(.Strict, SameSiteContext { is_cross_site: true, is_top_level_get: true })
+    assert !same_site_allows(.Lax, SameSiteContext { is_cross_site: true, is_top_level_get: false })
+    assert same_site_allows(.Lax, SameSiteContext { is_cross_site: true, is_top_level_get: true })
+    assert same_site_allows(.None, SameSiteContext { is_cross_site: true, is_top_level_get: false, is_secure_transport: true })
+    assert !same_site_allows(.None, SameSiteContext { is_cross_site: true, is_top_level_get: false, is_secure_transport: false })
+}
