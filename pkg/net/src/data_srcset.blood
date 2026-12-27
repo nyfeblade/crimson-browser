@@ -1,0 +1,421 @@
+/// Pure-Blood `data:` URI decoder (RFC 2397 / RFC 4648 base64 + percent-decoding),
+/// WHATWG HTML `srcset` responsive image candidate selector, and URL resolver (`crimson.net`).
+namespace crimson.net
+
+priv fn base64_sextet(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { return b - 65u8 }          // 'A'..'Z' => 0..25
+    if b >= 97u8 && b <= 122u8 { return b - 97u8 + 26u8 }  // 'a'..'z' => 26..51
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 + 52u8 }   // '0'..'9' => 52..61
+    if b == 43u8 || b == 45u8 { return 62u8 }              // '+' or '-'
+    if b == 47u8 || b == 95u8 { return 63u8 }              // '/' or '_'
+    255u8
+}
+
+/// Full RFC 4648 Base64 decoder (ignoring ASCII whitespace, tolerant of omitted trailing `=`,
+/// rejecting invalid characters, bad padding, and dangling 1-char quantum).
+pub fn decode_base64(input: str) -> Option<Vec<u8>> {
+    let n = input.len()
+    let cap_est = (n / 4u64) * 3u64 + 4u64
+    let alloc_cap = if cap_est > MAX_DECOMPRESSED_BYTES { MAX_DECOMPRESSED_BYTES } else { cap_est }
+    let out: Vec<u8> = Vec.with_capacity<u8>(alloc_cap)
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    let data_chars: u64 = 0u64
+    let pad_chars: u64 = 0u64
+
+    for i in 0..n {
+        let b = input.byte(i)
+        if crimson.core.is_ascii_whitespace(b) {
+            continue
+        }
+        if b == 61u8 {
+            pad_chars += 1u64
+            if pad_chars > 2u64 { return .None }
+            continue
+        }
+        if pad_chars > 0u64 {
+            return .None
+        }
+        let val = base64_sextet(b)
+        if val == 255u8 {
+            return .None
+        }
+        buf = (buf << 6u32) | val.to_u32()
+        bits += 6u32
+        data_chars += 1u64
+        if bits >= 8u32 {
+            bits -= 8u32
+            if out.len() >= MAX_DECOMPRESSED_BYTES { return .None }
+            out.push(((buf >> bits) & 0xFFu32).to_u8())
+        }
+    }
+
+    let rem = data_chars % 4u64
+    if rem == 1u64 {
+        return .None
+    }
+    if pad_chars > 0u64 && ((data_chars + pad_chars) % 4u64) != 0u64 {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Decode `%XX` percent-encoded byte sequences in `input` into raw bytes.
+/// Leaves malformed `%` sequences and `+` untouched per RFC 2397 / WHATWG URL rules.
+pub fn percent_decode(input: str) -> Vec<u8> {
+    let n = input.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = input.byte(i)
+        if b == 37u8 && i + 2u64 < n {
+            let h1 = input.byte(i + 1u64)
+            let h2 = input.byte(i + 2u64)
+            if crimson.core.is_ascii_hex(h1) && crimson.core.is_ascii_hex(h2) {
+                let decoded = (crimson.core.hex_val(h1) << 4u8) | crimson.core.hex_val(h2)
+                out.push(decoded)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn has_data_scheme(s: str) -> bool {
+    if s.len() < 5u64 { return false }
+    crimson.core.ascii_lower_byte(s.byte(0u64)) == 100u8
+        && crimson.core.ascii_lower_byte(s.byte(1u64)) == 97u8
+        && crimson.core.ascii_lower_byte(s.byte(2u64)) == 116u8
+        && crimson.core.ascii_lower_byte(s.byte(3u64)) == 97u8
+        && s.byte(4u64) == 58u8
+}
+
+priv fn find_byte_from(s: str, start: u64, target: u8) -> Option<u64> {
+    for i in start..s.len() {
+        if s.byte(i) == target {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn find_last_byte(s: str, target: u8) -> Option<u64> {
+    let idx = s.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        if s.byte(idx) == target {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+priv fn normalize_data_mime(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return "text/plain;charset=US-ASCII"
+    }
+    if t.starts_with(";") {
+        return "text/plain$t"
+    }
+    if find_byte_in(t, 59u8) is .Some(semi) {
+        let essence = crimson.core.ascii_lower(t[0..semi].trim())
+        let params = t[semi..t.len()].clone()
+        if essence.is_empty() {
+            return "text/plain$params"
+        }
+        return "$essence$params"
+    }
+    crimson.core.ascii_lower(t)
+}
+
+/// Decode an RFC 2397 `data:[<mediatype>][;base64],<data>` URI into `(mime_type, decoded_bytes)`.
+/// Handles `base64` (RFC 4648, ignoring whitespace) and `%XX` percent-encoding, with default
+/// MIME type `"text/plain;charset=US-ASCII"`.
+pub fn decode_data_uri(uri: str) -> Option<(str, Vec<u8>)> {
+    let trimmed = uri.trim()
+    if !has_data_scheme(trimmed) {
+        return .None
+    }
+    let .Some(comma) = find_byte_from(trimmed, 5u64, 44u8) else {
+        return .None
+    }
+
+    let meta = trimmed[5..comma].clone()
+    let payload = trimmed[comma + 1..trimmed.len()].clone()
+    let is_base64 = false
+    let mime_raw = meta.clone()
+
+    if find_last_byte(meta, 59u8) is .Some(semi) {
+        let tail = crimson.core.ascii_lower(meta[semi + 1..meta.len()].trim())
+        if tail == "base64" {
+            is_base64 = true
+            mime_raw = meta[0..semi].clone()
+        }
+    } else if crimson.core.ascii_lower(meta.trim()) == "base64" {
+        is_base64 = true
+        mime_raw = ""
+    }
+
+    let mime = normalize_data_mime(mime_raw)
+    let unescaped = percent_decode(payload)
+
+    if is_base64 {
+        let utf8_res = try { std.text.from_utf8_slice(unescaped.view_of())? }
+        let .Ok(as_str) = utf8_res else {
+            return .None
+        }
+        let .Some(decoded) = decode_base64(as_str) else {
+            return .None
+        }
+        return .Some((mime, move decoded))
+    }
+
+    .Some((mime, move unescaped))
+}
+
+// ============================================================================
+// WHATWG HTML `srcset` Parser & Candidate Picker + Protocol-Relative URLs
+// ============================================================================
+
+priv struct SrcsetCandidate {
+    url: str
+    density: f32
+}
+
+priv fn parse_positive_uint(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if !crimson.core.is_ascii_digit(s.byte(i)) {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try { std.num.parse_u64(s)? }
+    if parsed is .Some(v) {
+        if v > 0u64 { return .Some(v) }
+    }
+    .None
+}
+
+priv fn parse_positive_density(s: str) -> Option<f32> {
+    if s.is_empty() { return .None }
+    let first = s.byte(0u64)
+    if !(crimson.core.is_ascii_digit(first) || first == 46u8) {
+        return .None
+    }
+    let parsed: Option<f32> = try { std.num.parse_f32(s)? }
+    if parsed is .Some(v) {
+        if v > 0.0f32 && v < 1000000.0f32 {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn strip_trailing_commas(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 44u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn parse_srcset_candidate(url: str, descriptors: [str], eff_vw: f32) -> Option<SrcsetCandidate> {
+    if url.is_empty() { return .None }
+    let has_w = false
+    let has_x = false
+    let has_h = false
+    let width_px: f32 = 0.0f32
+    let density: f32 = 1.0f32
+
+    for i in 0..descriptors.len() {
+        let tok = descriptors[i]
+        let tlen = tok.len()
+        if tlen < 2u64 { return .None }
+        let last = tok.byte(tlen - 1u64)
+        let num_part = tok[0..tlen - 1u64].clone()
+        if last == 119u8 {
+            // 'w': width descriptor
+            if has_w || has_x { return .None }
+            let .Some(w_val) = parse_positive_uint(num_part) else { return .None }
+            has_w = true
+            width_px = w_val.to_f32()
+        } else if last == 120u8 {
+            // 'x': pixel density descriptor
+            if has_w || has_x || has_h { return .None }
+            let .Some(x_val) = parse_positive_density(num_part) else { return .None }
+            has_x = true
+            density = x_val
+        } else if last == 104u8 {
+            // 'h': height descriptor (only valid paired with 'w')
+            if has_h || has_x { return .None }
+            let .Some(_) = parse_positive_uint(num_part) else { return .None }
+            has_h = true
+        } else {
+            return .None
+        }
+    }
+
+    if has_h && !has_w {
+        return .None
+    }
+    let eff_density = if has_w { width_px / eff_vw } else { density }
+    .Some(SrcsetCandidate { url: url.clone(), density: eff_density })
+}
+
+/// Parse an HTML `srcset` attribute per WHATWG HTML §4.8.4.2.1 (handling URLs containing commas
+/// such as `data:` URIs and CDN query parameters, `1x`/`1.5x`/`2x` density descriptors, and
+/// `400w`/`800w`/`1600w` width descriptors) and pick the best candidate URL for `(target_dpr, viewport_w)`.
+pub fn pick_best_srcset(srcset: str, target_dpr: f32, viewport_w: f32) -> Option<str> {
+    let eff_dpr = if target_dpr > 0.0f32 { target_dpr } else { 1.0f32 }
+    let eff_vw = if viewport_w > 0.0f32 { viewport_w } else { 1024.0f32 }
+
+    let candidates: Vec<SrcsetCandidate> = []
+    let n = srcset.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        // Skip leading ASCII whitespace and commas
+        while pos < n && (crimson.core.is_ascii_whitespace(srcset.byte(pos)) || srcset.byte(pos) == 44u8) {
+            pos += 1u64
+        }
+        if pos >= n { break }
+
+        // Collect URL token up to ASCII whitespace
+        let url_start = pos
+        while pos < n && !crimson.core.is_ascii_whitespace(srcset.byte(pos)) {
+            pos += 1u64
+        }
+        let raw_url = srcset[url_start..pos].clone()
+        let descriptors: Vec<str> = []
+
+        if raw_url.ends_with(",") {
+            let clean_url = strip_trailing_commas(raw_url)
+            if parse_srcset_candidate(clean_url, descriptors.view_of(), eff_vw) is .Some(c) {
+                candidates.push(move c)
+            }
+            continue
+        }
+
+        // Skip whitespace after URL before descriptor tokenizer
+        while pos < n && crimson.core.is_ascii_whitespace(srcset.byte(pos)) {
+            pos += 1u64
+        }
+
+        // WHATWG descriptor tokenizer: 0 = in_descriptor, 1 = in_parens, 2 = after_descriptor
+        let state: u8 = 0u8
+        let cur = std.bytes.Bytes.new()
+        while pos < n {
+            let c = srcset.byte(pos)
+            if state == 0u8 {
+                if crimson.core.is_ascii_whitespace(c) {
+                    if cur.len() > 0u64 {
+                        descriptors.push(cur.to_str() ?? "")
+                        cur = std.bytes.Bytes.new()
+                        state = 2u8
+                    }
+                } else if c == 44u8 {
+                    pos += 1u64
+                    if cur.len() > 0u64 {
+                        descriptors.push(cur.to_str() ?? "")
+                        cur = std.bytes.Bytes.new()
+                    }
+                    break
+                } else if c == 40u8 {
+                    cur.push_byte(c)
+                    state = 1u8
+                } else {
+                    cur.push_byte(c)
+                }
+            } else if state == 1u8 {
+                cur.push_byte(c)
+                if c == 41u8 {
+                    state = 0u8
+                }
+            } else {
+                if !crimson.core.is_ascii_whitespace(c) {
+                    state = 0u8
+                    continue
+                }
+            }
+            pos += 1u64
+        }
+        if cur.len() > 0u64 {
+            descriptors.push(cur.to_str() ?? "")
+        }
+
+        if parse_srcset_candidate(raw_url, descriptors.view_of(), eff_vw) is .Some(c) {
+            candidates.push(move c)
+        }
+    }
+
+    if candidates.is_empty() {
+        return .None
+    }
+
+    // Standard responsive image selection:
+    // 1. Choose the smallest candidate density >= target_dpr (within float epsilon).
+    // 2. If all candidates are below target_dpr, choose the highest available density.
+    let eps = eff_dpr - 0.0001f32
+    let best_ge_idx: Option<u64> = .None
+    let best_ge_density: f32 = 0.0f32
+    let best_max_idx: u64 = 0u64
+    let best_max_density: f32 = candidates[0u64].density
+
+    for i in 0..candidates.len() {
+        let d = candidates[i].density
+        if d > best_max_density {
+            best_max_density = d
+            best_max_idx = i
+        }
+        if d >= eps {
+            if best_ge_idx.is_none() || d < best_ge_density {
+                best_ge_idx = .Some(i)
+                best_ge_density = d
+            }
+        }
+    }
+
+    if best_ge_idx is .Some(idx) {
+        return .Some(candidates[idx].url.clone())
+    }
+    .Some(candidates[best_max_idx].url.clone())
+}
+
+/// Resolve a resource URL (`href`) against `base_url`, cleanly resolving protocol-relative URLs
+/// (`//example.com/foo.png`) with the base URL's scheme (`https:` / `http:`, defaulting to `https:`),
+/// keeping `data:` / absolute URLs intact, and resolving relative paths.
+pub fn resolve_url(base_url: str, href: str) -> str {
+    let trimmed = href.trim()
+    if trimmed.is_empty() {
+        return base_url.trim()
+    }
+    if has_data_scheme(trimmed) {
+        return trimmed
+    }
+    if trimmed.starts_with("//") {
+        let sc = url_scheme_lower(base_url.trim())
+        let eff_sc = if sc == "http" || sc == "https" { sc } else { "https" }
+        return "$eff_sc:$trimmed"
+    }
+    let has_scheme = try { trimmed.find("://")? }
+    if has_scheme is .Ok(_) {
+        return trimmed
+    }
+    let low = crimson.core.ascii_lower(trimmed)
+    if low.starts_with("about:") || low.starts_with("javascript:")
+        || low.starts_with("mailto:") || low.starts_with("file:")
+    {
+        return trimmed
+    }
+    if crimson.core.Url.parse(base_url.trim()) is .Some(base) {
+        if crimson.core.Url.resolve(base, trimmed) is .Some(resolved) {
+            return crimson.core.Url.to_string(resolved)
+        }
+    }
+    trimmed
+}
