@@ -1,0 +1,418 @@
+/// Comprehensive Site-Isolation, crash-recovery, LRU reaping, and cross-platform OS sandbox audit tests.
+namespace crimson.sandbox
+
+test "site_isolation_key isolates origins and Seatbelt renderer denies network and filesystem writes" {
+    assert site_isolation_key("https://Example.COM/a/b") == "https://example.com:443"
+    assert site_isolation_key("https://example.com:443/z") == "https://example.com:443"
+    assert site_isolation_key("http://example.com/a") == "http://example.com:80"
+    assert site_isolation_key("https://example.com:8443/a") == "https://example.com:8443"
+    assert site_isolation_key("https://example.com/a") != site_isolation_key("https://evil.com/a")
+    assert site_isolation_key("http://example.com/a") != site_isolation_key("https://example.com/a")
+    assert site_isolation_key("about:blank") == "about:blank"
+    assert site_isolation_key("data:text/html,<h1>x</h1>") == "opaque://data"
+    assert site_isolation_key("file:///tmp/a.html") != site_isolation_key("file:///tmp/b.html")
+    assert site_isolation_key("   ") == "opaque://invalid"
+
+    assert is_shareable_site_key("https://example.com:443")
+    assert !is_shareable_site_key("about:blank")
+    assert !is_shareable_site_key("file:///tmp/a.html")
+    assert !is_shareable_site_key("opaque://data")
+
+    let sbpl = macos_seatbelt_profile(.Renderer)
+    assert sbpl.contains("(deny default)")
+    assert sbpl.contains("(deny network*)")
+    assert sbpl.contains("(deny file-write*)")
+}
+
+test "ProcessTable enforces strict cross-origin process swap on host, scheme, and port navigation" {
+    let table = ProcessTable.new(8u32)
+
+    let a1 = table.assign_tab_to_url(1u32, "https://bank.example/dashboard")
+    assert a1.spawned
+    assert !a1.swapped
+    assert a1.prev_pid is .None
+
+    // Same-origin path change keeps exact same PID with zero swap/spawn.
+    let a2 = table.assign_tab_to_url(1u32, "https://BANK.EXAMPLE:443/settings?tab=2")
+    assert a2.pid == a1.pid
+    assert !a2.swapped
+    assert !a2.spawned
+
+    // Cross-host navigation MUST swap to a fresh renderer PID.
+    let a3 = table.assign_tab_to_url(1u32, "https://attacker.example/exploit")
+    assert a3.pid != a1.pid
+    assert a3.swapped
+    assert a3.spawned
+    assert a3.prev_pid == .Some(a1.pid)
+
+    // Scheme change (https -> http) MUST swap to a fresh renderer PID.
+    let a4 = table.assign_tab_to_url(1u32, "http://attacker.example/downgrade")
+    assert a4.pid != a3.pid
+    assert a4.swapped
+    assert a4.spawned
+
+    // Port change (:80 -> :8080) MUST swap to a fresh renderer PID.
+    let a5 = table.assign_tab_to_url(1u32, "http://attacker.example:8080/api")
+    assert a5.pid != a4.pid
+    assert a5.swapped
+    assert a5.spawned
+    assert table.total_swaps == 3u64
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable shares renderer processes only for same-origin HTTP(S) tabs" {
+    let table = ProcessTable.new(8u32)
+
+    let t1 = table.assign_tab_to_url(1u32, "https://docs.crimson.dev/intro")
+    let t2 = table.assign_tab_to_url(2u32, "https://docs.crimson.dev/api")
+    assert t1.spawned
+    assert !t2.spawned
+    assert !t2.swapped
+    assert t1.pid == t2.pid
+    assert table.active_proc_count() == 1u32
+
+    // Tab 3 on different origin gets distinct PID.
+    let t3 = table.assign_tab_to_url(3u32, "https://news.crimson.dev/")
+    assert t3.spawned
+    assert t3.pid != t1.pid
+    assert table.active_proc_count() == 2u32
+
+    // Navigating Tab 3 onto Tab 1's origin swaps into existing PID without spawning.
+    let t3_swap = table.assign_tab_to_url(3u32, "https://docs.crimson.dev/guide")
+    assert t3_swap.pid == t1.pid
+    assert t3_swap.swapped
+    assert !t3_swap.spawned
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable isolates about:, file://, data:, and invalid opaque origins per tab" {
+    let table = ProcessTable.new(10u32)
+
+    // Two tabs on about:blank MUST NEVER share a renderer PID.
+    let b1 = table.assign_tab_to_url(1u32, "about:blank")
+    let b2 = table.assign_tab_to_url(2u32, "about:blank")
+    assert b1.pid != b2.pid
+    assert b1.spawned && b2.spawned
+
+    // Two tabs on identical file:// path MUST NEVER share a renderer PID.
+    let f1 = table.assign_tab_to_url(3u32, "file:///tmp/report.html")
+    let f2 = table.assign_tab_to_url(4u32, "file:///tmp/report.html")
+    assert f1.pid != f2.pid
+
+    // Navigating a tab from one file to another swaps processes.
+    let f1_next = table.assign_tab_to_url(3u32, "file:///tmp/other.html")
+    assert f1_next.pid != f1.pid
+    assert f1_next.swapped
+
+    // data: URLs get unique fresh isolated PIDs even on consecutive navigations.
+    let d1 = table.assign_tab_to_url(5u32, "data:text/html,<h1>one</h1>")
+    let d2 = table.assign_tab_to_url(5u32, "data:text/html,<h1>two</h1>")
+    assert d1.pid != d2.pid
+    assert d2.swapped && d2.spawned
+
+    // Invalid opaque URLs also never share.
+    let inv1 = table.assign_tab_to_url(6u32, "   ")
+    let inv2 = table.assign_tab_to_url(7u32, "https://")
+    assert inv1.pid != inv2.pid
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable renderer crash recovery marks Crashed, detaches tabs, and spawns fresh clean PID" {
+    let table = ProcessTable.with_budget(6u32, 512u32)
+    let t1 = table.assign_tab_to_url(10u32, "https://app.example.com/view")
+    let t2 = table.assign_tab_to_url(11u32, "https://app.example.com/chat")
+    assert t1.pid == t2.pid
+    let orig_pid = t1.pid
+
+    let .Some(rec) = table.handle_crash(orig_pid, "SIGABRT: OOM in JS heap") else {
+        assert false
+        return
+    }
+    assert rec.crashed_pid == orig_pid
+    assert rec.site_key == "https://app.example.com:443"
+    assert rec.detached_tabs.len() == 2u64
+    let .Some(new_pid) = rec.replacement_pid else {
+        assert false
+        return
+    }
+    assert new_pid != orig_pid
+
+    // Crashed PID is preserved as .Crashed with zero tabs and recorded reason.
+    let .Some(dead_proc) = table.get_proc(orig_pid) else {
+        assert false
+        return
+    }
+    assert dead_proc.state == .Crashed
+    assert dead_proc.tab_ids.is_empty()
+    assert dead_proc.crash_reason == "SIGABRT: OOM in JS heap"
+
+    // Replacement PID is .Alive, owns both tabs, and inherits memory budget.
+    let .Some(fresh_proc) = table.get_proc(new_pid) else {
+        assert false
+        return
+    }
+    assert fresh_proc.state == .Alive
+    assert fresh_proc.memory_budget_mb == 512u32
+    assert table.find_tab_pid(10u32) == .Some(new_pid)
+    assert table.find_tab_pid(11u32) == .Some(new_pid)
+    assert table.total_crashes == 1u64
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable idle crash recovery marks Crashed without spawning unnecessary replacement" {
+    let table = ProcessTable.new(4u32)
+    let a = table.assign_tab_to_url(1u32, "https://idle.example.com")
+    let _ = table.close_tab(1u32)
+    assert table.idle_proc_count() == 1u32
+
+    let .Some(rec) = table.handle_crash(a.pid, "SIGSEGV") else {
+        assert false
+        return
+    }
+    assert rec.detached_tabs.is_empty()
+    assert rec.replacement_pid is .None
+    assert table.active_proc_count() == 0u32
+    // Double crash on already-crashed PID returns .None.
+    assert table.handle_crash(a.pid, "again") is .None
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable caps max_active_procs with true LRU idle-process reaping" {
+    let table = ProcessTable.new(2u32)
+
+    // Tab 1 opens origin A (tick 1), Tab 2 opens origin B (tick 2).
+    let a = table.assign_tab_to_url(1u32, "https://a.example")
+    let b = table.assign_tab_to_url(2u32, "https://b.example")
+    // Refresh origin A (tick 3) so origin B becomes older in LRU order!
+    let _ = table.assign_tab_to_url(1u32, "https://a.example/refreshed")
+    // Close both tabs so both A (tick 3) and B (tick 2) are idle.
+    let _ = table.close_tab(1u32)
+    let _ = table.close_tab(2u32)
+    assert table.active_proc_count() == 2u32
+    assert table.idle_proc_count() == 2u32
+
+    // Tab 3 opens origin C -> hits cap 2, MUST reap LRU idle origin B (tick 2), NOT origin A (tick 3)!
+    let c = table.assign_tab_to_url(3u32, "https://c.example")
+    assert c.spawned
+    assert c.reaped_pid == .Some(b.pid)
+    assert table.active_proc_count() == 2u32
+    assert table.total_reaped == 1u64
+
+    let .Some(proc_b) = table.get_proc(b.pid) else { assert false; return }
+    let .Some(proc_a) = table.get_proc(a.pid) else { assert false; return }
+    assert proc_b.state == .Terminated
+    assert proc_a.state == .Alive
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable enforces max_active_procs strictly even when all active slots have open tabs" {
+    let table = ProcessTable.new(2u32)
+    let p1 = table.assign_tab_to_url(1u32, "https://one.example")
+    let p2 = table.assign_tab_to_url(2u32, "https://two.example")
+    // All 2 slots are occupied by active tabs. Opening a 3rd distinct origin must NEVER violate
+    // Site Isolation by co-locating it with one.example or two.example, and must keep active <= 2.
+    let p3 = table.assign_tab_to_url(3u32, "https://three.example")
+    assert p3.spawned
+    assert p3.pid != p1.pid && p3.pid != p2.pid
+    assert p3.reaped_pid == .Some(p1.pid)
+    assert table.active_proc_count() == 2u32
+    assert table.find_tab_pid(2u32) == .Some(p2.pid)
+    assert table.find_tab_pid(3u32) == .Some(p3.pid)
+    assert table.verify_invariants() is .None
+}
+
+test "ProcessTable reap_all_idle_procs and terminate_proc maintain invariants across churn" {
+    let table = ProcessTable.new(5u32)
+    let _ = table.assign_tab_to_url(1u32, "https://s1.example")
+    let _ = table.assign_tab_to_url(1u32, "https://s2.example")
+    let _ = table.assign_tab_to_url(1u32, "https://s3.example")
+    let p4 = table.assign_tab_to_url(1u32, "https://s4.example")
+    assert table.idle_proc_count() == 3u32
+
+    let reaped = table.reap_all_idle_procs()
+    assert reaped.len() == 3u64
+    assert table.idle_proc_count() == 0u32
+    assert table.active_proc_count() == 1u32
+
+    assert table.terminate_proc(p4.pid)
+    assert !table.terminate_proc(p4.pid)
+    assert table.active_proc_count() == 0u32
+    assert table.verify_invariants() is .None
+}
+
+test "macOS Seatbelt SBPL profiles enforce role-specific isolation for Renderer, Network, and GPU" {
+    let r = macos_seatbelt_profile(.Renderer)
+    assert r.contains("(deny default)")
+    assert r.contains("(deny network*)")
+    assert r.contains("(deny file-write*)")
+    assert r.contains("(deny process-exec*)")
+    assert r.contains("(deny process-fork)")
+    assert r.contains("(deny iokit-open)")
+
+    let n = macos_seatbelt_profile(.Network)
+    assert n.contains("(deny default)")
+    assert n.contains("(allow network-outbound)")
+    assert n.contains("(deny network-inbound)")
+    assert n.contains("(deny network-bind)")
+    assert n.contains("(deny file-write*)")
+    assert n.contains("(deny process-exec*)")
+
+    let g = macos_seatbelt_profile(.Gpu)
+    assert g.contains("(deny default)")
+    assert g.contains("(allow iokit-open")
+    assert g.contains("AGXDeviceUserClient")
+    assert g.contains("(deny network*)")
+    assert g.contains("(deny file-write*)")
+    assert g.contains("(deny process-exec*)")
+}
+
+test "Linux Landlock + seccomp-bpf Renderer policy blocks dangerous syscalls on x86_64 and aarch64" {
+    let x86 = linux_sandbox_policy(.Renderer, .X86_64)
+    let arm = linux_sandbox_policy(.Renderer, .Aarch64)
+
+    assert x86.default_action == .KillProcess
+    assert x86.no_new_privs
+    assert x86.landlock_enabled
+    assert x86.landlock_rules.is_empty()
+    assert arm.landlock_rules.is_empty()
+
+    let x86_json = serialize_linux_policy_json(x86)
+    let arm_text = serialize_linux_policy_text(arm)
+
+    assert x86_json.contains("\"arch\": \"x86_64\"")
+    assert x86_json.contains("\"default_action\": \"SCMP_ACT_KILL_PROCESS\"")
+    assert x86_json.contains("\"read\"")
+    assert x86_json.contains("\"mmap\"")
+    assert x86_json.contains("\"futex\"")
+    assert x86_json.contains("\"clock_gettime\"")
+    assert x86_json.contains("\"exit_group\"")
+
+    assert arm_text.contains("arch = aarch64")
+    assert arm_text.contains("allow syscall read (nr=63)")
+    assert arm_text.contains("deny syscall socket (nr=198)")
+    assert arm_text.contains("deny syscall connect (nr=203)")
+    assert arm_text.contains("deny syscall openat (nr=56)")
+    assert arm_text.contains("deny syscall execve (nr=221)")
+    assert arm_text.contains("deny syscall ptrace (nr=117)")
+    assert arm_text.contains("deny syscall io_uring_setup (nr=425)")
+    assert arm_text.contains("landlock.fs = deny-all")
+}
+
+test "Linux Landlock + seccomp-bpf Network and GPU policies restrict capabilities and forbid writes" {
+    let net_pol = linux_sandbox_policy(.Network, .X86_64)
+    let net_txt = serialize_linux_policy_text(net_pol)
+    assert net_txt.contains("allow syscall socket (nr=41)")
+    assert net_txt.contains("allow syscall connect (nr=42)")
+    assert net_txt.contains("deny syscall bind (nr=49)")
+    assert net_txt.contains("deny syscall listen (nr=50)")
+    assert net_txt.contains("landlock.allow /etc/ssl/certs read_only")
+    assert !net_txt.contains("read_write")
+
+    let gpu_pol = linux_sandbox_policy(.Gpu, .X86_64)
+    let gpu_json = serialize_linux_policy_json(gpu_pol)
+    assert gpu_json.contains("\"role\": \"gpu\"")
+    assert gpu_json.contains("\"ioctl\"")
+    assert gpu_json.contains("\"/dev/dri\"")
+    assert !gpu_json.contains("read_write")
+}
+
+test "Windows AppContainer policies enforce zero-capability Renderer, internetClient-only Network, and Job limits" {
+    let r = windows_appcontainer_policy(.Renderer)
+    assert r.capabilities.is_empty()
+    assert r.integrity_level == .Untrusted
+    assert r.restricted_token
+    assert r.disable_win32k_syscalls
+    assert r.block_child_processes
+    assert !r.allow_file_write && !r.allow_registry_write
+    assert r.job_limits.limit_active_process == 1u32
+    assert r.job_limits.memory_limit_mb == 256u32
+    assert r.job_limits.kill_on_job_close
+
+    let n = windows_appcontainer_policy(.Network)
+    assert n.capabilities.len() == 1u64
+    assert n.capabilities[0u64] == "internetClient"
+    assert n.job_limits.limit_active_process == 1u32
+
+    let g = windows_appcontainer_policy(.Gpu)
+    assert g.capabilities.is_empty()
+    assert g.job_limits.limit_active_process == 1u32
+
+    let r_json = serialize_windows_policy_json(r)
+    assert r_json.contains("\"JOB_OBJECT_LIMIT_ACTIVE_PROCESS\": 1")
+    assert r_json.contains("\"capabilities\": []")
+
+    let n_txt = serialize_windows_policy_text(n)
+    assert n_txt.contains("capability += internetClient")
+    assert n_txt.contains("JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1")
+}
+
+test "Unified audit_policy verifies zero dangerous privileges across all 12 role x OS combinations" {
+    let reports = audit_all_policies()
+    assert reports.len() == 12u64
+    for i in 0..reports.len() {
+        let rep = reports[i]
+        assert rep.passed
+        assert rep.violations.is_empty()
+        assert rep.checks_run >= 7u32
+    }
+
+    assert audit_policy(.Renderer, .MacOs).passed
+    assert audit_policy(.Renderer, .LinuxX86_64).passed
+    assert audit_policy(.Renderer, .LinuxAarch64).passed
+    assert audit_policy(.Renderer, .Windows).passed
+    assert audit_policy(.Network, .Windows).passed
+    assert audit_policy(.Gpu, .MacOs).passed
+}
+
+test "Policy auditors catch weakened macOS SBPL privileges" {
+    // Missing deny default and illegally allows network + file-write in Renderer.
+    let bad_sbpl = """
+(version 1)
+(allow network*)
+(allow file-write*)
+"""
+    let rep = audit_macos_sbpl(.Renderer, bad_sbpl)
+    assert !rep.passed
+    assert rep.violations.len() >= 4u64
+}
+
+test "Policy auditors catch weakened Linux seccomp/Landlock and Windows AppContainer privileges" {
+    // 1. Tampered Linux Renderer allowing execve, io_uring_setup, socket, and a ReadWrite Landlock rule.
+    let bad_linux = linux_sandbox_policy(.Renderer, .X86_64)
+    bad_linux.default_action = .ErrnoEperm
+    bad_linux.allow_syscalls.push(SyscallRule {
+        name: "execve"
+        nr_x86_64: 59i32
+        nr_aarch64: 221i32
+        allowed: true
+        note: "injected"
+    })
+    bad_linux.allow_syscalls.push(SyscallRule {
+        name: "io_uring_setup"
+        nr_x86_64: 425i32
+        nr_aarch64: 425i32
+        allowed: true
+        note: "injected"
+    })
+    bad_linux.allow_syscalls.push(SyscallRule {
+        name: "socket"
+        nr_x86_64: 41i32
+        nr_aarch64: 198i32
+        allowed: true
+        note: "injected"
+    })
+    bad_linux.landlock_rules.push(LandlockRule { path: "/tmp", access: .ReadWrite })
+    let lrep = audit_linux_policy(bad_linux)
+    assert !lrep.passed
+    assert lrep.violations.len() >= 5u64
+
+    // 2. Tampered Windows Renderer granting internetClient + broadFileSystemAccess and spawning child processes.
+    let bad_win = windows_appcontainer_policy(.Renderer)
+    bad_win.capabilities.push("internetClient")
+    bad_win.capabilities.push("broadFileSystemAccess")
+    bad_win.job_limits.limit_active_process = 4u32
+    bad_win.allow_file_write = true
+    let wrep = audit_windows_policy(bad_win)
+    assert !wrep.passed
+    assert wrep.violations.len() >= 4u64
+}

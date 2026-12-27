@@ -1,0 +1,241 @@
+/// Capability-gated IPC message router and privilege-escalation validator (`crimson.ipc`).
+/// Ensures unprivileged Renderer and Network processes can ONLY emit messages explicitly
+/// permitted for their role and assigned tabs, never privileged Browser control messages.
+namespace crimson.ipc
+
+@derive(Copy, Eq, Show)
+pub enum IpcEndpoint {
+    Browser
+    Renderer
+    Network
+}
+
+@derive(Eq, Show)
+pub enum IpcPolicyDecision {
+    Allow
+    Deny(str)
+}
+
+pub struct IpcPolicyValidator {
+    pub sender: IpcEndpoint
+    pub receiver: IpcEndpoint
+    pub owned_tabs: Vec<u32>
+    pub enforce_tab_ownership: bool
+    pub allowed_count: u64
+    pub denied_count: u64
+}
+
+/// Construct a validator for messages arriving from a sandboxed Renderer to the Browser broker.
+pub fn IpcPolicyValidator.for_renderer(owned_tabs: Vec<u32>) -> IpcPolicyValidator {
+    let enforce = !owned_tabs.is_empty()
+    IpcPolicyValidator {
+        sender: .Renderer
+        receiver: .Browser
+        owned_tabs: owned_tabs.clone()
+        enforce_tab_ownership: enforce
+        allowed_count: 0u64
+        denied_count: 0u64
+    }
+}
+
+/// Construct a validator for messages arriving from the Network process to the Browser broker.
+pub fn IpcPolicyValidator.for_network() -> IpcPolicyValidator {
+    IpcPolicyValidator {
+        sender: .Network
+        receiver: .Browser
+        owned_tabs: []
+        enforce_tab_ownership: false
+        allowed_count: 0u64
+        denied_count: 0u64
+    }
+}
+
+/// Construct a validator for messages sent from the privileged Browser broker to `receiver`.
+pub fn IpcPolicyValidator.for_browser_to(receiver: IpcEndpoint) -> IpcPolicyValidator {
+    IpcPolicyValidator {
+        sender: .Browser
+        receiver
+        owned_tabs: []
+        enforce_tab_ownership: false
+        allowed_count: 0u64
+        denied_count: 0u64
+    }
+}
+
+/// Return true if `msg` is strictly in the allowlist of Renderer-originated messages.
+pub fn is_renderer_allowed_msg(msg: IpcMsg) -> bool {
+    match msg {
+        .FrameTile { .. } => true
+        .LinkHover { .. } => true
+        .TitleChanged { .. } => true
+        .UrlChanged { .. } => true
+        .ConsoleLog { .. } => true
+        .ResourceRequest { .. } => true
+        .HeartbeatAck { .. } => true
+        _ => false
+    }
+}
+
+/// Return true if `msg` is strictly in the allowlist of Network-originated messages.
+pub fn is_network_allowed_msg(msg: IpcMsg) -> bool {
+    match msg {
+        .ResourceResponse { .. } => true
+        .HeartbeatAck { .. } => true
+        _ => false
+    }
+}
+
+/// Return true if `msg` is allowed to be sent from the privileged Browser broker to a Renderer.
+pub fn is_browser_to_renderer_msg(msg: IpcMsg) -> bool {
+    match msg {
+        .Navigate { .. } => true
+        .LoadHtml { .. } => true
+        .Resize { .. } => true
+        .Scroll { .. } => true
+        .Click { .. } => true
+        .MouseMove { .. } => true
+        .KeyInput { .. } => true
+        .FocusInput { .. } => true
+        .ResourceResponse { .. } => true
+        .Heartbeat { .. } => true
+        .Shutdown => true
+        _ => false
+    }
+}
+
+/// Return true if `msg` is allowed to be sent from the privileged Browser broker to Network.
+pub fn is_browser_to_network_msg(msg: IpcMsg) -> bool {
+    match msg {
+        .ResourceRequest { .. } => true
+        .Heartbeat { .. } => true
+        .Shutdown => true
+        _ => false
+    }
+}
+
+/// Stateless capability check validating whether `sender` is permitted to originate `msg`.
+pub fn IpcPolicyValidator.validate_sender(sender: IpcEndpoint, msg: IpcMsg) -> IpcPolicyDecision {
+    match sender {
+        .Renderer => {
+            if !is_renderer_allowed_msg(msg) {
+                return .Deny("privilege escalation: Renderer cannot send ${IpcMsg.variant_name(msg)}")
+            }
+            if msg is .ResourceRequest { url, .. } {
+                let lowered = crimson.core.ascii_lower(url.trim())
+                if lowered.starts_with("file:") {
+                    return .Deny("privilege escalation: Renderer cannot request file:// resource")
+                }
+            }
+            .Allow
+        }
+        .Network => {
+            if is_network_allowed_msg(msg) {
+                .Allow
+            } else {
+                .Deny("privilege escalation: Network cannot send ${IpcMsg.variant_name(msg)}")
+            }
+        }
+        .Browser => {
+            match msg {
+                .Navigate { .. } => .Allow
+                .LoadHtml { .. } => .Allow
+                .Resize { .. } => .Allow
+                .Scroll { .. } => .Allow
+                .Click { .. } => .Allow
+                .MouseMove { .. } => .Allow
+                .KeyInput { .. } => .Allow
+                .FocusInput { .. } => .Allow
+                .ResourceRequest { .. } => .Allow
+                .ResourceResponse { .. } => .Allow
+                .CrashReport { .. } => .Allow
+                .Heartbeat { .. } => .Allow
+                .Shutdown => .Allow
+                _ => .Deny("invalid role: Browser cannot originate ${IpcMsg.variant_name(msg)}")
+            }
+        }
+    }
+}
+
+/// Stateless edge check validating `(sender -> receiver)` channel isolation and message direction.
+pub fn IpcPolicyValidator.validate_route(sender: IpcEndpoint, receiver: IpcEndpoint, msg: IpcMsg) -> IpcPolicyDecision {
+    match sender {
+        .Renderer => {
+            match receiver {
+                .Browser => IpcPolicyValidator.validate_sender(.Renderer, msg)
+                .Network => .Deny("channel violation: Renderer cannot communicate directly with Network")
+                .Renderer => .Deny("site-isolation violation: Renderer cannot communicate directly with another Renderer")
+            }
+        }
+        .Network => {
+            match receiver {
+                .Browser => IpcPolicyValidator.validate_sender(.Network, msg)
+                .Renderer => .Deny("channel violation: Network cannot communicate directly with Renderer")
+                .Network => .Deny("channel violation: Network cannot send to Network")
+            }
+        }
+        .Browser => {
+            match receiver {
+                .Renderer => {
+                    if is_browser_to_renderer_msg(msg) {
+                        .Allow
+                    } else {
+                        .Deny("route violation: Browser cannot send ${IpcMsg.variant_name(msg)} to Renderer")
+                    }
+                }
+                .Network => {
+                    if is_browser_to_network_msg(msg) {
+                        .Allow
+                    } else {
+                        .Deny("route violation: Browser cannot send ${IpcMsg.variant_name(msg)} to Network")
+                    }
+                }
+                .Browser => {
+                    match msg {
+                        .CrashReport { .. } => .Allow
+                        .Shutdown => .Allow
+                        _ => .Deny("route violation: Browser internal route does not accept ${IpcMsg.variant_name(msg)}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn contains_tab(tabs: [u32], tab_id: u32) -> bool {
+    let n = tabs.len()
+    for i in 0..n {
+        if tabs[i] == tab_id { return true }
+    }
+    false
+}
+
+/// Validate `msg` against this connection's `(sender, receiver)` route and optional tab ownership confinement.
+pub fn IpcPolicyValidator.check(val: IpcPolicyValidator, msg: IpcMsg) -> IpcPolicyDecision {
+    let route_decision = IpcPolicyValidator.validate_route(val.sender, val.receiver, msg)
+    if route_decision is .Deny(reason) {
+        return .Deny(reason)
+    }
+    if val.enforce_tab_ownership {
+        if IpcMsg.tab_id(msg) is .Some(tid) {
+            if !contains_tab(val.owned_tabs.view_of(), tid) {
+                return .Deny("cross-tab spoofing: process does not own tab ${tid}")
+            }
+        }
+    }
+    .Allow
+}
+
+/// Validate `msg` and update allow/deny security audit counters.
+pub fn IpcPolicyValidator.validate(mut val: IpcPolicyValidator, msg: IpcMsg) -> IpcPolicyDecision {
+    let decision = val.check(msg)
+    match decision {
+        .Allow => {
+            val.allowed_count += 1u64
+            .Allow
+        }
+        .Deny(reason) => {
+            val.denied_count += 1u64
+            .Deny(reason)
+        }
+    }
+}

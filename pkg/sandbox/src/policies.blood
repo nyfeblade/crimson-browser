@@ -1,0 +1,809 @@
+/// Cross-platform OS Sandbox Policy Generators & Unified Security Auditor (`crimson.sandbox`).
+/// Generates deny-by-default least-privilege sandbox policies for:
+/// - macOS Seatbelt SBPL (Renderer, Network, GPU)
+/// - Linux Landlock + `seccomp-bpf` syscall allowlists (x86_64 & aarch64) + JSON/text serializers
+/// - Windows AppContainer / Restricted Token + Job Object limits + JSON/text serializers
+/// - Unified `audit_policy(role, target_os)` verifying zero dangerous privileges on every OS.
+namespace crimson.sandbox
+
+@derive(Copy, Eq, Show)
+pub enum TargetOs {
+    MacOs
+    LinuxX86_64
+    LinuxAarch64
+    Windows
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinuxArch {
+    X86_64
+    Aarch64
+}
+
+@derive(Copy, Eq, Show)
+pub enum SeccompDefaultAction {
+    KillProcess
+    ErrnoEperm
+    Trap
+}
+
+@derive(Copy, Eq, Show)
+pub enum LandlockAccess {
+    ReadOnly
+    ReadWrite
+    Execute
+}
+
+@derive(Eq, Show)
+pub struct SyscallRule {
+    pub name: str
+    pub nr_x86_64: i32
+    pub nr_aarch64: i32
+    pub allowed: bool
+    pub note: str
+}
+
+@derive(Eq, Show)
+pub struct LandlockRule {
+    pub path: str
+    pub access: LandlockAccess
+}
+
+@derive(Eq, Show)
+pub struct LinuxSandboxPolicy {
+    pub role: SandboxRole
+    pub arch: LinuxArch
+    pub default_action: SeccompDefaultAction
+    pub landlock_abi_version: u32
+    pub landlock_enabled: bool
+    pub no_new_privs: bool
+    pub allow_syscalls: Vec<SyscallRule>
+    pub deny_syscalls: Vec<SyscallRule>
+    pub landlock_rules: Vec<LandlockRule>
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowsIntegrityLevel {
+    Untrusted
+    Low
+    Medium
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowsJobLimits {
+    pub limit_active_process: u32
+    pub memory_limit_mb: u32
+    pub kill_on_job_close: bool
+    pub die_on_unhandled_exception: bool
+    pub ui_restrictions_enabled: bool
+}
+
+@derive(Eq, Show)
+pub struct WindowsAppContainerPolicy {
+    pub role: SandboxRole
+    pub appcontainer_name: str
+    pub integrity_level: WindowsIntegrityLevel
+    pub capabilities: Vec<str>
+    pub restricted_token: bool
+    pub disable_win32k_syscalls: bool
+    pub block_child_processes: bool
+    pub allow_file_write: bool
+    pub allow_registry_write: bool
+    pub job_limits: WindowsJobLimits
+}
+
+@derive(Eq, Show)
+pub struct PolicyAuditReport {
+    pub role: SandboxRole
+    pub target_os: TargetOs
+    pub passed: bool
+    pub checks_run: u32
+    pub violations: Vec<str>
+}
+
+// ============================================================================
+// 1. macOS Seatbelt SBPL Policy Generator
+// ============================================================================
+
+/// Generate a strict deny-by-default macOS Seatbelt SBPL policy for `role`.
+pub fn generate_macos_seatbelt(role: SandboxRole) -> str {
+    match role {
+        .Renderer => """
+(version 1)
+(deny default)
+(allow process-info* (target self))
+(allow mach-lookup (global-name "com.apple.system.logger"))
+(allow sysctl-read (sysctl-name "hw.ncpu") (sysctl-name "hw.memsize"))
+(deny file-write*)
+(deny file-read-data (subpath "/Users"))
+(deny network*)
+(deny process-exec*)
+(deny process-fork)
+(deny iokit-open)
+"""
+        .Network => """
+(version 1)
+(deny default)
+(allow process-info* (target self))
+(allow mach-lookup (global-name "com.apple.system.logger") (global-name "com.apple.SystemConfiguration.DNSConfiguration"))
+(allow network-outbound)
+(deny network-inbound)
+(deny network-bind)
+(deny file-write*)
+(deny process-exec*)
+(deny process-fork)
+(deny iokit-open)
+"""
+        .Gpu => """
+(version 1)
+(deny default)
+(allow process-info* (target self))
+(allow mach-lookup (global-name "com.apple.system.logger") (global-name "com.apple.MTLCompilerService"))
+(allow iokit-open (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOAccelerator"))
+(deny file-write*)
+(deny network*)
+(deny process-exec*)
+(deny process-fork)
+"""
+    }
+}
+
+// ============================================================================
+// 2. Linux Landlock + seccomp-bpf Policy Generator & Serializers
+// ============================================================================
+
+priv fn allow_syscall(name: str, nr_x86_64: i32, nr_aarch64: i32, note: str) -> SyscallRule {
+    SyscallRule {
+        name: name.clone()
+        nr_x86_64
+        nr_aarch64
+        allowed: true
+        note: note.clone()
+    }
+}
+
+priv fn deny_syscall(name: str, nr_x86_64: i32, nr_aarch64: i32, note: str) -> SyscallRule {
+    SyscallRule {
+        name: name.clone()
+        nr_x86_64
+        nr_aarch64
+        allowed: false
+        note: note.clone()
+    }
+}
+
+priv fn base_minimal_allow_syscalls() -> Vec<SyscallRule> {
+    [
+        allow_syscall("read", 0i32, 63i32, "read IPC pipe/socketpair fd")
+        allow_syscall("write", 1i32, 64i32, "write IPC pipe/socketpair fd")
+        allow_syscall("close", 3i32, 57i32, "close inherited fd")
+        allow_syscall("fstat", 5i32, 80i32, "stat already-open fd")
+        allow_syscall("mmap", 9i32, 222i32, "anonymous heap/arena allocation")
+        allow_syscall("mprotect", 10i32, 226i32, "guard pages and read-only protection")
+        allow_syscall("munmap", 11i32, 215i32, "release virtual memory")
+        allow_syscall("brk", 12i32, 214i32, "heap break growth")
+        allow_syscall("rt_sigreturn", 15i32, 139i32, "signal handler return")
+        allow_syscall("madvise", 28i32, 233i32, "reclaim unused arena pages")
+        allow_syscall("getpid", 39i32, 172i32, "process identity")
+        allow_syscall("futex", 202i32, 98i32, "allocator/runtime synchronization")
+        allow_syscall("clock_gettime", 228i32, 113i32, "monotonic frame pacing")
+        allow_syscall("exit_group", 231i32, 94i32, "clean process termination")
+        allow_syscall("getrandom", 318i32, 278i32, "per-isolate HashDoS entropy")
+    ]
+}
+
+priv fn universal_deny_syscalls() -> Vec<SyscallRule> {
+    [
+        deny_syscall("execve", 59i32, 221i32, "forbid binary execution")
+        deny_syscall("execveat", 322i32, 281i32, "forbid fd-based binary execution")
+        deny_syscall("fork", 57i32, -1i32, "forbid child process creation")
+        deny_syscall("clone", 56i32, 220i32, "forbid arbitrary process/namespace clone")
+        deny_syscall("ptrace", 101i32, 117i32, "forbid process inspection/injection")
+        deny_syscall("io_uring_setup", 425i32, 425i32, "forbid io_uring kernel attack surface")
+        deny_syscall("bpf", 321i32, 280i32, "forbid kernel eBPF loading")
+        deny_syscall("mount", 165i32, 40i32, "forbid filesystem mounts")
+        deny_syscall("unshare", 272i32, 97i32, "forbid namespace escape")
+    ]
+}
+
+/// Generate a Linux Landlock + `seccomp-bpf` least-privilege sandbox policy descriptor.
+pub fn linux_sandbox_policy(role: SandboxRole, arch: LinuxArch) -> LinuxSandboxPolicy {
+    let allow = base_minimal_allow_syscalls()
+    let deny = universal_deny_syscalls()
+    let landlock: Vec<LandlockRule> = []
+
+    match role {
+        .Renderer => {
+            deny.push(deny_syscall("socket", 41i32, 198i32, "no sockets in renderer"))
+            deny.push(deny_syscall("connect", 42i32, 203i32, "no outbound network in renderer"))
+            deny.push(deny_syscall("bind", 49i32, 200i32, "no listening sockets in renderer"))
+            deny.push(deny_syscall("listen", 50i32, 201i32, "no listening sockets in renderer"))
+            deny.push(deny_syscall("openat", 257i32, 56i32, "no filesystem open/write in renderer"))
+            deny.push(deny_syscall("openat2", 437i32, 437i32, "no filesystem open/write in renderer"))
+        }
+        .Network => {
+            allow.push(allow_syscall("socket", 41i32, 198i32, "outbound TCP/UDP socket creation"))
+            allow.push(allow_syscall("connect", 42i32, 203i32, "outbound TLS/HTTP connect"))
+            allow.push(allow_syscall("sendto", 44i32, 206i32, "send network packets"))
+            allow.push(allow_syscall("recvfrom", 45i32, 207i32, "receive network packets"))
+            allow.push(allow_syscall("setsockopt", 54i32, 208i32, "socket timeouts/keepalive"))
+            allow.push(allow_syscall("getsockopt", 55i32, 209i32, "query async connect status"))
+            allow.push(allow_syscall("epoll_pwait", 281i32, 22i32, "event loop multiplexing"))
+            allow.push(allow_syscall("epoll_ctl", 233i32, 21i32, "event loop registration"))
+            allow.push(allow_syscall("openat", 257i32, 56i32, "read-only TLS CA roots enforced by Landlock"))
+            deny.push(deny_syscall("bind", 49i32, 200i32, "forbid inbound server bind"))
+            deny.push(deny_syscall("listen", 50i32, 201i32, "forbid inbound listen"))
+            deny.push(deny_syscall("accept4", 288i32, 242i32, "forbid inbound accept"))
+            landlock.push(LandlockRule { path: "/etc/ssl/certs", access: .ReadOnly })
+            landlock.push(LandlockRule { path: "/etc/resolv.conf", access: .ReadOnly })
+        }
+        .Gpu => {
+            allow.push(allow_syscall("ioctl", 16i32, 29i32, "DRM/Vulkan render-node submission"))
+            allow.push(allow_syscall("poll", 7i32, 73i32, "GPU fence synchronization"))
+            deny.push(deny_syscall("socket", 41i32, 198i32, "no sockets in GPU process"))
+            deny.push(deny_syscall("connect", 42i32, 203i32, "no network connect in GPU process"))
+            deny.push(deny_syscall("bind", 49i32, 200i32, "no bind in GPU process"))
+            deny.push(deny_syscall("listen", 50i32, 201i32, "no listen in GPU process"))
+            landlock.push(LandlockRule { path: "/dev/dri", access: .ReadOnly })
+        }
+    }
+
+    LinuxSandboxPolicy {
+        role
+        arch
+        default_action: .KillProcess
+        landlock_abi_version: 4u32
+        landlock_enabled: true
+        no_new_privs: true
+        allow_syscalls: move allow
+        deny_syscalls: move deny
+        landlock_rules: move landlock
+    }
+}
+
+priv fn role_label(role: SandboxRole) -> str {
+    match role {
+        .Renderer => "renderer"
+        .Network => "network"
+        .Gpu => "gpu"
+    }
+}
+
+priv fn arch_label(arch: LinuxArch) -> str {
+    match arch {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+priv fn seccomp_action_label(act: SeccompDefaultAction) -> str {
+    match act {
+        .KillProcess => "SCMP_ACT_KILL_PROCESS"
+        .ErrnoEperm => "SCMP_ACT_ERRNO(EPERM)"
+        .Trap => "SCMP_ACT_TRAP"
+    }
+}
+
+priv fn landlock_access_label(acc: LandlockAccess) -> str {
+    match acc {
+        .ReadOnly => "read_only"
+        .ReadWrite => "read_write"
+        .Execute => "execute"
+    }
+}
+
+priv fn integrity_label(lvl: WindowsIntegrityLevel) -> str {
+    match lvl {
+        .Untrusted => "UNTRUSTED"
+        .Low => "LOW"
+        .Medium => "MEDIUM"
+    }
+}
+
+priv fn syscall_nr_for_arch(rule: SyscallRule, arch: LinuxArch) -> i32 {
+    match arch {
+        .X86_64 => rule.nr_x86_64
+        .Aarch64 => rule.nr_aarch64
+    }
+}
+
+priv fn escape_json(s: str) -> str {
+    let out = ""
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    out
+}
+
+/// Serialize a `LinuxSandboxPolicy` into structured JSON suitable for sandbox launcher IPC/logging.
+pub fn serialize_linux_policy_json(policy: LinuxSandboxPolicy) -> str {
+    let out = "{\n"
+    out.push("  \"role\": \"${role_label(policy.role)}\",\n")
+    out.push("  \"arch\": \"${arch_label(policy.arch)}\",\n")
+    out.push("  \"default_action\": \"${seccomp_action_label(policy.default_action)}\",\n")
+    out.push("  \"no_new_privs\": ${policy.no_new_privs},\n")
+    out.push("  \"landlock_enabled\": ${policy.landlock_enabled},\n")
+    out.push("  \"landlock_abi_version\": ${policy.landlock_abi_version},\n")
+    out.push("  \"allow_syscalls\": [\n")
+    let an = policy.allow_syscalls.len()
+    for i in 0..an {
+        let r = policy.allow_syscalls[i]
+        let nr = syscall_nr_for_arch(r, policy.arch)
+        let comma = if i + 1u64 < an { "," } else { "" }
+        out.push("    {\"name\": \"${escape_json(r.name)}\", \"nr\": ${nr}, \"note\": \"${escape_json(r.note)}\"}${comma}\n")
+    }
+    out.push("  ],\n")
+    out.push("  \"deny_syscalls\": [\n")
+    let dn = policy.deny_syscalls.len()
+    for i in 0..dn {
+        let r = policy.deny_syscalls[i]
+        let nr = syscall_nr_for_arch(r, policy.arch)
+        let comma = if i + 1u64 < dn { "," } else { "" }
+        out.push("    {\"name\": \"${escape_json(r.name)}\", \"nr\": ${nr}, \"note\": \"${escape_json(r.note)}\"}${comma}\n")
+    }
+    out.push("  ],\n")
+    out.push("  \"landlock_rules\": [\n")
+    let ln = policy.landlock_rules.len()
+    for i in 0..ln {
+        let lr = policy.landlock_rules[i]
+        let comma = if i + 1u64 < ln { "," } else { "" }
+        out.push("    {\"path\": \"${escape_json(lr.path)}\", \"access\": \"${landlock_access_label(lr.access)}\"}${comma}\n")
+    }
+    out.push("  ]\n")
+    out.push("}\n")
+    out
+}
+
+/// Serialize a `LinuxSandboxPolicy` into human-readable seccomp-bpf + Landlock text rules.
+pub fn serialize_linux_policy_text(policy: LinuxSandboxPolicy) -> str {
+    let out = "# Crimson Linux Sandbox Policy\n"
+    out.push("role = ${role_label(policy.role)}\n")
+    out.push("arch = ${arch_label(policy.arch)}\n")
+    out.push("seccomp.default = ${seccomp_action_label(policy.default_action)}\n")
+    out.push("prctl.no_new_privs = ${policy.no_new_privs}\n")
+    out.push("landlock.enabled = ${policy.landlock_enabled} (abi v${policy.landlock_abi_version})\n")
+    let an = policy.allow_syscalls.len()
+    for i in 0..an {
+        let r = policy.allow_syscalls[i]
+        out.push("allow syscall ${r.name} (nr=${syscall_nr_for_arch(r, policy.arch)}) # ${r.note}\n")
+    }
+    let dn = policy.deny_syscalls.len()
+    for i in 0..dn {
+        let r = policy.deny_syscalls[i]
+        out.push("deny syscall ${r.name} (nr=${syscall_nr_for_arch(r, policy.arch)}) # ${r.note}\n")
+    }
+    let ln = policy.landlock_rules.len()
+    if ln == 0u64 {
+        out.push("landlock.fs = deny-all\n")
+    } else {
+        for i in 0..ln {
+            let lr = policy.landlock_rules[i]
+            out.push("landlock.allow ${lr.path} ${landlock_access_label(lr.access)}\n")
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 3. Windows AppContainer / Restricted Token + Job Object Policy Generator
+// ============================================================================
+
+/// Generate a Windows AppContainer + Restricted Token + Job Object sandbox policy descriptor.
+pub fn windows_appcontainer_policy(role: SandboxRole) -> WindowsAppContainerPolicy {
+    match role {
+        .Renderer => WindowsAppContainerPolicy {
+            role: .Renderer
+            appcontainer_name: "Crimson.Renderer.AppContainer"
+            integrity_level: .Untrusted
+            capabilities: []
+            restricted_token: true
+            disable_win32k_syscalls: true
+            block_child_processes: true
+            allow_file_write: false
+            allow_registry_write: false
+            job_limits: WindowsJobLimits {
+                limit_active_process: 1u32
+                memory_limit_mb: 256u32
+                kill_on_job_close: true
+                die_on_unhandled_exception: true
+                ui_restrictions_enabled: true
+            }
+        }
+        .Network => WindowsAppContainerPolicy {
+            role: .Network
+            appcontainer_name: "Crimson.Network.AppContainer"
+            integrity_level: .Low
+            capabilities: ["internetClient"]
+            restricted_token: true
+            disable_win32k_syscalls: true
+            block_child_processes: true
+            allow_file_write: false
+            allow_registry_write: false
+            job_limits: WindowsJobLimits {
+                limit_active_process: 1u32
+                memory_limit_mb: 128u32
+                kill_on_job_close: true
+                die_on_unhandled_exception: true
+                ui_restrictions_enabled: true
+            }
+        }
+        .Gpu => WindowsAppContainerPolicy {
+            role: .Gpu
+            appcontainer_name: "Crimson.Gpu.AppContainer"
+            integrity_level: .Low
+            capabilities: []
+            restricted_token: true
+            disable_win32k_syscalls: false
+            block_child_processes: true
+            allow_file_write: false
+            allow_registry_write: false
+            job_limits: WindowsJobLimits {
+                limit_active_process: 1u32
+                memory_limit_mb: 512u32
+                kill_on_job_close: true
+                die_on_unhandled_exception: true
+                ui_restrictions_enabled: true
+            }
+        }
+    }
+}
+
+/// Serialize a `WindowsAppContainerPolicy` to JSON.
+pub fn serialize_windows_policy_json(policy: WindowsAppContainerPolicy) -> str {
+    let out = "{\n"
+    out.push("  \"role\": \"${role_label(policy.role)}\",\n")
+    out.push("  \"appcontainer_name\": \"${escape_json(policy.appcontainer_name)}\",\n")
+    out.push("  \"integrity_level\": \"${integrity_label(policy.integrity_level)}\",\n")
+    out.push("  \"restricted_token\": ${policy.restricted_token},\n")
+    out.push("  \"disable_win32k_syscalls\": ${policy.disable_win32k_syscalls},\n")
+    out.push("  \"block_child_processes\": ${policy.block_child_processes},\n")
+    out.push("  \"allow_file_write\": ${policy.allow_file_write},\n")
+    out.push("  \"allow_registry_write\": ${policy.allow_registry_write},\n")
+    out.push("  \"capabilities\": [")
+    let cn = policy.capabilities.len()
+    for i in 0..cn {
+        if i > 0u64 { out.push(", ") }
+        out.push("\"${escape_json(policy.capabilities[i])}\"")
+    }
+    out.push("],\n")
+    out.push("  \"job_limits\": {\n")
+    out.push("    \"JOB_OBJECT_LIMIT_ACTIVE_PROCESS\": ${policy.job_limits.limit_active_process},\n")
+    out.push("    \"memory_limit_mb\": ${policy.job_limits.memory_limit_mb},\n")
+    out.push("    \"kill_on_job_close\": ${policy.job_limits.kill_on_job_close},\n")
+    out.push("    \"die_on_unhandled_exception\": ${policy.job_limits.die_on_unhandled_exception},\n")
+    out.push("    \"ui_restrictions_enabled\": ${policy.job_limits.ui_restrictions_enabled}\n")
+    out.push("  }\n")
+    out.push("}\n")
+    out
+}
+
+/// Serialize a `WindowsAppContainerPolicy` to human-readable text.
+pub fn serialize_windows_policy_text(policy: WindowsAppContainerPolicy) -> str {
+    let out = "# Crimson Windows AppContainer Sandbox Policy\n"
+    out.push("role = ${role_label(policy.role)}\n")
+    out.push("appcontainer = ${policy.appcontainer_name}\n")
+    out.push("integrity = ${integrity_label(policy.integrity_level)}\n")
+    out.push("restricted_token = ${policy.restricted_token}\n")
+    out.push("disable_win32k = ${policy.disable_win32k_syscalls}\n")
+    out.push("block_child_processes = ${policy.block_child_processes}\n")
+    out.push("JOB_OBJECT_LIMIT_ACTIVE_PROCESS = ${policy.job_limits.limit_active_process}\n")
+    out.push("JOB_OBJECT_LIMIT_PROCESS_MEMORY_MB = ${policy.job_limits.memory_limit_mb}\n")
+    if policy.capabilities.is_empty() {
+        out.push("capabilities = NONE (zero-capability SID)\n")
+    } else {
+        let cn = policy.capabilities.len()
+        for i in 0..cn {
+            out.push("capability += ${policy.capabilities[i]}\n")
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 4. Unified Cross-Platform Security Policy Auditor
+// ============================================================================
+
+priv fn has_syscall_name(rules: [SyscallRule], name: str) -> bool {
+    let n = rules.len()
+    for i in 0..n {
+        if rules[i].name == name { return true }
+    }
+    false
+}
+
+priv fn has_str_item(items: [str], target: str) -> bool {
+    let n = items.len()
+    for i in 0..n {
+        if items[i] == target { return true }
+    }
+    false
+}
+
+/// Audit a macOS Seatbelt SBPL profile string against strict least-privilege invariants for `role`.
+pub fn audit_macos_sbpl(role: SandboxRole, sbpl: str) -> PolicyAuditReport {
+    let violations: Vec<str> = []
+    let checks: u32 = 0u32
+
+    checks += 1u32
+    if !sbpl.contains("(version 1)") {
+        violations.push("macOS SBPL missing (version 1) header")
+    }
+    checks += 1u32
+    if !sbpl.contains("(deny default)") {
+        violations.push("macOS SBPL missing deny-by-default directive")
+    }
+    checks += 1u32
+    if !sbpl.contains("(deny file-write*)") || sbpl.contains("(allow file-write") {
+        violations.push("macOS SBPL permits or fails to deny filesystem writes")
+    }
+    checks += 1u32
+    if !sbpl.contains("(deny process-exec*)") || sbpl.contains("(allow process-exec") {
+        violations.push("macOS SBPL permits or fails to deny process execution")
+    }
+    checks += 1u32
+    if !sbpl.contains("(deny process-fork)") || sbpl.contains("(allow process-fork") {
+        violations.push("macOS SBPL permits or fails to deny process fork")
+    }
+
+    match role {
+        .Renderer => {
+            checks += 1u32
+            if !sbpl.contains("(deny network*)") || sbpl.contains("(allow network") {
+                violations.push("macOS Renderer SBPL must deny all network access")
+            }
+            checks += 1u32
+            if sbpl.contains("(allow iokit-open") {
+                violations.push("macOS Renderer SBPL must not allow iokit-open")
+            }
+        }
+        .Network => {
+            checks += 1u32
+            if !sbpl.contains("(allow network-outbound)") {
+                violations.push("macOS Network SBPL missing outbound network allow")
+            }
+            checks += 1u32
+            if !sbpl.contains("(deny network-inbound)") || !sbpl.contains("(deny network-bind)") {
+                violations.push("macOS Network SBPL must deny inbound network and bind")
+            }
+        }
+        .Gpu => {
+            checks += 1u32
+            if !sbpl.contains("(deny network*)") || sbpl.contains("(allow network") {
+                violations.push("macOS GPU SBPL must deny all network access")
+            }
+            checks += 1u32
+            if !sbpl.contains("(allow iokit-open") {
+                violations.push("macOS GPU SBPL missing scoped IOKit/Metal access")
+            }
+        }
+    }
+
+    let ok = violations.is_empty()
+    PolicyAuditReport {
+        role
+        target_os: .MacOs
+        passed: ok
+        checks_run: checks
+        violations: move violations
+    }
+}
+
+/// Audit a `LinuxSandboxPolicy` descriptor against Landlock and `seccomp-bpf` security invariants.
+pub fn audit_linux_policy(policy: LinuxSandboxPolicy) -> PolicyAuditReport {
+    let violations: Vec<str> = []
+    let checks: u32 = 0u32
+    let target_os = match policy.arch {
+        .X86_64 => TargetOs.LinuxX86_64
+        .Aarch64 => TargetOs.LinuxAarch64
+    }
+
+    checks += 1u32
+    if policy.default_action != .KillProcess {
+        violations.push("Linux seccomp default action must be KillProcess")
+    }
+    checks += 1u32
+    if !policy.no_new_privs {
+        violations.push("Linux sandbox must enable PR_SET_NO_NEW_PRIVS")
+    }
+    checks += 1u32
+    if !policy.landlock_enabled {
+        violations.push("Linux sandbox must enable Landlock LSM enforcement")
+    }
+
+    let forbidden: Vec<str> = [
+        "execve",
+        "execveat",
+        "fork",
+        "clone",
+        "ptrace",
+        "io_uring_setup",
+        "bpf",
+        "mount",
+        "unshare",
+    ]
+    let fn_len = forbidden.len()
+    for i in 0..fn_len {
+        let name = forbidden[i]
+        checks += 1u32
+        if has_syscall_name(policy.allow_syscalls.view_of(), name) {
+            violations.push("Linux seccomp allows dangerous syscall: ${name}")
+        }
+        if !has_syscall_name(policy.deny_syscalls.view_of(), name) {
+            violations.push("Linux seccomp missing explicit deny entry for: ${name}")
+        }
+    }
+
+    // No process role may grant Landlock write or execute privileges.
+    let ln = policy.landlock_rules.len()
+    checks += 1u32
+    for i in 0..ln {
+        if policy.landlock_rules[i].access != .ReadOnly {
+            violations.push("Linux Landlock grants non-ReadOnly access on ${policy.landlock_rules[i].path}")
+        }
+    }
+
+    match policy.role {
+        .Renderer => {
+            let renderer_forbidden: Vec<str> = ["socket", "connect", "bind", "listen", "openat"]
+            let rn = renderer_forbidden.len()
+            for i in 0..rn {
+                let sname = renderer_forbidden[i]
+                checks += 1u32
+                if has_syscall_name(policy.allow_syscalls.view_of(), sname) {
+                    violations.push("Linux Renderer seccomp must block ${sname}")
+                }
+            }
+            checks += 1u32
+            if !policy.landlock_rules.is_empty() {
+                violations.push("Linux Renderer must have zero Landlock filesystem allowances")
+            }
+        }
+        .Network => {
+            checks += 1u32
+            if has_syscall_name(policy.allow_syscalls.view_of(), "bind")
+                || has_syscall_name(policy.allow_syscalls.view_of(), "listen")
+                || has_syscall_name(policy.allow_syscalls.view_of(), "accept4")
+            {
+                violations.push("Linux Network seccomp must forbid inbound bind/listen/accept")
+            }
+            checks += 1u32
+            if !has_syscall_name(policy.allow_syscalls.view_of(), "socket")
+                || !has_syscall_name(policy.allow_syscalls.view_of(), "connect")
+            {
+                violations.push("Linux Network seccomp missing outbound socket/connect")
+            }
+        }
+        .Gpu => {
+            checks += 1u32
+            if has_syscall_name(policy.allow_syscalls.view_of(), "socket")
+                || has_syscall_name(policy.allow_syscalls.view_of(), "connect")
+            {
+                violations.push("Linux GPU seccomp must forbid network syscalls")
+            }
+        }
+    }
+
+    let ok = violations.is_empty()
+    PolicyAuditReport {
+        role: policy.role
+        target_os
+        passed: ok
+        checks_run: checks
+        violations: move violations
+    }
+}
+
+/// Audit a `WindowsAppContainerPolicy` descriptor against AppContainer and Job Object invariants.
+pub fn audit_windows_policy(policy: WindowsAppContainerPolicy) -> PolicyAuditReport {
+    let violations: Vec<str> = []
+    let checks: u32 = 0u32
+
+    checks += 1u32
+    if !policy.restricted_token {
+        violations.push("Windows sandbox must enforce restricted token")
+    }
+    checks += 1u32
+    if !policy.block_child_processes {
+        violations.push("Windows sandbox must prohibit child process creation")
+    }
+    checks += 1u32
+    if policy.allow_file_write || policy.allow_registry_write {
+        violations.push("Windows sandbox must forbid filesystem and registry writes")
+    }
+    checks += 1u32
+    if policy.job_limits.limit_active_process != 1u32 {
+        violations.push("Windows Job Object must enforce JOB_OBJECT_LIMIT_ACTIVE_PROCESS=1")
+    }
+    checks += 1u32
+    if policy.job_limits.memory_limit_mb == 0u32 || !policy.job_limits.kill_on_job_close {
+        violations.push("Windows Job Object must enforce memory limit and kill_on_job_close")
+    }
+
+    let dangerous_caps: Vec<str> = [
+        "broadFileSystemAccess",
+        "internetClientServer",
+        "privateNetworkClientServer",
+        "enterpriseAuthentication",
+        "documentsLibrary",
+    ]
+    let dn = dangerous_caps.len()
+    for i in 0..dn {
+        checks += 1u32
+        if has_str_item(policy.capabilities.view_of(), dangerous_caps[i]) {
+            violations.push("Windows AppContainer grants dangerous capability: ${dangerous_caps[i]}")
+        }
+    }
+
+    match policy.role {
+        .Renderer => {
+            checks += 1u32
+            if !policy.capabilities.is_empty() {
+                violations.push("Windows Renderer AppContainer must use zero-capability SID")
+            }
+            checks += 1u32
+            if policy.integrity_level != .Untrusted {
+                violations.push("Windows Renderer must run at Untrusted integrity level")
+            }
+            checks += 1u32
+            if !policy.disable_win32k_syscalls {
+                violations.push("Windows Renderer must disable Win32k syscalls")
+            }
+        }
+        .Network => {
+            checks += 1u32
+            if policy.capabilities.len() != 1u64 || policy.capabilities[0u64] != "internetClient" {
+                violations.push("Windows Network AppContainer must grant internetClient capability only")
+            }
+        }
+        .Gpu => {
+            checks += 1u32
+            if !policy.capabilities.is_empty() {
+                violations.push("Windows GPU AppContainer must not grant network/filesystem capabilities")
+            }
+        }
+    }
+
+    let ok = violations.is_empty()
+    PolicyAuditReport {
+        role: policy.role
+        target_os: .Windows
+        passed: ok
+        checks_run: checks
+        violations: move violations
+    }
+}
+
+/// Generate and audit the sandbox policy for `(role, target_os)`, guaranteeing zero dangerous privileges.
+pub fn audit_policy(role: SandboxRole, target_os: TargetOs) -> PolicyAuditReport {
+    match target_os {
+        .MacOs => audit_macos_sbpl(role, generate_macos_seatbelt(role))
+        .LinuxX86_64 => audit_linux_policy(linux_sandbox_policy(role, .X86_64))
+        .LinuxAarch64 => audit_linux_policy(linux_sandbox_policy(role, .Aarch64))
+        .Windows => audit_windows_policy(windows_appcontainer_policy(role))
+    }
+}
+
+/// Audit every `(SandboxRole, TargetOs)` matrix combination (12 combinations total).
+pub fn audit_all_policies() -> Vec<PolicyAuditReport> {
+    let roles: Vec<SandboxRole> = [.Renderer, .Network, .Gpu]
+    let targets: Vec<TargetOs> = [.MacOs, .LinuxX86_64, .LinuxAarch64, .Windows]
+    let reports: Vec<PolicyAuditReport> = []
+    let rn = roles.len()
+    let tn = targets.len()
+    for ri in 0..rn {
+        for ti in 0..tn {
+            reports.push(audit_policy(roles[ri], targets[ti]))
+        }
+    }
+    reports
+}
