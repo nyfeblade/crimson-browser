@@ -1,0 +1,480 @@
+/// Triple-Buffered Shared Framebuffer Ring Descriptor (`crimson.ipc`).
+/// Enforces a strict zero-copy slot state machine (`Free -> Writing -> Ready -> Presenting -> Free`)
+/// with monotonic generation counters, damage-rect tracking, and overflow-checked pixel budgets
+/// so a compromised renderer cannot forge an out-of-bounds shared framebuffer header.
+namespace crimson.ipc
+
+pub const FRAME_RING_SLOTS: u8 = 3u8
+pub const MAX_FRAMEBUFFER_WIDTH: u32 = 16384u32
+pub const MAX_FRAMEBUFFER_HEIGHT: u32 = 16384u32
+pub const DEFAULT_SLOT_PIXEL_BUDGET_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const HARD_MAX_SLOT_PIXEL_BUDGET_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+pub const MAX_RING_DIRTY_RECTS: u64 = 256u64
+
+@derive(Copy, Eq, Show)
+pub enum SlotState {
+    Free
+    Writing
+    Ready
+    Presenting
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameRingError {
+    InvalidSlotIndex(u8)
+    InvalidDimensions { width: u32, height: u32 }
+    StrideTooSmall { stride_bytes: u32, min_stride_bytes: u32 }
+    PixelBudgetExceeded { required_bytes: u64, budget_bytes: u64 }
+    RegionOutOfBounds { offset_bytes: u64, required_bytes: u64, region_bytes: u64 }
+    DirtyRectOutOfBounds { x: u32, y: u32, width: u32, height: u32 }
+    TooManyDirtyRects { count: u64, max: u64 }
+    InvalidStateTransition { slot_idx: u8, from: SlotState, expected: SlotState }
+    GenerationMismatch { expected: u64, actual: u64 }
+    NoFreeSlot
+    NoReadySlot
+    PresentSlotBusy(u8)
+    UnexpectedMessage
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameRingCheck {
+    Valid { byte_len: u64, stride_bytes: u32 }
+    Invalid(FrameRingError)
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameSlotLease {
+    pub slot_idx: u8
+    pub generation: u64
+    pub offset_bytes: u64
+    pub capacity_bytes: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameSlotAcquireResult {
+    Acquired(FrameSlotLease)
+    Err(FrameRingError)
+}
+
+@derive(Eq, Show)
+pub struct FrameSlotDescriptor {
+    pub slot_idx: u8
+    pub state: SlotState
+    pub generation: u64
+    pub frame_seq: u64
+    pub offset_bytes: u64
+    pub capacity_bytes: u64
+    pub width: u32
+    pub height: u32
+    pub stride_bytes: u32
+    pub byte_len: u64
+    pub dirty_rects: Vec<DirtyRect>
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameSlotCommitResult {
+    Committed { slot_idx: u8, frame_seq: u64, generation: u64, byte_len: u64 }
+    Err(FrameRingError)
+}
+
+@derive(Eq, Show)
+pub enum FrameSlotPresentResult {
+    Presenting(FrameSlotDescriptor)
+    Err(FrameRingError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameSlotReleaseResult {
+    Released { slot_idx: u8, generation: u64 }
+    Err(FrameRingError)
+}
+
+pub struct FramebufferRing {
+    pub tab_id: u32
+    pub ring_id: u64
+    pub slot_budget_bytes: u64
+    pub total_region_bytes: u64
+    pub slots: Vec<FrameSlotDescriptor>
+    pub next_generation: u64
+    pub next_frame_seq: u64
+    pub latest_ready_slot: Option<u8>
+    pub presenting_slot: Option<u8>
+    pub frames_committed: u64
+    pub frames_presented: u64
+    pub frames_dropped: u64
+}
+
+/// Strictly validate `(width, height, stride_bytes)` against dimension caps, integer overflow,
+/// and `max_budget_bytes`. Never overflows `u32` or `u64` even on `u32::MAX` forged headers.
+pub fn checked_framebuffer_bytes(
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    max_budget_bytes: u64
+) -> FrameRingCheck {
+    if width == 0u32 || height == 0u32 {
+        return .Invalid(.InvalidDimensions { width, height })
+    }
+    if width > MAX_FRAMEBUFFER_WIDTH || height > MAX_FRAMEBUFFER_HEIGHT {
+        return .Invalid(.InvalidDimensions { width, height })
+    }
+    let budget = if max_budget_bytes > HARD_MAX_SLOT_PIXEL_BUDGET_BYTES {
+        HARD_MAX_SLOT_PIXEL_BUDGET_BYTES
+    } else {
+        max_budget_bytes
+    }
+    let min_stride_u64 = width.to_u64() * 4u64
+    let min_stride = min_stride_u64.to_u32()
+    let eff_stride = if stride_bytes == 0u32 { min_stride } else { stride_bytes }
+    if eff_stride < min_stride {
+        return .Invalid(.StrideTooSmall { stride_bytes: eff_stride, min_stride_bytes: min_stride })
+    }
+    // Guard against stride * height overflow in u64 (height <= 16384 and stride <= u32::MAX -> fits u64 safely,
+    // and we also verify via division check before multiplying).
+    let eff_stride_u64 = eff_stride.to_u64()
+    let height_u64 = height.to_u64()
+    if eff_stride_u64 > budget / height_u64 {
+        let req = if height_u64 > 0u64 && eff_stride_u64 <= 0xFFFFFFFFFFFFFFFFu64 / height_u64 {
+            eff_stride_u64 * height_u64
+        } else {
+            0xFFFFFFFFFFFFFFFFu64
+        }
+        return .Invalid(.PixelBudgetExceeded { required_bytes: req, budget_bytes: budget })
+    }
+    let byte_len = eff_stride_u64 * height_u64
+    if byte_len > budget {
+        return .Invalid(.PixelBudgetExceeded { required_bytes: byte_len, budget_bytes: budget })
+    }
+    .Valid { byte_len, stride_bytes: eff_stride }
+}
+
+/// Validate all damage rectangles lie within `[0..width, 0..height]` without 32-bit wraparound.
+pub fn validate_dirty_rects(width: u32, height: u32, rects: [DirtyRect]) -> Option<FrameRingError> {
+    let n = rects.len()
+    if n > MAX_RING_DIRTY_RECTS {
+        return .Some(.TooManyDirtyRects { count: n, max: MAX_RING_DIRTY_RECTS })
+    }
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    for i in 0..n {
+        let r = rects[i]
+        let rx_end = r.x.to_u64() + r.width.to_u64()
+        let ry_end = r.y.to_u64() + r.height.to_u64()
+        if rx_end > w64 || ry_end > h64 {
+            return .Some(.DirtyRectOutOfBounds { x: r.x, y: r.y, width: r.width, height: r.height })
+        }
+    }
+    .None
+}
+
+/// Compute the minimal bounding rectangle covering all dirty rects, or full frame if empty.
+pub fn bounding_dirty_rect(width: u32, height: u32, rects: [DirtyRect]) -> DirtyRect {
+    let n = rects.len()
+    if n == 0u64 {
+        return DirtyRect { x: 0u32, y: 0u32, width, height }
+    }
+    let min_x = rects[0u64].x.to_u64()
+    let min_y = rects[0u64].y.to_u64()
+    let max_x = min_x + rects[0u64].width.to_u64()
+    let max_y = min_y + rects[0u64].height.to_u64()
+    for i in 1..n {
+        let r = rects[i]
+        let rx0 = r.x.to_u64()
+        let ry0 = r.y.to_u64()
+        let rx1 = rx0 + r.width.to_u64()
+        let ry1 = ry0 + r.height.to_u64()
+        if rx0 < min_x { min_x = rx0 }
+        if ry0 < min_y { min_y = ry0 }
+        if rx1 > max_x { max_x = rx1 }
+        if ry1 > max_y { max_y = ry1 }
+    }
+    let clamped_max_x = if max_x > width.to_u64() { width.to_u64() } else { max_x }
+    let clamped_max_y = if max_y > height.to_u64() { height.to_u64() } else { max_y }
+    let bw = if clamped_max_x > min_x { (clamped_max_x - min_x).to_u32() } else { 0u32 }
+    let bh = if clamped_max_y > min_y { (clamped_max_y - min_y).to_u32() } else { 0u32 }
+    DirtyRect { x: min_x.to_u32(), y: min_y.to_u32(), width: bw, height: bh }
+}
+
+priv fn clone_slot_desc(s: FrameSlotDescriptor) -> FrameSlotDescriptor {
+    FrameSlotDescriptor {
+        slot_idx: s.slot_idx
+        state: s.state
+        generation: s.generation
+        frame_seq: s.frame_seq
+        offset_bytes: s.offset_bytes
+        capacity_bytes: s.capacity_bytes
+        width: s.width
+        height: s.height
+        stride_bytes: s.stride_bytes
+        byte_len: s.byte_len
+        dirty_rects: s.dirty_rects.clone()
+    }
+}
+
+/// Construct a triple-buffered shared framebuffer ring descriptor for `tab_id`.
+pub fn FramebufferRing.new(tab_id: u32, ring_id: u64, slot_budget_bytes: u64) -> FramebufferRing {
+    let clamped_budget = if slot_budget_bytes == 0u64 {
+        DEFAULT_SLOT_PIXEL_BUDGET_BYTES
+    } else if slot_budget_bytes > HARD_MAX_SLOT_PIXEL_BUDGET_BYTES {
+        HARD_MAX_SLOT_PIXEL_BUDGET_BYTES
+    } else {
+        slot_budget_bytes
+    }
+    let slots: Vec<FrameSlotDescriptor> = []
+    for i in 0..3u64 {
+        slots.push(FrameSlotDescriptor {
+            slot_idx: i.to_u8()
+            state: .Free
+            generation: 0u64
+            frame_seq: 0u64
+            offset_bytes: i * clamped_budget
+            capacity_bytes: clamped_budget
+            width: 0u32
+            height: 0u32
+            stride_bytes: 0u32
+            byte_len: 0u64
+            dirty_rects: []
+        })
+    }
+    FramebufferRing {
+        tab_id
+        ring_id
+        slot_budget_bytes: clamped_budget
+        total_region_bytes: clamped_budget * 3u64
+        slots: move slots
+        next_generation: 1u64
+        next_frame_seq: 1u64
+        latest_ready_slot: .None
+        presenting_slot: .None
+        frames_committed: 0u64
+        frames_presented: 0u64
+        frames_dropped: 0u64
+    }
+}
+
+/// Validate a proposed framebuffer header against slot bounds, pixel budget, and damage rectangles.
+pub fn FramebufferRing.validate_header(
+    ring: FramebufferRing,
+    slot_idx: u8,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    dirty_rects: [DirtyRect]
+) -> FrameRingCheck {
+    if slot_idx >= FRAME_RING_SLOTS {
+        return .Invalid(.InvalidSlotIndex(slot_idx))
+    }
+    let slot = ring.slots[slot_idx.to_u64()]
+    match checked_framebuffer_bytes(width, height, stride_bytes, slot.capacity_bytes) {
+        .Invalid(err) => .Invalid(err)
+        .Valid { byte_len, stride_bytes: eff_stride } => {
+            if slot.offset_bytes > ring.total_region_bytes
+                || byte_len > ring.total_region_bytes - slot.offset_bytes
+            {
+                return .Invalid(.RegionOutOfBounds {
+                    offset_bytes: slot.offset_bytes
+                    required_bytes: byte_len
+                    region_bytes: ring.total_region_bytes
+                })
+            }
+            if validate_dirty_rects(width, height, dirty_rects) is .Some(derr) {
+                return .Invalid(derr)
+            }
+            .Valid { byte_len, stride_bytes: eff_stride }
+        }
+    }
+}
+
+/// Acquire a `Free` slot for zero-copy rendering (`Free -> Writing`), incrementing its generation counter.
+/// In mailbox triple-buffering, if no `Free` slot exists, an unpresented superseded `Ready` slot
+/// may be recycled cleanly without disturbing any `Presenting` or active `Writing` slot.
+pub fn FramebufferRing.acquire_write_slot(mut ring: FramebufferRing) -> FrameSlotAcquireResult {
+    let chosen: Option<u64> = .None
+    for i in 0..3u64 {
+        if ring.slots[i].state == .Free {
+            chosen = .Some(i)
+            break
+        }
+    }
+    if chosen is .None {
+        // Recycle an unpresented Ready slot (mailbox triple-buffering overwrite).
+        for i in 0..3u64 {
+            if ring.slots[i].state == .Ready {
+                chosen = .Some(i)
+                if ring.latest_ready_slot == .Some(i.to_u8()) {
+                    ring.latest_ready_slot = .None
+                }
+                ring.frames_dropped += 1u64
+                break
+            }
+        }
+    }
+    let .Some(idx) = chosen else {
+        return .Err(.NoFreeSlot)
+    }
+    let gen = ring.next_generation
+    ring.next_generation += 1u64
+    ring.slots[idx].state = .Writing
+    ring.slots[idx].generation = gen
+    ring.slots[idx].dirty_rects.clear()
+    .Acquired(FrameSlotLease {
+        slot_idx: idx.to_u8()
+        generation: gen
+        offset_bytes: ring.slots[idx].offset_bytes
+        capacity_bytes: ring.slots[idx].capacity_bytes
+    })
+}
+
+/// Commit a finished renderer frame (`Writing -> Ready`) after verifying generation, dimensions,
+/// overflow-safe pixel budget, shared-memory bounds, and damage rectangles.
+pub fn FramebufferRing.commit_write(
+    mut ring: FramebufferRing,
+    slot_idx: u8,
+    expected_gen: u64,
+    width: u32,
+    height: u32,
+    stride_bytes: u32,
+    dirty_rects: Vec<DirtyRect>
+) -> FrameSlotCommitResult {
+    if slot_idx >= FRAME_RING_SLOTS {
+        return .Err(.InvalidSlotIndex(slot_idx))
+    }
+    let idx = slot_idx.to_u64()
+    if ring.slots[idx].state != .Writing {
+        return .Err(.InvalidStateTransition {
+            slot_idx
+            from: ring.slots[idx].state
+            expected: .Writing
+        })
+    }
+    if ring.slots[idx].generation != expected_gen {
+        return .Err(.GenerationMismatch {
+            expected: ring.slots[idx].generation
+            actual: expected_gen
+        })
+    }
+    match ring.validate_header(slot_idx, width, height, stride_bytes, dirty_rects.view_of()) {
+        .Invalid(err) => .Err(err)
+        .Valid { byte_len, stride_bytes: eff_stride } => {
+            // If an older Ready frame was never presented, supersede and free it.
+            if ring.latest_ready_slot is .Some(old_ready) {
+                let old_i = old_ready.to_u64()
+                if old_ready != slot_idx && ring.slots[old_i].state == .Ready {
+                    ring.slots[old_i].state = .Free
+                    ring.slots[old_i].dirty_rects.clear()
+                    ring.frames_dropped += 1u64
+                }
+            }
+            let seq = ring.next_frame_seq
+            ring.next_frame_seq += 1u64
+            ring.slots[idx].state = .Ready
+            ring.slots[idx].frame_seq = seq
+            ring.slots[idx].width = width
+            ring.slots[idx].height = height
+            ring.slots[idx].stride_bytes = eff_stride
+            ring.slots[idx].byte_len = byte_len
+            ring.slots[idx].dirty_rects = dirty_rects.clone()
+            ring.latest_ready_slot = .Some(slot_idx)
+            ring.frames_committed += 1u64
+            .Committed { slot_idx, frame_seq: seq, generation: expected_gen, byte_len }
+        }
+    }
+}
+
+/// Abort an in-progress write (`Writing -> Free`) so the slot returns cleanly to the pool.
+pub fn FramebufferRing.abort_write(
+    mut ring: FramebufferRing,
+    slot_idx: u8,
+    expected_gen: u64
+) -> FrameSlotReleaseResult {
+    if slot_idx >= FRAME_RING_SLOTS {
+        return .Err(.InvalidSlotIndex(slot_idx))
+    }
+    let idx = slot_idx.to_u64()
+    if ring.slots[idx].state != .Writing {
+        return .Err(.InvalidStateTransition {
+            slot_idx
+            from: ring.slots[idx].state
+            expected: .Writing
+        })
+    }
+    if ring.slots[idx].generation != expected_gen {
+        return .Err(.GenerationMismatch {
+            expected: ring.slots[idx].generation
+            actual: expected_gen
+        })
+    }
+    ring.slots[idx].state = .Free
+    ring.slots[idx].dirty_rects.clear()
+    .Released { slot_idx, generation: expected_gen }
+}
+
+/// Transition the latest `Ready` slot into `Presenting` for zero-copy compositor scanout.
+pub fn FramebufferRing.acquire_present_slot(mut ring: FramebufferRing) -> FrameSlotPresentResult {
+    if ring.presenting_slot is .Some(busy_idx) {
+        return .Err(.PresentSlotBusy(busy_idx))
+    }
+    let .Some(ready_idx) = ring.latest_ready_slot else {
+        return .Err(.NoReadySlot)
+    }
+    let idx = ready_idx.to_u64()
+    if ring.slots[idx].state != .Ready {
+        return .Err(.InvalidStateTransition {
+            slot_idx: ready_idx
+            from: ring.slots[idx].state
+            expected: .Ready
+        })
+    }
+    ring.slots[idx].state = .Presenting
+    ring.latest_ready_slot = .None
+    ring.presenting_slot = .Some(ready_idx)
+    ring.frames_presented += 1u64
+    .Presenting(clone_slot_desc(ring.slots[idx]))
+}
+
+/// Complete scanout and return the `Presenting` slot to `Free` (`Presenting -> Free`).
+pub fn FramebufferRing.finish_present(
+    mut ring: FramebufferRing,
+    slot_idx: u8,
+    expected_gen: u64
+) -> FrameSlotReleaseResult {
+    if slot_idx >= FRAME_RING_SLOTS {
+        return .Err(.InvalidSlotIndex(slot_idx))
+    }
+    let idx = slot_idx.to_u64()
+    if ring.slots[idx].state != .Presenting {
+        return .Err(.InvalidStateTransition {
+            slot_idx
+            from: ring.slots[idx].state
+            expected: .Presenting
+        })
+    }
+    if ring.slots[idx].generation != expected_gen {
+        return .Err(.GenerationMismatch {
+            expected: ring.slots[idx].generation
+            actual: expected_gen
+        })
+    }
+    ring.slots[idx].state = .Free
+    ring.slots[idx].dirty_rects.clear()
+    if ring.presenting_slot == .Some(slot_idx) {
+        ring.presenting_slot = .None
+    }
+    .Released { slot_idx, generation: expected_gen }
+}
+
+/// Return a snapshot copy of slot `slot_idx`.
+pub fn FramebufferRing.slot_snapshot(ring: FramebufferRing, slot_idx: u8) -> Option<FrameSlotDescriptor> {
+    if slot_idx >= FRAME_RING_SLOTS { return .None }
+    .Some(clone_slot_desc(ring.slots[slot_idx.to_u64()]))
+}
+
+/// Validate a `RenderFrameReady` IPC message header against this ring's strict bounds and pixel budget.
+pub fn FramebufferRing.validate_ipc_frame_ready(ring: FramebufferRing, msg: IpcMessage) -> FrameRingCheck {
+    match msg {
+        .RenderFrameReady { slot_idx, width, height, dirty_rects, .. } => {
+            ring.validate_header(slot_idx, width, height, 0u32, dirty_rects.view_of())
+        }
+        _ => .Invalid(.UnexpectedMessage)
+    }
+}

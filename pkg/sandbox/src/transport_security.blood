@@ -1,0 +1,1175 @@
+/// Transport Security, Mixed-Content Blocker, CSP Level 3 Evaluator & TLS Policy Validator (`crimson.sandbox`).
+/// Pure `caps: []`, zero `unsafe`.
+/// Note on cryptographic boundaries: TLS policy validation enforces protocol version floors,
+/// AEAD/PFS cipher strength, validity windows, SAN hostname matching, Certificate Transparency,
+/// and SPKI pin policy while delegating all raw cryptographic primitives (X.509 signature
+/// verification, handshake key exchange, AEAD encryption, SCT signature checks) to audited OS
+/// or Blood TLS stacks.
+namespace crimson.sandbox
+
+// ============================================================================
+// 1. HSTS Preload & Dynamic Store (RFC 6797)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum SubdomainScope {
+    ExactHostOnly
+    IncludeSubdomains
+}
+
+@derive(Copy, Eq, Show)
+pub enum HstsUpdateStatus {
+    Stored
+    Removed
+    IgnoredInsecureTransport
+    InvalidHeader
+    IgnoredIpLiteral
+}
+
+@derive(Eq, Show)
+pub enum HstsUpgradeResult {
+    Upgraded(str)
+    Unchanged(str)
+}
+
+@derive(Eq, Show)
+pub struct HstsEntry {
+    pub host: str
+    pub expires_at_sec: u64
+    pub include_subdomains: bool
+    pub preloaded: bool
+}
+
+@derive(Eq, Show)
+pub struct HstsHeaderUpdate {
+    pub host: str
+    pub header_value: str
+    pub now_sec: u64
+    pub via_https: bool
+}
+
+pub struct HstsStore {
+    pub entries: Vec<HstsEntry>
+}
+
+priv fn normalize_hsts_host(raw: str) -> str {
+    strip_trailing_dots(crimson.core.ascii_lower(raw.trim()))
+}
+
+priv fn is_ip_host(host: str) -> bool {
+    is_ipv4_host(host) || host.starts_with("[") || host.contains(":")
+}
+
+priv fn find_hsts_index(store: HstsStore, host: str) -> Option<u64> {
+    let n = store.entries.len()
+    for i in 0..n {
+        if store.entries[i].host == host {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Construct an empty HSTS store (no preloaded domains).
+pub fn HstsStore.empty() -> HstsStore {
+    HstsStore { entries: [] }
+}
+
+/// Construct an HSTS store seeded with built-in high-value preload entries.
+pub fn HstsStore.with_preloads() -> HstsStore {
+    let store = HstsStore.empty()
+    let preloads: Vec<str> = [
+        "google.com",
+        "github.com",
+        "mozilla.org",
+        "cloudflare.com",
+        "chromium.org",
+        "gmail.com",
+    ]
+    for i in 0..preloads.len() {
+        let _ = store.add_preload(preloads[i], .IncludeSubdomains)
+    }
+    store
+}
+
+/// Insert an immutable preloaded HSTS entry for `raw_host`.
+pub fn HstsStore.add_preload(mut store: HstsStore, raw_host: str, scope: SubdomainScope) -> bool {
+    let host = normalize_hsts_host(raw_host)
+    if host.is_empty() || is_ip_host(host) {
+        return false
+    }
+    let inc = scope == .IncludeSubdomains
+    if find_hsts_index(store, host) is .Some(idx) {
+        store.entries[idx].preloaded = true
+        store.entries[idx].include_subdomains = inc
+        store.entries[idx].expires_at_sec = 0xFFFFFFFFFFFFFFFFu64
+        return true
+    }
+    store.entries.push(HstsEntry {
+        host
+        expires_at_sec: 0xFFFFFFFFFFFFFFFFu64
+        include_subdomains: inc
+        preloaded: true
+    })
+    true
+}
+
+priv fn strip_optional_quotes(raw: str) -> str {
+    let t = raw.trim()
+    let n = t.len()
+    if n >= 2u64 && t.byte(0u64) == 34u8 && t.byte(n - 1u64) == 34u8 {
+        // Safe char boundary: byte 34u8 is ASCII '"'.
+        t[1..n - 1u64].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_strict_u64(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    let n = t.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let b = t.byte(i)
+        if !crimson.core.is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - 48u8).to_u64()
+        if acc > (0xFFFFFFFFFFFFFFFFu64 - d) / 10u64 {
+            return .Some(0xFFFFFFFFFFFFFFFFu64)
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parse and apply an RFC 6797 `Strict-Transport-Security` response header.
+/// Ignores headers received over non-HTTPS transports and IP-literal hosts per RFC 6797 Section 8.1.
+pub fn HstsStore.process_header(mut store: HstsStore, update: HstsHeaderUpdate) -> HstsUpdateStatus {
+    if !update.via_https {
+        return .IgnoredInsecureTransport
+    }
+    let host = normalize_hsts_host(update.host)
+    if host.is_empty() || is_ip_host(host) {
+        return .IgnoredIpLiteral
+    }
+
+    let max_age: Option<u64> = .None
+    let include_subdomains = false
+    let parts = update.header_value.split(";")
+    for raw_dir in parts {
+        let dir = raw_dir.trim()
+        if dir.is_empty() {
+            // skip empty segments
+        } else {
+            let eq_pos: Option<u64> = .None
+            for i in 0..dir.len() {
+                if dir.byte(i) == 61u8 {
+                    eq_pos = .Some(i)
+                    break
+                }
+            }
+            if eq_pos is .Some(ep) {
+                // Safe char boundary: byte 61u8 is ASCII '='.
+                let name = crimson.core.ascii_lower(dir[0..ep].trim())
+                let val = strip_optional_quotes(dir[ep + 1u64..dir.len()])
+                if name == "max-age" {
+                    if max_age is .Some(_) {
+                        // Duplicate max-age directive invalidates header per RFC 6797 Section 6.1.
+                        return .InvalidHeader
+                    }
+                    let .Some(parsed) = parse_strict_u64(val) else {
+                        return .InvalidHeader
+                    }
+                    max_age = .Some(parsed)
+                }
+            } else {
+                let name = crimson.core.ascii_lower(dir)
+                if name == "includesubdomains" {
+                    include_subdomains = true
+                }
+            }
+        }
+    }
+
+    let .Some(delta) = max_age else {
+        return .InvalidHeader
+    }
+
+    if delta == 0u64 {
+        if find_hsts_index(store, host) is .Some(idx) {
+            if !store.entries[idx].preloaded {
+                // Remove dynamic entry by setting expiry to 0.
+                store.entries[idx].expires_at_sec = 0u64
+                return .Removed
+            }
+        }
+        return .Removed
+    }
+
+    let expires = if update.now_sec > 0xFFFFFFFFFFFFFFFFu64 - delta {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        update.now_sec + delta
+    }
+
+    if find_hsts_index(store, host) is .Some(idx) {
+        if !store.entries[idx].preloaded {
+            store.entries[idx].expires_at_sec = expires
+            store.entries[idx].include_subdomains = include_subdomains
+        }
+        return .Stored
+    }
+    store.entries.push(HstsEntry {
+        host
+        expires_at_sec: expires
+        include_subdomains
+        preloaded: false
+    })
+    .Stored
+}
+
+priv fn entry_active_at(e: HstsEntry, now_sec: u64) -> bool {
+    e.preloaded || now_sec < e.expires_at_sec
+}
+
+/// Return true if `raw_host` is covered by an active exact or `includeSubDomains` HSTS policy at `now_sec`.
+pub fn HstsStore.is_hsts_host(store: HstsStore, raw_host: str, now_sec: u64) -> bool {
+    let host = normalize_hsts_host(raw_host)
+    if host.is_empty() || is_ip_host(host) {
+        return false
+    }
+    // Check exact host match first.
+    if find_hsts_index(store, host) is .Some(idx) {
+        if entry_active_at(store.entries[idx], now_sec) {
+            return true
+        }
+    }
+    // Walk superdomains for active `includeSubDomains` entries.
+    let n = host.len()
+    for i in 0..n {
+        if host.byte(i) == 46u8 && i + 1u64 < n {
+            // Safe char boundary: byte 46u8 is ASCII '.'.
+            let parent = host[i + 1u64..n].clone()
+            if find_hsts_index(store, parent) is .Some(pidx) {
+                let pe = store.entries[pidx]
+                if pe.include_subdomains && entry_active_at(pe, now_sec) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn upgrade_http_url_to_https(u: crimson.core.Url) -> str {
+    let new_scheme = if u.scheme == "ws" { "wss" } else { "https" }
+    let new_port = if u.port == 80u16 { 0u16 } else { u.port }
+    let upgraded = crimson.core.Url {
+        scheme: new_scheme
+        host: u.host.clone()
+        port: new_port
+        path: u.path.clone()
+        query: u.query.clone()
+        fragment: u.fragment.clone()
+    }
+    upgraded.to_string()
+}
+
+/// Upgrade an `http://` (or `ws://`) URL to `https://` (`wss://`) if covered by an active HSTS policy.
+pub fn HstsStore.upgrade_url(store: HstsStore, raw_url: str, now_sec: u64) -> HstsUpgradeResult {
+    let trimmed = raw_url.trim()
+    if !has_scheme_prefix(trimmed) {
+        return .Unchanged(raw_url.clone())
+    }
+    let .Some(u) = crimson.core.Url.parse(trimmed) else {
+        return .Unchanged(raw_url.clone())
+    }
+    if u.scheme != "http" && u.scheme != "ws" {
+        return .Unchanged(raw_url.clone())
+    }
+    if store.is_hsts_host(u.host, now_sec) {
+        .Upgraded(upgrade_http_url_to_https(u))
+    } else {
+        .Unchanged(raw_url.clone())
+    }
+}
+
+/// Prune expired dynamic HSTS entries, keeping immutable preloads intact.
+pub fn HstsStore.prune_expired(mut store: HstsStore, now_sec: u64) -> u32 {
+    let kept: Vec<HstsEntry> = []
+    let removed: u32 = 0u32
+    let n = store.entries.len()
+    for i in 0..n {
+        let e = store.entries[i]
+        if entry_active_at(e, now_sec) {
+            kept.push(HstsEntry {
+                host: e.host.clone()
+                expires_at_sec: e.expires_at_sec
+                include_subdomains: e.include_subdomains
+                preloaded: e.preloaded
+            })
+        } else {
+            removed += 1u32
+        }
+    }
+    store.entries = move kept
+    removed
+}
+
+// ============================================================================
+// 2. Mixed-Content Blocker (W3C Mixed Content Level 2)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ResourceContext {
+    Script
+    Stylesheet
+    Xhr
+    Fetch
+    Iframe
+    Object
+    WebSocket
+    Font
+    Worker
+    FormAction
+    Image
+    Audio
+    Video
+}
+
+@derive(Copy, Eq, Show)
+pub enum MixedContentCategory {
+    ActiveBlockable
+    PassiveUpgradeable
+}
+
+@derive(Copy, Eq, Show)
+pub enum PassiveMixedPolicy {
+    AutoUpgradeToHttps
+    BlockAll
+    AllowPassive
+}
+
+@derive(Eq, Show)
+pub enum MixedContentDecision {
+    Allow
+    UpgradeToHttps(str)
+    Block(str)
+}
+
+@derive(Eq, Show)
+pub struct MixedContentRequest {
+    pub page_url: str
+    pub resource_url: str
+    pub context: ResourceContext
+    pub passive_policy: PassiveMixedPolicy = .AutoUpgradeToHttps
+}
+
+/// Classify a resource context as Active (blockable) vs Passive (upgradeable) per W3C Mixed Content Level 2.
+pub fn classify_mixed_content_context(ctx: ResourceContext) -> MixedContentCategory {
+    match ctx {
+        .Image => .PassiveUpgradeable
+        .Audio => .PassiveUpgradeable
+        .Video => .PassiveUpgradeable
+        _ => .ActiveBlockable
+    }
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    let h = strip_trailing_dots(crimson.core.ascii_lower(host.trim()))
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "127.0.0.1"
+        || h == "[::1]"
+        || h == "::1"
+}
+
+/// Return true if `raw_url` is a potentially trustworthy URL per W3C Secure Contexts.
+pub fn is_potentially_trustworthy_url(raw_url: str) -> bool {
+    let trimmed = raw_url.trim()
+    if !has_scheme_prefix(trimmed) {
+        return false
+    }
+    let lowered = crimson.core.ascii_lower(trimmed)
+    if lowered.starts_with("about:") || lowered.starts_with("data:") || lowered.starts_with("blob:") {
+        return true
+    }
+    let .Some(u) = crimson.core.Url.parse(trimmed) else {
+        return false
+    }
+    if u.scheme == "https" || u.scheme == "wss" {
+        return true
+    }
+    if (u.scheme == "http" || u.scheme == "ws") && is_loopback_host(u.host) {
+        return true
+    }
+    false
+}
+
+/// Evaluate W3C Mixed Content Level 2 policy for a subresource loaded by `page_url`.
+pub fn evaluate_mixed_content(req: MixedContentRequest) -> MixedContentDecision {
+    let page_trimmed = req.page_url.trim()
+    if !has_scheme_prefix(page_trimmed) {
+        return .Allow
+    }
+    let .Some(page) = crimson.core.Url.parse(page_trimmed) else {
+        return .Allow
+    }
+    // Only HTTPS/WSS secure pages trigger mixed-content checks.
+    if page.scheme != "https" && page.scheme != "wss" {
+        return .Allow
+    }
+    if is_potentially_trustworthy_url(req.resource_url) {
+        return .Allow
+    }
+    let res_trimmed = req.resource_url.trim()
+    let .Some(res) = crimson.core.Url.parse(res_trimmed) else {
+        return .Block("mixed-content: malformed insecure subresource URL")
+    }
+    if res.scheme != "http" && res.scheme != "ws" {
+        return .Block("mixed-content: non-trustworthy subresource scheme ${res.scheme}")
+    }
+
+    match classify_mixed_content_context(req.context) {
+        .ActiveBlockable => .Block("mixed-content: blocked active insecure subresource on HTTPS page")
+        .PassiveUpgradeable => {
+            match req.passive_policy {
+                .AutoUpgradeToHttps => .UpgradeToHttps(upgrade_http_url_to_https(res))
+                .BlockAll => .Block("mixed-content: blocked passive insecure subresource under strict policy")
+                .AllowPassive => .Allow
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Content Security Policy (CSP) Level 3 Evaluator
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CspDirective {
+    DefaultSrc
+    ScriptSrc
+    StyleSrc
+    ImgSrc
+    ConnectSrc
+    FrameAncestors
+    FontSrc
+    FrameSrc
+    ObjectSrc
+    MediaSrc
+}
+
+@derive(Eq, Show)
+pub enum CspSource {
+    None
+    SelfOrigin
+    UnsafeInline
+    Nonce(str)
+    WildcardAll
+    Scheme(str)
+    Host {
+        scheme: Option<str>
+        host: str
+        subdomain_wildcard: bool
+        port: Option<u16>
+        any_port: bool
+        path_prefix: Option<str>
+    }
+}
+
+@derive(Eq, Show)
+pub struct CspDirectiveEntry {
+    pub directive: CspDirective
+    pub sources: Vec<CspSource>
+}
+
+@derive(Eq, Show)
+pub struct CspPolicy {
+    pub directives: Vec<CspDirectiveEntry>
+    pub upgrade_insecure_requests: bool
+    pub block_all_mixed_content: bool
+}
+
+@derive(Eq, Show)
+pub enum CspDecision {
+    Allow
+    Block { directive: CspDirective, reason: str }
+}
+
+@derive(Eq, Show)
+pub struct CspCheckRequest {
+    pub document_url: str
+    pub directive: CspDirective
+    pub target_url: str = ""
+    pub inline_content: bool = false
+    pub nonce: str = ""
+}
+
+priv fn parse_csp_directive_name(name: str) -> Option<CspDirective> {
+    let lower = crimson.core.ascii_lower(name.trim())
+    if lower == "default-src" {
+        .Some(.DefaultSrc)
+    } else if lower == "script-src" {
+        .Some(.ScriptSrc)
+    } else if lower == "style-src" {
+        .Some(.StyleSrc)
+    } else if lower == "img-src" {
+        .Some(.ImgSrc)
+    } else if lower == "connect-src" {
+        .Some(.ConnectSrc)
+    } else if lower == "frame-ancestors" {
+        .Some(.FrameAncestors)
+    } else if lower == "font-src" {
+        .Some(.FontSrc)
+    } else if lower == "frame-src" {
+        .Some(.FrameSrc)
+    } else if lower == "object-src" {
+        .Some(.ObjectSrc)
+    } else if lower == "media-src" {
+        .Some(.MediaSrc)
+    } else {
+        .None
+    }
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(s.byte(i)) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !crimson.core.is_ascii_whitespace(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            // Safe char boundaries: both start and i are delimited by ASCII whitespace or string ends.
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn find_ascii_byte(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_csp_source_token(raw_tok: str) -> Option<CspSource> {
+    let tok = raw_tok.trim()
+    let n = tok.len()
+    if n == 0u64 { return .None }
+    let lower = crimson.core.ascii_lower(tok)
+
+    if lower == "'none'" {
+        return .Some(.None)
+    }
+    if lower == "'self'" {
+        return .Some(.SelfOrigin)
+    }
+    if lower == "'unsafe-inline'" {
+        return .Some(.UnsafeInline)
+    }
+    if lower.starts_with("'nonce-") && tok.ends_with("'") && n > 8u64 {
+        // Preserve original case of base64/nonce token! Safe ASCII boundaries: `'nonce-` (7 bytes), `'` (1 byte).
+        let nonce_val = tok[7..n - 1u64].clone()
+        if !nonce_val.is_empty() {
+            return .Some(.Nonce(nonce_val))
+        }
+        return .None
+    }
+    if tok == "*" {
+        return .Some(.WildcardAll)
+    }
+    // Scheme source like `https:`, `data:`, `blob:`, `wss:`
+    if n >= 2u64 && lower.ends_with(":") {
+        let sc = lower[0..n - 1u64].clone()
+        let valid = crimson.core.is_ascii_alpha(sc.byte(0u64))
+        for i in 1..sc.len() {
+            let b = sc.byte(i)
+            if !(crimson.core.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+                valid = false
+            }
+        }
+        if valid {
+            return .Some(.Scheme(sc))
+        }
+    }
+    // Ignore other quoted keywords (e.g. 'strict-dynamic', 'unsafe-eval', 'sha256-...') safely.
+    if tok.starts_with("'") && tok.ends_with("'") {
+        return .None
+    }
+
+    // Host source: `[scheme://]host[:port|*][/path]`
+    let scheme_opt: Option<str> = .None
+    let rest = tok.clone()
+    if find_ascii_byte(rest, 58u8, 0u64) is .Some(cp) {
+        if cp + 2u64 < rest.len() && rest.byte(cp + 1u64) == 47u8 && rest.byte(cp + 2u64) == 47u8 {
+            scheme_opt = .Some(crimson.core.ascii_lower(rest[0..cp].clone()))
+            rest = rest[cp + 3u64..rest.len()].clone()
+        }
+    }
+    let path_opt: Option<str> = .None
+    if find_ascii_byte(rest, 47u8, 0u64) is .Some(sp) {
+        path_opt = .Some(rest[sp..rest.len()].clone())
+        rest = rest[0..sp].clone()
+    }
+    let port_opt: Option<u16> = .None
+    let any_port = false
+    if find_ascii_byte(rest, 58u8, 0u64) is .Some(pp) {
+        let pstr = rest[pp + 1u64..rest.len()].clone()
+        rest = rest[0..pp].clone()
+        if pstr == "*" {
+            any_port = true
+        } else if parse_strict_u64(pstr) is .Some(pv) {
+            if pv <= 65535u64 {
+                port_opt = .Some(pv.to_u16())
+            }
+        }
+    }
+    let host_lower = strip_trailing_dots(crimson.core.ascii_lower(rest))
+    if host_lower.is_empty() {
+        return .None
+    }
+    if host_lower.starts_with("*.") && host_lower.len() > 2u64 {
+        .Some(.Host {
+            scheme: scheme_opt
+            host: host_lower[2..host_lower.len()].clone()
+            subdomain_wildcard: true
+            port: port_opt
+            any_port
+            path_prefix: path_opt
+        })
+    } else {
+        .Some(.Host {
+            scheme: scheme_opt
+            host: host_lower
+            subdomain_wildcard: false
+            port: port_opt
+            any_port
+            path_prefix: path_opt
+        })
+    }
+}
+
+priv fn find_directive_idx(policy: CspPolicy, dir: CspDirective) -> Option<u64> {
+    let n = policy.directives.len()
+    for i in 0..n {
+        if policy.directives[i].directive == dir {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Parse a `Content-Security-Policy` header string into a structured `CspPolicy` (CSP Level 3).
+/// Per W3C CSP3 Section 2.2.1, duplicate directive names are ignored (first wins).
+pub fn CspPolicy.parse(header_value: str) -> CspPolicy {
+    let directives: Vec<CspDirectiveEntry> = []
+    let upgrade_insecure = false
+    let block_mixed = false
+
+    let raw_dirs = header_value.split(";")
+    for raw_dir in raw_dirs {
+        let tokens = split_ascii_ws(raw_dir)
+        if tokens.is_empty() {
+            // empty directive segment
+        } else {
+            let dname = crimson.core.ascii_lower(tokens[0u64])
+            if dname == "upgrade-insecure-requests" {
+                upgrade_insecure = true
+            } else if dname == "block-all-mixed-content" {
+                block_mixed = true
+            } else if parse_csp_directive_name(dname) is .Some(dir) {
+                // First occurrence of a directive wins per CSP3.
+                let already_present = for di in 0..directives.len() {
+                    if directives[di].directive == dir {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !already_present {
+                    let sources: Vec<CspSource> = []
+                    for ti in 1..tokens.len() {
+                        if parse_csp_source_token(tokens[ti]) is .Some(src) {
+                            sources.push(move src)
+                        }
+                    }
+                    directives.push(CspDirectiveEntry {
+                        directive: dir
+                        sources: move sources
+                    })
+                }
+            }
+        }
+    }
+
+    CspPolicy {
+        directives: move directives
+        upgrade_insecure_requests: upgrade_insecure
+        block_all_mixed_content: block_mixed
+    }
+}
+
+priv fn directive_falls_back_to_default(dir: CspDirective) -> bool {
+    match dir {
+        .FrameAncestors => false
+        .DefaultSrc => false
+        _ => true
+    }
+}
+
+priv fn effective_directive_index(policy: CspPolicy, dir: CspDirective) -> Option<u64> {
+    if find_directive_idx(policy, dir) is .Some(idx) {
+        return .Some(idx)
+    }
+    if directive_falls_back_to_default(dir) {
+        return find_directive_idx(policy, .DefaultSrc)
+    }
+    .None
+}
+
+priv fn csp_scheme_matches(doc_scheme: str, target_scheme: str, expr_scheme: Option<str>) -> bool {
+    if expr_scheme is .Some(es) {
+        if es == target_scheme { return true }
+        // CSP3 scheme upgrade: http matches https, ws matches wss.
+        if es == "http" && target_scheme == "https" { return true }
+        if es == "ws" && target_scheme == "wss" { return true }
+        return false
+    }
+    // No explicit scheme in host expression: must match document's scheme (or secure upgrade).
+    if doc_scheme == target_scheme { return true }
+    if doc_scheme == "http" && (target_scheme == "https" || target_scheme == "wss") { return true }
+    if doc_scheme == "https" && target_scheme == "wss" { return true }
+    false
+}
+
+priv fn csp_path_matches(target_path: str, expr_path: Option<str>) -> bool {
+    let .Some(ep) = expr_path else {
+        return true
+    }
+    if ep.is_empty() || ep == "/" {
+        return true
+    }
+    if ep.ends_with("/") {
+        target_path.starts_with(ep)
+    } else {
+        target_path == ep
+    }
+}
+
+priv fn csp_source_matches_url(
+    src: CspSource,
+    doc_url: crimson.core.Url,
+    target_url: crimson.core.Url
+) -> bool {
+    match src {
+        .None => false
+        .UnsafeInline => false
+        .Nonce(_) => false
+        .SelfOrigin => {
+            let doc_host = strip_trailing_dots(crimson.core.ascii_lower(doc_url.host))
+            let tgt_host = strip_trailing_dots(crimson.core.ascii_lower(target_url.host))
+            if doc_host.is_empty() || tgt_host.is_empty() {
+                return false
+            }
+            let scheme_ok = doc_url.scheme == target_url.scheme
+                || (doc_url.scheme == "http" && target_url.scheme == "https")
+            scheme_ok && doc_host == tgt_host && doc_url.effective_port() == target_url.effective_port()
+        }
+        .WildcardAll => {
+            // Per CSP3 Section 6.7.2.4, `*` matches network schemes, never data:/blob:/javascript:.
+            target_url.scheme == "http"
+                || target_url.scheme == "https"
+                || target_url.scheme == "ws"
+                || target_url.scheme == "wss"
+        }
+        .Scheme(sc) => {
+            target_url.scheme == sc
+                || (sc == "http" && target_url.scheme == "https")
+                || (sc == "ws" && target_url.scheme == "wss")
+        }
+        .Host { scheme, host, subdomain_wildcard, port, any_port, path_prefix } => {
+            if !csp_scheme_matches(doc_url.scheme, target_url.scheme, scheme) {
+                return false
+            }
+            let tgt_host = strip_trailing_dots(crimson.core.ascii_lower(target_url.host))
+            if tgt_host.is_empty() { return false }
+            let host_ok = if subdomain_wildcard {
+                let suffix = ".${host}"
+                tgt_host.ends_with(suffix) && tgt_host.len() > suffix.len()
+            } else {
+                tgt_host == host
+            }
+            if !host_ok { return false }
+            let port_ok = if any_port {
+                true
+            } else if port is .Some(p) {
+                target_url.effective_port() == p
+            } else {
+                target_url.port == 0u16 || target_url.port == crimson.core.Url.default_port(target_url.scheme)
+            }
+            if !port_ok { return false }
+            csp_path_matches(target_url.path, path_prefix)
+        }
+    }
+}
+
+/// Evaluate a single `CspPolicy` against `req` (supporting inline scripts/styles, nonces,
+/// `'none'`, `'self'`, `'unsafe-inline'`, schemes, wildcard hosts, and `default-src` fallback).
+pub fn CspPolicy.evaluate(policy: CspPolicy, req: CspCheckRequest) -> CspDecision {
+    let .Some(didx) = effective_directive_index(policy, req.directive) else {
+        // Directive (and default-src fallback) not constrained by this policy.
+        return .Allow
+    }
+    let sources = policy.directives[didx].sources.view_of()
+    let sn = sources.len()
+    if sn == 0u64 {
+        return .Block { directive: req.directive, reason: "CSP directive has empty source list" }
+    }
+
+    // `'none'` blocks all matching content unless paired with nothing; in CSP3 `'none'` alone denies all.
+    let has_none = false
+    let has_nonce_expr = false
+    for i in 0..sn {
+        if sources[i] is .None { has_none = true }
+        if sources[i] is .Nonce(_) { has_nonce_expr = true }
+    }
+    if has_none && sn == 1u64 {
+        return .Block { directive: req.directive, reason: "CSP blocked by 'none'" }
+    }
+
+    // Inline script / style evaluation.
+    if req.inline_content {
+        if !req.nonce.is_empty() {
+            for i in 0..sn {
+                if sources[i] is .Nonce(expected) {
+                    if expected == req.nonce {
+                        return .Allow
+                    }
+                }
+            }
+        }
+        // Per CSP Level 3, `'unsafe-inline'` is ignored when any `'nonce-...'` is present!
+        if !has_nonce_expr {
+            for i in 0..sn {
+                if sources[i] is .UnsafeInline {
+                    return .Allow
+                }
+            }
+        }
+        return .Block { directive: req.directive, reason: "CSP blocked inline content (missing valid nonce or 'unsafe-inline')" }
+    }
+
+    // Nonce match also allows external `<script nonce="...">` under CSP3.
+    if !req.nonce.is_empty() {
+        for i in 0..sn {
+            if sources[i] is .Nonce(expected) {
+                if expected == req.nonce {
+                    return .Allow
+                }
+            }
+        }
+    }
+
+    let doc_trimmed = req.document_url.trim()
+    let tgt_trimmed = req.target_url.trim()
+    if !has_scheme_prefix(doc_trimmed) || !has_scheme_prefix(tgt_trimmed) {
+        return .Block { directive: req.directive, reason: "CSP blocked malformed or schemeless URL" }
+    }
+    let .Some(doc_u) = crimson.core.Url.parse(doc_trimmed) else {
+        return .Block { directive: req.directive, reason: "CSP invalid document URL" }
+    }
+    let .Some(tgt_u) = crimson.core.Url.parse(tgt_trimmed) else {
+        return .Block { directive: req.directive, reason: "CSP invalid target URL" }
+    }
+
+    for i in 0..sn {
+        if csp_source_matches_url(sources[i], doc_u, tgt_u) {
+            return .Allow
+        }
+    }
+    .Block { directive: req.directive, reason: "CSP source expression list did not match target URL" }
+}
+
+/// Evaluate multiple stacked CSP headers (resource must satisfy ALL active policies).
+pub fn evaluate_csp_policies(policies: [CspPolicy], req: CspCheckRequest) -> CspDecision {
+    let n = policies.len()
+    for i in 0..n {
+        let dec = policies[i].evaluate(req)
+        if dec is .Block { directive, reason } {
+            return .Block { directive, reason }
+        }
+    }
+    .Allow
+}
+
+// ============================================================================
+// 4. TLS Security Policy Validator
+// ============================================================================
+// Raw cryptographic primitives (TLS record/handshake crypto, X.509 signature
+// chain validation, SCT signatures) are delegated to audited OS/Blood TLS stacks.
+// This layer enforces Crimson's browser-level TLS security policy invariants.
+
+@derive(Copy, Eq, Show)
+pub enum TlsVersion {
+    Tls1_0
+    Tls1_1
+    Tls1_2
+    Tls1_3
+}
+
+@derive(Copy, Eq, Show)
+pub enum CipherStrength {
+    WeakLegacy
+    AcceptableTls12
+    ModernAeadPfs
+}
+
+@derive(Copy, Eq, Show)
+pub struct CertValidityWindow {
+    pub not_before_sec: u64
+    pub not_after_sec: u64
+}
+
+@derive(Eq, Show)
+pub struct TlsHandshakeMetadata {
+    pub host: str
+    pub version: TlsVersion
+    pub cipher_suite: str
+    pub san_dns_names: Vec<str>
+    pub validity: CertValidityWindow
+    pub now_sec: u64
+    pub spki_sha256_pins: Vec<str>
+    pub valid_sct_count: u32
+    pub chain_verified_by_os_tls: bool
+    pub ocsp_revoked: bool
+}
+
+@derive(Eq, Show)
+pub struct TlsSecurityPolicy {
+    pub min_version: TlsVersion = .Tls1_2
+    pub prefer_tls13: bool = true
+    pub require_pfs_aead: bool = true
+    pub require_certificate_transparency: bool = true
+    pub min_ct_scts: u32 = 2u32
+    pub required_pins: Vec<str> = []
+    pub hsts_strict: bool = false
+}
+
+@derive(Eq, Show)
+pub enum TlsViolation {
+    ProtocolVersionTooOld(TlsVersion)
+    WeakCipherSuite(str)
+    ChainNotVerified
+    CertificateRevoked
+    CertificateExpired
+    CertificateNotYetValid
+    HostnameMismatch(str)
+    PinMismatch
+    InsufficientCtScts { found: u32, required: u32 }
+}
+
+@derive(Eq, Show)
+pub struct TlsPolicyVerdict {
+    pub allowed: bool
+    pub preferred_tls13: bool
+    pub bypassable: bool
+    pub violations: Vec<TlsViolation>
+}
+
+@derive(Eq, Show)
+pub struct SanMatchCheck {
+    pub host: str
+    pub san: str
+}
+
+pub fn TlsSecurityPolicy.default() -> TlsSecurityPolicy {
+    TlsSecurityPolicy {}
+}
+
+priv fn tls_version_rank(v: TlsVersion) -> u32 {
+    match v {
+        .Tls1_0 => 10u32
+        .Tls1_1 => 11u32
+        .Tls1_2 => 12u32
+        .Tls1_3 => 13u32
+    }
+}
+
+/// Classify a negotiated TLS cipher suite name, rejecting RC4, 3DES, DES, MD5, NULL, EXPORT,
+/// non-PFS RSA key exchange, and legacy CBC-SHA1 suites.
+pub fn classify_cipher_suite(cipher_suite: str) -> CipherStrength {
+    let cs = crimson.core.ascii_lower(cipher_suite.trim())
+    if cs.is_empty() {
+        return .WeakLegacy
+    }
+    // Reject explicitly weak/deprecated primitives immediately.
+    if cs.contains("rc4")
+        || cs.contains("3des")
+        || cs.contains("_des_")
+        || cs.contains("md5")
+        || cs.contains("null")
+        || cs.contains("export")
+        || cs.contains("anon")
+        || cs.contains("cbc")
+        || cs.ends_with("_sha")
+        || cs.ends_with("_sha1")
+    {
+        return .WeakLegacy
+    }
+    // TLS 1.3 AEAD suites (always PFS).
+    if cs == "tls_aes_128_gcm_sha256"
+        || cs == "tls_aes_256_gcm_sha384"
+        || cs == "tls_chacha20_poly1305_sha256"
+    {
+        return .ModernAeadPfs
+    }
+    // TLS 1.2 ECDHE / DHE + AEAD (AES-GCM or CHACHA20-POLY1305).
+    let has_pfs = cs.contains("ecdhe_") || cs.contains("dhe_")
+    let has_aead = cs.contains("_gcm_") || cs.contains("chacha20_poly1305")
+    if has_pfs && has_aead {
+        return .ModernAeadPfs
+    }
+    if has_aead && !cs.contains("rsa_with_") {
+        return .AcceptableTls12
+    }
+    .WeakLegacy
+}
+
+/// Verify RFC 6125 DNS-ID hostname matching against a certificate SAN entry.
+/// Supports single-label leftmost wildcard (`*.example.com`) only, never matching bare
+/// `example.com`, multi-level `a.b.example.com`, IP literals, or top-level wildcards like `*.com`.
+pub fn matches_san_hostname(check: SanMatchCheck) -> bool {
+    let host = strip_trailing_dots(crimson.core.ascii_lower(check.host.trim()))
+    let san = strip_trailing_dots(crimson.core.ascii_lower(check.san.trim()))
+    if host.is_empty() || san.is_empty() {
+        return false
+    }
+    if host == san {
+        return true
+    }
+    if is_ip_host(host) {
+        return false
+    }
+    if !san.starts_with("*.") {
+        return false
+    }
+    // Safe char boundary: `*.` is 2 ASCII bytes.
+    let base = san[2..san.len()].clone()
+    // Base domain after `*.` must contain at least one dot (disallow `*.com` / `*.uk`) and not be a public suffix alone.
+    if !base.contains(".") || is_multi_part_etld(base) {
+        return false
+    }
+    let suffix = ".${base}"
+    if !host.ends_with(suffix) || host.len() <= suffix.len() {
+        return false
+    }
+    // Leftmost prefix before `.base` must be a single DNS label (contain zero dots).
+    let prefix_len = host.len() - suffix.len()
+    for i in 0..prefix_len {
+        if host.byte(i) == 46u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Validate a completed TLS handshake's metadata against Crimson's browser TLS security policy.
+pub fn validate_tls_policy(policy: TlsSecurityPolicy, meta: TlsHandshakeMetadata) -> TlsPolicyVerdict {
+    let violations: Vec<TlsViolation> = []
+
+    // 1. Enforce protocol floor (TLS >= 1.2; prefer 1.3).
+    let eff_min_rank = if tls_version_rank(policy.min_version) < 12u32 {
+        12u32
+    } else {
+        tls_version_rank(policy.min_version)
+    }
+    if tls_version_rank(meta.version) < eff_min_rank {
+        violations.push(.ProtocolVersionTooOld(meta.version))
+    }
+
+    // 2. Cipher suite strength check.
+    let strength = classify_cipher_suite(meta.cipher_suite)
+    if strength == .WeakLegacy || (policy.require_pfs_aead && strength != .ModernAeadPfs) {
+        violations.push(.WeakCipherSuite(meta.cipher_suite.clone()))
+    }
+
+    // 3. OS/Blood TLS chain validation & OCSP revocation status.
+    if !meta.chain_verified_by_os_tls {
+        violations.push(.ChainNotVerified)
+    }
+    if meta.ocsp_revoked {
+        violations.push(.CertificateRevoked)
+    }
+
+    // 4. Certificate validity window.
+    if meta.now_sec < meta.validity.not_before_sec {
+        violations.push(.CertificateNotYetValid)
+    }
+    if meta.now_sec > meta.validity.not_after_sec {
+        violations.push(.CertificateExpired)
+    }
+
+    // 5. SAN hostname verification (RFC 6125).
+    let san_matched = false
+    let sn = meta.san_dns_names.len()
+    for i in 0..sn {
+        if matches_san_hostname(SanMatchCheck { host: meta.host.clone(), san: meta.san_dns_names[i].clone() }) {
+            san_matched = true
+            break
+        }
+    }
+    if !san_matched {
+        violations.push(.HostnameMismatch(meta.host.clone()))
+    }
+
+    // 6. Certificate Pinning (SPKI SHA-256).
+    let pin_failed = false
+    if !policy.required_pins.is_empty() {
+        let pin_matched = false
+        let rn = policy.required_pins.len()
+        for i in 0..rn {
+            if has_str_item(meta.spki_sha256_pins.view_of(), policy.required_pins[i]) {
+                pin_matched = true
+                break
+            }
+        }
+        if !pin_matched {
+            pin_failed = true
+            violations.push(.PinMismatch)
+        }
+    }
+
+    // 7. Certificate Transparency SCT requirement.
+    if policy.require_certificate_transparency && meta.valid_sct_count < policy.min_ct_scts {
+        violations.push(.InsufficientCtScts {
+            found: meta.valid_sct_count
+            required: policy.min_ct_scts
+        })
+    }
+
+    let allowed = violations.is_empty()
+    // Under HSTS strict mode (RFC 6797 Sec 12.1), pin failure, or revocation, errors are strictly non-bypassable!
+    let bypassable = !allowed && !policy.hsts_strict && !pin_failed && !meta.ocsp_revoked
+
+    TlsPolicyVerdict {
+        allowed
+        preferred_tls13: policy.prefer_tls13 && meta.version == .Tls1_3
+        bypassable
+        violations: move violations
+    }
+}

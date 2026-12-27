@@ -416,3 +416,815 @@ test "Policy auditors catch weakened Linux seccomp/Landlock and Windows AppConta
     assert !wrep.passed
     assert wrep.violations.len() >= 4u64
 }
+
+
+// ============================================================================
+// Pillar 6: Site Isolation ProcessPool, COOP/COEP/CORP, HSTS, Mixed-Content, CSP3 & TLS Tests
+// ============================================================================
+
+test "SiteKey derives schemeful eTLD+1 registrable sites including multi-part public suffixes and IP/localhost" {
+    let s1 = SiteKey.from_url("https://app.example.com/a", .RegistrableSite)
+    let s2 = SiteKey.from_url("https://api.example.com:8443/b", .RegistrableSite)
+    assert s1.canonical == "site:https://example.com"
+    assert s1.canonical == s2.canonical
+    assert SiteKey.is_same_site(s1, s2)
+
+    // Multi-part public suffixes (.co.uk, .github.io) isolate tenant domains!
+    let uk_a = SiteKey.from_url("https://shop.acme.co.uk/cart", .RegistrableSite)
+    let uk_b = SiteKey.from_url("https://evil.co.uk/phish", .RegistrableSite)
+    assert uk_a.host == "acme.co.uk"
+    assert uk_b.host == "evil.co.uk"
+    assert uk_a.canonical != uk_b.canonical
+
+    let gh_a = SiteKey.from_url("https://alice.github.io/site", .RegistrableSite)
+    let gh_b = SiteKey.from_url("https://bob.github.io/site", .RegistrableSite)
+    assert gh_a.canonical != gh_b.canonical
+
+    // Schemeful site separation: http != https
+    let http_s = SiteKey.from_url("http://example.com/", .RegistrableSite)
+    assert !SiteKey.is_same_site(s1, http_s)
+
+    // IPv4 & localhost preserved cleanly
+    assert registrable_domain("127.0.0.1") == "127.0.0.1"
+    assert registrable_domain("localhost") == "localhost"
+}
+
+test "SiteKey escalates to exact-origin granularity for COOP and Origin-Agent-Cluster" {
+    let oac_pol = CrossOriginPolicy.from_headers(CrossOriginHeaderValues {
+        origin_agent_cluster: "?1"
+    })
+    let k1 = SiteKey.from_response("https://a.example.com/page", oac_pol)
+    let k2 = SiteKey.from_response("https://b.example.com/page", oac_pol)
+    assert k1.origin_keyed
+    assert k1.canonical == "origin:https://a.example.com:443"
+    assert k2.canonical == "origin:https://b.example.com:443"
+    assert k1.canonical != k2.canonical
+    assert !SiteKey.is_same_origin(k1, k2)
+    assert SiteKey.is_same_site(k1, k2)
+}
+
+test "COOP, COEP, CORP, and OAC header parsing handles parameters, case insensitivity, and defaults" {
+    assert parse_coop_header("SAME-ORIGIN; report-to=\"coop-endpoint\"") == .SameOrigin
+    assert parse_coop_header("same-origin-allow-popups") == .SameOriginAllowPopups
+    assert parse_coop_header("unsafe-none") == .UnsafeNone
+    assert parse_coop_header("bogus") == .UnsafeNone
+
+    assert parse_coep_header("require-corp; report-to=\"default\"") == .RequireCorp
+    assert parse_coep_header("Credentialless") == .Credentialless
+    assert parse_coep_header("unsafe-none") == .UnsafeNone
+
+    assert parse_corp_header("same-origin") == .SameOrigin
+    assert parse_corp_header("SAME-SITE") == .SameSite
+    assert parse_corp_header("cross-origin") == .CrossOrigin
+    assert parse_corp_header("") == .Unspecified
+
+    assert parse_oac_header("?1") == .OriginKeyed
+    assert parse_oac_header("?0") == .DefaultSiteKeyed
+}
+
+test "crossOriginIsolated and SharedArrayBuffer gate require COOP same-origin plus COEP require-corp or credentialless" {
+    let coi_req = CrossOriginPolicy.from_headers(CrossOriginHeaderValues {
+        coop: "same-origin"
+        coep: "require-corp"
+    })
+    assert coi_req.is_cross_origin_isolated()
+    assert coi_req.allows_shared_array_buffer()
+
+    let coi_cred = CrossOriginPolicy.from_headers(CrossOriginHeaderValues {
+        coop: "same-origin"
+        coep: "credentialless"
+    })
+    assert coi_cred.is_cross_origin_isolated()
+    assert coi_cred.allows_shared_array_buffer()
+
+    // Missing COEP -> NOT crossOriginIsolated
+    let only_coop = CrossOriginPolicy.from_headers(CrossOriginHeaderValues {
+        coop: "same-origin"
+        coep: "unsafe-none"
+    })
+    assert !only_coop.is_cross_origin_isolated()
+    assert !only_coop.allows_shared_array_buffer()
+
+    // COOP same-origin-allow-popups + COEP require-corp -> NOT crossOriginIsolated
+    let allow_popups = CrossOriginPolicy.from_headers(CrossOriginHeaderValues {
+        coop: "same-origin-allow-popups"
+        coep: "require-corp"
+    })
+    assert !allow_popups.is_cross_origin_isolated()
+}
+
+test "COOP requires_bcg_swap enforces browsing context group swap on policy or origin mismatch" {
+    let def_pol = CrossOriginPolicy.default()
+    let coop_so = CrossOriginPolicy.from_headers(CrossOriginHeaderValues { coop: "same-origin" })
+    let coi = CrossOriginPolicy.from_headers(CrossOriginHeaderValues { coop: "same-origin", coep: "require-corp" })
+
+    assert !CrossOriginPolicy.requires_bcg_swap(def_pol, def_pol, .SameOrigin)
+    assert !CrossOriginPolicy.requires_bcg_swap(def_pol, def_pol, .SameSite)
+    assert CrossOriginPolicy.requires_bcg_swap(def_pol, def_pol, .CrossSite)
+    assert CrossOriginPolicy.requires_bcg_swap(def_pol, coop_so, .SameOrigin)
+    assert CrossOriginPolicy.requires_bcg_swap(coop_so, coop_so, .SameSite)
+    assert !CrossOriginPolicy.requires_bcg_swap(coop_so, coop_so, .SameOrigin)
+    assert CrossOriginPolicy.requires_bcg_swap(coop_so, coi, .SameOrigin)
+}
+
+test "CORP evaluator enforces same-origin, same-site, cross-origin, and COEP require-corp default blocking" {
+    // 1. Cross-origin resource without CORP blocked under COEP require-corp!
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "https://app.example.com/"
+        resource_url: "https://cdn.other.org/logo.png"
+        document_coep: .RequireCorp
+        resource_corp: .Unspecified
+    }) is .Block(_)
+
+    // 2. Explicit CORP: cross-origin allows embedding under COEP require-corp.
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "https://app.example.com/"
+        resource_url: "https://cdn.other.org/logo.png"
+        document_coep: .RequireCorp
+        resource_corp: .CrossOrigin
+    }) == .Allow
+
+    // 3. CORP: same-site allows subdomain on same scheme, blocks cross-site and scheme downgrade.
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "https://app.example.com/"
+        resource_url: "https://static.example.com/a.png"
+        document_coep: .RequireCorp
+        resource_corp: .SameSite
+    }) == .Allow
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "https://app.example.com/"
+        resource_url: "https://evil.org/a.png"
+        document_coep: .UnsafeNone
+        resource_corp: .SameSite
+    }) is .Block(_)
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "http://app.example.com/"
+        resource_url: "https://static.example.com/a.png"
+        document_coep: .UnsafeNone
+        resource_corp: .SameSite
+    }) is .Block(_)
+
+    // 4. CORP: same-origin blocks cross-origin even when COEP is unsafe-none, allows exact same-origin.
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "https://app.example.com/"
+        resource_url: "https://static.example.com/secret.json"
+        document_coep: .UnsafeNone
+        resource_corp: .SameOrigin
+    }) is .Block(_)
+    assert evaluate_corp(CorpCheckRequest {
+        document_url: "https://app.example.com/"
+        resource_url: "https://app.example.com/secret.json"
+        document_coep: .RequireCorp
+        resource_corp: .SameOrigin
+    }) == .Allow
+}
+
+test "ProcessPool assigns process-per-site and shares workers across same-site tabs" {
+    let pool = ProcessPool.default()
+    let pol = CrossOriginPolicy.default()
+
+    let r1 = pool.navigate_tab(1u32, "https://docs.example.com/intro", pol, 1000u64)
+    let r2 = pool.navigate_tab(2u32, "https://blog.example.com/post", pol, 1100u64)
+    assert r1.spawned_new
+    assert !r2.spawned_new
+    assert r1.worker_id == r2.worker_id
+    assert pool.active_worker_count() == 1u32
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool automatically swaps worker process on cross-site navigation" {
+    let pool = ProcessPool.default()
+    let pol = CrossOriginPolicy.default()
+
+    let r1 = pool.navigate_tab(1u32, "https://bank.example/account", pol, 1000u64)
+    let r2 = pool.navigate_tab(1u32, "https://attacker.example/exploit", pol, 2000u64)
+    assert r2.swapped_process
+    assert r2.spawned_new
+    assert r2.worker_id != r1.worker_id
+    assert r2.prev_worker_id == .Some(r1.worker_id)
+    assert pool.find_tab_worker(1u32) == .Some(r2.worker_id)
+    assert pool.total_swaps == 1u64
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool splits same-site subdomains under Origin-Agent-Cluster ?1" {
+    let pool = ProcessPool.default()
+    let oac = CrossOriginPolicy.from_headers(CrossOriginHeaderValues { origin_agent_cluster: "?1" })
+
+    let w1 = pool.navigate_tab(1u32, "https://mail.example.com/inbox", oac, 1000u64)
+    let w2 = pool.navigate_tab(2u32, "https://drive.example.com/files", oac, 1100u64)
+    assert w1.worker_id != w2.worker_id
+    assert w1.spawned_new && w2.spawned_new
+    assert pool.active_worker_count() == 2u32
+
+    // Same exact origin with OAC still shares its worker.
+    let w3 = pool.navigate_tab(3u32, "https://mail.example.com/sent", oac, 1200u64)
+    assert w3.worker_id == w1.worker_id
+    assert !w3.spawned_new
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool isolates crossOriginIsolated documents from non-isolated same-origin workers" {
+    let pool = ProcessPool.default()
+    let normal = CrossOriginPolicy.default()
+    let coi = CrossOriginPolicy.from_headers(CrossOriginHeaderValues {
+        coop: "same-origin"
+        coep: "require-corp"
+    })
+
+    let w_norm = pool.navigate_tab(1u32, "https://studio.example.com/home", normal, 1000u64)
+    let w_coi = pool.navigate_tab(2u32, "https://studio.example.com/wasm-editor", coi, 1100u64)
+    assert w_norm.worker_id != w_coi.worker_id
+    assert !w_norm.cross_origin_isolated
+    assert w_coi.cross_origin_isolated
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool manages Starting -> Running -> Unresponsive -> Running -> Terminated worker states" {
+    let pool = ProcessPool.default()
+    let nav = pool.navigate_tab(1u32, "https://app.example.com/", CrossOriginPolicy.default(), 100u64)
+    let wid = nav.worker_id
+
+    let .Some(w0) = pool.get_worker(wid) else { assert false; return }
+    assert w0.state == .Starting
+
+    assert pool.mark_running(wid, 150u64)
+    let .Some(w1) = pool.get_worker(wid) else { assert false; return }
+    assert w1.state == .Running
+
+    assert pool.mark_unresponsive(wid)
+    let .Some(w2) = pool.get_worker(wid) else { assert false; return }
+    assert w2.state == .Unresponsive
+
+    // Healthy heartbeat recovers Unresponsive -> Running.
+    assert pool.report_health(wid, 32768u64, 200u64) == .Healthy
+    let .Some(w3) = pool.get_worker(wid) else { assert false; return }
+    assert w3.state == .Running
+
+    assert pool.terminate_worker(wid)
+    let .Some(w4) = pool.get_worker(wid) else { assert false; return }
+    assert w4.state == .Terminated
+    assert pool.active_worker_count() == 0u32
+}
+
+test "ProcessPool enforces per-worker memory budget warnings and OOM kill action via report_health" {
+    let cfg = ProcessPoolConfig {
+        max_workers: 4u32
+        default_memory_budget_kb: 100000u64
+        total_memory_cap_kb: 400000u64
+        idle_eviction_ms: 5000u64
+        base_backoff_ms: 250u64
+        max_backoff_ms: 10000u64
+        max_consecutive_crashes: 3u32
+    }
+    let pool = ProcessPool.new(cfg)
+    let nav = pool.navigate_tab(1u32, "https://heavy.example.com", CrossOriginPolicy.default(), 100u64)
+
+    assert pool.report_health(nav.worker_id, 50000u64, 200u64) == .Healthy
+    assert pool.report_health(nav.worker_id, 90000u64, 300u64) == .MemoryWarning
+    assert pool.report_health(nav.worker_id, 100001u64, 400u64) == .KillOom
+    assert pool.total_rss_kb() == 100001u64
+}
+
+test "ProcessPool evicts idle workers past idle_eviction_ms and respects max_workers cap" {
+    let cfg = ProcessPoolConfig {
+        max_workers: 2u32
+        default_memory_budget_kb: 100000u64
+        total_memory_cap_kb: 400000u64
+        idle_eviction_ms: 5000u64
+        base_backoff_ms: 250u64
+        max_backoff_ms: 10000u64
+        max_consecutive_crashes: 3u32
+    }
+    let pool = ProcessPool.new(cfg)
+    let pol = CrossOriginPolicy.default()
+
+    let a = pool.navigate_tab(1u32, "https://a.example", pol, 1000u64)
+    let b = pool.navigate_tab(2u32, "https://b.example", pol, 2000u64)
+    let _ = pool.close_tab(1u32, 3000u64)
+
+    // At 7999ms idle_for = 4999 < 5000 -> not yet evicted.
+    assert pool.evict_idle_workers(7999u64).is_empty()
+    // At 8000ms idle_for = 5000 >= 5000 -> evicted!
+    let evicted = pool.evict_idle_workers(8000u64)
+    assert evicted.len() == 1u64
+    assert evicted[0u64] == a.worker_id
+    assert pool.active_worker_count() == 1u32
+
+    // Re-fill to cap 2, then open 3rd distinct site -> evicts oldest without co-locating sites.
+    let c = pool.navigate_tab(3u32, "https://c.example", pol, 9000u64)
+    let d = pool.navigate_tab(4u32, "https://d.example", pol, 10000u64)
+    assert d.evicted_worker_id == .Some(b.worker_id)
+    assert d.worker_id != c.worker_id
+    assert pool.active_worker_count() == 2u32
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool handles first crash with immediate respawn and tracks exponential backoff on repeat crashes" {
+    let cfg = ProcessPoolConfig {
+        max_workers: 4u32
+        default_memory_budget_kb: 100000u64
+        total_memory_cap_kb: 400000u64
+        idle_eviction_ms: 5000u64
+        base_backoff_ms: 500u64
+        max_backoff_ms: 4000u64
+        max_consecutive_crashes: 3u32
+    }
+    let pool = ProcessPool.new(cfg)
+    let pol = CrossOriginPolicy.default()
+    let nav = pool.navigate_tab(10u32, "https://crashy.example", pol, 1000u64)
+
+    // Crash 1 at t=2000: immediate respawn, backoff = 500ms, next_restart = 2500.
+    let .Some(c1) = pool.handle_worker_crash(nav.worker_id, "SIGSEGV", 2000u64) else { assert false; return }
+    assert c1.crash_count == 1u32
+    assert c1.backoff_ms == 500u64
+    assert c1.next_restart_ms == 2500u64
+    assert !c1.crash_loop_tripped
+    let .Some(w2) = c1.respawned_worker_id else { assert false; return }
+    assert w2 != nav.worker_id
+    assert pool.find_tab_worker(10u32) == .Some(w2)
+
+    // Crash 2 AFTER backoff elapsed at t=3000: respawns, backoff doubles to 1000ms.
+    let .Some(c2) = pool.handle_worker_crash(w2, "SIGABRT", 3000u64) else { assert false; return }
+    assert c2.crash_count == 2u32
+    assert c2.backoff_ms == 1000u64
+    assert c2.respawned_worker_id is .Some(_)
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool defers respawn inside backoff window, allows retry after backoff, and trips crash-loop breaker" {
+    let cfg = ProcessPoolConfig {
+        max_workers: 4u32
+        default_memory_budget_kb: 100000u64
+        total_memory_cap_kb: 400000u64
+        idle_eviction_ms: 5000u64
+        base_backoff_ms: 1000u64
+        max_backoff_ms: 8000u64
+        max_consecutive_crashes: 2u32
+    }
+    let pool = ProcessPool.new(cfg)
+    let pol = CrossOriginPolicy.default()
+    let nav = pool.navigate_tab(1u32, "https://loop.example", pol, 100u64)
+
+    // Crash 1 at t=1000 -> respawns w2, next_restart_allowed = 2000.
+    let .Some(c1) = pool.handle_worker_crash(nav.worker_id, "oom", 1000u64) else { assert false; return }
+    let .Some(w2) = c1.respawned_worker_id else { assert false; return }
+
+    // Crash 2 at t=1200 (INSIDE backoff window < 2000) -> deferred respawn (None), backoff = 2000, next = 3200.
+    let .Some(c2) = pool.handle_worker_crash(w2, "oom", 1200u64) else { assert false; return }
+    assert c2.respawned_worker_id is .None
+    assert !c2.crash_loop_tripped
+    assert c2.backoff_ms == 2000u64
+    assert c2.next_restart_ms == 3200u64
+
+    // Retrying too early (t=2500) returns None; retrying at t=3200 succeeds!
+    assert pool.retry_crashed_site(nav.site_key, [1u32], pol, 2500u64) is .None
+    let .Some(w3) = pool.retry_crashed_site(nav.site_key, [1u32], pol, 3200u64) else { assert false; return }
+
+    // Crash 3 exceeds max_consecutive_crashes (2) -> crash_loop_tripped = true, retry refused until reset.
+    let .Some(c3) = pool.handle_worker_crash(w3, "oom", 5000u64) else { assert false; return }
+    assert c3.crash_loop_tripped
+    assert c3.respawned_worker_id is .None
+    assert pool.retry_crashed_site(nav.site_key, [1u32], pol, 99999u64) is .None
+
+    // Explicit reset clears crash-loop state.
+    pool.reset_site_crash_backoff(nav.site_key.canonical)
+    assert pool.retry_crashed_site(nav.site_key, [1u32], pol, 100000u64) is .Some(_)
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "ProcessPool isolates opaque, about:, and file:// URLs per tab and passes verify_isolation_invariants" {
+    let pool = ProcessPool.default()
+    let pol = CrossOriginPolicy.default()
+
+    let a1 = pool.navigate_tab(1u32, "about:blank", pol, 100u64)
+    let a2 = pool.navigate_tab(2u32, "about:blank", pol, 110u64)
+    assert a1.worker_id != a2.worker_id
+
+    let f1 = pool.navigate_tab(3u32, "file:///tmp/x.html", pol, 120u64)
+    let f2 = pool.navigate_tab(4u32, "file:///tmp/x.html", pol, 130u64)
+    assert f1.worker_id != f2.worker_id
+
+    let d1 = pool.navigate_tab(5u32, "data:text/html,<b>1</b>", pol, 140u64)
+    let d2 = pool.navigate_tab(5u32, "data:text/html,<b>2</b>", pol, 150u64)
+    assert d1.worker_id != d2.worker_id
+    assert pool.verify_isolation_invariants() is .None
+}
+
+test "HSTS preload list upgrades http:// and ws:// on preloaded domains and subdomains" {
+    let store = HstsStore.with_preloads()
+    assert store.is_hsts_host("github.com", 1000u64)
+    assert store.is_hsts_host("api.github.com", 1000u64)
+    assert !store.is_hsts_host("notgithub.com", 1000u64)
+
+    assert store.upgrade_url("http://github.com/org/repo?q=1#top", 1000u64)
+        == .Upgraded("https://github.com/org/repo?q=1#top")
+    assert store.upgrade_url("http://sub.github.com:80/file", 1000u64)
+        == .Upgraded("https://sub.github.com/file")
+    assert store.upgrade_url("ws://api.github.com/live", 1000u64)
+        == .Upgraded("wss://api.github.com/live")
+    assert store.upgrade_url("http://unlisted.example.org/", 1000u64)
+        == .Unchanged("http://unlisted.example.org/")
+}
+
+test "HSTS dynamic store parses max-age, includeSubDomains, quoted values, expiry, and max-age=0 removal" {
+    let store = HstsStore.empty()
+    let st1 = store.process_header(HstsHeaderUpdate {
+        host: "Secure.Example.org."
+        header_value: "max-age=\"3600\"; includeSubDomains; preload"
+        now_sec: 1000u64
+        via_https: true
+    })
+    assert st1 == .Stored
+    assert store.is_hsts_host("secure.example.org", 1000u64)
+    assert store.is_hsts_host("sub.secure.example.org", 4599u64)
+    // Expired at 1000 + 3600 = 4600
+    assert !store.is_hsts_host("secure.example.org", 4600u64)
+    assert !store.is_hsts_host("sub.secure.example.org", 4600u64)
+
+    // Store again then clear immediately with max-age=0
+    assert store.process_header(HstsHeaderUpdate {
+        host: "clearme.example"
+        header_value: "max-age=86400"
+        now_sec: 100u64
+        via_https: true
+    }) == .Stored
+    assert store.is_hsts_host("clearme.example", 200u64)
+    assert !store.is_hsts_host("sub.clearme.example", 200u64)
+
+    assert store.process_header(HstsHeaderUpdate {
+        host: "clearme.example"
+        header_value: "max-age=0"
+        now_sec: 200u64
+        via_https: true
+    }) == .Removed
+    assert !store.is_hsts_host("clearme.example", 200u64)
+}
+
+test "HSTS ignores headers over insecure HTTP transport, IP literals, and malformed duplicate max-age" {
+    let store = HstsStore.empty()
+    assert store.process_header(HstsHeaderUpdate {
+        host: "bank.example"
+        header_value: "max-age=31536000"
+        now_sec: 100u64
+        via_https: false
+    }) == .IgnoredInsecureTransport
+    assert !store.is_hsts_host("bank.example", 100u64)
+
+    assert store.process_header(HstsHeaderUpdate {
+        host: "192.168.1.10"
+        header_value: "max-age=31536000"
+        now_sec: 100u64
+        via_https: true
+    }) == .IgnoredIpLiteral
+
+    assert store.process_header(HstsHeaderUpdate {
+        host: "dup.example"
+        header_value: "max-age=100; max-age=200"
+        now_sec: 100u64
+        via_https: true
+    }) == .InvalidHeader
+    assert store.process_header(HstsHeaderUpdate {
+        host: "bad.example"
+        header_value: "max-age=-10"
+        now_sec: 100u64
+        via_https: true
+    }) == .InvalidHeader
+}
+
+test "HSTS prune_expired removes expired dynamic hosts while preserving immutable preloads" {
+    let store = HstsStore.with_preloads()
+    let base_count = store.entries.len()
+    let _ = store.process_header(HstsHeaderUpdate {
+        host: "short.example"
+        header_value: "max-age=10"
+        now_sec: 100u64
+        via_https: true
+    })
+    let _ = store.process_header(HstsHeaderUpdate {
+        host: "long.example"
+        header_value: "max-age=1000"
+        now_sec: 100u64
+        via_https: true
+    })
+    let pruned = store.prune_expired(200u64)
+    assert pruned == 1u32
+    assert store.entries.len() == base_count + 1u64
+    assert !store.is_hsts_host("short.example", 200u64)
+    assert store.is_hsts_host("long.example", 200u64)
+    assert store.is_hsts_host("google.com", 200u64)
+}
+
+test "Mixed-Content blocker blocks all active insecure subresources on HTTPS pages" {
+    let active_contexts: Vec<ResourceContext> = [
+        .Script, .Stylesheet, .Xhr, .Fetch, .Iframe, .Object, .WebSocket, .Font, .Worker, .FormAction,
+    ]
+    for i in 0..active_contexts.len() {
+        let target = if active_contexts[i] == .WebSocket {
+            "ws://insecure.example.com/sock"
+        } else {
+            "http://insecure.example.com/resource"
+        }
+        let dec = evaluate_mixed_content(MixedContentRequest {
+            page_url: "https://secure.example.com/app"
+            resource_url: target
+            context: active_contexts[i]
+            passive_policy: .AutoUpgradeToHttps
+        })
+        assert dec is .Block(_)
+    }
+
+    // HTTPS subresource on HTTPS page is allowed.
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "https://secure.example.com/app"
+        resource_url: "https://cdn.example.com/app.js"
+        context: .Script
+    }) == .Allow
+}
+
+test "Mixed-Content blocker auto-upgrades passive media, respects policy modes, and trusts localhost/data/blob" {
+    // Passive image auto-upgraded to HTTPS by default.
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "https://secure.example.com/article"
+        resource_url: "http://img.example.com/photo.jpg?size=lg"
+        context: .Image
+        passive_policy: .AutoUpgradeToHttps
+    }) == .UpgradeToHttps("https://img.example.com/photo.jpg?size=lg")
+
+    // Strict BlockAll blocks passive video.
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "https://secure.example.com/article"
+        resource_url: "http://media.example.com/clip.mp4"
+        context: .Video
+        passive_policy: .BlockAll
+    }) is .Block(_)
+
+    // AllowPassive permits passive audio when configured.
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "https://secure.example.com/article"
+        resource_url: "http://media.example.com/song.mp3"
+        context: .Audio
+        passive_policy: .AllowPassive
+    }) == .Allow
+
+    // Potentially trustworthy URLs (localhost, 127.0.0.1, data:, blob:) are never mixed content.
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "https://secure.example.com/"
+        resource_url: "http://127.0.0.1:8080/dev.js"
+        context: .Script
+    }) == .Allow
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "https://secure.example.com/"
+        resource_url: "data:image/png;base64,AAAA"
+        context: .Image
+    }) == .Allow
+
+    // Insecure HTTP top-level page does not trigger mixed-content blocking.
+    assert evaluate_mixed_content(MixedContentRequest {
+        page_url: "http://plain.example.com/"
+        resource_url: "http://cdn.example.com/app.js"
+        context: .Script
+    }) == .Allow
+}
+
+test "CSP Level 3 enforces 'none', 'self', default-src fallback, and non-fallback frame-ancestors" {
+    let pol = CspPolicy.parse("default-src 'self'; object-src 'none'; img-src 'self' https://img.example.com")
+
+    // script-src falls back to default-src 'self'.
+    assert pol.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/index.html"
+        directive: .ScriptSrc
+        target_url: "https://app.example.com/app.js"
+    }) == .Allow
+    assert pol.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/index.html"
+        directive: .ScriptSrc
+        target_url: "https://evil.example.org/xss.js"
+    }) is .Block { .. }
+
+    // HTTPS 'self' rejects HTTP downgrade to same host!
+    assert pol.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/index.html"
+        directive: .ScriptSrc
+        target_url: "http://app.example.com/app.js"
+    }) is .Block { .. }
+
+    // object-src 'none' blocks even same-origin objects.
+    assert pol.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/index.html"
+        directive: .ObjectSrc
+        target_url: "https://app.example.com/flash.swf"
+    }) is .Block { .. }
+
+    // frame-ancestors does NOT fall back to default-src per CSP Level 3!
+    assert pol.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/index.html"
+        directive: .FrameAncestors
+        target_url: "https://parent.other.org/"
+    }) == .Allow
+
+    // Explicit frame-ancestors 'none' blocks clickjacking framing.
+    let no_frame = CspPolicy.parse("frame-ancestors 'none'")
+    assert no_frame.evaluate(CspCheckRequest {
+        document_url: "https://bank.example/login"
+        directive: .FrameAncestors
+        target_url: "https://bank.example/frame"
+    }) is .Block { .. }
+}
+
+test "CSP Level 3 enforces inline scripts and styles with nonces, 'unsafe-inline', and nonce overriding 'unsafe-inline'" {
+    let inline_ok = CspPolicy.parse("style-src 'unsafe-inline'")
+    assert inline_ok.evaluate(CspCheckRequest {
+        document_url: "https://example.com/"
+        directive: .StyleSrc
+        inline_content: true
+    }) == .Allow
+
+    // Per CSP Level 3, specifying a nonce disables 'unsafe-inline'!
+    let nonce_pol = CspPolicy.parse("script-src 'unsafe-inline' 'nonce-rAnd0mToken=='")
+    assert nonce_pol.evaluate(CspCheckRequest {
+        document_url: "https://example.com/"
+        directive: .ScriptSrc
+        inline_content: true
+        nonce: "rAnd0mToken=="
+    }) == .Allow
+    // Missing or wrong-case nonce MUST be blocked despite 'unsafe-inline'!
+    assert nonce_pol.evaluate(CspCheckRequest {
+        document_url: "https://example.com/"
+        directive: .ScriptSrc
+        inline_content: true
+        nonce: ""
+    }) is .Block { .. }
+    assert nonce_pol.evaluate(CspCheckRequest {
+        document_url: "https://example.com/"
+        directive: .ScriptSrc
+        inline_content: true
+        nonce: "rand0mtoken=="
+    }) is .Block { .. }
+}
+
+test "CSP Level 3 enforces scheme sources, wildcard *, subdomain host wildcards, port/path matching, and stacked policies" {
+    let p1 = CspPolicy.parse(
+        "default-src 'none'; img-src * data:; connect-src https://*.api.example.com:8443/v1/; style-src https:; upgrade-insecure-requests; block-all-mixed-content"
+    )
+    assert p1.upgrade_insecure_requests
+    assert p1.block_all_mixed_content
+
+    // `*` matches https:, `data:` explicitly matches data:, neither matches javascript:
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ImgSrc
+        target_url: "https://any.cdn.net/pic.png"
+    }) == .Allow
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ImgSrc
+        target_url: "data:image/svg+xml,<svg/>"
+    }) == .Allow
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ImgSrc
+        target_url: "javascript:alert(1)"
+    }) is .Block { .. }
+
+    // Subdomain wildcard + port + path prefix match
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ConnectSrc
+        target_url: "https://us.api.example.com:8443/v1/users"
+    }) == .Allow
+    // Bare host does not match `*.api.example.com`; wrong port or wrong path blocked
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ConnectSrc
+        target_url: "https://api.example.com:8443/v1/users"
+    }) is .Block { .. }
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ConnectSrc
+        target_url: "https://us.api.example.com:443/v1/users"
+    }) is .Block { .. }
+    assert p1.evaluate(CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ConnectSrc
+        target_url: "https://us.api.example.com:8443/v2/admin"
+    }) is .Block { .. }
+
+    // Stacked policies: intersection requires passing BOTH policies.
+    let p2 = CspPolicy.parse("connect-src https://eu.api.example.com:8443/v1/")
+    let policies: Vec<CspPolicy> = [p1, p2]
+    assert evaluate_csp_policies(policies.view_of(), CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ConnectSrc
+        target_url: "https://eu.api.example.com:8443/v1/data"
+    }) == .Allow
+    assert evaluate_csp_policies(policies.view_of(), CspCheckRequest {
+        document_url: "https://app.example.com/"
+        directive: .ConnectSrc
+        target_url: "https://us.api.example.com:8443/v1/data"
+    }) is .Block { .. }
+}
+
+test "TLS policy validator accepts strong TLS 1.3 and TLS 1.2 ECDHE-AEAD handshakes and prefers TLS 1.3" {
+    let pol = TlsSecurityPolicy.default()
+    let tls13 = validate_tls_policy(pol, TlsHandshakeMetadata {
+        host: "api.example.com"
+        version: .Tls1_3
+        cipher_suite: "TLS_AES_256_GCM_SHA384"
+        san_dns_names: ["*.example.com"]
+        validity: CertValidityWindow { not_before_sec: 1000u64, not_after_sec: 5000u64 }
+        now_sec: 2500u64
+        spki_sha256_pins: ["pin-sha256-abc"]
+        valid_sct_count: 2u32
+        chain_verified_by_os_tls: true
+        ocsp_revoked: false
+    })
+    assert tls13.allowed
+    assert tls13.preferred_tls13
+    assert tls13.violations.is_empty()
+
+    let tls12 = validate_tls_policy(pol, TlsHandshakeMetadata {
+        host: "example.com"
+        version: .Tls1_2
+        cipher_suite: "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"
+        san_dns_names: ["example.com"]
+        validity: CertValidityWindow { not_before_sec: 1000u64, not_after_sec: 5000u64 }
+        now_sec: 2500u64
+        spki_sha256_pins: []
+        valid_sct_count: 3u32
+        chain_verified_by_os_tls: true
+        ocsp_revoked: false
+    })
+    assert tls12.allowed
+    assert !tls12.preferred_tls13
+}
+
+test "TLS policy validator rejects legacy versions, weak ciphers, expired, revoked, SAN mismatch, pin mismatch, and low CT SCTs" {
+    let strict_pol = TlsSecurityPolicy {
+        min_version: .Tls1_2
+        prefer_tls13: true
+        require_pfs_aead: true
+        require_certificate_transparency: true
+        min_ct_scts: 2u32
+        required_pins: ["pin-expected-1"]
+        hsts_strict: true
+    }
+
+    let bad = validate_tls_policy(strict_pol, TlsHandshakeMetadata {
+        host: "a.b.example.com"
+        version: .Tls1_1
+        cipher_suite: "TLS_RSA_WITH_RC4_128_SHA"
+        san_dns_names: ["*.example.com"]
+        validity: CertValidityWindow { not_before_sec: 1000u64, not_after_sec: 2000u64 }
+        now_sec: 3000u64
+        spki_sha256_pins: ["pin-wrong"]
+        valid_sct_count: 1u32
+        chain_verified_by_os_tls: false
+        ocsp_revoked: true
+    })
+    assert !bad.allowed
+    assert !bad.bypassable
+    // ProtocolVersionTooOld + WeakCipherSuite + ChainNotVerified + CertificateRevoked
+    // + CertificateExpired + HostnameMismatch + PinMismatch + InsufficientCtScts = 8 violations!
+    assert bad.violations.len() == 8u64
+
+    // RFC 6125 wildcard edge cases: disallow `*.com`, bare domain match, and multi-level match.
+    assert !matches_san_hostname(SanMatchCheck { host: "example.com", san: "*.example.com" })
+    assert !matches_san_hostname(SanMatchCheck { host: "a.b.example.com", san: "*.example.com" })
+    assert !matches_san_hostname(SanMatchCheck { host: "example.com", san: "*.com" })
+    assert !matches_san_hostname(SanMatchCheck { host: "evil.co.uk", san: "*.co.uk" })
+    assert matches_san_hostname(SanMatchCheck { host: "app.example.com", san: "*.example.com" })
+}
+
+test "OS sandbox profiles cover ImageDecoder and ProcessRole across macOS, Linux, Windows & mitigations (16-report audit)" {
+    let all16 = audit_all_role_policies()
+    assert all16.len() == 16u64
+    for i in 0..all16.len() {
+        assert all16[i].passed
+        assert all16[i].violations.is_empty()
+    }
+
+    // Browser broker has no child sandbox role; all 4 child ProcessRoles resolve cleanly.
+    assert macos_seatbelt_for_process_role(.Browser) is .None
+    let .Some(dec_sbpl) = macos_seatbelt_for_process_role(.ImageDecoder) else { assert false; return }
+    assert dec_sbpl.contains("(deny default)")
+    assert dec_sbpl.contains("(deny network*)")
+    assert dec_sbpl.contains("(deny file-write*)")
+    assert dec_sbpl.contains("(deny process-exec*)")
+    assert dec_sbpl.contains("(deny mach-register)")
+
+    let .Some(dec_linux) = linux_sandbox_for_process_role(.ImageDecoder, .Aarch64) else { assert false; return }
+    let dec_txt = serialize_linux_policy_text(dec_linux)
+    assert dec_txt.contains("role = image_decoder")
+    assert dec_txt.contains("deny syscall ioctl (nr=29)")
+    assert dec_txt.contains("landlock.fs = deny-all")
+
+    let .Some(dec_win) = windows_sandbox_for_process_role(.ImageDecoder) else { assert false; return }
+    assert dec_win.integrity_level == .Untrusted
+    assert dec_win.capabilities.is_empty()
+    assert dec_win.job_limits.memory_limit_mb == 128u32
+
+    let mit = windows_mitigation_spec(.ImageDecoder)
+    assert mit.dep_permanent && mit.aslr_high_entropy && mit.control_flow_guard
+    assert mit.dynamic_code_prohibited && mit.extension_point_disable && mit.image_load_no_remote
+}
