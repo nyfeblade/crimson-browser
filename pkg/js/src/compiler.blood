@@ -1,8 +1,7 @@
-/// Recursive-descent ECMAScript parser and bytecode compiler (`crimson.js`).
-/// Supports control flow (`for`, `for..of`, `while`, `do..while`, `break`, `continue`, `switch`),
-/// `try`/`catch`/`finally`/`throw`, closures, arrow functions, function expressions,
-/// template literals, bitwise & compound-assignment operators, prefix/postfix `++`/`--`,
-/// ternary, `typeof`, `void`, `new`, and indexed property assignments.
+/// Recursive-descent ECMAScript ES2023 parser and bytecode compiler (`crimson.js`).
+/// Supports classes/extends/super, destructuring, spread/rest, default parameters,
+/// optional chaining `?.`, logical assignments (`??=`, `||=`, `&&=`), `in`/`instanceof`/`delete`,
+/// `for..in`/`for..of`, RegExp literals, `async`/`await`, closures, `try`/`catch`/`finally`.
 namespace crimson.js
 
 /// Bytecode instruction set for Crimson's stack VM.
@@ -73,18 +72,49 @@ pub enum Op {
     Throw
     GetIterLen
     GetIterItem
+    // Phase 3 ES2023 opcodes
+    InstanceOf
+    InOp
+    DeleteProp { name_id: u32 }
+    DeleteIndex
+    GetForInKeys
+    PrepIter
+    IterToArray
+    ArrayPushElem
+    ArraySpreadPush
+    ArraySliceFrom { start: u32 }
+    ObjectSpreadCopy
+    ObjectRest
+    CallSpread
+    CallMethodSpread { name_id: u32 }
+    NewCallSpread
+    CallWithThis { argc: u32 }
+    CallWithThisSpread
+    SuperCall { argc: u32 }
+    SuperCallSpread
+    SetPropNonEnum { name_id: u32 }
+    SetClassExtends
+    EnsureProto
+    NewRegExp { pat_id: u32, flags_id: u32 }
+    Await
 }
 
 pub struct FnChunk {
     pub name: str
     pub params: Vec<str>
+    pub rest_param: Option<str> = .None
     pub code: Vec<Op>
     pub consts: Vec<JsVal>
     pub is_arrow: bool = false
     pub is_named_expr: bool = false
+    pub is_async: bool = false
 }
 
 priv const NO_TARGET: u32 = 0xFFFF_FFFFu32
+
+priv const BIND_LET: u8 = 0u8
+priv const BIND_VAR: u8 = 1u8
+priv const BIND_ASSIGN: u8 = 2u8
 
 priv struct LoopInfo {
     is_switch: bool
@@ -93,6 +123,13 @@ priv struct LoopInfo {
     break_scope_depth: u64
     continue_scope_depth: u64
     try_depth: u64
+}
+
+@derive(Copy)
+priv struct ClassMethodSpec {
+    name_id: u32
+    fn_id: u32
+    is_static: bool
 }
 
 priv struct Compiler {
@@ -106,6 +143,7 @@ priv struct Compiler {
     scope_depth: u64
     try_depth: u64
     tmp_counter: u64
+    in_static_method: bool = false
     error: Option<str>
 }
 
@@ -114,6 +152,7 @@ priv fn Compiler.peek(c: Compiler) -> Token {
         Token {
             kind: c.tokens[c.pos].kind
             text: c.tokens[c.pos].text.clone()
+            extra: c.tokens[c.pos].extra.clone()
             has_newline_before: c.tokens[c.pos].has_newline_before
         }
     } else {
@@ -207,11 +246,31 @@ priv fn Compiler.emit_str(mut c: Compiler, s: str) {
     let _ = c.emit(.PushConst { idx })
 }
 
+/// Find the index of the closing token matching `c.tokens[open_pos]` (`(`, `[`, or `{`).
+priv fn Compiler.find_matching_close(c: Compiler, open_pos: u64) -> Option<u64> {
+    let n = c.tokens.len()
+    if open_pos >= n { return .None }
+    let depth: u64 = 1u64
+    let i = open_pos + 1u64
+    while i < n && depth > 0u64 {
+        let k = c.tokens[i].kind
+        if k is .LParen || k is .LBracket || k is .LBrace {
+            depth += 1u64
+        } else if k is .RParen || k is .RBracket || k is .RBrace {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn compound_op(k: TokKind) -> Option<Op> {
     match k {
         .PlusEq => .Some(.Add)
         .MinusEq => .Some(.Sub)
         .StarEq => .Some(.Mul)
+        .StarStarEq => .Some(.Pow)
         .SlashEq => .Some(.Div)
         .PercentEq => .Some(.Mod)
         .AmpEq => .Some(.BitAnd)
@@ -224,8 +283,17 @@ priv fn compound_op(k: TokKind) -> Option<Op> {
     }
 }
 
+priv fn is_logical_assign(k: TokKind) -> bool {
+    k is .QuestionQuestionEq || k is .OrOrEq || k is .AndAndEq
+}
+
+priv fn emit_logical_short_jump(mut c: Compiler, k: TokKind) -> u32 {
+    if k is .QuestionQuestionEq { c.emit(.JumpIfNotNullish { target: 0u32 }) }
+    else if k is .OrOrEq { c.emit(.JumpIfTrue { target: 0u32 }) }
+    else { c.emit(.JumpIfFalse { target: 0u32 }) }
+}
+
 priv fn parse_num_literal(raw: str) -> f64 {
-    // Strip numeric separators `_`
     let buf = std.bytes.Bytes.with_capacity(raw.len())
     for i in 0..raw.len() {
         let b = raw.byte(i)
@@ -294,58 +362,272 @@ priv fn Compiler.parse_block_scoped(mut c: Compiler) {
     c.scope_depth -= 1u64
 }
 
-priv fn Compiler.compile_function_body(
-    mut c: Compiler
-    fname: str
+/// Emit variable binding for `nid` consuming top of stack.
+priv fn Compiler.emit_bind_ident(mut c: Compiler, nid: u32, bind_mode: u8) {
+    if bind_mode == BIND_VAR {
+        let _ = c.emit(.DefineVarHoist { name_id: nid })
+    } else if bind_mode == BIND_ASSIGN {
+        let _ = c.emit(.StoreVar { name_id: nid })
+        let _ = c.emit(.Pop)
+    } else {
+        let _ = c.emit(.DefineVar { name_id: nid })
+    }
+}
+
+/// Check if an object pattern starting at `brace_pos` has a top-level `...rest` property.
+priv fn Compiler.obj_pattern_has_rest(c: Compiler, brace_pos: u64) -> bool {
+    let n = c.tokens.len()
+    let i = brace_pos + 1u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        let k = c.tokens[i].kind
+        if k is .LBrace || k is .LBracket || k is .LParen {
+            depth += 1u64
+        } else if k is .RBrace || k is .RBracket || k is .RParen {
+            depth -= 1u64
+        } else if depth == 1u64 && k is .DotDotDot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Compile a binding pattern (ident, `[...]`, or `{...}`) with an optional `= defaultExpr`,
+/// consuming the value on top of the stack.
+priv fn Compiler.compile_binding_pattern_with_default(mut c: Compiler, bind_mode: u8) {
+    let k = c.peek_kind()
+    if k is .LBracket || k is .LBrace {
+        if c.find_matching_close(c.pos) is .Some(close_pos) {
+            if close_pos + 1u64 < c.tokens.len() && c.tokens[close_pos + 1u64].kind is .Eq {
+                let pat_start = c.pos
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.PushUndef)
+                let _ = c.emit(.StrictEq)
+                let jf = c.emit(.JumpIfFalse { target: 0u32 })
+                let _ = c.emit(.Pop)
+                c.pos = close_pos + 2u64
+                c.parse_assignment()
+                let after_def = c.pos
+                c.patch_jump(jf, c.cur_pc())
+                c.pos = pat_start
+                c.compile_binding_pattern(bind_mode)
+                c.pos = after_def
+                return
+            }
+        }
+        c.compile_binding_pattern(bind_mode)
+        return
+    }
+    let vname = c.advance().text
+    let nid = c.intern_name(vname)
+    if c.peek_kind() is .Eq {
+        let _ = c.advance()
+        let _ = c.emit(.Dup)
+        let _ = c.emit(.PushUndef)
+        let _ = c.emit(.StrictEq)
+        let jf = c.emit(.JumpIfFalse { target: 0u32 })
+        let _ = c.emit(.Pop)
+        c.parse_assignment()
+        c.patch_jump(jf, c.cur_pc())
+    }
+    c.emit_bind_ident(nid, bind_mode)
+}
+
+/// Compile a binding pattern (ident, `[...]`, or `{...}`), consuming the value on top of the stack.
+priv fn Compiler.compile_binding_pattern(mut c: Compiler, bind_mode: u8) {
+    let k = c.peek_kind()
+    if k is .LBracket {
+        let _ = c.advance() // `[`
+        let _ = c.emit(.IterToArray)
+        let arr_tmp = c.fresh_tmp("darr")
+        let _ = c.emit(.DefineVar { name_id: arr_tmp })
+        let elem_idx: u32 = 0u32
+        while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+            if c.peek_kind() is .Comma {
+                let _ = c.advance()
+                elem_idx += 1u32
+                continue
+            }
+            if c.peek_kind() is .DotDotDot {
+                let _ = c.advance()
+                let _ = c.emit(.LoadVar { name_id: arr_tmp })
+                let _ = c.emit(.ArraySliceFrom { start: elem_idx })
+                c.compile_binding_pattern(bind_mode)
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+                break
+            }
+            let _ = c.emit(.LoadVar { name_id: arr_tmp })
+            c.emit_num(elem_idx.to_f64())
+            let _ = c.emit(.GetIndex)
+            c.compile_binding_pattern_with_default(bind_mode)
+            elem_idx += 1u32
+            if c.peek_kind() is .Comma { let _ = c.advance() }
+        }
+        if c.peek_kind() is .RBracket { let _ = c.advance() }
+        return
+    }
+    if k is .LBrace {
+        let has_rest = c.obj_pattern_has_rest(c.pos)
+        let _ = c.advance() // `{`
+        let obj_tmp = c.fresh_tmp("dobj")
+        let _ = c.emit(.DefineVar { name_id: obj_tmp })
+        let excl_tmp = 0u32
+        if has_rest {
+            excl_tmp = c.fresh_tmp("dexcl")
+            let _ = c.emit(.NewArray { count: 0u32 })
+            let _ = c.emit(.DefineVar { name_id: excl_tmp })
+        }
+        while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+            if c.peek_kind() is .DotDotDot {
+                let _ = c.advance()
+                let _ = c.emit(.LoadVar { name_id: obj_tmp })
+                let _ = c.emit(.LoadVar { name_id: excl_tmp })
+                let _ = c.emit(.ObjectRest)
+                c.compile_binding_pattern(bind_mode)
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+                break
+            }
+            if c.peek_kind() is .LBracket {
+                let _ = c.advance()
+                let _ = c.emit(.LoadVar { name_id: obj_tmp })
+                c.parse_assignment()
+                if c.peek_kind() is .RBracket { let _ = c.advance() }
+                if has_rest {
+                    let _ = c.emit(.Dup)
+                    let _ = c.emit(.LoadVar { name_id: excl_tmp })
+                    let _ = c.emit(.Swap)
+                    let _ = c.emit(.ArrayPushElem)
+                    let _ = c.emit(.Pop)
+                }
+                let _ = c.emit(.GetIndex)
+                if c.peek_kind() is .Colon { let _ = c.advance() }
+                c.compile_binding_pattern_with_default(bind_mode)
+            } else {
+                let ktok = c.advance()
+                let kname = ktok.text
+                let kid = c.intern_name(kname)
+                if has_rest {
+                    let _ = c.emit(.LoadVar { name_id: excl_tmp })
+                    c.emit_str(kname)
+                    let _ = c.emit(.ArrayPushElem)
+                    let _ = c.emit(.Pop)
+                }
+                if c.peek_kind() is .Colon {
+                    let _ = c.advance()
+                    let _ = c.emit(.LoadVar { name_id: obj_tmp })
+                    let _ = c.emit(.GetProp { name_id: kid })
+                    c.compile_binding_pattern_with_default(bind_mode)
+                } else {
+                    let _ = c.emit(.LoadVar { name_id: obj_tmp })
+                    let _ = c.emit(.GetProp { name_id: kid })
+                    if c.peek_kind() is .Eq {
+                        let _ = c.advance()
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.PushUndef)
+                        let _ = c.emit(.StrictEq)
+                        let jf = c.emit(.JumpIfFalse { target: 0u32 })
+                        let _ = c.emit(.Pop)
+                        c.parse_assignment()
+                        c.patch_jump(jf, c.cur_pc())
+                    }
+                    c.emit_bind_ident(kid, bind_mode)
+                }
+            }
+            if c.peek_kind() is .Comma { let _ = c.advance() }
+        }
+        if c.peek_kind() is .RBrace { let _ = c.advance() }
+        return
+    }
+    let vname = c.advance().text
+    let nid = c.intern_name(vname)
+    c.emit_bind_ident(nid, bind_mode)
+}
+
+priv struct FnCompileSpec {
+    name: str
     is_arrow: bool
     is_named_expr: bool
+    is_async: bool
+    is_static: bool
     single_param: Option<str>
-) -> u32 {
+}
+
+priv fn Compiler.compile_function_body(mut c: Compiler, spec: FnCompileSpec) -> u32 {
     let fn_id = c.chunks.len().to_u32()
     let parent_chunk = c.cur_chunk
     let saved_loop_base = c.loop_base
     let saved_scope = c.scope_depth
     let saved_try = c.try_depth
+    let saved_static = c.in_static_method
 
     c.chunks.push(FnChunk {
-        name: fname.clone()
+        name: spec.name.clone()
         params: []
+        rest_param: .None
         code: []
         consts: []
-        is_arrow
-        is_named_expr
+        is_arrow: spec.is_arrow
+        is_named_expr: spec.is_named_expr
+        is_async: spec.is_async
     })
     c.cur_chunk = fn_id.to_u64()
     c.loop_base = c.loops.len()
     c.scope_depth = 0u64
     c.try_depth = 0u64
+    c.in_static_method = spec.is_static
 
-    if single_param is .Some(pname) {
+    if spec.single_param is .Some(pname) {
         c.chunks[c.cur_chunk].params.push(pname.clone())
     } else {
         if c.peek_kind() is .LParen { let _ = c.advance() }
-        while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-            let pn = c.advance().text
-            c.chunks[c.cur_chunk].params.push(pn.clone())
-            if c.peek_kind() is .Eq {
-                // Default parameter value: if (param === undefined) param = defaultExpr
+        let synth_idx: u64 = 0u64
+        while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+            if c.peek_kind() is .DotDotDot {
                 let _ = c.advance()
-                let pid = c.intern_name(pn)
+                if c.peek_kind() is .LBracket || c.peek_kind() is .LBrace {
+                    let rtmp = "__rest_${synth_idx}"
+                    synth_idx += 1u64
+                    c.chunks[c.cur_chunk].rest_param = .Some(rtmp.clone())
+                    let rid = c.intern_name(rtmp)
+                    let _ = c.emit(.LoadVar { name_id: rid })
+                    c.compile_binding_pattern(BIND_LET)
+                } else {
+                    let rname = c.advance().text
+                    c.chunks[c.cur_chunk].rest_param = .Some(rname)
+                }
+                if c.peek_kind() is .Comma { let _ = c.advance() }
+                break
+            }
+            if c.peek_kind() is .LBracket || c.peek_kind() is .LBrace {
+                let ptmp = "__p_${synth_idx}"
+                synth_idx += 1u64
+                c.chunks[c.cur_chunk].params.push(ptmp.clone())
+                let pid = c.intern_name(ptmp)
                 let _ = c.emit(.LoadVar { name_id: pid })
-                let _ = c.emit(.PushUndef)
-                let _ = c.emit(.StrictEq)
-                let jf = c.emit(.JumpIfFalse { target: 0u32 })
-                c.parse_assignment()
-                let _ = c.emit(.StoreVar { name_id: pid })
-                let _ = c.emit(.Pop)
-                c.patch_jump(jf, c.cur_pc())
+                c.compile_binding_pattern_with_default(BIND_LET)
+            } else {
+                let pn = c.advance().text
+                c.chunks[c.cur_chunk].params.push(pn.clone())
+                if c.peek_kind() is .Eq {
+                    let _ = c.advance()
+                    let pid = c.intern_name(pn)
+                    let _ = c.emit(.LoadVar { name_id: pid })
+                    let _ = c.emit(.PushUndef)
+                    let _ = c.emit(.StrictEq)
+                    let jf = c.emit(.JumpIfFalse { target: 0u32 })
+                    c.parse_assignment()
+                    let _ = c.emit(.StoreVar { name_id: pid })
+                    let _ = c.emit(.Pop)
+                    c.patch_jump(jf, c.cur_pc())
+                }
             }
             if c.peek_kind() is .Comma { let _ = c.advance() }
         }
         if c.peek_kind() is .RParen { let _ = c.advance() }
     }
 
-    if is_arrow {
+    if spec.is_arrow {
         if c.peek_kind() is .Arrow { let _ = c.advance() }
         if c.peek_kind() is .LBrace {
             c.parse_block_raw()
@@ -365,40 +647,232 @@ priv fn Compiler.compile_function_body(
     c.loop_base = saved_loop_base
     c.scope_depth = saved_scope
     c.try_depth = saved_try
+    c.in_static_method = saved_static
     fn_id
 }
 
-priv fn Compiler.is_for_of(c: Compiler) -> bool {
-    // Current token is right after `for (`
-    let k0 = c.peek_kind()
-    if !(k0 is .Ident) { return false }
-    let t0 = c.peek_text()
-    if t0 == "let" || t0 == "const" || t0 == "var" {
-        return c.peek_kind_at(1u64) is .Ident
-            && c.peek_kind_at(2u64) is .Ident
-            && c.peek_text_at(2u64) == "of"
+/// Compile ES6 `class [Name] [extends Super] { constructor... methods... static... }`.
+/// When `is_expr == true`, leaves the class constructor on the stack; otherwise binds `Name`.
+priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
+    let _ = c.advance() // `class`
+    let cname = ""
+    if c.peek_kind() is .Ident && c.peek_text() != "extends" {
+        cname = c.advance().text
     }
-    c.peek_kind_at(1u64) is .Ident && c.peek_text_at(1u64) == "of"
+
+    let has_super = false
+    let super_ctor_id = c.intern_name("__super_ctor")
+    let super_proto_id = c.intern_name("__super_proto")
+
+    if c.peek_kind() is .Ident && c.peek_text() == "extends" {
+        let _ = c.advance()
+        has_super = true
+        let _ = c.emit(.PushScope)
+        c.scope_depth += 1u64
+        c.parse_postfix()
+        let _ = c.emit(.Dup)
+        let _ = c.emit(.DefineVar { name_id: super_ctor_id })
+        let _ = c.emit(.EnsureProto)
+        let _ = c.emit(.DefineVar { name_id: super_proto_id })
+    }
+
+    if c.peek_kind() is .LBrace { let _ = c.advance() }
+
+    let ctor_fn_id: Option<u32> = .None
+    let methods: Vec<ClassMethodSpec> = []
+
+    while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+        if c.peek_kind() is .Semi {
+            let _ = c.advance()
+            continue
+        }
+        let is_static = false
+        let is_async = false
+        if c.peek_kind() is .Ident && c.peek_text() == "static" && !(c.peek_kind_at(1u64) is .LParen) {
+            is_static = true
+            let _ = c.advance()
+        }
+        if c.peek_kind() is .Ident && c.peek_text() == "async" && !(c.peek_kind_at(1u64) is .LParen) {
+            is_async = true
+            let _ = c.advance()
+        }
+        let mname = c.advance().text
+        if !(c.peek_kind() is .LParen) {
+            // Skip unsupported class field initializer cleanly if present
+            if c.peek_kind() is .Eq {
+                let _ = c.advance()
+                c.parse_assignment()
+                let _ = c.emit(.Pop)
+            }
+            if c.peek_kind() is .Semi { let _ = c.advance() }
+            continue
+        }
+        if !is_static && mname == "constructor" {
+            let fid = c.compile_function_body(FnCompileSpec {
+                name: if cname.is_empty() { "constructor" } else { cname.clone() }
+                is_arrow: false
+                is_named_expr: false
+                is_async: false
+                is_static: false
+                single_param: .None
+            })
+            ctor_fn_id = .Some(fid)
+        } else {
+            let fid = c.compile_function_body(FnCompileSpec {
+                name: mname.clone()
+                is_arrow: false
+                is_named_expr: false
+                is_async
+                is_static
+                single_param: .None
+            })
+            methods.push(ClassMethodSpec {
+                name_id: c.intern_name(mname)
+                fn_id: fid
+                is_static
+            })
+        }
+    }
+    if c.peek_kind() is .RBrace { let _ = c.advance() }
+
+    // Synthesize default constructor if omitted
+    let final_ctor_id = if ctor_fn_id is .Some(fid) {
+        fid
+    } else {
+        let fid = c.chunks.len().to_u32()
+        let code: Vec<Op> = []
+        let rest_opt: Option<str> = .None
+        if has_super {
+            let args_id = c.intern_name("__args")
+            let this_id = c.intern_name("this")
+            rest_opt = .Some("__args")
+            code.push(.LoadVar { name_id: super_ctor_id })
+            code.push(.LoadVar { name_id: this_id })
+            code.push(.LoadVar { name_id: args_id })
+            code.push(.SuperCallSpread)
+            code.push(.Return)
+        } else {
+            code.push(.PushUndef)
+            code.push(.Return)
+        }
+        c.chunks.push(FnChunk {
+            name: if cname.is_empty() { "constructor" } else { cname.clone() }
+            params: []
+            rest_param: move rest_opt
+            code: move code
+            consts: []
+            is_arrow: false
+            is_named_expr: false
+            is_async: false
+        })
+        fid
+    }
+
+    let _ = c.emit(.MakeClosure { fn_id: final_ctor_id })
+    if has_super {
+        let _ = c.emit(.LoadVar { name_id: super_ctor_id })
+        let _ = c.emit(.SetClassExtends)
+    }
+
+    // Attach static methods to constructor
+    for m in methods {
+        if m.is_static {
+            let _ = c.emit(.Dup)
+            let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+            let _ = c.emit(.SetPropNonEnum { name_id: m.name_id })
+            let _ = c.emit(.Pop)
+        }
+    }
+
+    // Attach instance methods to constructor.prototype
+    let _ = c.emit(.Dup)
+    let _ = c.emit(.EnsureProto)
+    for m in methods {
+        if !m.is_static {
+            let _ = c.emit(.Dup)
+            let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+            let _ = c.emit(.SetPropNonEnum { name_id: m.name_id })
+            let _ = c.emit(.Pop)
+        }
+    }
+    let _ = c.emit(.Pop)
+
+    if has_super {
+        let _ = c.emit(.PopScope)
+        c.scope_depth -= 1u64
+    }
+
+    if !is_expr && !cname.is_empty() {
+        let nid = c.intern_name(cname)
+        let _ = c.emit(.DefineVar { name_id: nid })
+    }
+}
+
+/// Detect `for..of` (returns 1u8), `for..in` (returns 2u8), or C-style `for` (returns 0u8).
+priv fn Compiler.detect_for_iter(c: Compiler) -> u8 {
+    let i = c.pos
+    let n = c.tokens.len()
+    if i >= n { return 0u8 }
+    if c.tokens[i].kind is .Ident {
+        let t0 = c.tokens[i].text.clone()
+        if t0 == "let" || t0 == "const" || t0 == "var" {
+            i += 1u64
+            if i >= n { return 0u8 }
+        }
+    }
+    let k = c.tokens[i].kind
+    if k is .LBracket || k is .LBrace {
+        if c.find_matching_close(i) is .Some(close_pos) {
+            i = close_pos + 1u64
+        } else {
+            return 0u8
+        }
+    } else if k is .Ident {
+        i += 1u64
+    } else {
+        return 0u8
+    }
+    if i < n && c.tokens[i].kind is .Ident {
+        if c.tokens[i].text == "of" { return 1u8 }
+        if c.tokens[i].text == "in" { return 2u8 }
+    }
+    0u8
 }
 
 priv fn Compiler.parse_for_stmt(mut c: Compiler) {
     let _ = c.advance() // `for`
     if c.peek_kind() is .LParen { let _ = c.advance() }
 
-    if c.is_for_of() {
+    let iter_kind = c.detect_for_iter()
+    if iter_kind == 1u8 || iter_kind == 2u8 {
         let is_decl = false
         let is_var = false
-        let t0 = c.peek_text()
-        if t0 == "let" || t0 == "const" || t0 == "var" {
-            is_decl = true
-            is_var = t0 == "var"
+        if c.peek_kind() is .Ident {
+            let t0 = c.peek_text()
+            if t0 == "let" || t0 == "const" || t0 == "var" {
+                is_decl = true
+                is_var = t0 == "var"
+                let _ = c.advance()
+            }
+        }
+        let pat_start = c.pos
+        if c.peek_kind() is .LBracket || c.peek_kind() is .LBrace {
+            if c.find_matching_close(c.pos) is .Some(close_pos) {
+                c.pos = close_pos + 1u64
+            }
+        } else {
             let _ = c.advance()
         }
-        let vname = c.advance().text
-        let vid = c.intern_name(vname)
-        let _ = c.advance() // `of`
+        let _ = c.advance() // `of` or `in`
         c.parse_expr()
         if c.peek_kind() is .RParen { let _ = c.advance() }
+        let body_start = c.pos
+
+        if iter_kind == 1u8 {
+            let _ = c.emit(.PrepIter)
+        } else {
+            let _ = c.emit(.GetForInKeys)
+        }
 
         let _ = c.emit(.PushScope)
         c.scope_depth += 1u64
@@ -435,16 +909,10 @@ priv fn Compiler.parse_for_stmt(mut c: Compiler) {
         let _ = c.emit(.LoadVar { name_id: iter_id })
         let _ = c.emit(.LoadVar { name_id: idx_id })
         let _ = c.emit(.GetIterItem)
-        if is_decl {
-            if is_var {
-                let _ = c.emit(.DefineVarHoist { name_id: vid })
-            } else {
-                let _ = c.emit(.DefineVar { name_id: vid })
-            }
-        } else {
-            let _ = c.emit(.StoreVar { name_id: vid })
-            let _ = c.emit(.Pop)
-        }
+        let bind_mode: u8 = if !is_decl { BIND_ASSIGN } else if is_var { BIND_VAR } else { BIND_LET }
+        c.pos = pat_start
+        c.compile_binding_pattern(bind_mode)
+        c.pos = body_start
 
         let pb = c.parse_stmt()
         if pb { let _ = c.emit(.Pop) }
@@ -713,7 +1181,6 @@ priv fn Compiler.parse_try_stmt(mut c: Compiler) {
     let jmp_after_try = 0u32
 
     if has_catch {
-        // Defer deciding whether try needs PopTry until we know if `finally` follows
         jmp_after_try = c.emit(.Jump { target: 0u32 })
         let _ = c.advance() // `catch`
         catch_pc = c.cur_pc()
@@ -756,7 +1223,6 @@ priv fn Compiler.parse_try_stmt(mut c: Compiler) {
         c.try_depth -= 1u64
         let _ = c.emit(.EndFinally)
     } else {
-        // Catch-only (or bare try): both normal try exit and normal catch exit share one PopTry
         let pop_pc = c.cur_pc()
         if has_catch {
             c.patch_jump(jmp_after_try, pop_pc)
@@ -785,20 +1251,35 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
         let kw = c.peek_text()
         if kw == "let" || kw == "const" || kw == "var" {
             let _ = c.advance()
-            let is_var = kw == "var"
+            let bind_mode: u8 = if kw == "var" { BIND_VAR } else { BIND_LET }
             while true {
-                let vname = c.advance().text
-                let nid = c.intern_name(vname)
-                if c.peek_kind() is .Eq {
-                    let _ = c.advance()
-                    c.parse_assignment()
+                if c.peek_kind() is .LBracket || c.peek_kind() is .LBrace {
+                    let pat_start = c.pos
+                    if c.find_matching_close(c.pos) is .Some(close_pos) {
+                        c.pos = close_pos + 1u64
+                        if c.peek_kind() is .Eq {
+                            let _ = c.advance()
+                            c.parse_assignment()
+                        } else {
+                            let _ = c.emit(.PushUndef)
+                        }
+                        let after_rhs = c.pos
+                        c.pos = pat_start
+                        c.compile_binding_pattern(bind_mode)
+                        c.pos = after_rhs
+                    } else {
+                        let _ = c.advance()
+                    }
                 } else {
-                    let _ = c.emit(.PushUndef)
-                }
-                if is_var {
-                    let _ = c.emit(.DefineVarHoist { name_id: nid })
-                } else {
-                    let _ = c.emit(.DefineVar { name_id: nid })
+                    let vname = c.advance().text
+                    let nid = c.intern_name(vname)
+                    if c.peek_kind() is .Eq {
+                        let _ = c.advance()
+                        c.parse_assignment()
+                    } else {
+                        let _ = c.emit(.PushUndef)
+                    }
+                    c.emit_bind_ident(nid, bind_mode)
                 }
                 if c.peek_kind() is .Comma {
                     let _ = c.advance()
@@ -807,6 +1288,27 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
                 }
             }
             if c.peek_kind() is .Semi { let _ = c.advance() }
+            return false
+        }
+        if kw == "class" {
+            c.compile_class(false)
+            return false
+        }
+        if kw == "async" && c.peek_kind_at(1u64) is .Ident && c.peek_text_at(1u64) == "function" && !c.peek_nl_at(1u64) {
+            let _ = c.advance() // `async`
+            let _ = c.advance() // `function`
+            let fname = c.advance().text
+            let fn_id = c.compile_function_body(FnCompileSpec {
+                name: fname.clone()
+                is_arrow: false
+                is_named_expr: false
+                is_async: true
+                is_static: false
+                single_param: .None
+            })
+            let _ = c.emit(.MakeClosure { fn_id })
+            let nid = c.intern_name(fname)
+            let _ = c.emit(.DefineVar { name_id: nid })
             return false
         }
         if kw == "if" {
@@ -963,7 +1465,14 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
         if kw == "function" {
             let _ = c.advance()
             let fname = c.advance().text
-            let fn_id = c.compile_function_body(fname, false, false, .None)
+            let fn_id = c.compile_function_body(FnCompileSpec {
+                name: fname.clone()
+                is_arrow: false
+                is_named_expr: false
+                is_async: false
+                is_static: false
+                single_param: .None
+            })
             let _ = c.emit(.MakeClosure { fn_id })
             let nid = c.intern_name(fname)
             let _ = c.emit(.DefineVar { name_id: nid })
@@ -973,7 +1482,6 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
 
     c.parse_expr()
     while c.peek_kind() is .Semi { let _ = c.advance() }
-    // Keep last expression value only if next token is Eof
     if !(c.peek_kind() is .Eof) {
         let _ = c.emit(.Pop)
         return false
@@ -985,42 +1493,79 @@ priv fn Compiler.parse_expr(mut c: Compiler) {
     c.parse_assignment()
 }
 
-priv fn Compiler.is_arrow_fn(c: Compiler) -> bool {
-    if c.peek_kind() is .Ident && c.peek_kind_at(1u64) is .Arrow && !c.peek_nl_at(1u64) {
+priv fn Compiler.is_arrow_at(c: Compiler, at: u64) -> bool {
+    let n = c.tokens.len()
+    if at >= n { return false }
+    if c.tokens[at].kind is .Ident && at + 1u64 < n && c.tokens[at + 1u64].kind is .Arrow && !c.tokens[at + 1u64].has_newline_before {
         return true
     }
-    if c.peek_kind() is .LParen {
-        let i = c.pos + 1u64
-        let depth: u64 = 1u64
-        let n = c.tokens.len()
-        while i < n && depth > 0u64 {
-            let k = c.tokens[i].kind
-            if k is .LParen || k is .LBracket || k is .LBrace {
-                depth += 1u64
-            } else if k is .RParen || k is .RBracket || k is .RBrace {
-                depth -= 1u64
+    if c.tokens[at].kind is .LParen {
+        if c.find_matching_close(at) is .Some(close_pos) {
+            if close_pos + 1u64 < n && c.tokens[close_pos + 1u64].kind is .Arrow && !c.tokens[close_pos + 1u64].has_newline_before {
+                return true
             }
-            i += 1u64
         }
-        if depth == 0u64 && i < n && c.tokens[i].kind is .Arrow && !c.tokens[i].has_newline_before {
-            return true
-        }
+    }
+    false
+}
+
+priv fn Compiler.is_arrow_fn(c: Compiler) -> bool {
+    if c.is_arrow_at(c.pos) { return true }
+    if c.peek_kind() is .Ident && c.peek_text() == "async" && !c.peek_nl_at(1u64) {
+        return c.is_arrow_at(c.pos + 1u64)
     }
     false
 }
 
 priv fn Compiler.parse_assignment(mut c: Compiler) {
     if c.is_arrow_fn() {
+        let is_async = false
+        if c.peek_kind() is .Ident && c.peek_text() == "async" && !(c.peek_kind_at(1u64) is .Arrow) {
+            is_async = true
+            let _ = c.advance()
+        }
         if c.peek_kind() is .Ident {
             let pname = c.advance().text
-            let fn_id = c.compile_function_body("<arrow>", true, false, .Some(pname))
+            let fn_id = c.compile_function_body(FnCompileSpec {
+                name: "<arrow>"
+                is_arrow: true
+                is_named_expr: false
+                is_async
+                is_static: false
+                single_param: .Some(pname)
+            })
             let _ = c.emit(.MakeClosure { fn_id })
             return
         }
-        let fn_id = c.compile_function_body("<arrow>", true, false, .None)
+        let fn_id = c.compile_function_body(FnCompileSpec {
+            name: "<arrow>"
+            is_arrow: true
+            is_named_expr: false
+            is_async
+            is_static: false
+            single_param: .None
+        })
         let _ = c.emit(.MakeClosure { fn_id })
         return
     }
+
+    // Destructuring assignment: `[a, b] = rhs` or `({x, y} = rhs)`
+    if c.peek_kind() is .LBracket || c.peek_kind() is .LBrace {
+        if c.find_matching_close(c.pos) is .Some(close_pos) {
+            if close_pos + 1u64 < c.tokens.len() && c.tokens[close_pos + 1u64].kind is .Eq {
+                let pat_start = c.pos
+                c.pos = close_pos + 2u64
+                c.parse_assignment()
+                let after_rhs = c.pos
+                let _ = c.emit(.Dup)
+                c.pos = pat_start
+                c.compile_binding_pattern(BIND_ASSIGN)
+                c.pos = after_rhs
+                return
+            }
+        }
+    }
+
     if c.peek_kind() is .Ident {
         let next_k = c.peek_kind_at(1u64)
         if next_k is .Eq {
@@ -1029,6 +1574,19 @@ priv fn Compiler.parse_assignment(mut c: Compiler) {
             c.parse_assignment()
             let nid = c.intern_name(name)
             let _ = c.emit(.StoreVar { name_id: nid })
+            return
+        }
+        if is_logical_assign(next_k) {
+            let name = c.advance().text
+            let op_k = c.advance().kind
+            let nid = c.intern_name(name)
+            let _ = c.emit(.LoadVar { name_id: nid })
+            let _ = c.emit(.Dup)
+            let jskip = emit_logical_short_jump(mut c, op_k)
+            let _ = c.emit(.Pop)
+            c.parse_assignment()
+            let _ = c.emit(.StoreVar { name_id: nid })
+            c.patch_jump(jskip, c.cur_pc())
             return
         }
         if compound_op(next_k) is .Some(bin_op) {
@@ -1138,14 +1696,27 @@ priv fn Compiler.parse_equality(mut c: Compiler) {
 
 priv fn Compiler.parse_comparison(mut c: Compiler) {
     c.parse_shift()
-    while c.peek_kind() is .Lt || c.peek_kind() is .Lte || c.peek_kind() is .Gt || c.peek_kind() is .Gte {
-        let k = c.advance().kind
-        c.parse_shift()
-        match k {
-            .Lt => { let _ = c.emit(.Lt) }
-            .Lte => { let _ = c.emit(.Lte) }
-            .Gt => { let _ = c.emit(.Gt) }
-            _ => { let _ = c.emit(.Gte) }
+    while true {
+        let k = c.peek_kind()
+        if k is .Lt || k is .Lte || k is .Gt || k is .Gte {
+            let _ = c.advance()
+            c.parse_shift()
+            match k {
+                .Lt => { let _ = c.emit(.Lt) }
+                .Lte => { let _ = c.emit(.Lte) }
+                .Gt => { let _ = c.emit(.Gt) }
+                _ => { let _ = c.emit(.Gte) }
+            }
+        } else if k is .Ident && c.peek_text() == "instanceof" {
+            let _ = c.advance()
+            c.parse_shift()
+            let _ = c.emit(.InstanceOf)
+        } else if k is .Ident && c.peek_text() == "in" {
+            let _ = c.advance()
+            c.parse_shift()
+            let _ = c.emit(.InOp)
+        } else {
+            break
         }
     }
 }
@@ -1192,6 +1763,56 @@ priv fn Compiler.parse_exponentiation(mut c: Compiler) {
     }
 }
 
+/// Inspect a `(...)` argument list starting at `lparen_pos` to see if any top-level arg uses `...`.
+priv fn Compiler.call_args_have_spread(c: Compiler, lparen_pos: u64) -> bool {
+    let n = c.tokens.len()
+    let i = lparen_pos + 1u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        let k = c.tokens[i].kind
+        if k is .LParen || k is .LBracket || k is .LBrace {
+            depth += 1u64
+        } else if k is .RParen || k is .RBracket || k is .RBrace {
+            depth -= 1u64
+        } else if depth == 1u64 && k is .DotDotDot {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Parse `(...)` call arguments.
+/// Returns `.Some(argc)` when pushed directly (no spread), or `.None` when a single args Array was pushed (spread).
+priv fn Compiler.parse_call_args(mut c: Compiler) -> Option<u32> {
+    let has_spread = c.call_args_have_spread(c.pos)
+    let _ = c.advance() // `(`
+    if has_spread {
+        let _ = c.emit(.NewArray { count: 0u32 })
+        while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+            if c.peek_kind() is .DotDotDot {
+                let _ = c.advance()
+                c.parse_assignment()
+                let _ = c.emit(.ArraySpreadPush)
+            } else {
+                c.parse_assignment()
+                let _ = c.emit(.ArrayPushElem)
+            }
+            if c.peek_kind() is .Comma { let _ = c.advance() }
+        }
+        if c.peek_kind() is .RParen { let _ = c.advance() }
+        return .None
+    }
+    let argc: u32 = 0u32
+    while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+        c.parse_assignment()
+        argc += 1u32
+        if c.peek_kind() is .Comma { let _ = c.advance() }
+    }
+    if c.peek_kind() is .RParen { let _ = c.advance() }
+    .Some(argc)
+}
+
 priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
     let op: Op = if is_inc { .Add } else { .Sub }
     if c.peek_kind() is .Ident {
@@ -1216,15 +1837,11 @@ priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
             let nk = c.peek_kind()
             if nk is .Dot || nk is .LBracket || nk is .LParen {
                 if nk is .LParen {
-                    let _ = c.advance()
-                    let argc: u32 = 0u32
-                    while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                        c.parse_expr()
-                        argc += 1u32
-                        if c.peek_kind() is .Comma { let _ = c.advance() }
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.CallMethod { name_id: pid, argc })
+                    } else {
+                        let _ = c.emit(.CallMethodSpread { name_id: pid })
                     }
-                    if c.peek_kind() is .RParen { let _ = c.advance() }
-                    let _ = c.emit(.CallMethod { name_id: pid, argc })
                 } else {
                     let _ = c.emit(.GetProp { name_id: pid })
                 }
@@ -1254,15 +1871,11 @@ priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
                 return
             }
         } else if c.peek_kind() is .LParen {
-            let _ = c.advance()
-            let argc: u32 = 0u32
-            while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                c.parse_expr()
-                argc += 1u32
-                if c.peek_kind() is .Comma { let _ = c.advance() }
+            if c.parse_call_args() is .Some(argc) {
+                let _ = c.emit(.Call { argc })
+            } else {
+                let _ = c.emit(.CallSpread)
             }
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-            let _ = c.emit(.Call { argc })
         } else {
             break
         }
@@ -1272,6 +1885,54 @@ priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
 priv fn is_literal_keyword(s: str) -> bool {
     s == "true" || s == "false" || s == "null" || s == "undefined"
         || s == "function" || s == "typeof" || s == "void" || s == "new"
+        || s == "delete" || s == "class" || s == "super"
+}
+
+priv fn Compiler.parse_delete_expr(mut c: Compiler) {
+    c.parse_primary()
+    while true {
+        if c.peek_kind() is .Dot {
+            let _ = c.advance()
+            let prop = c.advance().text
+            let pid = c.intern_name(prop)
+            let nk = c.peek_kind()
+            if nk is .Dot || nk is .LBracket || nk is .LParen || nk is .QuestionDot {
+                if nk is .LParen {
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.CallMethod { name_id: pid, argc })
+                    } else {
+                        let _ = c.emit(.CallMethodSpread { name_id: pid })
+                    }
+                } else {
+                    let _ = c.emit(.GetProp { name_id: pid })
+                }
+            } else {
+                let _ = c.emit(.DeleteProp { name_id: pid })
+                return
+            }
+        } else if c.peek_kind() is .LBracket {
+            let _ = c.advance()
+            c.parse_expr()
+            if c.peek_kind() is .RBracket { let _ = c.advance() }
+            let nk = c.peek_kind()
+            if nk is .Dot || nk is .LBracket || nk is .LParen || nk is .QuestionDot {
+                let _ = c.emit(.GetIndex)
+            } else {
+                let _ = c.emit(.DeleteIndex)
+                return
+            }
+        } else if c.peek_kind() is .LParen {
+            if c.parse_call_args() is .Some(argc) {
+                let _ = c.emit(.Call { argc })
+            } else {
+                let _ = c.emit(.CallSpread)
+            }
+        } else {
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.PushBool { v: true })
+            return
+        }
+    }
 }
 
 priv fn Compiler.parse_unary(mut c: Compiler) {
@@ -1312,11 +1973,22 @@ priv fn Compiler.parse_unary(mut c: Compiler) {
     }
     if k is .Ident {
         let kw = c.peek_text()
+        if kw == "await" && c.chunks[c.cur_chunk].is_async {
+            let _ = c.advance()
+            c.parse_unary()
+            let _ = c.emit(.Await)
+            return
+        }
+        if kw == "delete" {
+            let _ = c.advance()
+            c.parse_delete_expr()
+            return
+        }
         if kw == "typeof" {
             let _ = c.advance()
             if c.peek_kind() is .Ident && !is_literal_keyword(c.peek_text()) {
                 let nk = c.peek_kind_at(1u64)
-                if !(nk is .Dot) && !(nk is .LBracket) && !(nk is .LParen) {
+                if !(nk is .Dot) && !(nk is .QuestionDot) && !(nk is .LBracket) && !(nk is .LParen) {
                     let name = c.advance().text
                     let nid = c.intern_name(name)
                     let _ = c.emit(.TypeOfVar { name_id: nid })
@@ -1332,35 +2004,6 @@ priv fn Compiler.parse_unary(mut c: Compiler) {
             c.parse_unary()
             let _ = c.emit(.Pop)
             let _ = c.emit(.PushUndef)
-            return
-        }
-        if kw == "new" {
-            let _ = c.advance()
-            c.parse_primary()
-            while c.peek_kind() is .Dot || c.peek_kind() is .LBracket {
-                if c.peek_kind() is .Dot {
-                    let _ = c.advance()
-                    let prop = c.advance().text
-                    let pid = c.intern_name(prop)
-                    let _ = c.emit(.GetProp { name_id: pid })
-                } else {
-                    let _ = c.advance()
-                    c.parse_expr()
-                    if c.peek_kind() is .RBracket { let _ = c.advance() }
-                    let _ = c.emit(.GetIndex)
-                }
-            }
-            let argc: u32 = 0u32
-            if c.peek_kind() is .LParen {
-                let _ = c.advance()
-                while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                    c.parse_expr()
-                    argc += 1u32
-                    if c.peek_kind() is .Comma { let _ = c.advance() }
-                }
-                if c.peek_kind() is .RParen { let _ = c.advance() }
-            }
-            let _ = c.emit(.NewCall { argc })
             return
         }
     }
@@ -1387,26 +2030,113 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
     }
 
     c.parse_primary()
+    let opt_jumps: Vec<u32> = []
+
     while true {
-        if c.peek_kind() is .Dot {
+        if c.peek_kind() is .QuestionDot {
+            let _ = c.advance() // `?.`
+            // Short-circuit if receiver on top of stack is null or undefined
+            let _ = c.emit(.Dup)
+            let jcont = c.emit(.JumpIfNotNullish { target: 0u32 })
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.PushUndef)
+            let jend = c.emit(.Jump { target: 0u32 })
+            opt_jumps.push(jend)
+            c.patch_jump(jcont, c.cur_pc())
+
+            if c.peek_kind() is .LBracket {
+                let _ = c.advance()
+                c.parse_expr()
+                if c.peek_kind() is .RBracket { let _ = c.advance() }
+                let _ = c.emit(.GetIndex)
+            } else if c.peek_kind() is .LParen {
+                if c.parse_call_args() is .Some(argc) {
+                    let _ = c.emit(.Call { argc })
+                } else {
+                    let _ = c.emit(.CallSpread)
+                }
+            } else {
+                let prop = c.advance().text
+                let pid = c.intern_name(prop)
+                if c.peek_kind() is .LParen {
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.CallMethod { name_id: pid, argc })
+                    } else {
+                        let _ = c.emit(.CallMethodSpread { name_id: pid })
+                    }
+                } else if c.peek_kind() is .QuestionDot && c.peek_kind_at(1u64) is .LParen {
+                    // `a?.m?.(...)` preserving `this`
+                    let _ = c.advance() // `?.`
+                    let _ = c.emit(.Dup)
+                    let _ = c.emit(.GetProp { name_id: pid })
+                    // Stack: [recv, fn]
+                    let _ = c.emit(.Dup)
+                    let jcall = c.emit(.JumpIfNotNullish { target: 0u32 })
+                    let _ = c.emit(.Pop)
+                    let _ = c.emit(.Pop)
+                    let _ = c.emit(.PushUndef)
+                    let jnull = c.emit(.Jump { target: 0u32 })
+                    opt_jumps.push(jnull)
+                    c.patch_jump(jcall, c.cur_pc())
+                    let _ = c.emit(.Swap) // [fn, recv]
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.CallWithThis { argc })
+                    } else {
+                        let _ = c.emit(.CallWithThisSpread)
+                    }
+                } else {
+                    let _ = c.emit(.GetProp { name_id: pid })
+                }
+            }
+        } else if c.peek_kind() is .Dot {
             let _ = c.advance()
             let prop = c.advance().text
             let pid = c.intern_name(prop)
             let nk = c.peek_kind()
             if nk is .LParen {
-                let _ = c.advance()
-                let argc: u32 = 0u32
-                while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                    c.parse_expr()
-                    argc += 1u32
-                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                if c.parse_call_args() is .Some(argc) {
+                    let _ = c.emit(.CallMethod { name_id: pid, argc })
+                } else {
+                    let _ = c.emit(.CallMethodSpread { name_id: pid })
                 }
-                if c.peek_kind() is .RParen { let _ = c.advance() }
-                let _ = c.emit(.CallMethod { name_id: pid, argc })
+            } else if nk is .QuestionDot && c.peek_kind_at(1u64) is .LParen {
+                // `obj.m?.(...)` preserving `this`
+                let _ = c.advance() // `?.`
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.GetProp { name_id: pid })
+                let _ = c.emit(.Dup)
+                let jcall = c.emit(.JumpIfNotNullish { target: 0u32 })
+                let _ = c.emit(.Pop)
+                let _ = c.emit(.Pop)
+                let _ = c.emit(.PushUndef)
+                let jnull = c.emit(.Jump { target: 0u32 })
+                opt_jumps.push(jnull)
+                c.patch_jump(jcall, c.cur_pc())
+                let _ = c.emit(.Swap) // [fn, recv]
+                if c.parse_call_args() is .Some(argc) {
+                    let _ = c.emit(.CallWithThis { argc })
+                } else {
+                    let _ = c.emit(.CallWithThisSpread)
+                }
             } else if nk is .Eq {
                 let _ = c.advance()
                 c.parse_assignment()
                 let _ = c.emit(.SetProp { name_id: pid })
+                break
+            } else if is_logical_assign(nk) {
+                let op_k = c.advance().kind
+                let _ = c.emit(.Dup)
+                let _ = c.emit(.GetProp { name_id: pid })
+                let _ = c.emit(.Dup)
+                let jskip = emit_logical_short_jump(mut c, op_k)
+                let _ = c.emit(.Pop)
+                c.parse_assignment()
+                let _ = c.emit(.SetProp { name_id: pid })
+                let jdone = c.emit(.Jump { target: 0u32 })
+                c.patch_jump(jskip, c.cur_pc())
+                let _ = c.emit(.Swap)
+                let _ = c.emit(.Pop)
+                c.patch_jump(jdone, c.cur_pc())
                 break
             } else if compound_op(nk) is .Some(bin_op) {
                 let _ = c.advance()
@@ -1432,15 +2162,11 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
                 let _ = c.emit(.GetProp { name_id: pid })
             }
         } else if c.peek_kind() is .LParen {
-            let _ = c.advance()
-            let argc: u32 = 0u32
-            while !(c.peek_kind() is .RParen) && !(c.peek_kind() is .Eof) {
-                c.parse_expr()
-                argc += 1u32
-                if c.peek_kind() is .Comma { let _ = c.advance() }
+            if c.parse_call_args() is .Some(argc) {
+                let _ = c.emit(.Call { argc })
+            } else {
+                let _ = c.emit(.CallSpread)
             }
-            if c.peek_kind() is .RParen { let _ = c.advance() }
-            let _ = c.emit(.Call { argc })
         } else if c.peek_kind() is .LBracket {
             let _ = c.advance()
             c.parse_expr()
@@ -1450,6 +2176,22 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
                 let _ = c.advance()
                 c.parse_assignment()
                 let _ = c.emit(.SetIndex)
+                break
+            } else if is_logical_assign(nk) {
+                let op_k = c.advance().kind
+                let _ = c.emit(.Dup2)
+                let _ = c.emit(.GetIndex)
+                let _ = c.emit(.Dup)
+                let jskip = emit_logical_short_jump(mut c, op_k)
+                let _ = c.emit(.Pop)
+                c.parse_assignment()
+                let _ = c.emit(.SetIndex)
+                let jdone = c.emit(.Jump { target: 0u32 })
+                c.patch_jump(jskip, c.cur_pc())
+                let _ = c.emit(.Rot3)
+                let _ = c.emit(.Pop)
+                let _ = c.emit(.Pop)
+                c.patch_jump(jdone, c.cur_pc())
                 break
             } else if compound_op(nk) is .Some(bin_op) {
                 let _ = c.advance()
@@ -1478,9 +2220,33 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
             break
         }
     }
+
+    let end_pc = c.cur_pc()
+    for oj in opt_jumps {
+        c.patch_jump(oj, end_pc)
+    }
+}
+
+priv fn Compiler.array_lit_has_spread(c: Compiler, lbrack_pos: u64) -> bool {
+    let n = c.tokens.len()
+    let i = lbrack_pos + 1u64
+    let depth: u64 = 1u64
+    while i < n && depth > 0u64 {
+        let k = c.tokens[i].kind
+        if k is .LBracket || k is .LParen || k is .LBrace {
+            depth += 1u64
+        } else if k is .RBracket || k is .RParen || k is .RBrace {
+            depth -= 1u64
+        } else if depth == 1u64 && k is .DotDotDot {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn Compiler.parse_primary(mut c: Compiler) {
+    let start_pos = c.pos
     let tok = c.advance()
     match tok.kind {
         .Num => {
@@ -1489,6 +2255,11 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
         }
         .Str => {
             c.emit_str(tok.text)
+        }
+        .RegExp => {
+            let pat_id = c.intern_name(tok.text)
+            let flags_id = c.intern_name(tok.extra)
+            let _ = c.emit(.NewRegExp { pat_id, flags_id })
         }
         .TemplateHead => {
             c.emit_str(tok.text)
@@ -1518,14 +2289,109 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
             else if tok.text == "false" { let _ = c.emit(.PushBool { v: false }) }
             else if tok.text == "null" { let _ = c.emit(.PushNull) }
             else if tok.text == "undefined" { let _ = c.emit(.PushUndef) }
-            else if tok.text == "function" {
+            else if tok.text == "class" {
+                c.pos = start_pos
+                c.compile_class(true)
+            } else if tok.text == "new" {
+                c.parse_primary()
+                while c.peek_kind() is .Dot || c.peek_kind() is .LBracket {
+                    if c.peek_kind() is .Dot {
+                        let _ = c.advance()
+                        let prop = c.advance().text
+                        let pid = c.intern_name(prop)
+                        let _ = c.emit(.GetProp { name_id: pid })
+                    } else {
+                        let _ = c.advance()
+                        c.parse_expr()
+                        if c.peek_kind() is .RBracket { let _ = c.advance() }
+                        let _ = c.emit(.GetIndex)
+                    }
+                }
+                if c.peek_kind() is .LParen {
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.NewCall { argc })
+                    } else {
+                        let _ = c.emit(.NewCallSpread)
+                    }
+                } else {
+                    let _ = c.emit(.NewCall { argc: 0u32 })
+                }
+            } else if tok.text == "super" {
+                let super_ctor_id = c.intern_name("__super_ctor")
+                let super_proto_id = c.intern_name("__super_proto")
+                let this_id = c.intern_name("this")
+                let target_id = if c.in_static_method { super_ctor_id } else { super_proto_id }
+                if c.peek_kind() is .LParen {
+                    let _ = c.emit(.LoadVar { name_id: super_ctor_id })
+                    let _ = c.emit(.LoadVar { name_id: this_id })
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.SuperCall { argc })
+                    } else {
+                        let _ = c.emit(.SuperCallSpread)
+                    }
+                } else if c.peek_kind() is .Dot {
+                    let _ = c.advance()
+                    let prop = c.advance().text
+                    let pid = c.intern_name(prop)
+                    let _ = c.emit(.LoadVar { name_id: target_id })
+                    let _ = c.emit(.GetProp { name_id: pid })
+                    if c.peek_kind() is .LParen {
+                        let _ = c.emit(.LoadVar { name_id: this_id })
+                        if c.parse_call_args() is .Some(argc) {
+                            let _ = c.emit(.CallWithThis { argc })
+                        } else {
+                            let _ = c.emit(.CallWithThisSpread)
+                        }
+                    }
+                } else if c.peek_kind() is .LBracket {
+                    let _ = c.advance()
+                    let _ = c.emit(.LoadVar { name_id: target_id })
+                    c.parse_expr()
+                    if c.peek_kind() is .RBracket { let _ = c.advance() }
+                    let _ = c.emit(.GetIndex)
+                    if c.peek_kind() is .LParen {
+                        let _ = c.emit(.LoadVar { name_id: this_id })
+                        if c.parse_call_args() is .Some(argc) {
+                            let _ = c.emit(.CallWithThis { argc })
+                        } else {
+                            let _ = c.emit(.CallWithThisSpread)
+                        }
+                    }
+                } else {
+                    let _ = c.emit(.LoadVar { name_id: target_id })
+                }
+            } else if tok.text == "async" && c.peek_kind() is .Ident && c.peek_text() == "function" && !c.peek_nl() {
+                let _ = c.advance() // `function`
                 let fname = ""
                 let is_named = false
                 if c.peek_kind() is .Ident {
                     fname = c.advance().text
                     is_named = true
                 }
-                let fn_id = c.compile_function_body(fname, false, is_named, .None)
+                let fn_id = c.compile_function_body(FnCompileSpec {
+                    name: fname
+                    is_arrow: false
+                    is_named_expr: is_named
+                    is_async: true
+                    is_static: false
+                    single_param: .None
+                })
+                let _ = c.emit(.MakeClosure { fn_id })
+            } else if tok.text == "function" {
+                let fname = ""
+                let is_named = false
+                if c.peek_kind() is .Ident {
+                    fname = c.advance().text
+                    is_named = true
+                }
+                let fn_id = c.compile_function_body(FnCompileSpec {
+                    name: fname
+                    is_arrow: false
+                    is_named_expr: is_named
+                    is_async: false
+                    is_static: false
+                    single_param: .None
+                })
                 let _ = c.emit(.MakeClosure { fn_id })
             } else {
                 let nid = c.intern_name(tok.text)
@@ -1537,18 +2403,89 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
             if c.peek_kind() is .RParen { let _ = c.advance() }
         }
         .LBracket => {
-            let count: u32 = 0u32
-            while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) {
-                c.parse_expr()
-                count += 1u32
-                if c.peek_kind() is .Comma { let _ = c.advance() }
+            let has_spread = c.array_lit_has_spread(start_pos)
+            if has_spread {
+                let _ = c.emit(.NewArray { count: 0u32 })
+                while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+                    if c.peek_kind() is .Comma {
+                        let _ = c.advance()
+                        let _ = c.emit(.PushUndef)
+                        let _ = c.emit(.ArrayPushElem)
+                        continue
+                    }
+                    if c.peek_kind() is .DotDotDot {
+                        let _ = c.advance()
+                        c.parse_assignment()
+                        let _ = c.emit(.ArraySpreadPush)
+                    } else {
+                        c.parse_assignment()
+                        let _ = c.emit(.ArrayPushElem)
+                    }
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                }
+                if c.peek_kind() is .RBracket { let _ = c.advance() }
+            } else {
+                let count: u32 = 0u32
+                while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+                    if c.peek_kind() is .Comma {
+                        let _ = c.advance()
+                        let _ = c.emit(.PushUndef)
+                        count += 1u32
+                        continue
+                    }
+                    c.parse_assignment()
+                    count += 1u32
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                }
+                if c.peek_kind() is .RBracket { let _ = c.advance() }
+                let _ = c.emit(.NewArray { count })
             }
-            if c.peek_kind() is .RBracket { let _ = c.advance() }
-            let _ = c.emit(.NewArray { count })
         }
         .LBrace => {
             let _ = c.emit(.NewObject)
-            while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) {
+            while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
+                if c.peek_kind() is .DotDotDot {
+                    let _ = c.advance()
+                    let _ = c.emit(.Dup)
+                    c.parse_assignment()
+                    let _ = c.emit(.ObjectSpreadCopy)
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                    continue
+                }
+                if c.peek_kind() is .LBracket {
+                    // Computed property key: `{ [expr]: val }` or `{ [expr](args) { ... } }`
+                    let _ = c.advance()
+                    let _ = c.emit(.Dup)
+                    c.parse_assignment()
+                    if c.peek_kind() is .RBracket { let _ = c.advance() }
+                    if c.peek_kind() is .Colon {
+                        let _ = c.advance()
+                        c.parse_assignment()
+                    } else if c.peek_kind() is .LParen {
+                        let fn_id = c.compile_function_body(FnCompileSpec {
+                            name: ""
+                            is_arrow: false
+                            is_named_expr: false
+                            is_async: false
+                            is_static: false
+                            single_param: .None
+                        })
+                        let _ = c.emit(.MakeClosure { fn_id })
+                    } else {
+                        let _ = c.emit(.PushUndef)
+                    }
+                    let _ = c.emit(.SetIndex)
+                    let _ = c.emit(.Pop)
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                    continue
+                }
+                let is_async_m = false
+                if c.peek_kind() is .Ident && c.peek_text() == "async"
+                    && !(c.peek_kind_at(1u64) is .Colon) && !(c.peek_kind_at(1u64) is .Comma)
+                    && !(c.peek_kind_at(1u64) is .RBrace) && !(c.peek_kind_at(1u64) is .LParen) {
+                    is_async_m = true
+                    let _ = c.advance()
+                }
                 let ktok = c.advance()
                 let k = ktok.text
                 let pid = c.intern_name(k)
@@ -1559,13 +2496,18 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
                     let _ = c.emit(.SetProp { name_id: pid })
                     let _ = c.emit(.Pop)
                 } else if c.peek_kind() is .LParen {
-                    // Method shorthand: { foo(a, b) { ... } }
-                    let fn_id = c.compile_function_body(k, false, false, .None)
+                    let fn_id = c.compile_function_body(FnCompileSpec {
+                        name: k
+                        is_arrow: false
+                        is_named_expr: false
+                        is_async: is_async_m
+                        is_static: false
+                        single_param: .None
+                    })
                     let _ = c.emit(.MakeClosure { fn_id })
                     let _ = c.emit(.SetProp { name_id: pid })
                     let _ = c.emit(.Pop)
                 } else {
-                    // Property shorthand: { a, b }
                     let _ = c.emit(.LoadVar { name_id: pid })
                     let _ = c.emit(.SetProp { name_id: pid })
                     let _ = c.emit(.Pop)
