@@ -1,0 +1,575 @@
+/// Built-in CSS Selector Engine for `crimson.dom.Document` (`query_selector`, `query_selector_all`, `matches_selector`, `closest`).
+namespace crimson.dom
+
+priv fn sel_split_top_level(s: str, delim: u8) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let paren: i32 = 0
+    let bracket: i32 = 0
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 40u8 {
+            paren += 1
+        } else if b == 41u8 {
+            if paren > 0 { paren -= 1 }
+        } else if b == 91u8 {
+            bracket += 1
+        } else if b == 93u8 {
+            if bracket > 0 { bracket -= 1 }
+        } else if b == delim && paren == 0 && bracket == 0 {
+            let piece = s[start..i].trim()
+            if !piece.is_empty() {
+                parts.push(piece)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail = s[start..n].trim()
+    if !tail.is_empty() {
+        parts.push(tail)
+    }
+    parts
+}
+
+priv fn sel_prev_elem_sibling(doc: Document, id: crimson.core.NodeId) -> crimson.core.NodeId {
+    if !doc.is_valid(id) { return crimson.core.NodeId.none() }
+    let cur = doc.nodes[id.index()].prev_sibling
+    while cur.is_some() && doc.is_valid(cur) {
+        if doc.nodes[cur.index()].kind is .Element { return cur }
+        cur = doc.nodes[cur.index()].prev_sibling
+    }
+    crimson.core.NodeId.none()
+}
+
+priv fn sel_next_elem_sibling(doc: Document, id: crimson.core.NodeId) -> crimson.core.NodeId {
+    if !doc.is_valid(id) { return crimson.core.NodeId.none() }
+    let cur = doc.nodes[id.index()].next_sibling
+    while cur.is_some() && doc.is_valid(cur) {
+        if doc.nodes[cur.index()].kind is .Element { return cur }
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+    crimson.core.NodeId.none()
+}
+
+priv fn sel_elem_child_index(doc: Document, id: crimson.core.NodeId) -> i64 {
+    let pos: i64 = 1
+    let cur = sel_prev_elem_sibling(doc, id)
+    while cur.is_some() && doc.is_valid(cur) {
+        pos += 1
+        cur = sel_prev_elem_sibling(doc, cur)
+    }
+    pos
+}
+
+priv fn sel_matches_nth(pos: i64, raw_expr: str) -> bool {
+    let lower = crimson.core.ascii_lower(raw_expr)
+    let compact = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if !crimson.core.is_ascii_whitespace(b) { compact.push_byte(b) }
+    }
+    let expr = compact.to_str() ?? ""
+    if expr.is_empty() { return false }
+    if expr == "odd" { return (pos % 2) == 1 }
+    if expr == "even" { return (pos % 2) == 0 }
+    let n_pos = try { expr.find("n")? }
+    if n_pos is .Ok(ni) {
+        let a_str = expr[0..ni].clone()
+        let b_str = expr[ni + 1..expr.len()].clone()
+        let a: i64 = if a_str.is_empty() || a_str == "+" {
+            1
+        } else if a_str == "-" {
+            -1
+        } else {
+            let parsed_a: Option<i64> = try { std.num.parse_i64(a_str)? }
+            if parsed_a is .Some(v) { v } else { return false }
+        }
+        let b: i64 = if b_str.is_empty() {
+            0
+        } else {
+            let parsed_b: Option<i64> = try { std.num.parse_i64(b_str)? }
+            if parsed_b is .Some(v) { v } else { return false }
+        }
+        if a == 0 { return pos == b }
+        let diff = pos - b
+        if (diff % a) != 0 { return false }
+        return (diff / a) >= 0
+    }
+    let exact: Option<i64> = try { std.num.parse_i64(expr)? }
+    if exact is .Some(v) { pos == v } else { false }
+}
+
+priv fn sel_is_empty_element(doc: Document, id: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(id) { return false }
+    let cur = doc.nodes[id.index()].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        let k = doc.nodes[cur.index()].kind
+        if k is .Element { return false }
+        if k is .Text && !doc.nodes[cur.index()].text.is_empty() { return false }
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+    true
+}
+
+priv fn sel_is_form_control(tag: str) -> bool {
+    tag == "input" || tag == "button" || tag == "select" || tag == "textarea"
+        || tag == "option" || tag == "optgroup" || tag == "fieldset"
+}
+
+priv fn sel_matches_attr(doc: Document, id: crimson.core.NodeId, raw_inner: str) -> bool {
+    let inner = raw_inner.trim()
+    if inner.is_empty() { return false }
+    let eq_idx: Option<u64> = .None
+    let quote: u8 = 0u8
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 61u8 {
+            eq_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(ei) = eq_idx else {
+        return doc.has_attribute(id, inner)
+    }
+
+    let op: u8 = 0u8
+    let name_end = ei
+    if ei > 0u64 {
+        let prev_b = inner.byte(ei - 1u64)
+        if prev_b == 94u8 || prev_b == 36u8 || prev_b == 42u8 || prev_b == 126u8 || prev_b == 124u8 {
+            op = prev_b
+            name_end = ei - 1u64
+        }
+    }
+    let aname = inner[0..name_end].trim()
+    let rhs = inner[ei + 1..inner.len()].trim()
+    let case_i = false
+    if rhs.len() >= 2u64 {
+        let last = rhs.byte(rhs.len() - 1u64)
+        let prev = rhs.byte(rhs.len() - 2u64)
+        if (last == 105u8 || last == 73u8) && crimson.core.is_ascii_whitespace(prev) {
+            case_i = true
+            rhs = rhs[0..rhs.len() - 1u64].trim()
+        } else if (last == 115u8 || last == 83u8) && crimson.core.is_ascii_whitespace(prev) {
+            rhs = rhs[0..rhs.len() - 1u64].trim()
+        }
+    }
+    let aval = if rhs.len() >= 2u64 && ((rhs.starts_with("\"") && rhs.ends_with("\"")) || (rhs.starts_with("'") && rhs.ends_with("'"))) {
+        rhs[1..rhs.len() - 1u64].clone()
+    } else {
+        rhs.clone()
+    }
+
+    let .Some(raw_got) = doc.get_attr(id, aname) else { return false }
+    let got = if case_i { crimson.core.ascii_lower(raw_got) } else { raw_got }
+    let target = if case_i { crimson.core.ascii_lower(aval) } else { aval }
+
+    if op == 0u8 {
+        got == target
+    } else if op == 94u8 {
+        !target.is_empty() && got.starts_with(target)
+    } else if op == 36u8 {
+        !target.is_empty() && got.ends_with(target)
+    } else if op == 42u8 {
+        !target.is_empty() && got.contains(target)
+    } else if op == 126u8 {
+        if target.is_empty() { return false }
+        let words = split_ascii_ws(got)
+        for w in words {
+            if w == target { return true }
+        }
+        false
+    } else if op == 124u8 {
+        got == target || got.starts_with("${target}-")
+    } else {
+        false
+    }
+}
+
+priv fn sel_tokenize_complex(selector: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = selector.len()
+    let buf = std.bytes.Bytes.new()
+    let paren: i32 = 0
+    let bracket: i32 = 0
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < n {
+        let b = selector.byte(i)
+        if quote != 0u8 {
+            buf.push_byte(b)
+            if b == 92u8 && i + 1u64 < n {
+                i += 1u64
+                buf.push_byte(selector.byte(i))
+            } else if b == quote {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if paren == 0 && bracket == 0 {
+            if crimson.core.is_ascii_whitespace(b) {
+                if !buf.is_empty() {
+                    tokens.push(buf.to_str() ?? "")
+                    buf.clear()
+                }
+                i += 1u64
+                continue
+            }
+            if b == 62u8 || b == 43u8 || b == 126u8 {
+                if !buf.is_empty() {
+                    tokens.push(buf.to_str() ?? "")
+                    buf.clear()
+                }
+                if b == 62u8 { tokens.push(">") }
+                else if b == 43u8 { tokens.push("+") }
+                else { tokens.push("~") }
+                i += 1u64
+                continue
+            }
+        }
+        if b == 34u8 || b == 39u8 { quote = b }
+        else if b == 40u8 { paren += 1 }
+        else if b == 41u8 { if paren > 0 { paren -= 1 } }
+        else if b == 91u8 { bracket += 1 }
+        else if b == 93u8 { if bracket > 0 { bracket -= 1 } }
+        buf.push_byte(b)
+        i += 1u64
+    }
+    if !buf.is_empty() {
+        tokens.push(buf.to_str() ?? "")
+    }
+    tokens
+}
+
+priv fn is_combinator(tok: str) -> bool {
+    tok == ">" || tok == "+" || tok == "~"
+}
+
+priv fn sel_matches_compound(doc: Document, id: crimson.core.NodeId, raw_compound: str, depth: u64) -> bool {
+    if depth > 16u64 || !doc.is_valid(id) { return false }
+    let idx = id.index()
+    if !(doc.nodes[idx].kind is .Element) { return false }
+    let s = raw_compound.trim()
+    if s.is_empty() || is_combinator(s) { return false }
+    if s == "*" { return true }
+
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 35u8 {
+            i += 1u64
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 {
+                i += 1u64
+            }
+            let want_id = s[start..i].clone()
+            if want_id.is_empty() { return false }
+            let .Some(got) = doc.get_attr(id, "id") else { return false }
+            if got != want_id { return false }
+        } else if b == 46u8 {
+            i += 1u64
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 {
+                i += 1u64
+            }
+            let want_cls = s[start..i].clone()
+            if want_cls.is_empty() || !doc.has_class(id, want_cls) { return false }
+        } else if b == 91u8 {
+            i += 1u64
+            let start = i
+            let q: u8 = 0u8
+            let closed = false
+            while i < n {
+                let cb = s.byte(i)
+                if q != 0u8 {
+                    if cb == q { q = 0u8 }
+                } else if cb == 34u8 || cb == 39u8 {
+                    q = cb
+                } else if cb == 93u8 {
+                    closed = true
+                    break
+                }
+                i += 1u64
+            }
+            if !closed { return false }
+            let inner = s[start..i].trim()
+            i += 1u64
+            if !sel_matches_attr(doc, id, inner) { return false }
+        } else if b == 58u8 {
+            i += 1u64
+            let is_pseudo_elem = false
+            if i < n && s.byte(i) == 58u8 {
+                is_pseudo_elem = true
+                i += 1u64
+            }
+            let start = i
+            while i < n && s.byte(i) != 40u8 && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 {
+                i += 1u64
+            }
+            let pseudo = crimson.core.ascii_lower(s[start..i].clone())
+            let arg = ""
+            if i < n && s.byte(i) == 40u8 {
+                i += 1u64
+                let astart = i
+                let pd: i32 = 1
+                let q: u8 = 0u8
+                while i < n && pd > 0 {
+                    let cb = s.byte(i)
+                    if q != 0u8 {
+                        if cb == q { q = 0u8 }
+                    } else if cb == 34u8 || cb == 39u8 {
+                        q = cb
+                    } else if cb == 40u8 {
+                        pd += 1
+                    } else if cb == 41u8 {
+                        pd -= 1
+                    }
+                    i += 1u64
+                }
+                if pd != 0 { return false }
+                let aend = if i > astart { i - 1u64 } else { astart }
+                arg = s[astart..aend].trim()
+            }
+            if is_pseudo_elem { return false }
+
+            let elem_tag = crimson.core.ascii_lower(doc.nodes[idx].tag)
+            if pseudo == "root" {
+                if doc.nodes[idx].parent != doc.root { return false }
+            } else if pseudo == "link" || pseudo == "any-link" {
+                if (elem_tag != "a" && elem_tag != "area") || !doc.has_attribute(id, "href") { return false }
+            } else if pseudo == "first-child" {
+                if doc.nodes[idx].parent.is_none() || sel_prev_elem_sibling(doc, id).is_some() { return false }
+            } else if pseudo == "last-child" {
+                if doc.nodes[idx].parent.is_none() || sel_next_elem_sibling(doc, id).is_some() { return false }
+            } else if pseudo == "only-child" {
+                if doc.nodes[idx].parent.is_none() || sel_prev_elem_sibling(doc, id).is_some() || sel_next_elem_sibling(doc, id).is_some() {
+                    return false
+                }
+            } else if pseudo == "empty" {
+                if !sel_is_empty_element(doc, id) { return false }
+            } else if pseudo == "nth-child" {
+                if doc.nodes[idx].parent.is_none() { return false }
+                let pos = sel_elem_child_index(doc, id)
+                if !sel_matches_nth(pos, arg) { return false }
+            } else if pseudo == "checked" {
+                if elem_tag == "option" {
+                    if !doc.has_attribute(id, "selected") { return false }
+                } else if elem_tag == "input" {
+                    let itype = crimson.core.ascii_lower(doc.get_attr(id, "type") ?? "")
+                    if (itype != "checkbox" && itype != "radio") || !doc.is_checked(id) { return false }
+                } else {
+                    return false
+                }
+            } else if pseudo == "disabled" {
+                if !sel_is_form_control(elem_tag) || !doc.is_disabled(id) { return false }
+            } else if pseudo == "enabled" {
+                if !sel_is_form_control(elem_tag) || doc.is_disabled(id) { return false }
+            } else if pseudo == "focus" {
+                if !doc.is_focused(id) { return false }
+            } else if pseudo == "hover" {
+                if !doc.is_hovered(id) { return false }
+            } else if pseudo == "not" {
+                let parts = sel_split_top_level(arg, 44u8)
+                if parts.is_empty() { return false }
+                for sub in parts {
+                    if sel_matches_complex(doc, id, sub, depth + 1u64) {
+                        return false
+                    }
+                }
+            } else if pseudo == "is" || pseudo == "where" {
+                let parts = sel_split_top_level(arg, 44u8)
+                let any_ok = for sub in parts {
+                    if sel_matches_complex(doc, id, sub, depth + 1u64) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !any_ok { return false }
+            } else {
+                return false
+            }
+        } else {
+            let start = i
+            while i < n && s.byte(i) != 46u8 && s.byte(i) != 35u8 && s.byte(i) != 58u8 && s.byte(i) != 91u8 {
+                i += 1u64
+            }
+            let want_tag = crimson.core.ascii_lower(s[start..i].clone())
+            if want_tag != "*" {
+                if crimson.core.ascii_lower(doc.nodes[idx].tag) != want_tag { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn sel_matches_tokens_at(doc: Document, id: crimson.core.NodeId, tokens: Vec<str>, ti: u64, depth: u64) -> bool {
+    if !sel_matches_compound(doc, id, tokens[ti], depth) { return false }
+    if ti == 0u64 { return true }
+
+    let prev_tok = tokens[ti - 1u64]
+    if prev_tok == ">" {
+        if ti < 2u64 { return false }
+        let parent = doc.nodes[id.index()].parent
+        return sel_matches_tokens_at(doc, parent, tokens, ti - 2u64, depth)
+    }
+    if prev_tok == "+" {
+        if ti < 2u64 { return false }
+        let prev = sel_prev_elem_sibling(doc, id)
+        if prev.is_none() { return false }
+        return sel_matches_tokens_at(doc, prev, tokens, ti - 2u64, depth)
+    }
+    if prev_tok == "~" {
+        if ti < 2u64 { return false }
+        let prev = sel_prev_elem_sibling(doc, id)
+        while prev.is_some() && doc.is_valid(prev) {
+            if sel_matches_tokens_at(doc, prev, tokens, ti - 2u64, depth) {
+                return true
+            }
+            prev = sel_prev_elem_sibling(doc, prev)
+        }
+        return false
+    }
+
+    // Descendant combinator (` `)
+    let anc = doc.nodes[id.index()].parent
+    while anc.is_some() && doc.is_valid(anc) {
+        if sel_matches_tokens_at(doc, anc, tokens, ti - 1u64, depth) {
+            return true
+        }
+        anc = doc.nodes[anc.index()].parent
+    }
+    false
+}
+
+priv fn sel_matches_complex(doc: Document, id: crimson.core.NodeId, selector: str, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    let tokens = sel_tokenize_complex(selector)
+    if tokens.is_empty() { return false }
+    // Reject leading/trailing or adjacent combinators
+    if is_combinator(tokens[0u64]) || is_combinator(tokens[tokens.len() - 1u64]) {
+        return false
+    }
+    for i in 1..tokens.len() {
+        if is_combinator(tokens[i]) && is_combinator(tokens[i - 1u64]) {
+            return false
+        }
+    }
+    sel_matches_tokens_at(doc, id, tokens, tokens.len() - 1u64, depth)
+}
+
+priv fn sel_matches_list(doc: Document, id: crimson.core.NodeId, list: Vec<str>) -> bool {
+    for part in list {
+        if sel_matches_complex(doc, id, part, 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+/// Test whether element `id` matches a CSS selector or comma-separated selector list.
+pub fn Document.matches_selector(doc: Document, id: crimson.core.NodeId, selector: str) -> bool {
+    if !doc.is_valid(id) || !(doc.nodes[id.index()].kind is .Element) { return false }
+    let list = sel_split_top_level(selector, 44u8)
+    if list.is_empty() { return false }
+    sel_matches_list(doc, id, list)
+}
+
+priv fn query_first_dfs(doc: Document, id: crimson.core.NodeId, root_scope: crimson.core.NodeId, list: Vec<str>, depth: u64) -> Option<crimson.core.NodeId> {
+    if !doc.is_valid(id) || depth > 256u64 { return .None }
+    let idx = id.index()
+    if id != root_scope && doc.nodes[idx].kind is .Element {
+        if sel_matches_list(doc, id, list) {
+            return .Some(id)
+        }
+    }
+    let cur = doc.nodes[idx].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        if query_first_dfs(doc, cur, root_scope, list, depth + 1u64) is .Some(found) {
+            return .Some(found)
+        }
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+    .None
+}
+
+priv fn query_all_dfs(doc: Document, id: crimson.core.NodeId, root_scope: crimson.core.NodeId, list: Vec<str>, mut out: Vec<crimson.core.NodeId>, depth: u64) {
+    if !doc.is_valid(id) || depth > 256u64 { return }
+    let idx = id.index()
+    if id != root_scope && doc.nodes[idx].kind is .Element {
+        if sel_matches_list(doc, id, list) {
+            out.push(id)
+        }
+    }
+    let cur = doc.nodes[idx].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        query_all_dfs(doc, cur, root_scope, list, mut out, depth + 1u64)
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+}
+
+/// Return the first descendant element of `doc.root` matching `selector` in document tree order.
+pub fn Document.query_selector(doc: Document, selector: str) -> Option<crimson.core.NodeId> {
+    doc.query_selector_from(doc.root, selector)
+}
+
+/// Return all descendant elements of `doc.root` matching `selector` in document tree order (deduplicated).
+pub fn Document.query_selector_all(doc: Document, selector: str) -> Vec<crimson.core.NodeId> {
+    doc.query_selector_all_from(doc.root, selector)
+}
+
+/// Return the first descendant element inside `scope` matching `selector`.
+pub fn Document.query_selector_from(doc: Document, scope: crimson.core.NodeId, selector: str) -> Option<crimson.core.NodeId> {
+    if !doc.is_valid(scope) { return .None }
+    let list = sel_split_top_level(selector, 44u8)
+    if list.is_empty() { return .None }
+    query_first_dfs(doc, scope, scope, list, 0u64)
+}
+
+/// Return all descendant elements inside `scope` matching `selector` in document tree order.
+pub fn Document.query_selector_all_from(doc: Document, scope: crimson.core.NodeId, selector: str) -> Vec<crimson.core.NodeId> {
+    let out: Vec<crimson.core.NodeId> = []
+    if !doc.is_valid(scope) { return out }
+    let list = sel_split_top_level(selector, 44u8)
+    if list.is_empty() { return out }
+    query_all_dfs(doc, scope, scope, list, mut out, 0u64)
+    out
+}
+
+/// Walk upward from `id` (inclusive) to find the closest element matching `selector`.
+pub fn Document.closest(doc: Document, id: crimson.core.NodeId, selector: str) -> Option<crimson.core.NodeId> {
+    if !doc.is_valid(id) { return .None }
+    let list = sel_split_top_level(selector, 44u8)
+    if list.is_empty() { return .None }
+    let cur = id
+    let steps: u64 = 0
+    while cur.is_some() && doc.is_valid(cur) && steps < 256u64 {
+        if doc.nodes[cur.index()].kind is .Element && sel_matches_list(doc, cur, list) {
+            return .Some(cur)
+        }
+        cur = doc.nodes[cur.index()].parent
+        steps += 1u64
+    }
+    .None
+}
