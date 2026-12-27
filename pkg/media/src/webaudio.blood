@@ -1,0 +1,1020 @@
+/// Pure-Blood WebAudio API DSP Graph, OfflineAudioContext, RBJ Biquad Filters,
+/// and Radix-2 Cooley-Tukey FFT Analyser (`crimson.media`).
+/// Zero capabilities (`caps: []`), zero unsafe.
+namespace crimson.media
+
+/// Standard WebAudio render quantum size in sample frames.
+pub const WEBAUDIO_RENDER_QUANTUM: u64 = 128u64
+
+priv const MAX_AUDIO_CHANNELS: u32 = 8u32
+priv const MAX_AUDIO_FRAMES: u64 = 4800000u64
+
+/// Multi-channel floating-point PCM audio buffer (`f32` samples in nominal `[-1.0, 1.0]`).
+pub struct AudioBuffer {
+    pub sample_rate: u32
+    pub channels: Vec<Vec<f32>>
+}
+
+pub fn AudioBuffer.new(channel_count: u32, frame_count: u64, sample_rate: u32) -> AudioBuffer {
+    let ch = if channel_count == 0u32 { 1u32 } else if channel_count > MAX_AUDIO_CHANNELS { MAX_AUDIO_CHANNELS } else { channel_count }
+    let frames = if frame_count > MAX_AUDIO_FRAMES { MAX_AUDIO_FRAMES } else { frame_count }
+    let sr = if sample_rate == 0u32 { 44100u32 } else { sample_rate }
+    let channels: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(ch.to_u64())
+    for _ in 0..ch.to_u64() {
+        channels.push(Vec.filled<f32>(frames, 0.0))
+    }
+    AudioBuffer { sample_rate: sr, channels: move channels }
+}
+
+pub fn AudioBuffer.from_mono(samples: [f32], sample_rate: u32) -> AudioBuffer {
+    let sr = if sample_rate == 0u32 { 44100u32 } else { sample_rate }
+    let ch0: Vec<f32> = Vec.with_capacity<f32>(samples.len())
+    for i in 0..samples.len() {
+        ch0.push(samples[i])
+    }
+    AudioBuffer { sample_rate: sr, channels: [move ch0] }
+}
+
+pub fn AudioBuffer.from_interleaved(samples: [f32], channel_count: u32, sample_rate: u32) -> AudioBuffer {
+    let ch = if channel_count == 0u32 { 1u32 } else if channel_count > MAX_AUDIO_CHANNELS { MAX_AUDIO_CHANNELS } else { channel_count }
+    let ch_u64 = ch.to_u64()
+    let frames = samples.len() / ch_u64
+    let buf = AudioBuffer.new(ch, frames, sample_rate)
+    for f in 0..frames {
+        let base = f * ch_u64
+        for c in 0..ch_u64 {
+            buf.channels[c][f] = samples[base + c]
+        }
+    }
+    buf
+}
+
+pub fn AudioBuffer.channel_count(buf: AudioBuffer) -> u32 {
+    buf.channels.len().to_u32()
+}
+
+pub fn AudioBuffer.frame_count(buf: AudioBuffer) -> u64 {
+    if buf.channels.is_empty() { return 0u64 }
+    buf.channels[0u64].len()
+}
+
+pub fn AudioBuffer.duration_sec(buf: AudioBuffer) -> f64 {
+    if buf.sample_rate == 0u32 { return 0.0 }
+    buf.frame_count().to_f64() / buf.sample_rate.to_f64()
+}
+
+pub fn AudioBuffer.to_interleaved(buf: AudioBuffer) -> Vec<f32> {
+    let ch = buf.channels.len()
+    let frames = buf.frame_count()
+    let out: Vec<f32> = Vec.with_capacity<f32>(ch * frames)
+    for f in 0..frames {
+        for c in 0..ch {
+            out.push(buf.channels[c][f])
+        }
+    }
+    out
+}
+
+pub fn AudioBuffer.mix_to_stereo(buf: AudioBuffer) -> AudioBuffer {
+    let frames = buf.frame_count()
+    let out = AudioBuffer.new(2u32, frames, buf.sample_rate)
+    if buf.channels.is_empty() { return out }
+    if buf.channels.len() == 1u64 {
+        for f in 0..frames {
+            let s = buf.channels[0u64][f]
+            out.channels[0u64][f] = s
+            out.channels[1u64][f] = s
+        }
+    } else {
+        for f in 0..frames {
+            out.channels[0u64][f] = buf.channels[0u64][f]
+            out.channels[1u64][f] = buf.channels[1u64][f]
+        }
+    }
+    out
+}
+
+// ============================================================================
+// AudioParam & Automation Ramps
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ParamRampKind {
+    SetValue
+    LinearRamp
+    ExponentialRamp
+}
+
+@derive(Copy, Eq, Show)
+pub struct ParamEvent {
+    pub kind: ParamRampKind
+    pub time_sec: f64
+    pub value: f32
+}
+
+/// Automatable WebAudio parameter supporting step, linear, and exponential ramps.
+pub struct AudioParam {
+    pub default_value: f32
+    pub value: f32
+    pub events: Vec<ParamEvent> = []
+}
+
+pub fn AudioParam.new(value: f32) -> AudioParam {
+    AudioParam { default_value: value, value }
+}
+
+pub fn AudioParam.set_value_at_time(mut param: AudioParam, value: f32, time_sec: f64) {
+    insert_param_event(mut param, ParamEvent { kind: .SetValue, time_sec, value })
+}
+
+pub fn AudioParam.linear_ramp_to_value_at_time(mut param: AudioParam, value: f32, end_time_sec: f64) {
+    insert_param_event(mut param, ParamEvent { kind: .LinearRamp, time_sec: end_time_sec, value })
+}
+
+pub fn AudioParam.exponential_ramp_to_value_at_time(mut param: AudioParam, value: f32, end_time_sec: f64) {
+    insert_param_event(mut param, ParamEvent { kind: .ExponentialRamp, time_sec: end_time_sec, value })
+}
+
+priv fn insert_param_event(mut param: AudioParam, ev: ParamEvent) {
+    let n = param.events.len()
+    let pos = n
+    for i in 0..n {
+        if ev.time_sec < param.events[i].time_sec {
+            pos = i
+            break
+        }
+    }
+    param.events.push(ev)
+    let j = param.events.len() - 1u64
+    while j > pos {
+        param.events[j] = param.events[j - 1u64]
+        j -= 1u64
+    }
+    param.events[pos] = ev
+}
+
+/// Evaluate an `AudioParam` at `time_sec` according to WebAudio automation ramp semantics.
+pub fn AudioParam.value_at(param: AudioParam, time_sec: f64) -> f32 {
+    let n = param.events.len()
+    if n == 0u64 {
+        return param.value
+    }
+    let prev_t: f64 = 0.0
+    let prev_v: f64 = param.value.to_f64()
+
+    for i in 0..n {
+        let ev = param.events[i]
+        if time_sec < ev.time_sec {
+            let dt = ev.time_sec - prev_t
+            if dt <= 0.0 {
+                return prev_v.to_f32()
+            }
+            let frac = std.f64.clamp((time_sec - prev_t) / dt, 0.0, 1.0)
+            match ev.kind {
+                .SetValue => return prev_v.to_f32()
+                .LinearRamp => {
+                    let target = ev.value.to_f64()
+                    return (prev_v + (target - prev_v) * frac).to_f32()
+                }
+                .ExponentialRamp => {
+                    let target = ev.value.to_f64()
+                    if prev_v != 0.0 && target != 0.0 && (prev_v > 0.0) == (target > 0.0) {
+                        return (prev_v * std.f64.pow(target / prev_v, frac)).to_f32()
+                    }
+                    return (prev_v + (target - prev_v) * frac).to_f32()
+                }
+            }
+        }
+        prev_t = ev.time_sec
+        prev_v = ev.value.to_f64()
+    }
+    prev_v.to_f32()
+}
+
+// ============================================================================
+// DSP Node Definitions & Robert Bristow-Johnson Audio EQ Cookbook Biquad
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct AudioNodeId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum OscillatorType {
+    Sine
+    Square
+    Sawtooth
+    Triangle
+}
+
+pub struct OscillatorNode {
+    pub waveform: OscillatorType = .Sine
+    pub frequency: AudioParam
+    pub detune_cents: AudioParam
+    pub start_time_sec: f64 = 0.0
+    pub stop_time_sec: Option<f64> = .None
+    priv phase: f64 = 0.0
+}
+
+pub fn OscillatorNode.new(waveform: OscillatorType, freq_hz: f32) -> OscillatorNode {
+    OscillatorNode {
+        waveform
+        frequency: AudioParam.new(freq_hz)
+        detune_cents: AudioParam.new(0.0)
+    }
+}
+
+pub struct GainNode {
+    pub gain: AudioParam
+}
+
+pub fn GainNode.new(gain: f32) -> GainNode {
+    GainNode { gain: AudioParam.new(gain) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaybackLoop {
+    Once
+    Loop
+}
+
+pub struct BufferSourceNode {
+    pub buffer: AudioBuffer
+    pub playback_rate: f64 = 1.0
+    pub loop_mode: PlaybackLoop = .Once
+    pub loop_start_sec: f64 = 0.0
+    pub loop_end_sec: f64 = 0.0
+    pub start_time_sec: f64 = 0.0
+    pub stop_time_sec: Option<f64> = .None
+    priv read_pos: f64 = 0.0
+}
+
+pub fn BufferSourceNode.new(move buffer: AudioBuffer) -> BufferSourceNode {
+    BufferSourceNode { buffer: move buffer }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BiquadFilterType {
+    Lowpass
+    Highpass
+    Bandpass
+    Notch
+    Peaking
+    LowShelf
+    HighShelf
+}
+
+/// Normalized Direct-Form I biquad filter coefficients (`a0 == 1.0`).
+@derive(Copy, Eq, Show)
+pub struct BiquadCoeffs {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+}
+
+/// Compute Robert Bristow-Johnson Audio EQ Cookbook biquad filter coefficients.
+pub fn compute_biquad_coeffs(
+    filter_type: BiquadFilterType,
+    sample_rate: f64,
+    freq_hz: f64,
+    q: f64,
+    gain_db: f64
+) -> BiquadCoeffs {
+    let sr = if sample_rate < 1.0 { 44100.0 } else { sample_rate }
+    let nyquist = sr * 0.499
+    let f = std.f64.clamp(freq_hz, 1.0, nyquist)
+    let w0 = std.f64.TAU * f / sr
+    let cos_w0 = std.f64.cos(w0)
+    let sin_w0 = std.f64.sin(w0)
+    let q_safe = if q < 0.0001 { 0.0001 } else { q }
+    let alpha = sin_w0 / (2.0 * q_safe)
+    let amp = std.f64.pow(10.0, gain_db / 40.0)
+
+    let b0: f64 = 1.0
+    let b1: f64 = 0.0
+    let b2: f64 = 0.0
+    let a0: f64 = 1.0
+    let a1: f64 = 0.0
+    let a2: f64 = 0.0
+
+    match filter_type {
+        .Lowpass => {
+            b0 = (1.0 - cos_w0) * 0.5
+            b1 = 1.0 - cos_w0
+            b2 = (1.0 - cos_w0) * 0.5
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .Highpass => {
+            b0 = (1.0 + cos_w0) * 0.5
+            b1 = -(1.0 + cos_w0)
+            b2 = (1.0 + cos_w0) * 0.5
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .Bandpass => {
+            b0 = alpha
+            b1 = 0.0
+            b2 = -alpha
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .Notch => {
+            b0 = 1.0
+            b1 = -2.0 * cos_w0
+            b2 = 1.0
+            a0 = 1.0 + alpha
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha
+        }
+        .Peaking => {
+            b0 = 1.0 + alpha * amp
+            b1 = -2.0 * cos_w0
+            b2 = 1.0 - alpha * amp
+            a0 = 1.0 + alpha / amp
+            a1 = -2.0 * cos_w0
+            a2 = 1.0 - alpha / amp
+        }
+        .LowShelf => {
+            let two_sqrt_a_alpha = std.f64.sqrt(2.0 * amp) * sin_w0
+            b0 = amp * ((amp + 1.0) - (amp - 1.0) * cos_w0 + two_sqrt_a_alpha)
+            b1 = 2.0 * amp * ((amp - 1.0) - (amp + 1.0) * cos_w0)
+            b2 = amp * ((amp + 1.0) - (amp - 1.0) * cos_w0 - two_sqrt_a_alpha)
+            a0 = (amp + 1.0) + (amp - 1.0) * cos_w0 + two_sqrt_a_alpha
+            a1 = -2.0 * ((amp - 1.0) + (amp + 1.0) * cos_w0)
+            a2 = (amp + 1.0) + (amp - 1.0) * cos_w0 - two_sqrt_a_alpha
+        }
+        .HighShelf => {
+            let two_sqrt_a_alpha = std.f64.sqrt(2.0 * amp) * sin_w0
+            b0 = amp * ((amp + 1.0) + (amp - 1.0) * cos_w0 + two_sqrt_a_alpha)
+            b1 = -2.0 * amp * ((amp - 1.0) + (amp + 1.0) * cos_w0)
+            b2 = amp * ((amp + 1.0) + (amp - 1.0) * cos_w0 - two_sqrt_a_alpha)
+            a0 = (amp + 1.0) - (amp - 1.0) * cos_w0 + two_sqrt_a_alpha
+            a1 = 2.0 * ((amp - 1.0) - (amp + 1.0) * cos_w0)
+            a2 = (amp + 1.0) - (amp - 1.0) * cos_w0 - two_sqrt_a_alpha
+        }
+    }
+
+    let inv_a0 = if std.f64.abs(a0) < 0.000000000001 { 1.0 } else { 1.0 / a0 }
+    BiquadCoeffs {
+        b0: b0 * inv_a0
+        b1: b1 * inv_a0
+        b2: b2 * inv_a0
+        a1: a1 * inv_a0
+        a2: a2 * inv_a0
+    }
+}
+
+pub struct BiquadFilterNode {
+    pub filter_type: BiquadFilterType = .Lowpass
+    pub frequency: f64 = 350.0
+    pub q: f64 = 1.0
+    pub gain_db: f64 = 0.0
+    priv x1_l: f64 = 0.0
+    priv x2_l: f64 = 0.0
+    priv y1_l: f64 = 0.0
+    priv y2_l: f64 = 0.0
+    priv x1_r: f64 = 0.0
+    priv x2_r: f64 = 0.0
+    priv y1_r: f64 = 0.0
+    priv y2_r: f64 = 0.0
+}
+
+pub fn BiquadFilterNode.new(filter_type: BiquadFilterType, frequency: f64, q: f64, gain_db: f64) -> BiquadFilterNode {
+    BiquadFilterNode { filter_type, frequency, q, gain_db }
+}
+
+pub struct DelayNode {
+    pub delay_time_sec: f64 = 0.0
+    pub max_delay_time_sec: f64 = 1.0
+    priv ring_l: Vec<f32> = []
+    priv ring_r: Vec<f32> = []
+    priv write_idx: u64 = 0u64
+}
+
+pub fn DelayNode.new(delay_time_sec: f64, max_delay_time_sec: f64, sample_rate: u32) -> DelayNode {
+    let max_d = std.f64.clamp(max_delay_time_sec, 0.001, 10.0)
+    let sr = if sample_rate == 0u32 { 44100u32 } else { sample_rate }
+    let ring_len = std.f64.ceil(max_d * sr.to_f64()).to_u64() + 2u64
+    DelayNode {
+        delay_time_sec: std.f64.clamp(delay_time_sec, 0.0, max_d)
+        max_delay_time_sec: max_d
+        ring_l: Vec.filled<f32>(ring_len, 0.0)
+        ring_r: Vec.filled<f32>(ring_len, 0.0)
+        write_idx: 0u64
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct StereoPannerNode {
+    pub pan: f32 = 0.0
+}
+
+pub fn StereoPannerNode.new(pan: f32) -> StereoPannerNode {
+    StereoPannerNode { pan: std.f32.clamp(pan, -1.0, 1.0) }
+}
+
+// ============================================================================
+// Pure-Blood Radix-2 Cooley-Tukey FFT & AnalyserNode
+// ============================================================================
+
+/// In-place radix-2 Cooley-Tukey Fast Fourier Transform on power-of-2 length arrays `(re, im)`.
+pub fn fft_radix2(mut re: Vec<f64>, mut im: Vec<f64>) {
+    let n = re.len()
+    if n <= 1u64 || im.len() != n || (n & (n - 1u64)) != 0u64 {
+        return
+    }
+
+    // Bit-reversal permutation
+    let j: u64 = 0u64
+    for i in 1..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+
+    // Iterative Cooley-Tukey butterflies
+    let len: u64 = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let ang = -std.f64.TAU / len.to_f64()
+        let wlen_r = std.f64.cos(ang)
+        let wlen_i = std.f64.sin(ang)
+        let i: u64 = 0u64
+        while i < n {
+            let wr: f64 = 1.0
+            let wi: f64 = 0.0
+            for k in 0..half {
+                let u_r = re[i + k]
+                let u_i = im[i + k]
+                let vr = re[i + k + half]
+                let vi = im[i + k + half]
+                let t_r = vr * wr - vi * wi
+                let t_i = vr * wi + vi * wr
+                re[i + k] = u_r + t_r
+                im[i + k] = u_i + t_i
+                re[i + k + half] = u_r - t_r
+                im[i + k + half] = u_i - t_i
+                let next_wr = wr * wlen_r - wi * wlen_i
+                let next_wi = wr * wlen_i + wi * wlen_r
+                wr = next_wr
+                wi = next_wi
+            }
+            i += len
+        }
+        len = len << 1u64
+    }
+}
+
+pub struct AnalyserNode {
+    pub fft_size: u32 = 1024u32
+    priv history: Vec<f32> = []
+    priv write_idx: u64 = 0u64
+}
+
+pub fn AnalyserNode.new(fft_size: u32) -> AnalyserNode {
+    let sz = normalize_fft_size(fft_size)
+    AnalyserNode {
+        fft_size: sz
+        history: Vec.filled<f32>(sz.to_u64(), 0.0)
+        write_idx: 0u64
+    }
+}
+
+priv fn normalize_fft_size(raw: u32) -> u32 {
+    let sz: u32 = 32u32
+    while sz < raw && sz < 32768u32 {
+        sz = sz << 1u32
+    }
+    sz
+}
+
+/// Extract ordered time-domain mono waveform samples of length `fft_size`.
+pub fn AnalyserNode.get_time_domain_data(node: AnalyserNode) -> Vec<f32> {
+    let n = node.history.len()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let idx = (node.write_idx + i) % n
+        out.push(node.history[idx])
+    }
+    out
+}
+
+/// Compute single-sided FFT linear frequency magnitudes (`fft_size / 2` bins) with Hann windowing.
+pub fn AnalyserNode.get_frequency_magnitudes(node: AnalyserNode) -> Vec<f32> {
+    let time = node.get_time_domain_data()
+    let n = time.len()
+    let re: Vec<f64> = Vec.with_capacity<f64>(n)
+    let im: Vec<f64> = Vec.filled<f64>(n, 0.0)
+    let denom = if n > 1u64 { (n - 1u64).to_f64() } else { 1.0 }
+    for i in 0..n {
+        // Hann window reduces spectral leakage for accurate peak detection
+        let w = 0.5 * (1.0 - std.f64.cos(std.f64.TAU * i.to_f64() / denom))
+        re.push(time[i].to_f64() * w)
+    }
+    fft_radix2(mut re, mut im)
+
+    let bins = n >> 1u64
+    let scale = 2.0 / n.to_f64()
+    let mags: Vec<f32> = Vec.with_capacity<f32>(bins)
+    for k in 0..bins {
+        let m = std.f64.sqrt(re[k] * re[k] + im[k] * im[k]) * scale
+        mags.push(m.to_f32())
+    }
+    mags
+}
+
+/// Compute single-sided FFT magnitude spectrum in decibels (`20 * log10(mag)`).
+pub fn AnalyserNode.get_frequency_db(node: AnalyserNode) -> Vec<f32> {
+    let mags = node.get_frequency_magnitudes()
+    let out: Vec<f32> = Vec.with_capacity<f32>(mags.len())
+    let inv_ln10 = 1.0 / std.f64.ln(10.0)
+    for i in 0..mags.len() {
+        let m = mags[i].to_f64()
+        let db = if m <= 0.000001 { -120.0 } else { 20.0 * std.f64.ln(m) * inv_ln10 }
+        out.push(db.to_f32())
+    }
+    out
+}
+
+/// Return the frequency in Hz of the strongest non-DC spectral bin.
+pub fn AnalyserNode.peak_frequency_hz(node: AnalyserNode, sample_rate: u32) -> f64 {
+    let mags = node.get_frequency_magnitudes()
+    if mags.len() <= 1u64 || node.fft_size == 0u32 { return 0.0 }
+    let best_bin: u64 = 1u64
+    let best_mag: f32 = mags[1u64]
+    for k in 2..mags.len() {
+        if mags[k] > best_mag {
+            best_mag = mags[k]
+            best_bin = k
+        }
+    }
+    best_bin.to_f64() * sample_rate.to_f64() / node.fft_size.to_f64()
+}
+
+// ============================================================================
+// AudioGraph & OfflineAudioContext
+// ============================================================================
+
+pub enum AudioNode {
+    Destination
+    Oscillator { node: OscillatorNode }
+    Gain { node: GainNode }
+    BufferSource { node: BufferSourceNode }
+    BiquadFilter { node: BiquadFilterNode }
+    Delay { node: DelayNode }
+    StereoPanner { node: StereoPannerNode }
+    Analyser { node: AnalyserNode }
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioEdge {
+    pub from: AudioNodeId
+    pub to: AudioNodeId
+}
+
+/// Pull-free topological WebAudio DSP processing graph rendering arbitrary block sizes to stereo `f32` PCM.
+pub struct AudioGraph {
+    pub sample_rate: u32
+    pub nodes: Vec<AudioNode>
+    pub edges: Vec<AudioEdge>
+    pub destination_id: AudioNodeId
+    pub current_frame: u64 = 0u64
+}
+
+pub fn AudioGraph.new(sample_rate: u32) -> AudioGraph {
+    let sr = if sample_rate == 0u32 { 44100u32 } else { sample_rate }
+    AudioGraph {
+        sample_rate: sr
+        nodes: [AudioNode.Destination]
+        edges: []
+        destination_id: AudioNodeId { index: 0u32 }
+        current_frame: 0u64
+    }
+}
+
+pub fn AudioGraph.add_oscillator(mut graph: AudioGraph, move node: OscillatorNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.Oscillator { node: move node })
+    id
+}
+
+pub fn AudioGraph.add_gain(mut graph: AudioGraph, move node: GainNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.Gain { node: move node })
+    id
+}
+
+pub fn AudioGraph.add_buffer_source(mut graph: AudioGraph, move node: BufferSourceNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.BufferSource { node: move node })
+    id
+}
+
+pub fn AudioGraph.add_biquad_filter(mut graph: AudioGraph, move node: BiquadFilterNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.BiquadFilter { node: move node })
+    id
+}
+
+pub fn AudioGraph.add_delay(mut graph: AudioGraph, move node: DelayNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.Delay { node: move node })
+    id
+}
+
+pub fn AudioGraph.add_stereo_panner(mut graph: AudioGraph, node: StereoPannerNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.StereoPanner { node })
+    id
+}
+
+pub fn AudioGraph.add_analyser(mut graph: AudioGraph, move node: AnalyserNode) -> AudioNodeId {
+    let id = AudioNodeId { index: graph.nodes.len().to_u32() }
+    graph.nodes.push(AudioNode.Analyser { node: move node })
+    id
+}
+
+pub fn AudioGraph.connect(mut graph: AudioGraph, from: AudioNodeId, to: AudioNodeId) {
+    let n = graph.nodes.len().to_u32()
+    if from.index >= n || to.index >= n || from.index == to.index { return }
+    graph.edges.push(AudioEdge { from, to })
+}
+
+pub fn AudioGraph.connect_to_destination(mut graph: AudioGraph, from: AudioNodeId) {
+    graph.connect(from, graph.destination_id)
+}
+
+pub fn AudioGraph.get_analyser_magnitudes(graph: AudioGraph, id: AudioNodeId) -> Vec<f32> {
+    if id.index.to_u64() >= graph.nodes.len() { return [] }
+    if graph.nodes[id.index.to_u64()] is .Analyser { node } {
+        return node.get_frequency_magnitudes()
+    }
+    []
+}
+
+pub fn AudioGraph.get_analyser_time_domain(graph: AudioGraph, id: AudioNodeId) -> Vec<f32> {
+    if id.index.to_u64() >= graph.nodes.len() { return [] }
+    if graph.nodes[id.index.to_u64()] is .Analyser { node } {
+        return node.get_time_domain_data()
+    }
+    []
+}
+
+pub fn AudioGraph.get_analyser_peak_hz(graph: AudioGraph, id: AudioNodeId) -> f64 {
+    if id.index.to_u64() >= graph.nodes.len() { return 0.0 }
+    if graph.nodes[id.index.to_u64()] is .Analyser { node } {
+        return node.peak_frequency_hz(graph.sample_rate)
+    }
+    0.0
+}
+
+priv fn topo_sort_graph(node_count: u64, edges: [AudioEdge]) -> Vec<u64> {
+    let in_deg: Vec<u32> = Vec.filled<u32>(node_count, 0u32)
+    for i in 0..edges.len() {
+        let to = edges[i].to.index.to_u64()
+        if to < node_count {
+            in_deg[to] += 1u32
+        }
+    }
+    let order: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    let visited: Vec<bool> = Vec.filled<bool>(node_count, false)
+    let queue: Vec<u64> = []
+    for i in 0..node_count {
+        if in_deg[i] == 0u32 {
+            queue.push(i)
+            visited[i] = true
+        }
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1u64
+        order.push(u)
+        for i in 0..edges.len() {
+            if edges[i].from.index.to_u64() == u {
+                let v = edges[i].to.index.to_u64()
+                if v < node_count && in_deg[v] > 0u32 {
+                    in_deg[v] -= 1u32
+                    if in_deg[v] == 0u32 && !visited[v] {
+                        visited[v] = true
+                        queue.push(v)
+                    }
+                }
+            }
+        }
+    }
+    // Append any remaining cycle participants deterministically
+    for i in 0..node_count {
+        if !visited[i] {
+            order.push(i)
+        }
+    }
+    order
+}
+
+/// Render a single block of `block_frames` stereo `f32` PCM samples from the audio graph.
+pub fn AudioGraph.render_block(mut graph: AudioGraph, block_frames: u64) -> AudioBuffer {
+    let n_nodes = graph.nodes.len()
+    let sr = graph.sample_rate
+    let sr_f = sr.to_f64()
+    if block_frames == 0u64 || n_nodes == 0u64 {
+        return AudioBuffer.new(2u32, 0u64, sr)
+    }
+
+    let order = topo_sort_graph(n_nodes, graph.edges.view_of())
+    let out_l: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_nodes)
+    let out_r: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(n_nodes)
+    for _ in 0..n_nodes {
+        out_l.push(Vec.filled<f32>(block_frames, 0.0))
+        out_r.push(Vec.filled<f32>(block_frames, 0.0))
+    }
+
+    let start_frame = graph.current_frame
+    for oi in 0..order.len() {
+        let idx = order[oi]
+        // Sum all incoming stereo signals
+        let in_l: Vec<f32> = Vec.filled<f32>(block_frames, 0.0)
+        let in_r: Vec<f32> = Vec.filled<f32>(block_frames, 0.0)
+        for ei in 0..graph.edges.len() {
+            if graph.edges[ei].to.index.to_u64() == idx {
+                let src = graph.edges[ei].from.index.to_u64()
+                for f in 0..block_frames {
+                    in_l[f] += out_l[src][f]
+                    in_r[f] += out_r[src][f]
+                }
+            }
+        }
+
+        // Process node by moving out and putting back with zero clones
+        let dst_l = Vec.filled<f32>(block_frames, 0.0)
+        let dst_r = Vec.filled<f32>(block_frames, 0.0)
+        let taken = std.Vec.replace(mut graph.nodes, idx, AudioNode.Destination) ?? AudioNode.Destination
+        let updated = process_audio_node(
+            move taken,
+            in_l.view_of(),
+            in_r.view_of(),
+            mut dst_l,
+            mut dst_r,
+            start_frame,
+            sr_f
+        )
+        graph.nodes[idx] = move updated
+        out_l[idx] = move dst_l
+        out_r[idx] = move dst_r
+    }
+
+    graph.current_frame += block_frames
+    let dest = graph.destination_id.index.to_u64()
+    AudioBuffer {
+        sample_rate: sr
+        channels: [out_l[dest].clone(), out_r[dest].clone()]
+    }
+}
+
+priv fn process_audio_node(
+    move anode: AudioNode,
+    in_l: [f32],
+    in_r: [f32],
+    mut dst_l: Vec<f32>,
+    mut dst_r: Vec<f32>,
+    start_frame: u64,
+    sr_f: f64
+) -> AudioNode {
+    let frames = dst_l.len()
+    match move anode {
+        .Destination => {
+            for f in 0..frames {
+                dst_l[f] = in_l[f]
+                dst_r[f] = in_r[f]
+            }
+            AudioNode.Destination
+        }
+        .Oscillator { node } => {
+            for f in 0..frames {
+                let t = (start_frame + f).to_f64() / sr_f
+                let active = t >= node.start_time_sec && match node.stop_time_sec {
+                    .Some(stop_t) => t < stop_t
+                    .None => true
+                }
+                if !active {
+                    dst_l[f] = 0.0
+                    dst_r[f] = 0.0
+                    continue
+                }
+                let base_freq = node.frequency.value_at(t).to_f64()
+                let detune = node.detune_cents.value_at(t).to_f64()
+                let freq = if detune == 0.0 {
+                    base_freq
+                } else {
+                    base_freq * std.f64.pow(2.0, detune / 1200.0)
+                }
+                let p = node.phase
+                let sample: f64 = match node.waveform {
+                    .Sine => std.f64.sin(std.f64.TAU * p)
+                    .Square => if p < 0.5 { 1.0 } else { -1.0 }
+                    .Sawtooth => 2.0 * p - 1.0
+                    .Triangle => {
+                        if p < 0.25 {
+                            4.0 * p
+                        } else if p < 0.75 {
+                            2.0 - 4.0 * p
+                        } else {
+                            4.0 * p - 4.0
+                        }
+                    }
+                }
+                let sf = sample.to_f32()
+                dst_l[f] = sf
+                dst_r[f] = sf
+
+                let next_p = p + freq / sr_f
+                node.phase = next_p - std.f64.floor(next_p)
+            }
+            AudioNode.Oscillator { node: move node }
+        }
+        .Gain { node } => {
+            for f in 0..frames {
+                let t = (start_frame + f).to_f64() / sr_f
+                let g = node.gain.value_at(t)
+                dst_l[f] = in_l[f] * g
+                dst_r[f] = in_r[f] * g
+            }
+            AudioNode.Gain { node: move node }
+        }
+        .BufferSource { node } => {
+            let src_frames = node.buffer.frame_count()
+            let src_ch = node.buffer.channel_count()
+            if src_frames > 0u64 && src_ch > 0u32 {
+                let buf_sr = node.buffer.sample_rate.to_f64()
+                let rate = node.playback_rate * (buf_sr / sr_f)
+                let loop_start = std.f64.clamp(node.loop_start_sec * buf_sr, 0.0, src_frames.to_f64())
+                let loop_end = if node.loop_end_sec > node.loop_start_sec {
+                    std.f64.clamp(node.loop_end_sec * buf_sr, loop_start + 1.0, src_frames.to_f64())
+                } else {
+                    src_frames.to_f64()
+                }
+                let loop_len = loop_end - loop_start
+
+                for f in 0..frames {
+                    let t = (start_frame + f).to_f64() / sr_f
+                    if t < node.start_time_sec { continue }
+                    if node.stop_time_sec is .Some(stop_t) {
+                        if t >= stop_t { continue }
+                    }
+                    if node.loop_mode == .Loop && loop_len > 0.0 && node.read_pos >= loop_end {
+                        while node.read_pos >= loop_end {
+                            node.read_pos -= loop_len
+                        }
+                    }
+                    if node.read_pos < 0.0 || node.read_pos >= src_frames.to_f64() {
+                        continue
+                    }
+                    let idx0 = std.f64.floor(node.read_pos).to_u64()
+                    let frac = (node.read_pos - idx0.to_f64()).to_f32()
+                    let idx1 = if idx0 + 1u64 < src_frames {
+                        idx0 + 1u64
+                    } else if node.loop_mode == .Loop {
+                        std.f64.floor(loop_start).to_u64()
+                    } else {
+                        idx0
+                    }
+                    let sl = node.buffer.channels[0u64][idx0] * (1.0 - frac) + node.buffer.channels[0u64][idx1] * frac
+                    let sr_s = if src_ch >= 2u32 {
+                        node.buffer.channels[1u64][idx0] * (1.0 - frac) + node.buffer.channels[1u64][idx1] * frac
+                    } else {
+                        sl
+                    }
+                    dst_l[f] = sl
+                    dst_r[f] = sr_s
+                    node.read_pos += rate
+                }
+            }
+            AudioNode.BufferSource { node: move node }
+        }
+        .BiquadFilter { node } => {
+            let c = compute_biquad_coeffs(node.filter_type, sr_f, node.frequency, node.q, node.gain_db)
+            for f in 0..frames {
+                let xl = in_l[f].to_f64()
+                let yl = c.b0 * xl + c.b1 * node.x1_l + c.b2 * node.x2_l - c.a1 * node.y1_l - c.a2 * node.y2_l
+                node.x2_l = node.x1_l
+                node.x1_l = xl
+                node.y2_l = node.y1_l
+                node.y1_l = yl
+                dst_l[f] = yl.to_f32()
+
+                let xr = in_r[f].to_f64()
+                let yr = c.b0 * xr + c.b1 * node.x1_r + c.b2 * node.x2_r - c.a1 * node.y1_r - c.a2 * node.y2_r
+                node.x2_r = node.x1_r
+                node.x1_r = xr
+                node.y2_r = node.y1_r
+                node.y1_r = yr
+                dst_r[f] = yr.to_f32()
+            }
+            AudioNode.BiquadFilter { node: move node }
+        }
+        .Delay { node } => {
+            let ring_len = node.ring_l.len()
+            if ring_len == 0u64 {
+                for f in 0..frames {
+                    dst_l[f] = in_l[f]
+                    dst_r[f] = in_r[f]
+                }
+            } else {
+                let delay_samps = std.f64.clamp(node.delay_time_sec * sr_f, 0.0, (ring_len - 1u64).to_f64())
+                let d_floor = std.f64.floor(delay_samps).to_u64()
+                let frac = (delay_samps - d_floor.to_f64()).to_f32()
+                for f in 0..frames {
+                    let w = node.write_idx
+                    node.ring_l[w] = in_l[f]
+                    node.ring_r[w] = in_r[f]
+
+                    let r0 = (w + ring_len - d_floor) % ring_len
+                    let r1 = (r0 + ring_len - 1u64) % ring_len
+                    dst_l[f] = node.ring_l[r0] * (1.0 - frac) + node.ring_l[r1] * frac
+                    dst_r[f] = node.ring_r[r0] * (1.0 - frac) + node.ring_r[r1] * frac
+
+                    node.write_idx = (w + 1u64) % ring_len
+                }
+            }
+            AudioNode.Delay { node: move node }
+        }
+        .StereoPanner { node } => {
+            let p = std.f64.clamp(node.pan.to_f64(), -1.0, 1.0)
+            let x = (p + 1.0) * 0.5
+            let gain_l = std.f64.cos(x * std.f64.HALF_PI).to_f32()
+            let gain_r = std.f64.sin(x * std.f64.HALF_PI).to_f32()
+            for f in 0..frames {
+                let mono = (in_l[f] + in_r[f]) * 0.5
+                dst_l[f] = mono * gain_l
+                dst_r[f] = mono * gain_r
+            }
+            AudioNode.StereoPanner { node: move node }
+        }
+        .Analyser { node } => {
+            let hlen = node.history.len()
+            for f in 0..frames {
+                let l = in_l[f]
+                let r = in_r[f]
+                dst_l[f] = l
+                dst_r[f] = r
+                if hlen > 0u64 {
+                    node.history[node.write_idx] = (l + r) * 0.5
+                    node.write_idx = (node.write_idx + 1u64) % hlen
+                }
+            }
+            AudioNode.Analyser { node: move node }
+        }
+    }
+}
+
+/// Offline WebAudio renderer executing an `AudioGraph` in 128-sample quanta to a complete stereo `AudioBuffer`.
+pub struct OfflineAudioContext {
+    pub graph: AudioGraph
+    pub length_frames: u64
+    pub render_quantum: u64 = WEBAUDIO_RENDER_QUANTUM
+}
+
+pub fn OfflineAudioContext.new(length_frames: u64, sample_rate: u32) -> OfflineAudioContext {
+    OfflineAudioContext {
+        graph: AudioGraph.new(sample_rate)
+        length_frames
+        render_quantum: WEBAUDIO_RENDER_QUANTUM
+    }
+}
+
+/// Render all `length_frames` in `render_quantum` blocks (default 128 samples) to stereo `f32` PCM.
+pub fn OfflineAudioContext.start_rendering(mut ctx: OfflineAudioContext) -> AudioBuffer {
+    let total = if ctx.length_frames > MAX_AUDIO_FRAMES { MAX_AUDIO_FRAMES } else { ctx.length_frames }
+    let quantum = if ctx.render_quantum == 0u64 { WEBAUDIO_RENDER_QUANTUM } else { ctx.render_quantum }
+    let out = AudioBuffer.new(2u32, total, ctx.graph.sample_rate)
+    let rendered: u64 = 0u64
+    while rendered < total {
+        let rem = total - rendered
+        let chunk = if rem > quantum { quantum } else { rem }
+        let block = ctx.graph.render_block(chunk)
+        for f in 0..chunk {
+            out.channels[0u64][rendered + f] = block.channels[0u64][f]
+            out.channels[1u64][rendered + f] = block.channels[1u64][f]
+        }
+        rendered += chunk
+    }
+    out
+}
