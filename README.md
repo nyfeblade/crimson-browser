@@ -2,11 +2,11 @@
 
 # Crimson — Blood Browser Engine
 
-**A blazing-fast, portable human desktop browser & AI agent web engine written completely from scratch in [Blood](https://blood.dev) (`v0.0.25`).**
+**A blazing-fast, portable human desktop browser & AI agent web engine written completely from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-Zero `unsafe`. Zero C/C++ FFI. Capability-firewalled (`caps: []`) core. Native 2× Retina multi-tab GUI + 14 µs headless agent CLI in a **4.8 MB** binary.
+Zero `unsafe`. Zero C/C++ FFI. Capability-firewalled (`caps: []`) core. Native multi-tab GUI (macOS / Linux / Windows) + 14 µs headless agent CLI in a **4.8 MB** binary.
 
-[![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood.dev)
+[![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
 [![Core Capabilities](https://img.shields.io/badge/engine%20caps-%5B%5D%20pure-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0f172a?style=flat-square)](LICENSE)
@@ -72,9 +72,13 @@ Reproduce locally anytime:
 
 ## Quick Start
 
-Requires **[Blood `v0.0.25`](https://blood.dev)**.
+Requires **[Blood `v0.0.25`](https://blood-lang.org)** (macOS Apple Silicon, Linux x86-64/arm64, Windows x86-64):
 
 ```sh
+# Install Blood (macOS & Linux)
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+export PATH="$HOME/.blood/bin:$PATH"
+
 git clone https://github.com/nyfeblade/crimson-browser.git
 cd crimson-browser
 
@@ -83,10 +87,12 @@ blood check
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood lint
 
-# Build release binaries (3.8 MB CLI + 4.8 MB native desktop browser)
+# Build release binaries (3.8 MB headless CLI + 4.8 MB native desktop browser)
 blood build apps/crimson-cli --release -o bin/crimson-cli
 blood build apps/crimson-browser --release -o bin/crimson-browser
 ```
+
+> **Cross-platform support:** `crimson-cli` and all 10 `caps: []` engine packages build cleanly on **macOS, Linux (Ubuntu/Debian/Fedora/Arch/Alpine/musl), Windows x86-64, and WebAssembly**. `crimson-browser` runs natively via Metal (macOS), Vulkan/`wgpu-native` + Wayland/XCB (Linux), and Direct3D 12 (Windows), with automatic DPI scaling (`1x`–`3x`), `Cmd`/`Ctrl` shortcuts, and multi-distro font discovery (`./fonts/*.ttf` or system fonts).
 
 ### Launch the Desktop Browser
 
