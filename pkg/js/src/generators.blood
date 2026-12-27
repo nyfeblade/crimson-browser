@@ -1,0 +1,476 @@
+/// ES2025 Generators (`function*`, `yield`, `yield*`), `.next`/`.return`/`.throw`,
+/// lazy frame suspension/resumption, and the `[Symbol.iterator]` protocol (zero unsafe).
+namespace crimson.js
+
+priv const RESUME_NEXT: u8 = 0u8
+priv const RESUME_RETURN: u8 = 1u8
+priv const RESUME_THROW: u8 = 2u8
+
+priv fn make_iter_result(mut vm: Vm, value: JsVal, done: bool) -> JsVal {
+    let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop(oid, "value", value)
+    vm.heap.set_prop(oid, "done", .Bool { v: done })
+    .Obj { id: oid }
+}
+
+priv fn step_builtin_iterator(mut vm: Vm, oid: crimson.core.ObjId) -> (JsVal, bool) {
+    if oid.is_none() || oid.index() >= vm.heap.objects.len() { return (.Undefined, true) }
+    let oi = oid.index()
+    if vm.heap.objects[oi].iter_done { return (.Undefined, true) }
+    let kind = vm.heap.objects[oi].iter_kind
+    let target = vm.heap.objects[oi].iter_target
+    let idx = vm.heap.objects[oi].iter_index
+
+    if kind == ITER_ARRAY {
+        if target is .Obj { id: tid } && tid.is_some() && tid.index() < vm.heap.objects.len() {
+            let ti = tid.index()
+            if idx < vm.heap.objects[ti].elements.len() {
+                let v = vm.heap.objects[ti].elements[idx]
+                vm.heap.objects[oi].iter_index = idx + 1u64
+                return (v, false)
+            }
+        }
+        vm.heap.objects[oi].iter_done = true
+        return (.Undefined, true)
+    }
+    if kind == ITER_STR {
+        if target is .Str { id: sid } {
+            let chars = str_to_chars(vm.heap.get_str(sid))
+            if idx < chars.len() {
+                let ch = chars_slice_to_str(chars.view_of(), idx, idx + 1u64)
+                vm.heap.objects[oi].iter_index = idx + 1u64
+                return (vm.heap.intern_str(ch), false)
+            }
+        }
+        vm.heap.objects[oi].iter_done = true
+        return (.Undefined, true)
+    }
+    if kind == ITER_SET {
+        if target is .Obj { id: tid } && tid.is_some() && tid.index() < vm.heap.objects.len() {
+            let ti = tid.index()
+            if idx < vm.heap.objects[ti].map_keys.len() {
+                let v = vm.heap.objects[ti].map_keys[idx]
+                vm.heap.objects[oi].iter_index = idx + 1u64
+                return (v, false)
+            }
+        }
+        vm.heap.objects[oi].iter_done = true
+        return (.Undefined, true)
+    }
+    if kind == ITER_MAP {
+        if target is .Obj { id: tid } && tid.is_some() && tid.index() < vm.heap.objects.len() {
+            let ti = tid.index()
+            if idx < vm.heap.objects[ti].map_keys.len() {
+                let kv = vm.heap.objects[ti].map_keys[idx]
+                let vv = vm.heap.objects[ti].map_vals[idx]
+                let pair = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+                vm.heap.objects[pair.index()].elements.push(kv)
+                vm.heap.objects[pair.index()].elements.push(vv)
+                vm.heap.objects[oi].iter_index = idx + 1u64
+                return (.Obj { id: pair }, false)
+            }
+        }
+        vm.heap.objects[oi].iter_done = true
+        return (.Undefined, true)
+    }
+    if kind == ITER_TYPED_ARRAY {
+        if target is .Obj { id: tid } && tid.is_some() && tid.index() < vm.heap.objects.len() {
+            if ta_get_elem(vm.heap, tid, idx) is .Some(el) {
+                vm.heap.objects[oi].iter_index = idx + 1u64
+                return (el, false)
+            }
+        }
+        vm.heap.objects[oi].iter_done = true
+        return (.Undefined, true)
+    }
+    vm.heap.objects[oi].iter_done = true
+    (.Undefined, true)
+}
+
+/// Obtain an iterator object from any ES2025 iterable (`[Symbol.iterator]()` protocol).
+priv fn vm_get_iterator(mut vm: Vm, iterable: JsVal, depth: u64) -> JsVal {
+    match iterable {
+        .Str { .. } => {
+            return .Obj { id: vm.heap.alloc_iterator_object(ITER_STR, iterable, vm.iterator_proto_oid) }
+        }
+        .Obj { id } => {
+            if id.is_none() || id.index() >= vm.heap.objects.len() {
+                vm_throw_error(mut vm, "TypeError", "Value is not iterable")
+                return .Undefined
+            }
+            let sym_key = PropKey.from_sym(SYM_ITERATOR)
+            let method = vm_get_property(mut vm, iterable, sym_key, iterable, depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            if vm.heap.is_callable(method) {
+                let saved = vm.temp_roots.len()
+                vm.temp_roots.push(iterable)
+                vm.temp_roots.push(method)
+                let it = vm_invoke_val(mut vm, method, iterable, [], depth + 1u64)
+                vm_truncate_temp_roots(mut vm, saved)
+                if vm.has_exception { return .Undefined }
+                if it is .Obj { .. } { return it }
+                vm_throw_error(mut vm, "TypeError", "Result of the Symbol.iterator method is not an object")
+                return .Undefined
+            }
+            // Fallback for built-ins whose prototype might have been detached
+            let oi = id.index()
+            if vm.heap.objects[oi].is_array {
+                return .Obj { id: vm.heap.alloc_iterator_object(ITER_ARRAY, iterable, vm.iterator_proto_oid) }
+            }
+            let okind = vm.heap.objects[oi].obj_kind
+            if okind == OBJ_SET {
+                return .Obj { id: vm.heap.alloc_iterator_object(ITER_SET, iterable, vm.iterator_proto_oid) }
+            }
+            if okind == OBJ_MAP {
+                return .Obj { id: vm.heap.alloc_iterator_object(ITER_MAP, iterable, vm.iterator_proto_oid) }
+            }
+            if okind == OBJ_TYPED_ARRAY {
+                return .Obj { id: vm.heap.alloc_iterator_object(ITER_TYPED_ARRAY, iterable, vm.iterator_proto_oid) }
+            }
+            if okind == OBJ_GENERATOR || okind == OBJ_ITERATOR {
+                return iterable
+            }
+            vm_throw_error(mut vm, "TypeError", "Value is not iterable")
+            .Undefined
+        }
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "Value is not iterable")
+            .Undefined
+        }
+    }
+}
+
+/// Advance an iterator one step, returning `(value, done)`.
+priv fn vm_iterator_step(mut vm: Vm, iter_val: JsVal, send_val: JsVal, has_send: bool, depth: u64) -> (JsVal, bool) {
+    if iter_val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let oi = id.index()
+        // Fast path for native built-in iterator if `next` is not overridden
+        if vm.heap.objects[oi].obj_kind == OBJ_ITERATOR && !vm.heap.has_own_prop(id, "next") {
+            return step_builtin_iterator(mut vm, id)
+        }
+        let next_fn = vm_get_property(mut vm, iter_val, PropKey.from_str("next"), iter_val, depth + 1u64)
+        if vm.has_exception { return (.Undefined, true) }
+        if !vm.heap.is_callable(next_fn) {
+            vm_throw_error(mut vm, "TypeError", "Iterator next is not a function")
+            return (.Undefined, true)
+        }
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(iter_val)
+        vm.temp_roots.push(next_fn)
+        let call_args: Vec<JsVal> = if has_send { [send_val] } else { [] }
+        let res = vm_invoke_val(mut vm, next_fn, iter_val, call_args, depth + 1u64)
+        vm_truncate_temp_roots(mut vm, saved)
+        if vm.has_exception { return (.Undefined, true) }
+        if !(res is .Obj { .. }) {
+            vm_throw_error(mut vm, "TypeError", "Iterator result is not an object")
+            return (.Undefined, true)
+        }
+        let saved2 = vm.temp_roots.len()
+        vm.temp_roots.push(res)
+        let done_v = vm_get_property(mut vm, res, PropKey.from_str("done"), res, depth + 1u64)
+        if vm.has_exception {
+            vm_truncate_temp_roots(mut vm, saved2)
+            return (.Undefined, true)
+        }
+        let is_done = vm.heap.is_truthy(done_v)
+        let val_v = vm_get_property(mut vm, res, PropKey.from_str("value"), res, depth + 1u64)
+        vm_truncate_temp_roots(mut vm, saved2)
+        if vm.has_exception { return (.Undefined, true) }
+        return (val_v, is_done)
+    }
+    vm_throw_error(mut vm, "TypeError", "Iterator is not an object")
+    (.Undefined, true)
+}
+
+/// Close an iterator on early exit (`break`, partial destructuring, `yield*` abort) by calling `.return()` if present.
+priv fn vm_iterator_close(mut vm: Vm, iter_val: JsVal, depth: u64) {
+    if !(iter_val is .Obj { .. }) { return }
+    let ret_fn = vm_get_property(mut vm, iter_val, PropKey.from_str("return"), iter_val, depth + 1u64)
+    if vm.has_exception { return }
+    if vm.heap.is_callable(ret_fn) {
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(iter_val)
+        vm.temp_roots.push(ret_fn)
+        let _ = vm_invoke_val(mut vm, ret_fn, iter_val, [], depth + 1u64)
+        vm_truncate_temp_roots(mut vm, saved)
+    }
+}
+
+/// Drain an iterable completely into a `Vec<JsVal>`, supporting built-ins, Generators, and custom `[Symbol.iterator]` objects!
+priv fn vm_collect_iterable_full(mut vm: Vm, val: JsVal, depth: u64) -> Vec<JsVal> {
+    let out: Vec<JsVal> = []
+    // Fast path for plain arrays without custom Symbol.iterator
+    if val is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+        let oi = id.index()
+        if vm.heap.objects[oi].is_array && !vm.heap.has_own_prop_key(id, PropKey.from_sym(SYM_ITERATOR)) {
+            if vm.heap.objects[oi].proto == vm.array_proto_oid {
+                let n = vm.heap.objects[oi].elements.len()
+                for i in 0..n { out.push(vm.heap.objects[oi].elements[i]) }
+                return out
+            }
+        }
+    }
+    let iter = vm_get_iterator(mut vm, val, depth)
+    if vm.has_exception { return out }
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(iter)
+    let count: u64 = 0u64
+    while count < 100000u64 && vm.steps < 2000000u64 {
+        let (v, done) = vm_iterator_step(mut vm, iter, .Undefined, false, depth + 1u64)
+        if vm.has_exception || done { break }
+        vm.temp_roots.push(v)
+        out.push(v)
+        count += 1u64
+    }
+    vm_truncate_temp_roots(mut vm, saved)
+    out
+}
+
+/// Resume a generator object via `.next(val)` (`RESUME_NEXT`), `.return(val)` (`RESUME_RETURN`),
+/// or `.throw(err)` (`RESUME_THROW`), preserving full locals, stack, try/catch/finally, and `yield*` delegation.
+priv fn resume_generator(mut vm: Vm, gen_oid: crimson.core.ObjId, mode: u8, arg: JsVal, depth: u64) -> JsVal {
+    if gen_oid.is_none() || gen_oid.index() >= vm.heap.objects.len() {
+        vm_throw_error(mut vm, "TypeError", "Method Generator.prototype called on incompatible receiver")
+        return .Undefined
+    }
+    let oi = gen_oid.index()
+    if vm.heap.objects[oi].obj_kind != OBJ_GENERATOR || vm.heap.objects[oi].gen_id == 0u32 {
+        vm_throw_error(mut vm, "TypeError", "Method Generator.prototype called on incompatible receiver")
+        return .Undefined
+    }
+    let gi = (vm.heap.objects[oi].gen_id - 1u32).to_u64()
+    if gi >= vm.heap.generators.len() || !vm.heap.generators[gi].alive {
+        vm_throw_error(mut vm, "TypeError", "Invalid generator state")
+        return .Undefined
+    }
+
+    let st = vm.heap.generators[gi].state
+    if st == GEN_EXECUTING {
+        vm_throw_error(mut vm, "TypeError", "Generator is already running")
+        return .Undefined
+    }
+    if st == GEN_COMPLETED {
+        if mode == RESUME_THROW {
+            vm.has_exception = true
+            vm.exception_val = arg
+            return .Undefined
+        }
+        if mode == RESUME_RETURN {
+            return make_iter_result(mut vm, arg, true)
+        }
+        return make_iter_result(mut vm, .Undefined, true)
+    }
+    if st == GEN_SUSPENDED_START {
+        if mode == RESUME_RETURN {
+            vm.heap.generators[gi].state = GEN_COMPLETED
+            return make_iter_result(mut vm, arg, true)
+        }
+        if mode == RESUME_THROW {
+            vm.heap.generators[gi].state = GEN_COMPLETED
+            vm.has_exception = true
+            vm.exception_val = arg
+            return .Undefined
+        }
+        // First `.next()` ignores `arg` and starts execution at pc = 0
+        let chunk_id = vm.heap.generators[gi].chunk_id
+        let fn_env = vm.heap.generators[gi].fn_env
+        vm.heap.generators[gi].state = GEN_EXECUTING
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: gen_oid })
+        let res = vm_exec_chunk_loop_gen(mut vm, chunk_id, 0u64, fn_env, fn_env, .Some(gen_oid), depth + 1u64)
+        vm_truncate_temp_roots(mut vm, saved)
+        return res
+    }
+
+    // st == GEN_SUSPENDED_YIELD
+    // Handle active `yield*` delegation first!
+    if vm.heap.generators[gi].delegating {
+        let inner = vm.heap.generators[gi].delegated_iter
+        let saved_roots = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: gen_oid })
+        vm.temp_roots.push(inner)
+        vm.temp_roots.push(arg)
+        vm.heap.generators[gi].state = GEN_EXECUTING
+
+        if mode == RESUME_NEXT {
+            let (v, done) = vm_iterator_step(mut vm, inner, arg, true, depth + 1u64)
+            vm_truncate_temp_roots(mut vm, saved_roots)
+            if vm.has_exception {
+                let err = vm.exception_val
+                vm.has_exception = false
+                vm.heap.generators[gi].delegating = false
+                vm.heap.generators[gi].delegated_iter = .Undefined
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                return resume_generator(mut vm, gen_oid, RESUME_THROW, err, depth + 1u64)
+            }
+            if !done {
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                return make_iter_result(mut vm, v, false)
+            }
+            // Delegation finished! Resume outer generator with `v` as result of `yield*`
+            vm.heap.generators[gi].delegating = false
+            vm.heap.generators[gi].delegated_iter = .Undefined
+            vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+            return resume_generator(mut vm, gen_oid, RESUME_NEXT, v, depth + 1u64)
+        }
+
+        if mode == RESUME_THROW {
+            let throw_fn = vm_get_property(mut vm, inner, PropKey.from_str("throw"), inner, depth + 1u64)
+            if vm.has_exception {
+                let err = vm.exception_val
+                vm.has_exception = false
+                vm_truncate_temp_roots(mut vm, saved_roots)
+                vm.heap.generators[gi].delegating = false
+                vm.heap.generators[gi].delegated_iter = .Undefined
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                return resume_generator(mut vm, gen_oid, RESUME_THROW, err, depth + 1u64)
+            }
+            if vm.heap.is_callable(throw_fn) {
+                let res = vm_invoke_val(mut vm, throw_fn, inner, [arg], depth + 1u64)
+                if vm.has_exception {
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    vm_truncate_temp_roots(mut vm, saved_roots)
+                    vm.heap.generators[gi].delegating = false
+                    vm.heap.generators[gi].delegated_iter = .Undefined
+                    vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                    return resume_generator(mut vm, gen_oid, RESUME_THROW, err, depth + 1u64)
+                }
+                let done_v = vm_get_property(mut vm, res, PropKey.from_str("done"), res, depth + 1u64)
+                let val_v = vm_get_property(mut vm, res, PropKey.from_str("value"), res, depth + 1u64)
+                vm_truncate_temp_roots(mut vm, saved_roots)
+                if !vm.heap.is_truthy(done_v) {
+                    vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                    return make_iter_result(mut vm, val_v, false)
+                }
+                vm.heap.generators[gi].delegating = false
+                vm.heap.generators[gi].delegated_iter = .Undefined
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                return resume_generator(mut vm, gen_oid, RESUME_NEXT, val_v, depth + 1u64)
+            } else {
+                vm_iterator_close(mut vm, inner, depth + 1u64)
+                vm_truncate_temp_roots(mut vm, saved_roots)
+                vm.heap.generators[gi].delegating = false
+                vm.heap.generators[gi].delegated_iter = .Undefined
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                let te = make_error_obj(mut vm, "TypeError", [vm.heap.intern_str("The iterator does not provide a 'throw' method")])
+                return resume_generator(mut vm, gen_oid, RESUME_THROW, te, depth + 1u64)
+            }
+        }
+
+        // RESUME_RETURN while delegating
+        let ret_fn = vm_get_property(mut vm, inner, PropKey.from_str("return"), inner, depth + 1u64)
+        if vm.has_exception {
+            let err = vm.exception_val
+            vm.has_exception = false
+            vm_truncate_temp_roots(mut vm, saved_roots)
+            vm.heap.generators[gi].delegating = false
+            vm.heap.generators[gi].delegated_iter = .Undefined
+            vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+            return resume_generator(mut vm, gen_oid, RESUME_THROW, err, depth + 1u64)
+        }
+        if vm.heap.is_callable(ret_fn) {
+            let res = vm_invoke_val(mut vm, ret_fn, inner, [arg], depth + 1u64)
+            if vm.has_exception {
+                let err = vm.exception_val
+                vm.has_exception = false
+                vm_truncate_temp_roots(mut vm, saved_roots)
+                vm.heap.generators[gi].delegating = false
+                vm.heap.generators[gi].delegated_iter = .Undefined
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                return resume_generator(mut vm, gen_oid, RESUME_THROW, err, depth + 1u64)
+            }
+            let done_v = vm_get_property(mut vm, res, PropKey.from_str("done"), res, depth + 1u64)
+            let val_v = vm_get_property(mut vm, res, PropKey.from_str("value"), res, depth + 1u64)
+            vm_truncate_temp_roots(mut vm, saved_roots)
+            if !vm.heap.is_truthy(done_v) {
+                vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+                return make_iter_result(mut vm, val_v, false)
+            }
+            vm.heap.generators[gi].delegating = false
+            vm.heap.generators[gi].delegated_iter = .Undefined
+            vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+            return resume_generator(mut vm, gen_oid, RESUME_RETURN, val_v, depth + 1u64)
+        }
+        vm_truncate_temp_roots(mut vm, saved_roots)
+        vm.heap.generators[gi].delegating = false
+        vm.heap.generators[gi].delegated_iter = .Undefined
+        vm.heap.generators[gi].state = GEN_SUSPENDED_YIELD
+        return resume_generator(mut vm, gen_oid, RESUME_RETURN, arg, depth + 1u64)
+    }
+
+    // Restore saved generator execution frame
+    let chunk_id = vm.heap.generators[gi].chunk_id
+    let start_pc = vm.heap.generators[gi].pc
+    let fn_env = vm.heap.generators[gi].fn_env
+    let cur_env = vm.heap.generators[gi].cur_env
+    let saved_stack = vm.heap.generators[gi].saved_stack.clone()
+    let saved_tries = vm.heap.generators[gi].saved_tries.clone()
+    vm.heap.generators[gi].saved_stack.clear()
+    vm.heap.generators[gi].saved_tries.clear()
+    vm.heap.generators[gi].state = GEN_EXECUTING
+
+    let bp = vm.stack.len()
+    let base_try = vm.try_frames.len()
+    let base_env_len = vm.active_envs.len()
+    for sv in saved_stack { vm.stack.push(sv) }
+    for tf in saved_tries {
+        vm.try_frames.push(TryFrame {
+            catch_target: tf.catch_target
+            finally_target: tf.finally_target
+            stack_len: tf.stack_len + bp
+            env_id: tf.env_id
+            in_finally: tf.in_finally
+            pending_throw: tf.pending_throw
+            pending_throw_val: tf.pending_throw_val
+            pending_return: tf.pending_return
+            pending_return_val: tf.pending_return_val
+        })
+    }
+
+    vm.active_envs.push(fn_env)
+    let cur_env_slot = vm.active_envs.len()
+    vm.active_envs.push(cur_env)
+
+    let saved_roots = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: gen_oid })
+    vm.temp_roots.push(arg)
+
+    if mode == RESUME_THROW {
+        if vm_unwind_exception(mut vm, base_try, cur_env_slot, arg) is .Some(target) {
+            let next_env = vm.active_envs[cur_env_slot]
+            let res = vm_exec_chunk_loop_with_base(mut vm, chunk_id, target, fn_env, next_env, .None, .Some(gen_oid), depth + 1u64, bp, base_try, base_env_len, cur_env_slot)
+            vm_truncate_temp_roots(mut vm, saved_roots)
+            return res
+        }
+        vm.heap.generators[gi].state = GEN_COMPLETED
+        vm_truncate_try_frames(mut vm, base_try)
+        vm_truncate_active_envs(mut vm, base_env_len)
+        vm_truncate_stack(mut vm, bp)
+        vm_truncate_temp_roots(mut vm, saved_roots)
+        vm.has_exception = true
+        vm.exception_val = arg
+        return .Undefined
+    }
+
+    if mode == RESUME_RETURN {
+        if vm_handle_return(mut vm, base_try, cur_env_slot, arg) is .Some(target) {
+            let next_env = vm.active_envs[cur_env_slot]
+            let res = vm_exec_chunk_loop_with_base(mut vm, chunk_id, target, fn_env, next_env, .None, .Some(gen_oid), depth + 1u64, bp, base_try, base_env_len, cur_env_slot)
+            vm_truncate_temp_roots(mut vm, saved_roots)
+            return res
+        }
+        vm.heap.generators[gi].state = GEN_COMPLETED
+        vm_truncate_try_frames(mut vm, base_try)
+        vm_truncate_active_envs(mut vm, base_env_len)
+        vm_truncate_stack(mut vm, bp)
+        vm_truncate_temp_roots(mut vm, saved_roots)
+        return make_iter_result(mut vm, arg, true)
+    }
+
+    // RESUME_NEXT: push resumed value as result of `yield` expression and continue
+    vm.stack.push(arg)
+    let res = vm_exec_chunk_loop_with_base(mut vm, chunk_id, start_pc, fn_env, cur_env, .None, .Some(gen_oid), depth + 1u64, bp, base_try, base_env_len, cur_env_slot)
+    vm_truncate_temp_roots(mut vm, saved_roots)
+    res
+}

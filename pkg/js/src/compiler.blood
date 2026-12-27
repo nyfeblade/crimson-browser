@@ -97,6 +97,29 @@ pub enum Op {
     EnsureProto
     NewRegExp { pat_id: u32, flags_id: u32 }
     Await
+    // Wave 4A ES2025 opcodes
+    Yield
+    YieldStar
+    GetIterator
+    IterStep { done_target: u32 }
+    IterNextVal
+    IterRestToArray
+    IterClose
+    DefineAccessor { name_id: u32, is_setter: bool, enumerable: bool }
+    DefineAccessorKey { is_setter: bool, enumerable: bool }
+    SetPropKeyNonEnum
+    InitPrivateBrand { brand_id: u32 }
+    DefinePrivateField { brand_id: u32, name_id: u32, is_method: bool }
+    DefinePrivateAccessor { brand_id: u32, name_id: u32, is_setter: bool }
+    GetPrivate { brand_id: u32, name_id: u32 }
+    SetPrivate { brand_id: u32, name_id: u32 }
+    HasPrivate { brand_id: u32, name_id: u32 }
+    CallPrivate { brand_id: u32, name_id: u32, argc: u32 }
+    CallPrivateSpread { brand_id: u32, name_id: u32 }
+    ThrowPrivateError { name_id: u32 }
+    ToNumeric
+    AddOne
+    SubOne
 }
 
 pub struct FnChunk {
@@ -108,6 +131,7 @@ pub struct FnChunk {
     pub is_arrow: bool = false
     pub is_named_expr: bool = false
     pub is_async: bool = false
+    pub is_generator: bool = false
 }
 
 priv const NO_TARGET: u32 = 0xFFFF_FFFFu32
@@ -123,13 +147,34 @@ priv struct LoopInfo {
     break_scope_depth: u64
     continue_scope_depth: u64
     try_depth: u64
+    iter_var_id: Option<u32> = .None
 }
 
 @derive(Copy)
 priv struct ClassMethodSpec {
     name_id: u32
+    key_tmp: Option<u32>
     fn_id: u32
     is_static: bool
+    is_getter: bool
+    is_setter: bool
+    is_private: bool
+}
+
+@derive(Copy)
+priv struct ClassFieldSpec {
+    name_id: u32
+    key_tmp: Option<u32>
+    init_fn_id: Option<u32>
+    is_static: bool
+    is_private: bool
+}
+
+priv struct ClassPrivateScope {
+    brand_id: u32
+    static_brand_id: u32
+    inst_names: Vec<str>
+    static_names: Vec<str>
 }
 
 priv struct Compiler {
@@ -143,7 +188,10 @@ priv struct Compiler {
     scope_depth: u64
     try_depth: u64
     tmp_counter: u64
+    next_brand_id: u32 = 1u32
+    priv_scopes: Vec<ClassPrivateScope> = []
     in_static_method: bool = false
+    in_derived_ctor_fields: bool = false
     error: Option<str>
 }
 
@@ -212,6 +260,7 @@ priv fn Compiler.patch_jump(mut c: Compiler, at: u32, target: u32) {
         .JumpIfFalse { .. } => c.chunks[c.cur_chunk].code[idx] = .JumpIfFalse { target }
         .JumpIfTrue { .. } => c.chunks[c.cur_chunk].code[idx] = .JumpIfTrue { target }
         .JumpIfNotNullish { .. } => c.chunks[c.cur_chunk].code[idx] = .JumpIfNotNullish { target }
+        .IterStep { .. } => c.chunks[c.cur_chunk].code[idx] = .IterStep { done_target: target }
         _ => ()
     }
 }
@@ -439,32 +488,37 @@ priv fn Compiler.compile_binding_pattern(mut c: Compiler, bind_mode: u8) {
     let k = c.peek_kind()
     if k is .LBracket {
         let _ = c.advance() // `[`
-        let _ = c.emit(.IterToArray)
-        let arr_tmp = c.fresh_tmp("darr")
-        let _ = c.emit(.DefineVar { name_id: arr_tmp })
-        let elem_idx: u32 = 0u32
+        let _ = c.emit(.GetIterator)
+        let iter_tmp = c.fresh_tmp("diter")
+        let _ = c.emit(.DefineVar { name_id: iter_tmp })
+        let used_rest = false
         while !(c.peek_kind() is .RBracket) && !(c.peek_kind() is .Eof) && c.error.is_none() {
             if c.peek_kind() is .Comma {
                 let _ = c.advance()
-                elem_idx += 1u32
+                let _ = c.emit(.LoadVar { name_id: iter_tmp })
+                let _ = c.emit(.IterNextVal)
+                let _ = c.emit(.Pop)
                 continue
             }
             if c.peek_kind() is .DotDotDot {
                 let _ = c.advance()
-                let _ = c.emit(.LoadVar { name_id: arr_tmp })
-                let _ = c.emit(.ArraySliceFrom { start: elem_idx })
+                used_rest = true
+                let _ = c.emit(.LoadVar { name_id: iter_tmp })
+                let _ = c.emit(.IterRestToArray)
                 c.compile_binding_pattern(bind_mode)
                 if c.peek_kind() is .Comma { let _ = c.advance() }
                 break
             }
-            let _ = c.emit(.LoadVar { name_id: arr_tmp })
-            c.emit_num(elem_idx.to_f64())
-            let _ = c.emit(.GetIndex)
+            let _ = c.emit(.LoadVar { name_id: iter_tmp })
+            let _ = c.emit(.IterNextVal)
             c.compile_binding_pattern_with_default(bind_mode)
-            elem_idx += 1u32
             if c.peek_kind() is .Comma { let _ = c.advance() }
         }
         if c.peek_kind() is .RBracket { let _ = c.advance() }
+        if !used_rest {
+            let _ = c.emit(.LoadVar { name_id: iter_tmp })
+            let _ = c.emit(.IterClose)
+        }
         return
     }
     if k is .LBrace {
@@ -549,8 +603,75 @@ priv struct FnCompileSpec {
     is_arrow: bool
     is_named_expr: bool
     is_async: bool
+    is_generator: bool = false
     is_static: bool
+    prepend_init_fields: bool = false
+    in_derived_ctor_fields: bool = false
     single_param: Option<str>
+}
+
+priv fn Compiler.resolve_private_brand(c: Compiler, name: str) -> Option<u32> {
+    let i = c.priv_scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let in_inst = for nm in c.priv_scopes[i].inst_names {
+            if nm == name { break true }
+        } else {
+            false
+        }
+        let in_static = for nm in c.priv_scopes[i].static_names {
+            if nm == name { break true }
+        } else {
+            false
+        }
+        if c.in_static_method {
+            if in_static { return .Some(c.priv_scopes[i].static_brand_id) }
+            if in_inst { return .Some(c.priv_scopes[i].brand_id) }
+        } else {
+            if in_inst { return .Some(c.priv_scopes[i].brand_id) }
+            if in_static { return .Some(c.priv_scopes[i].static_brand_id) }
+        }
+    }
+    .None
+}
+
+priv fn Compiler.compile_field_init_thunk(mut c: Compiler, is_static: bool) -> u32 {
+    let fn_id = c.chunks.len().to_u32()
+    let parent_chunk = c.cur_chunk
+    let saved_loop_base = c.loop_base
+    let saved_scope = c.scope_depth
+    let saved_try = c.try_depth
+    let saved_static = c.in_static_method
+    let saved_derived = c.in_derived_ctor_fields
+
+    c.chunks.push(FnChunk {
+        name: "<field_init>"
+        params: []
+        rest_param: .None
+        code: []
+        consts: []
+        is_arrow: false
+        is_named_expr: false
+        is_async: false
+        is_generator: false
+    })
+    c.cur_chunk = fn_id.to_u64()
+    c.loop_base = c.loops.len()
+    c.scope_depth = 0u64
+    c.try_depth = 0u64
+    c.in_static_method = is_static
+    c.in_derived_ctor_fields = false
+
+    c.parse_assignment()
+    let _ = c.emit(.Return)
+
+    c.cur_chunk = parent_chunk
+    c.loop_base = saved_loop_base
+    c.scope_depth = saved_scope
+    c.try_depth = saved_try
+    c.in_static_method = saved_static
+    c.in_derived_ctor_fields = saved_derived
+    fn_id
 }
 
 priv fn Compiler.compile_function_body(mut c: Compiler, spec: FnCompileSpec) -> u32 {
@@ -560,6 +681,7 @@ priv fn Compiler.compile_function_body(mut c: Compiler, spec: FnCompileSpec) -> 
     let saved_scope = c.scope_depth
     let saved_try = c.try_depth
     let saved_static = c.in_static_method
+    let saved_derived = c.in_derived_ctor_fields
 
     c.chunks.push(FnChunk {
         name: spec.name.clone()
@@ -570,12 +692,14 @@ priv fn Compiler.compile_function_body(mut c: Compiler, spec: FnCompileSpec) -> 
         is_arrow: spec.is_arrow
         is_named_expr: spec.is_named_expr
         is_async: spec.is_async
+        is_generator: spec.is_generator
     })
     c.cur_chunk = fn_id.to_u64()
     c.loop_base = c.loops.len()
     c.scope_depth = 0u64
     c.try_depth = 0u64
     c.in_static_method = spec.is_static
+    c.in_derived_ctor_fields = spec.in_derived_ctor_fields
 
     if spec.single_param is .Some(pname) {
         c.chunks[c.cur_chunk].params.push(pname.clone())
@@ -627,6 +751,15 @@ priv fn Compiler.compile_function_body(mut c: Compiler, spec: FnCompileSpec) -> 
         if c.peek_kind() is .RParen { let _ = c.advance() }
     }
 
+    if spec.prepend_init_fields {
+        let init_id = c.intern_name("__init_fields")
+        let this_id = c.intern_name("this")
+        let _ = c.emit(.LoadVar { name_id: init_id })
+        let _ = c.emit(.LoadVar { name_id: this_id })
+        let _ = c.emit(.CallWithThis { argc: 0u32 })
+        let _ = c.emit(.Pop)
+    }
+
     if spec.is_arrow {
         if c.peek_kind() is .Arrow { let _ = c.advance() }
         if c.peek_kind() is .LBrace {
@@ -648,10 +781,68 @@ priv fn Compiler.compile_function_body(mut c: Compiler, spec: FnCompileSpec) -> 
     c.scope_depth = saved_scope
     c.try_depth = saved_try
     c.in_static_method = saved_static
+    c.in_derived_ctor_fields = saved_derived
     fn_id
 }
 
-/// Compile ES6 `class [Name] [extends Super] { constructor... methods... static... }`.
+/// Pre-scan a class body `{ ... }` starting right after `{` to collect all private instance
+/// and static `#field`/`#method` declarations so forward references resolve lexically.
+priv fn Compiler.prescan_class_privates(c: Compiler, body_start: u64) -> (Vec<str>, Vec<str>) {
+    let inst_names: Vec<str> = []
+    let static_names: Vec<str> = []
+    let n = c.tokens.len()
+    let i = body_start
+    let depth: u64 = 0u64
+    let pending_static = false
+    while i < n {
+        let k = c.tokens[i].kind
+        if depth == 0u64 && k is .RBrace { break }
+        if k is .LBrace || k is .LParen || k is .LBracket {
+            depth += 1u64
+            i += 1u64
+            continue
+        }
+        if k is .RBrace || k is .RParen || k is .RBracket {
+            if depth > 0u64 { depth -= 1u64 }
+            if depth == 0u64 && k is .RBrace { pending_static = false }
+            i += 1u64
+            continue
+        }
+        if depth == 0u64 {
+            if k is .Semi {
+                pending_static = false
+            } else if k is .Ident && c.tokens[i].text == "static" {
+                let next_k: TokKind = if i + 1u64 < n { c.tokens[i + 1u64].kind } else { .Eof }
+                if !(next_k is .LParen) && !(next_k is .Eq) && !(next_k is .Semi) && !(next_k is .RBrace) {
+                    pending_static = true
+                }
+            } else if k is .PrivateIdent {
+                let prev_is_dot = i > body_start && (c.tokens[i - 1u64].kind is .Dot || c.tokens[i - 1u64].kind is .QuestionDot)
+                let next_is_in = i + 1u64 < n && c.tokens[i + 1u64].kind is .Ident && c.tokens[i + 1u64].text == "in"
+                if !prev_is_dot && !next_is_in {
+                    let pname = c.tokens[i].text.clone()
+                    if pending_static {
+                        static_names.push(pname)
+                    } else {
+                        inst_names.push(pname)
+                    }
+                    pending_static = false
+                }
+            } else if k is .Ident {
+                let t = c.tokens[i].text.clone()
+                if t != "async" && t != "get" && t != "set" {
+                    pending_static = false
+                }
+            } else if !(k is .Star) {
+                pending_static = false
+            }
+        }
+        i += 1u64
+    }
+    (move inst_names, move static_names)
+}
+
+/// Compile ES2025 `class [Name] [extends Super] { fields, #private, get/set, *gen, methods, static... }`.
 /// When `is_expr == true`, leaves the class constructor on the stack; otherwise binds `Name`.
 priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
     let _ = c.advance() // `class`
@@ -660,6 +851,9 @@ priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
         cname = c.advance().text
     }
 
+    let _ = c.emit(.PushScope)
+    c.scope_depth += 1u64
+
     let has_super = false
     let super_ctor_id = c.intern_name("__super_ctor")
     let super_proto_id = c.intern_name("__super_proto")
@@ -667,8 +861,6 @@ priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
     if c.peek_kind() is .Ident && c.peek_text() == "extends" {
         let _ = c.advance()
         has_super = true
-        let _ = c.emit(.PushScope)
-        c.scope_depth += 1u64
         c.parse_postfix()
         let _ = c.emit(.Dup)
         let _ = c.emit(.DefineVar { name_id: super_ctor_id })
@@ -678,8 +870,22 @@ priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
 
     if c.peek_kind() is .LBrace { let _ = c.advance() }
 
-    let ctor_fn_id: Option<u32> = .None
+    let brand_id = c.next_brand_id
+    let static_brand_id = brand_id + 1u32
+    c.next_brand_id += 2u32
+    let (inst_privs, static_privs) = c.prescan_class_privates(c.pos)
+    let has_inst_privs = !inst_privs.is_empty()
+    let has_static_privs = !static_privs.is_empty()
+    c.priv_scopes.push(ClassPrivateScope {
+        brand_id
+        static_brand_id
+        inst_names: move inst_privs
+        static_names: move static_privs
+    })
+
+    let ctor_pos: Option<u64> = .None
     let methods: Vec<ClassMethodSpec> = []
+    let fields: Vec<ClassFieldSpec> = []
 
     while !(c.peek_kind() is .RBrace) && !(c.peek_kind() is .Eof) && c.error.is_none() {
         if c.peek_kind() is .Semi {
@@ -688,70 +894,243 @@ priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
         }
         let is_static = false
         let is_async = false
-        if c.peek_kind() is .Ident && c.peek_text() == "static" && !(c.peek_kind_at(1u64) is .LParen) {
-            is_static = true
-            let _ = c.advance()
-        }
-        if c.peek_kind() is .Ident && c.peek_text() == "async" && !(c.peek_kind_at(1u64) is .LParen) {
-            is_async = true
-            let _ = c.advance()
-        }
-        let mname = c.advance().text
-        if !(c.peek_kind() is .LParen) {
-            // Skip unsupported class field initializer cleanly if present
-            if c.peek_kind() is .Eq {
+        let is_gen = false
+        let is_getter = false
+        let is_setter = false
+
+        if c.peek_kind() is .Ident && c.peek_text() == "static" {
+            let nk = c.peek_kind_at(1u64)
+            if !(nk is .LParen) && !(nk is .Eq) && !(nk is .Semi) && !(nk is .RBrace) {
+                is_static = true
                 let _ = c.advance()
-                c.parse_assignment()
-                let _ = c.emit(.Pop)
+            }
+        }
+        if c.peek_kind() is .Ident && c.peek_text() == "async" && !c.peek_nl_at(1u64) {
+            let nk = c.peek_kind_at(1u64)
+            if !(nk is .LParen) && !(nk is .Eq) && !(nk is .Semi) && !(nk is .RBrace) {
+                is_async = true
+                let _ = c.advance()
+            }
+        }
+        if c.peek_kind() is .Star {
+            is_gen = true
+            let _ = c.advance()
+        }
+        if !is_async && !is_gen && c.peek_kind() is .Ident && (c.peek_text() == "get" || c.peek_text() == "set") {
+            let nk = c.peek_kind_at(1u64)
+            if !(nk is .LParen) && !(nk is .Eq) && !(nk is .Semi) && !(nk is .RBrace) {
+                if c.advance().text == "get" { is_getter = true } else { is_setter = true }
+            }
+        }
+
+        let is_private = false
+        let key_tmp: Option<u32> = .None
+        let mname = ""
+
+        if c.peek_kind() is .LBracket {
+            let _ = c.advance()
+            c.parse_assignment()
+            if c.peek_kind() is .RBracket { let _ = c.advance() }
+            let ktmp = c.fresh_tmp("ckey")
+            let _ = c.emit(.DefineVar { name_id: ktmp })
+            key_tmp = .Some(ktmp)
+        } else if c.peek_kind() is .PrivateIdent {
+            is_private = true
+            mname = c.advance().text
+        } else {
+            mname = c.advance().text
+        }
+
+        if !(c.peek_kind() is .LParen) {
+            // Class field declaration (`x = expr;`, `static y = 20;`, `#secret = 42;`, `[k] = 1;`)
+            let init_fn_id: Option<u32> = if c.peek_kind() is .Eq {
+                let _ = c.advance()
+                .Some(c.compile_field_init_thunk(is_static))
+            } else {
+                .None
             }
             if c.peek_kind() is .Semi { let _ = c.advance() }
+            fields.push(ClassFieldSpec {
+                name_id: c.intern_name(mname)
+                key_tmp
+                init_fn_id
+                is_static
+                is_private
+            })
             continue
         }
-        if !is_static && mname == "constructor" {
-            let fid = c.compile_function_body(FnCompileSpec {
-                name: if cname.is_empty() { "constructor" } else { cname.clone() }
-                is_arrow: false
-                is_named_expr: false
-                is_async: false
-                is_static: false
-                single_param: .None
-            })
-            ctor_fn_id = .Some(fid)
+
+        if !is_static && !is_private && !is_getter && !is_setter && !is_gen && !is_async && key_tmp.is_none() && mname == "constructor" {
+            // Defer constructor compilation until we know all instance fields & private members!
+            ctor_pos = .Some(c.pos)
+            if c.find_matching_close(c.pos) is .Some(rparen) {
+                c.pos = rparen + 1u64
+                if c.peek_kind() is .LBrace {
+                    if c.find_matching_close(c.pos) is .Some(rbrace) {
+                        c.pos = rbrace + 1u64
+                    }
+                }
+            }
         } else {
             let fid = c.compile_function_body(FnCompileSpec {
                 name: mname.clone()
                 is_arrow: false
                 is_named_expr: false
                 is_async
+                is_generator: is_gen
                 is_static
                 single_param: .None
             })
             methods.push(ClassMethodSpec {
                 name_id: c.intern_name(mname)
+                key_tmp
                 fn_id: fid
                 is_static
+                is_getter
+                is_setter
+                is_private
             })
         }
     }
     if c.peek_kind() is .RBrace { let _ = c.advance() }
+    let after_class_pos = c.pos
 
-    // Synthesize default constructor if omitted
-    let final_ctor_id = if ctor_fn_id is .Some(fid) {
+    let has_inst_fields = for f in fields {
+        if !f.is_static { break true }
+    } else {
+        false
+    }
+    let has_priv_inst_methods = for m in methods {
+        if !m.is_static && m.is_private { break true }
+    } else {
+        false
+    }
+    let need_inst_init = has_inst_fields || has_priv_inst_methods || has_inst_privs
+    let init_fields_var_id = c.intern_name("__init_fields")
+
+    if need_inst_init {
+        let init_fn_id = c.chunks.len().to_u32()
+        let parent_chunk = c.cur_chunk
+        let saved_loop_base = c.loop_base
+        let saved_scope = c.scope_depth
+        let saved_try = c.try_depth
+        let saved_static = c.in_static_method
+
+        c.chunks.push(FnChunk {
+            name: "<init_fields>"
+            params: []
+            rest_param: .None
+            code: []
+            consts: []
+            is_arrow: false
+            is_named_expr: false
+            is_async: false
+            is_generator: false
+        })
+        c.cur_chunk = init_fn_id.to_u64()
+        c.loop_base = c.loops.len()
+        c.scope_depth = 0u64
+        c.try_depth = 0u64
+        c.in_static_method = false
+
+        let this_id = c.intern_name("this")
+        if has_inst_privs {
+            let _ = c.emit(.LoadVar { name_id: this_id })
+            let _ = c.emit(.InitPrivateBrand { brand_id })
+        }
+        // Install private instance methods & private accessors on the instance
+        for m in methods {
+            if !m.is_static && m.is_private {
+                let _ = c.emit(.LoadVar { name_id: this_id })
+                let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+                if m.is_getter || m.is_setter {
+                    let _ = c.emit(.DefinePrivateAccessor { brand_id, name_id: m.name_id, is_setter: m.is_setter })
+                } else {
+                    let _ = c.emit(.DefinePrivateField { brand_id, name_id: m.name_id, is_method: true })
+                }
+                let _ = c.emit(.Pop)
+            }
+        }
+        // Initialize instance fields (public, computed, and private) in declaration order
+        for f in fields {
+            if !f.is_static {
+                let _ = c.emit(.LoadVar { name_id: this_id })
+                if f.key_tmp is .Some(ktmp) {
+                    let _ = c.emit(.LoadVar { name_id: ktmp })
+                }
+                if f.init_fn_id is .Some(ifid) {
+                    let _ = c.emit(.MakeClosure { fn_id: ifid })
+                    let _ = c.emit(.LoadVar { name_id: this_id })
+                    let _ = c.emit(.CallWithThis { argc: 0u32 })
+                } else {
+                    let _ = c.emit(.PushUndef)
+                }
+                if f.is_private {
+                    let _ = c.emit(.DefinePrivateField { brand_id, name_id: f.name_id, is_method: false })
+                } else if f.key_tmp.is_some() {
+                    let _ = c.emit(.SetIndex)
+                } else {
+                    let _ = c.emit(.SetProp { name_id: f.name_id })
+                }
+                let _ = c.emit(.Pop)
+            }
+        }
+        let _ = c.emit(.PushUndef)
+        let _ = c.emit(.Return)
+
+        c.cur_chunk = parent_chunk
+        c.loop_base = saved_loop_base
+        c.scope_depth = saved_scope
+        c.try_depth = saved_try
+        c.in_static_method = saved_static
+
+        let _ = c.emit(.MakeClosure { fn_id: init_fn_id })
+        let _ = c.emit(.DefineVar { name_id: init_fields_var_id })
+    }
+
+    // Compile explicit or default constructor (while `priv_scopes` is still active!)
+    let final_ctor_id = if ctor_pos is .Some(cpos) {
+        c.pos = cpos
+        let fid = c.compile_function_body(FnCompileSpec {
+            name: if cname.is_empty() { "constructor" } else { cname.clone() }
+            is_arrow: false
+            is_named_expr: false
+            is_async: false
+            is_generator: false
+            is_static: false
+            prepend_init_fields: need_inst_init && !has_super
+            in_derived_ctor_fields: need_inst_init && has_super
+            single_param: .None
+        })
+        c.pos = after_class_pos
         fid
     } else {
         let fid = c.chunks.len().to_u32()
         let code: Vec<Op> = []
         let rest_opt: Option<str> = .None
+        let this_id = c.intern_name("this")
         if has_super {
             let args_id = c.intern_name("__args")
-            let this_id = c.intern_name("this")
             rest_opt = .Some("__args")
             code.push(.LoadVar { name_id: super_ctor_id })
             code.push(.LoadVar { name_id: this_id })
             code.push(.LoadVar { name_id: args_id })
             code.push(.SuperCallSpread)
+            if need_inst_init {
+                code.push(.Dup)
+                code.push(.LoadVar { name_id: init_fields_var_id })
+                code.push(.Swap)
+                code.push(.CallWithThis { argc: 0u32 })
+                code.push(.Pop)
+            }
             code.push(.Return)
         } else {
+            if need_inst_init {
+                code.push(.LoadVar { name_id: init_fields_var_id })
+                code.push(.LoadVar { name_id: this_id })
+                code.push(.CallWithThis { argc: 0u32 })
+                code.push(.Pop)
+            }
             code.push(.PushUndef)
             code.push(.Return)
         }
@@ -764,9 +1143,12 @@ priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
             is_arrow: false
             is_named_expr: false
             is_async: false
+            is_generator: false
         })
         fid
     }
+
+    let _ = c.priv_scopes.pop() ?? ClassPrivateScope { brand_id: 0u32, static_brand_id: 0u32, inst_names: [], static_names: [] }
 
     let _ = c.emit(.MakeClosure { fn_id: final_ctor_id })
     if has_super {
@@ -774,33 +1156,109 @@ priv fn Compiler.compile_class(mut c: Compiler, is_expr: bool) {
         let _ = c.emit(.SetClassExtends)
     }
 
-    // Attach static methods to constructor
+    if has_static_privs {
+        let _ = c.emit(.Dup)
+        let _ = c.emit(.InitPrivateBrand { brand_id: static_brand_id })
+    }
+
+    // Attach static methods, static accessors, and private static methods to constructor
     for m in methods {
         if m.is_static {
             let _ = c.emit(.Dup)
-            let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
-            let _ = c.emit(.SetPropNonEnum { name_id: m.name_id })
-            let _ = c.emit(.Pop)
+            if m.is_private {
+                let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+                if m.is_getter || m.is_setter {
+                    let _ = c.emit(.DefinePrivateAccessor { brand_id: static_brand_id, name_id: m.name_id, is_setter: m.is_setter })
+                } else {
+                    let _ = c.emit(.DefinePrivateField { brand_id: static_brand_id, name_id: m.name_id, is_method: true })
+                }
+                let _ = c.emit(.Pop)
+            } else if m.key_tmp is .Some(ktmp) {
+                let _ = c.emit(.LoadVar { name_id: ktmp })
+                let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+                if m.is_getter || m.is_setter {
+                    let _ = c.emit(.DefineAccessorKey { is_setter: m.is_setter, enumerable: false })
+                } else {
+                    let _ = c.emit(.SetPropKeyNonEnum)
+                }
+                let _ = c.emit(.Pop)
+            } else {
+                let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+                if m.is_getter || m.is_setter {
+                    let _ = c.emit(.DefineAccessor { name_id: m.name_id, is_setter: m.is_setter, enumerable: false })
+                } else {
+                    let _ = c.emit(.SetPropNonEnum { name_id: m.name_id })
+                }
+                let _ = c.emit(.Pop)
+            }
         }
     }
 
-    // Attach instance methods to constructor.prototype
+    // Attach instance methods & accessors to constructor.prototype
     let _ = c.emit(.Dup)
     let _ = c.emit(.EnsureProto)
     for m in methods {
-        if !m.is_static {
+        if !m.is_static && !m.is_private {
             let _ = c.emit(.Dup)
-            let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
-            let _ = c.emit(.SetPropNonEnum { name_id: m.name_id })
-            let _ = c.emit(.Pop)
+            if m.key_tmp is .Some(ktmp) {
+                let _ = c.emit(.LoadVar { name_id: ktmp })
+                let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+                if m.is_getter || m.is_setter {
+                    let _ = c.emit(.DefineAccessorKey { is_setter: m.is_setter, enumerable: false })
+                } else {
+                    let _ = c.emit(.SetPropKeyNonEnum)
+                }
+                let _ = c.emit(.Pop)
+            } else {
+                let _ = c.emit(.MakeClosure { fn_id: m.fn_id })
+                if m.is_getter || m.is_setter {
+                    let _ = c.emit(.DefineAccessor { name_id: m.name_id, is_setter: m.is_setter, enumerable: false })
+                } else {
+                    let _ = c.emit(.SetPropNonEnum { name_id: m.name_id })
+                }
+                let _ = c.emit(.Pop)
+            }
         }
     }
     let _ = c.emit(.Pop)
 
-    if has_super {
-        let _ = c.emit(.PopScope)
-        c.scope_depth -= 1u64
+    // Bind class name inside class scope before running static field initializers so `Foo.x` works!
+    if !cname.is_empty() {
+        let nid = c.intern_name(cname)
+        let _ = c.emit(.Dup)
+        let _ = c.emit(.DefineVar { name_id: nid })
     }
+
+    // Initialize static fields (public, computed, and private) in declaration order with `this = ctor`
+    for f in fields {
+        if f.is_static {
+            let _ = c.emit(.Dup)
+            let ctor_tmp = c.fresh_tmp("sctor")
+            let _ = c.emit(.DefineVar { name_id: ctor_tmp })
+            let _ = c.emit(.Dup)
+            if f.key_tmp is .Some(ktmp) {
+                let _ = c.emit(.LoadVar { name_id: ktmp })
+            }
+            if f.init_fn_id is .Some(ifid) {
+                let _ = c.emit(.MakeClosure { fn_id: ifid })
+                let _ = c.emit(.LoadVar { name_id: ctor_tmp })
+                let _ = c.emit(.CallWithThis { argc: 0u32 })
+            } else {
+                let _ = c.emit(.PushUndef)
+            }
+            if f.is_private {
+                let _ = c.emit(.DefinePrivateField { brand_id: static_brand_id, name_id: f.name_id, is_method: false })
+            } else if f.key_tmp.is_some() {
+                let _ = c.emit(.SetIndex)
+            } else {
+                let _ = c.emit(.SetProp { name_id: f.name_id })
+            }
+            let _ = c.emit(.Pop)
+        }
+    }
+
+    let _ = c.emit(.PopScope)
+    c.scope_depth -= 1u64
 
     if !is_expr && !cname.is_empty() {
         let nid = c.intern_name(cname)
@@ -869,10 +1327,62 @@ priv fn Compiler.parse_for_stmt(mut c: Compiler) {
         let body_start = c.pos
 
         if iter_kind == 1u8 {
-            let _ = c.emit(.PrepIter)
-        } else {
-            let _ = c.emit(.GetForInKeys)
+            // Lazy ES2025 `[Symbol.iterator]` protocol for `for..of`!
+            let _ = c.emit(.GetIterator)
+            let _ = c.emit(.PushScope)
+            c.scope_depth += 1u64
+            let outer_scope = c.scope_depth
+            let iter_id = c.fresh_tmp("iter")
+            let _ = c.emit(.DefineVar { name_id: iter_id })
+
+            let cond_pc = c.cur_pc()
+            let _ = c.emit(.LoadVar { name_id: iter_id })
+            let jdone = c.emit(.IterStep { done_target: 0u32 })
+
+            c.loops.push(LoopInfo {
+                is_switch: false
+                break_patches: []
+                continue_patches: []
+                break_scope_depth: outer_scope
+                continue_scope_depth: outer_scope
+                try_depth: c.try_depth
+                iter_var_id: .Some(iter_id)
+            })
+
+            let _ = c.emit(.PushScope)
+            c.scope_depth += 1u64
+
+            let bind_mode: u8 = if !is_decl { BIND_ASSIGN } else if is_var { BIND_VAR } else { BIND_LET }
+            c.pos = pat_start
+            c.compile_binding_pattern(bind_mode)
+            c.pos = body_start
+
+            let pb = c.parse_stmt()
+            if pb { let _ = c.emit(.Pop) }
+
+            let _ = c.emit(.PopScope)
+            c.scope_depth -= 1u64
+            let _ = c.emit(.Jump { target: cond_pc })
+
+            let end_pc = c.cur_pc()
+            c.patch_jump(jdone, end_pc)
+            let li = c.loops.pop() ?? LoopInfo {
+                is_switch: false
+                break_patches: []
+                continue_patches: []
+                break_scope_depth: outer_scope
+                continue_scope_depth: outer_scope
+                try_depth: c.try_depth
+            }
+            for cp in li.continue_patches { c.patch_jump(cp, cond_pc) }
+            for bp in li.break_patches { c.patch_jump(bp, end_pc) }
+
+            let _ = c.emit(.PopScope)
+            c.scope_depth -= 1u64
+            return
         }
+
+        let _ = c.emit(.GetForInKeys)
 
         let _ = c.emit(.PushScope)
         c.scope_depth += 1u64
@@ -1423,6 +1933,10 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
                 for _ in 0..pops { let _ = c.emit(.PopScope) }
                 let try_pops = c.try_depth - c.loops[top].try_depth
                 for _ in 0..try_pops { let _ = c.emit(.PopTry) }
+                if c.loops[top].iter_var_id is .Some(it_id) {
+                    let _ = c.emit(.LoadVar { name_id: it_id })
+                    let _ = c.emit(.IterClose)
+                }
                 let j = c.emit(.Jump { target: 0u32 })
                 c.loops[top].break_patches.push(j)
             }
@@ -1464,12 +1978,18 @@ priv fn Compiler.parse_stmt(mut c: Compiler) -> bool {
         }
         if kw == "function" {
             let _ = c.advance()
+            let is_gen = false
+            if c.peek_kind() is .Star {
+                is_gen = true
+                let _ = c.advance()
+            }
             let fname = c.advance().text
             let fn_id = c.compile_function_body(FnCompileSpec {
                 name: fname.clone()
                 is_arrow: false
                 is_named_expr: false
                 is_async: false
+                is_generator: is_gen
                 is_static: false
                 single_param: .None
             })
@@ -1518,6 +2038,26 @@ priv fn Compiler.is_arrow_fn(c: Compiler) -> bool {
 }
 
 priv fn Compiler.parse_assignment(mut c: Compiler) {
+    // ES2025 `yield` / `yield*` inside generator functions
+    if c.chunks[c.cur_chunk].is_generator && c.peek_kind() is .Ident && c.peek_text() == "yield" {
+        let _ = c.advance()
+        if c.peek_kind() is .Star && !c.peek_nl() {
+            let _ = c.advance()
+            c.parse_assignment()
+            let _ = c.emit(.YieldStar)
+            return
+        }
+        let nk = c.peek_kind()
+        if c.peek_nl() || nk is .Semi || nk is .RBrace || nk is .RParen || nk is .RBracket
+            || nk is .Comma || nk is .Colon || nk is .Eof {
+            let _ = c.emit(.PushUndef)
+        } else {
+            c.parse_assignment()
+        }
+        let _ = c.emit(.Yield)
+        return
+    }
+
     if c.is_arrow_fn() {
         let is_async = false
         if c.peek_kind() is .Ident && c.peek_text() == "async" && !(c.peek_kind_at(1u64) is .Arrow) {
@@ -1695,6 +2235,20 @@ priv fn Compiler.parse_equality(mut c: Compiler) {
 }
 
 priv fn Compiler.parse_comparison(mut c: Compiler) {
+    // ES2022 private brand check: `#field in obj`
+    if c.peek_kind() is .PrivateIdent && c.peek_kind_at(1u64) is .Ident && c.peek_text_at(1u64) == "in" {
+        let pname = c.advance().text
+        let _ = c.advance() // `in`
+        let pid = c.intern_name(pname)
+        c.parse_shift()
+        if c.resolve_private_brand(pname) is .Some(brand_id) {
+            let _ = c.emit(.HasPrivate { brand_id, name_id: pid })
+        } else {
+            let _ = c.emit(.Pop)
+            let _ = c.emit(.ThrowPrivateError { name_id: pid })
+        }
+        return
+    }
     c.parse_shift()
     while true {
         let k = c.peek_kind()
@@ -1814,16 +2368,15 @@ priv fn Compiler.parse_call_args(mut c: Compiler) -> Option<u32> {
 }
 
 priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
-    let op: Op = if is_inc { .Add } else { .Sub }
+    let step_op: Op = if is_inc { .AddOne } else { .SubOne }
     if c.peek_kind() is .Ident {
         let next_k = c.peek_kind_at(1u64)
         if !(next_k is .Dot) && !(next_k is .LBracket) && !(next_k is .LParen) {
             let name = c.advance().text
             let nid = c.intern_name(name)
             let _ = c.emit(.LoadVar { name_id: nid })
-            let _ = c.emit(.ToNum)
-            c.emit_num(1.0)
-            let _ = c.emit(op)
+            let _ = c.emit(.ToNumeric)
+            let _ = c.emit(step_op)
             let _ = c.emit(.StoreVar { name_id: nid })
             return
         }
@@ -1832,27 +2385,56 @@ priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
     while true {
         if c.peek_kind() is .Dot {
             let _ = c.advance()
-            let prop = c.advance().text
-            let pid = c.intern_name(prop)
-            let nk = c.peek_kind()
-            if nk is .Dot || nk is .LBracket || nk is .LParen {
-                if nk is .LParen {
-                    if c.parse_call_args() is .Some(argc) {
-                        let _ = c.emit(.CallMethod { name_id: pid, argc })
+            if c.peek_kind() is .PrivateIdent {
+                let pname = c.advance().text
+                let pid = c.intern_name(pname)
+                if c.resolve_private_brand(pname) is .Some(brand_id) {
+                    let nk = c.peek_kind()
+                    if nk is .Dot || nk is .LBracket || nk is .LParen {
+                        if nk is .LParen {
+                            if c.parse_call_args() is .Some(argc) {
+                                let _ = c.emit(.CallPrivate { brand_id, name_id: pid, argc })
+                            } else {
+                                let _ = c.emit(.CallPrivateSpread { brand_id, name_id: pid })
+                            }
+                        } else {
+                            let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                        }
                     } else {
-                        let _ = c.emit(.CallMethodSpread { name_id: pid })
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                        let _ = c.emit(.ToNumeric)
+                        let _ = c.emit(step_op)
+                        let _ = c.emit(.SetPrivate { brand_id, name_id: pid })
+                        return
                     }
                 } else {
-                    let _ = c.emit(.GetProp { name_id: pid })
+                    let _ = c.emit(.Pop)
+                    let _ = c.emit(.ThrowPrivateError { name_id: pid })
+                    return
                 }
             } else {
-                let _ = c.emit(.Dup)
-                let _ = c.emit(.GetProp { name_id: pid })
-                let _ = c.emit(.ToNum)
-                c.emit_num(1.0)
-                let _ = c.emit(op)
-                let _ = c.emit(.SetProp { name_id: pid })
-                return
+                let prop = c.advance().text
+                let pid = c.intern_name(prop)
+                let nk = c.peek_kind()
+                if nk is .Dot || nk is .LBracket || nk is .LParen {
+                    if nk is .LParen {
+                        if c.parse_call_args() is .Some(argc) {
+                            let _ = c.emit(.CallMethod { name_id: pid, argc })
+                        } else {
+                            let _ = c.emit(.CallMethodSpread { name_id: pid })
+                        }
+                    } else {
+                        let _ = c.emit(.GetProp { name_id: pid })
+                    }
+                } else {
+                    let _ = c.emit(.Dup)
+                    let _ = c.emit(.GetProp { name_id: pid })
+                    let _ = c.emit(.ToNumeric)
+                    let _ = c.emit(step_op)
+                    let _ = c.emit(.SetProp { name_id: pid })
+                    return
+                }
             }
         } else if c.peek_kind() is .LBracket {
             let _ = c.advance()
@@ -1864,9 +2446,8 @@ priv fn Compiler.parse_prefix_update(mut c: Compiler, is_inc: bool) {
             } else {
                 let _ = c.emit(.Dup2)
                 let _ = c.emit(.GetIndex)
-                let _ = c.emit(.ToNum)
-                c.emit_num(1.0)
-                let _ = c.emit(op)
+                let _ = c.emit(.ToNumeric)
+                let _ = c.emit(step_op)
                 let _ = c.emit(.SetIndex)
                 return
             }
@@ -2019,10 +2600,9 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
             let op_tok = c.advance().kind
             let nid = c.intern_name(name)
             let _ = c.emit(.LoadVar { name_id: nid })
-            let _ = c.emit(.ToNum)
+            let _ = c.emit(.ToNumeric)
             let _ = c.emit(.Dup)
-            c.emit_num(1.0)
-            if op_tok is .PlusPlus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+            if op_tok is .PlusPlus { let _ = c.emit(.AddOne) } else { let _ = c.emit(.SubOne) }
             let _ = c.emit(.StoreVar { name_id: nid })
             let _ = c.emit(.Pop)
             return
@@ -2048,12 +2628,41 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
                 let _ = c.advance()
                 c.parse_expr()
                 if c.peek_kind() is .RBracket { let _ = c.advance() }
-                let _ = c.emit(.GetIndex)
+                if c.peek_kind() is .LParen {
+                    let _ = c.emit(.Dup2)
+                    let _ = c.emit(.GetIndex)
+                    let _ = c.emit(.Rot3)
+                    let _ = c.emit(.Pop)
+                    if c.parse_call_args() is .Some(argc) {
+                        let _ = c.emit(.CallWithThis { argc })
+                    } else {
+                        let _ = c.emit(.CallWithThisSpread)
+                    }
+                } else {
+                    let _ = c.emit(.GetIndex)
+                }
             } else if c.peek_kind() is .LParen {
                 if c.parse_call_args() is .Some(argc) {
                     let _ = c.emit(.Call { argc })
                 } else {
                     let _ = c.emit(.CallSpread)
+                }
+            } else if c.peek_kind() is .PrivateIdent {
+                let pname = c.advance().text
+                let pid = c.intern_name(pname)
+                if c.resolve_private_brand(pname) is .Some(brand_id) {
+                    if c.peek_kind() is .LParen {
+                        if c.parse_call_args() is .Some(argc) {
+                            let _ = c.emit(.CallPrivate { brand_id, name_id: pid, argc })
+                        } else {
+                            let _ = c.emit(.CallPrivateSpread { brand_id, name_id: pid })
+                        }
+                    } else {
+                        let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                    }
+                } else {
+                    let _ = c.emit(.Pop)
+                    let _ = c.emit(.ThrowPrivateError { name_id: pid })
                 }
             } else {
                 let prop = c.advance().text
@@ -2090,6 +2699,75 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
             }
         } else if c.peek_kind() is .Dot {
             let _ = c.advance()
+            if c.peek_kind() is .PrivateIdent {
+                let pname = c.advance().text
+                let pid = c.intern_name(pname)
+                let nk = c.peek_kind()
+                if c.resolve_private_brand(pname) is .Some(brand_id) {
+                    if nk is .LParen {
+                        if c.parse_call_args() is .Some(argc) {
+                            let _ = c.emit(.CallPrivate { brand_id, name_id: pid, argc })
+                        } else {
+                            let _ = c.emit(.CallPrivateSpread { brand_id, name_id: pid })
+                        }
+                    } else if nk is .Eq {
+                        let _ = c.advance()
+                        c.parse_assignment()
+                        let _ = c.emit(.SetPrivate { brand_id, name_id: pid })
+                        break
+                    } else if is_logical_assign(nk) {
+                        let op_k = c.advance().kind
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                        let _ = c.emit(.Dup)
+                        let jskip = emit_logical_short_jump(mut c, op_k)
+                        let _ = c.emit(.Pop)
+                        c.parse_assignment()
+                        let _ = c.emit(.SetPrivate { brand_id, name_id: pid })
+                        let jdone = c.emit(.Jump { target: 0u32 })
+                        c.patch_jump(jskip, c.cur_pc())
+                        let _ = c.emit(.Swap)
+                        let _ = c.emit(.Pop)
+                        c.patch_jump(jdone, c.cur_pc())
+                        break
+                    } else if compound_op(nk) is .Some(bin_op) {
+                        let _ = c.advance()
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                        c.parse_assignment()
+                        let _ = c.emit(bin_op)
+                        let _ = c.emit(.SetPrivate { brand_id, name_id: pid })
+                        break
+                    } else if (nk is .PlusPlus || nk is .MinusMinus) && !c.peek_nl() {
+                        let _ = c.advance()
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                        let _ = c.emit(.ToNumeric)
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.Rot3)
+                        if nk is .PlusPlus { let _ = c.emit(.AddOne) } else { let _ = c.emit(.SubOne) }
+                        let _ = c.emit(.SetPrivate { brand_id, name_id: pid })
+                        let _ = c.emit(.Pop)
+                        break
+                    } else {
+                        let _ = c.emit(.GetPrivate { brand_id, name_id: pid })
+                    }
+                } else {
+                    if nk is .Eq || is_logical_assign(nk) || compound_op(nk).is_some() {
+                        let _ = c.advance()
+                        c.parse_assignment()
+                        let _ = c.emit(.Pop)
+                    } else if nk is .LParen {
+                        let _ = c.parse_call_args()
+                    } else if (nk is .PlusPlus || nk is .MinusMinus) && !c.peek_nl() {
+                        let _ = c.advance()
+                    }
+                    let _ = c.emit(.Pop)
+                    let _ = c.emit(.ThrowPrivateError { name_id: pid })
+                    break
+                }
+                continue
+            }
             let prop = c.advance().text
             let pid = c.intern_name(prop)
             let nk = c.peek_kind()
@@ -2150,11 +2828,10 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
                 let _ = c.advance()
                 let _ = c.emit(.Dup)
                 let _ = c.emit(.GetProp { name_id: pid })
-                let _ = c.emit(.ToNum)
+                let _ = c.emit(.ToNumeric)
                 let _ = c.emit(.Dup)
                 let _ = c.emit(.Rot3)
-                c.emit_num(1.0)
-                if nk is .PlusPlus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+                if nk is .PlusPlus { let _ = c.emit(.AddOne) } else { let _ = c.emit(.SubOne) }
                 let _ = c.emit(.SetProp { name_id: pid })
                 let _ = c.emit(.Pop)
                 break
@@ -2205,14 +2882,24 @@ priv fn Compiler.parse_postfix(mut c: Compiler) {
                 let _ = c.advance()
                 let _ = c.emit(.Dup2)
                 let _ = c.emit(.GetIndex)
-                let _ = c.emit(.ToNum)
+                let _ = c.emit(.ToNumeric)
                 let _ = c.emit(.Dup)
                 let _ = c.emit(.Rot4)
-                c.emit_num(1.0)
-                if nk is .PlusPlus { let _ = c.emit(.Add) } else { let _ = c.emit(.Sub) }
+                if nk is .PlusPlus { let _ = c.emit(.AddOne) } else { let _ = c.emit(.SubOne) }
                 let _ = c.emit(.SetIndex)
                 let _ = c.emit(.Pop)
                 break
+            } else if nk is .LParen {
+                // `obj[key](args...)` preserving `this = obj`
+                let _ = c.emit(.Dup2)
+                let _ = c.emit(.GetIndex)
+                let _ = c.emit(.Rot3)
+                let _ = c.emit(.Pop)
+                if c.parse_call_args() is .Some(argc) {
+                    let _ = c.emit(.CallWithThis { argc })
+                } else {
+                    let _ = c.emit(.CallWithThisSpread)
+                }
             } else {
                 let _ = c.emit(.GetIndex)
             }
@@ -2252,6 +2939,22 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
         .Num => {
             let v = parse_num_literal(tok.text)
             c.emit_num(v)
+        }
+        .BigInt => {
+            let bv = match bigint_parse_str(tok.text, true) {
+                .Ok(b) => b
+                .Err(msg) => {
+                    c.error = .Some("SyntaxError: $msg")
+                    BigIntVal.zero()
+                }
+            }
+            let val = c.heap.intern_bigint(bv)
+            let idx = c.add_const(val)
+            let _ = c.emit(.PushConst { idx })
+        }
+        .PrivateIdent => {
+            let pid = c.intern_name(tok.text)
+            let _ = c.emit(.ThrowPrivateError { name_id: pid })
         }
         .Str => {
             c.emit_str(tok.text)
@@ -2329,6 +3032,14 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
                     } else {
                         let _ = c.emit(.SuperCallSpread)
                     }
+                    if c.in_derived_ctor_fields {
+                        let init_id = c.intern_name("__init_fields")
+                        let _ = c.emit(.Dup)
+                        let _ = c.emit(.LoadVar { name_id: init_id })
+                        let _ = c.emit(.Swap)
+                        let _ = c.emit(.CallWithThis { argc: 0u32 })
+                        let _ = c.emit(.Pop)
+                    }
                 } else if c.peek_kind() is .Dot {
                     let _ = c.advance()
                     let prop = c.advance().text
@@ -2378,6 +3089,11 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
                 })
                 let _ = c.emit(.MakeClosure { fn_id })
             } else if tok.text == "function" {
+                let is_gen = false
+                if c.peek_kind() is .Star {
+                    is_gen = true
+                    let _ = c.advance()
+                }
                 let fname = ""
                 let is_named = false
                 if c.peek_kind() is .Ident {
@@ -2389,6 +3105,7 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
                     is_arrow: false
                     is_named_expr: is_named
                     is_async: false
+                    is_generator: is_gen
                     is_static: false
                     single_param: .None
                 })
@@ -2479,12 +3196,77 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
                     if c.peek_kind() is .Comma { let _ = c.advance() }
                     continue
                 }
+                // Getter / Setter accessor in object literal: `{ get prop() { ... }, set prop(v) { ... } }`
+                if c.peek_kind() is .Ident && (c.peek_text() == "get" || c.peek_text() == "set") {
+                    let nk = c.peek_kind_at(1u64)
+                    if !(nk is .Colon) && !(nk is .Comma) && !(nk is .RBrace) && !(nk is .LParen) {
+                        let is_setter = c.advance().text == "set"
+                        let _ = c.emit(.Dup)
+                        if c.peek_kind() is .LBracket {
+                            let _ = c.advance()
+                            c.parse_assignment()
+                            if c.peek_kind() is .RBracket { let _ = c.advance() }
+                            let fn_id = c.compile_function_body(FnCompileSpec {
+                                name: ""
+                                is_arrow: false
+                                is_named_expr: false
+                                is_async: false
+                                is_static: false
+                                single_param: .None
+                            })
+                            let _ = c.emit(.MakeClosure { fn_id })
+                            let _ = c.emit(.DefineAccessorKey { is_setter, enumerable: true })
+                            let _ = c.emit(.Pop)
+                        } else {
+                            let kname = c.advance().text
+                            let pid = c.intern_name(kname)
+                            let fn_id = c.compile_function_body(FnCompileSpec {
+                                name: kname
+                                is_arrow: false
+                                is_named_expr: false
+                                is_async: false
+                                is_static: false
+                                single_param: .None
+                            })
+                            let _ = c.emit(.MakeClosure { fn_id })
+                            let _ = c.emit(.DefineAccessor { name_id: pid, is_setter, enumerable: true })
+                            let _ = c.emit(.Pop)
+                        }
+                        if c.peek_kind() is .Comma { let _ = c.advance() }
+                        continue
+                    }
+                }
                 let is_async_m = false
+                let is_gen_m = false
                 if c.peek_kind() is .Ident && c.peek_text() == "async"
                     && !(c.peek_kind_at(1u64) is .Colon) && !(c.peek_kind_at(1u64) is .Comma)
                     && !(c.peek_kind_at(1u64) is .RBrace) && !(c.peek_kind_at(1u64) is .LParen) {
                     is_async_m = true
                     let _ = c.advance()
+                }
+                if c.peek_kind() is .Star {
+                    is_gen_m = true
+                    let _ = c.advance()
+                }
+                if (is_async_m || is_gen_m) && c.peek_kind() is .LBracket {
+                    let _ = c.advance()
+                    let _ = c.emit(.Dup)
+                    c.parse_assignment()
+                    if c.peek_kind() is .RBracket { let _ = c.advance() }
+                    let fn_id = c.compile_function_body(FnCompileSpec {
+                        name: ""
+                        is_arrow: false
+                        is_named_expr: false
+                        is_async: is_async_m
+                        is_generator: is_gen_m
+                        is_static: false
+                        single_param: .None
+                    })
+                    let _ = c.emit(.MakeClosure { fn_id })
+                    let _ = c.emit(.SetIndex)
+                    let _ = c.emit(.Pop)
+                    if c.peek_kind() is .Comma { let _ = c.advance() }
+                    continue
                 }
                 let ktok = c.advance()
                 let k = ktok.text
@@ -2501,6 +3283,7 @@ priv fn Compiler.parse_primary(mut c: Compiler) {
                         is_arrow: false
                         is_named_expr: false
                         is_async: is_async_m
+                        is_generator: is_gen_m
                         is_static: false
                         single_param: .None
                     })
