@@ -1,0 +1,500 @@
+/// OpenType `CPAL` palette table & `COLR` v0 / v1 color glyph parser and RGBA8 layer rasterizer (`crimson.font`).
+/// Pure Blood, `caps: []`, zero unsafe.
+namespace crimson.font
+
+pub struct CpalTable {
+    pub version: u16
+    pub num_palette_entries: u16
+    pub num_palettes: u16
+    pub palettes: Vec<Vec<crimson.core.Color>>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColrBaseGlyphRecord {
+    pub glyph_id: u16
+    pub first_layer_index: u16
+    pub num_layers: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColrLayerRecord {
+    pub glyph_id: u16
+    pub palette_index: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColrV1Layer {
+    pub glyph_id: u16
+    pub palette_index: u16
+    pub alpha_scale: f32
+}
+
+pub struct ColrV1BaseGlyph {
+    pub glyph_id: u16
+    pub layers: Vec<ColrV1Layer>
+}
+
+pub struct ColrTable {
+    pub version: u16
+    pub base_glyphs: Vec<ColrBaseGlyphRecord>
+    pub layers: Vec<ColrLayerRecord>
+    pub v1_base_glyphs: Vec<ColrV1BaseGlyph>
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColorGlyphLayer {
+    pub glyph_id: u16
+    pub color: crimson.core.Color
+    pub use_foreground: bool
+}
+
+pub struct ColorGlyphBitmap {
+    pub w: u32
+    pub h: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub advance_px: f32
+    pub rgba: Vec<u8>
+}
+
+priv fn colr_be_u24(b: [u8], off: u64) -> u64 {
+    if off + 2u64 >= b.len() { return 0u64 }
+    (b[off].to_u64() << 16u64) | (b[off + 1u64].to_u64() << 8u64) | b[off + 2u64].to_u64()
+}
+
+/// Parse an OpenType `CPAL` color palette table (v0 or v1) converting BGRA records to RGBA `crimson.core.Color`.
+pub fn parse_cpal_table(data: [u8]) -> Option<CpalTable> {
+    if data.len() < 12u64 { return .None }
+    let version = be_u16(data, 0u64)
+    if version > 1u16 { return .None }
+    let num_entries = be_u16(data, 2u64)
+    let num_palettes = be_u16(data, 4u64)
+    let num_color_records = be_u16(data, 6u64).to_u64()
+    let records_off = be_u32(data, 8u64).to_u64()
+
+    if num_palettes == 0u16 || num_entries == 0u16 { return .None }
+    let np = num_palettes.to_u64()
+    let ne = num_entries.to_u64()
+    if 12u64 + np * 2u64 > data.len() { return .None }
+    if records_off + num_color_records * 4u64 > data.len() { return .None }
+
+    let palettes: Vec<Vec<crimson.core.Color>> = Vec.with_capacity<Vec<crimson.core.Color>>(np)
+    for pi in 0..np {
+        let first_idx = be_u16(data, 12u64 + pi * 2u64).to_u64()
+        if first_idx + ne > num_color_records { return .None }
+        let pal: Vec<crimson.core.Color> = Vec.with_capacity<crimson.core.Color>(ne)
+        for ei in 0..ne {
+            let rec = records_off + (first_idx + ei) * 4u64
+            let blue = data[rec]
+            let green = data[rec + 1u64]
+            let red = data[rec + 2u64]
+            let alpha = data[rec + 3u64]
+            pal.push(crimson.core.Color.rgba(red, green, blue, alpha))
+        }
+        palettes.push(move pal)
+    }
+
+    .Some(CpalTable {
+        version
+        num_palette_entries: num_entries
+        num_palettes
+        palettes: move palettes
+    })
+}
+
+priv fn colr_v1_extract_solid(data: [u8], paint_off: u64, depth: u64) -> Option<(u16, f32)> {
+    if depth > 8u64 || paint_off >= data.len() { return .None }
+    let fmt = data[paint_off]
+    if fmt == 2u8 || fmt == 3u8 {
+        // PaintSolid (fmt 2) / PaintVarSolid (fmt 3): format(1), paletteIndex(2), alpha F2Dot14(2)
+        if paint_off + 5u64 > data.len() { return .None }
+        let pal_idx = be_u16(data, paint_off + 1u64)
+        let alpha_raw = be_i16(data, paint_off + 3u64).to_f32() / 16384.0
+        let alpha_clamped = crimson.core.clamp_f32(alpha_raw, 0.0, 1.0)
+        return .Some((pal_idx, alpha_clamped))
+    }
+    if fmt == 12u8 || fmt == 13u8 || fmt == 14u8 || fmt == 15u8 || fmt == 16u8 || fmt == 17u8 {
+        // PaintTransform / PaintTranslate / PaintScale wrappers: format(1), paintOffset(3)
+        if paint_off + 4u64 > data.len() { return .None }
+        let rel = colr_be_u24(data, paint_off + 1u64)
+        if rel == 0u64 { return .None }
+        return colr_v1_extract_solid(data, paint_off + rel, depth + 1u64)
+    }
+    .None
+}
+
+priv fn colr_v1_collect_paint(
+    data: [u8]
+    paint_off: u64
+    layer_list_off: u64
+    layer_list_count: u64
+    mut out: Vec<ColrV1Layer>
+    depth: u64
+) {
+    if depth > 8u64 || paint_off >= data.len() || out.len() >= 256u64 { return }
+    let fmt = data[paint_off]
+    if fmt == 1u8 {
+        // PaintColrLayers: format(1), numLayers(1), firstLayerIndex(4)
+        if paint_off + 6u64 > data.len() || layer_list_off == 0u64 { return }
+        let num_layers = data[paint_off + 1u64].to_u64()
+        let first_idx = be_u32(data, paint_off + 2u64).to_u64()
+        for li in 0..num_layers {
+            let idx = first_idx + li
+            if idx >= layer_list_count { break }
+            let off_pos = layer_list_off + 4u64 + idx * 4u64
+            if off_pos + 4u64 > data.len() { break }
+            let child_rel = be_u32(data, off_pos).to_u64()
+            if child_rel == 0u64 { continue }
+            colr_v1_collect_paint(data, layer_list_off + child_rel, layer_list_off, layer_list_count, mut out, depth + 1u64)
+        }
+        return
+    }
+    if fmt == 10u8 {
+        // PaintGlyph: format(1), paintOffset(3), glyphID(2)
+        if paint_off + 6u64 > data.len() { return }
+        let child_rel = colr_be_u24(data, paint_off + 1u64)
+        let gid = be_u16(data, paint_off + 4u64)
+        if child_rel > 0u64 {
+            if colr_v1_extract_solid(data, paint_off + child_rel, 0u64) is .Some((pal_idx, alpha_scale)) {
+                out.push(ColrV1Layer { glyph_id: gid, palette_index: pal_idx, alpha_scale })
+            }
+        }
+        return
+    }
+    if fmt == 32u8 {
+        // PaintComposite: format(1), sourcePaintOffset(3), compositeMode(1), backdropPaintOffset(3)
+        if paint_off + 8u64 > data.len() { return }
+        let src_rel = colr_be_u24(data, paint_off + 1u64)
+        let dst_rel = colr_be_u24(data, paint_off + 5u64)
+        if dst_rel > 0u64 {
+            colr_v1_collect_paint(data, paint_off + dst_rel, layer_list_off, layer_list_count, mut out, depth + 1u64)
+        }
+        if src_rel > 0u64 {
+            colr_v1_collect_paint(data, paint_off + src_rel, layer_list_off, layer_list_count, mut out, depth + 1u64)
+        }
+        return
+    }
+    if fmt == 12u8 || fmt == 13u8 || fmt == 14u8 || fmt == 15u8 || fmt == 16u8 || fmt == 17u8 {
+        // Transform/Translate/Scale wrapper around paint
+        if paint_off + 4u64 > data.len() { return }
+        let child_rel = colr_be_u24(data, paint_off + 1u64)
+        if child_rel > 0u64 {
+            colr_v1_collect_paint(data, paint_off + child_rel, layer_list_off, layer_list_count, mut out, depth + 1u64)
+        }
+    }
+}
+
+/// Parse an OpenType `COLR` color glyph table (v0 `BaseGlyphRecord`/`LayerRecord` and v1 solid/paint layers).
+pub fn parse_colr_table(data: [u8]) -> Option<ColrTable> {
+    if data.len() < 14u64 { return .None }
+    let version = be_u16(data, 0u64)
+    if version > 1u16 { return .None }
+
+    let num_base = be_u16(data, 2u64).to_u64()
+    let base_off = be_u32(data, 4u64).to_u64()
+    let layer_off = be_u32(data, 8u64).to_u64()
+    let num_layers = be_u16(data, 12u64).to_u64()
+
+    let base_glyphs: Vec<ColrBaseGlyphRecord> = Vec.with_capacity<ColrBaseGlyphRecord>(num_base)
+    if num_base > 0u64 {
+        if base_off + num_base * 6u64 > data.len() { return .None }
+        for i in 0..num_base {
+            let rec = base_off + i * 6u64
+            base_glyphs.push(ColrBaseGlyphRecord {
+                glyph_id: be_u16(data, rec)
+                first_layer_index: be_u16(data, rec + 2u64)
+                num_layers: be_u16(data, rec + 4u64)
+            })
+        }
+    }
+
+    let layers: Vec<ColrLayerRecord> = Vec.with_capacity<ColrLayerRecord>(num_layers)
+    if num_layers > 0u64 {
+        if layer_off + num_layers * 4u64 > data.len() { return .None }
+        for i in 0..num_layers {
+            let rec = layer_off + i * 4u64
+            layers.push(ColrLayerRecord {
+                glyph_id: be_u16(data, rec)
+                palette_index: be_u16(data, rec + 2u64)
+            })
+        }
+    }
+
+    let v1_base_glyphs: Vec<ColrV1BaseGlyph> = []
+    if version == 1u16 && data.len() >= 34u64 {
+        let base_list_off = be_u32(data, 14u64).to_u64()
+        let layer_list_off = be_u32(data, 18u64).to_u64()
+        let layer_list_count: u64 = if layer_list_off > 0u64 && layer_list_off + 4u64 <= data.len() {
+            be_u32(data, layer_list_off).to_u64()
+        } else {
+            0u64
+        }
+        if base_list_off > 0u64 && base_list_off + 4u64 <= data.len() {
+            let num_v1 = be_u32(data, base_list_off).to_u64()
+            let cap_v1 = if num_v1 > 4096u64 { 4096u64 } else { num_v1 }
+            if base_list_off + 4u64 + cap_v1 * 6u64 <= data.len() {
+                for i in 0..cap_v1 {
+                    let rec = base_list_off + 4u64 + i * 6u64
+                    let gid = be_u16(data, rec)
+                    let paint_rel = be_u32(data, rec + 2u64).to_u64()
+                    if paint_rel == 0u64 { continue }
+                    let v1_layers: Vec<ColrV1Layer> = []
+                    colr_v1_collect_paint(
+                        data,
+                        base_list_off + paint_rel,
+                        layer_list_off,
+                        layer_list_count,
+                        mut v1_layers,
+                        0u64
+                    )
+                    if !v1_layers.is_empty() {
+                        v1_base_glyphs.push(ColrV1BaseGlyph { glyph_id: gid, layers: move v1_layers })
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(ColrTable {
+        version
+        base_glyphs: move base_glyphs
+        layers: move layers
+        v1_base_glyphs: move v1_base_glyphs
+    })
+}
+
+priv fn resolve_palette_entry(cpal: CpalTable, palette_idx: u16, entry_idx: u16, alpha_scale: f32) -> (crimson.core.Color, bool) {
+    if entry_idx == 0xFFFFu16 {
+        let a = (crimson.core.clamp_f32(alpha_scale, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        return (crimson.core.Color.rgba(0u8, 0u8, 0u8, a), true)
+    }
+    let pi = palette_idx.to_u64()
+    let eff_pi = if pi < cpal.palettes.len() { pi } else { 0u64 }
+    if eff_pi >= cpal.palettes.len() {
+        return (crimson.core.Color.black(), false)
+    }
+    let ei = entry_idx.to_u64()
+    if ei >= cpal.palettes[eff_pi].len() {
+        return (crimson.core.Color.black(), false)
+    }
+    let c = cpal.palettes[eff_pi][ei]
+    let scaled_a = (c.a.to_f32() * crimson.core.clamp_f32(alpha_scale, 0.0, 1.0) + 0.5).to_u8()
+    (crimson.core.Color.rgba(c.r, c.g, c.b, scaled_a), false)
+}
+
+/// Resolve bottom-to-top `ColorGlyphLayer` entries for `glyph_id` from parsed `COLR` and `CPAL` tables
+/// using palette `palette_index` (defaults to palette 0 when out of range). Checks COLR v1 layers first,
+/// then falls back to COLR v0 `BaseGlyphRecord` binary search.
+pub fn lookup_color_layers(
+    colr: ColrTable
+    cpal: CpalTable
+    palette_index: u16
+    glyph_id: u16
+) -> Vec<ColorGlyphLayer> {
+    // 1. Check COLR v1 base glyphs (binary search on sorted glyph_id)
+    if !colr.v1_base_glyphs.is_empty() {
+        let lo: u64 = 0u64
+        let hi = colr.v1_base_glyphs.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let g = colr.v1_base_glyphs[mid].glyph_id
+            if glyph_id < g {
+                hi = mid
+            } else if glyph_id > g {
+                lo = mid + 1u64
+            } else {
+                let src_layers = colr.v1_base_glyphs[mid].layers.view_of()
+                let out: Vec<ColorGlyphLayer> = Vec.with_capacity<ColorGlyphLayer>(src_layers.len())
+                for l in src_layers {
+                    let (col, use_fg) = resolve_palette_entry(cpal, palette_index, l.palette_index, l.alpha_scale)
+                    out.push(ColorGlyphLayer {
+                        glyph_id: l.glyph_id
+                        color: col
+                        use_foreground: use_fg
+                    })
+                }
+                return out
+            }
+        }
+    }
+
+    // 2. Binary search COLR v0 BaseGlyphRecord array
+    let lo: u64 = 0u64
+    let hi = colr.base_glyphs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rec = colr.base_glyphs[mid]
+        if glyph_id < rec.glyph_id {
+            hi = mid
+        } else if glyph_id > rec.glyph_id {
+            lo = mid + 1u64
+        } else {
+            let first = rec.first_layer_index.to_u64()
+            let cnt = rec.num_layers.to_u64()
+            if first + cnt > colr.layers.len() { return [] }
+            let out: Vec<ColorGlyphLayer> = Vec.with_capacity<ColorGlyphLayer>(cnt)
+            for i in 0..cnt {
+                let lr = colr.layers[first + i]
+                let (col, use_fg) = resolve_palette_entry(cpal, palette_index, lr.palette_index, 1.0)
+                out.push(ColorGlyphLayer {
+                    glyph_id: lr.glyph_id
+                    color: col
+                    use_foreground: use_fg
+                })
+            }
+            return out
+        }
+    }
+    []
+}
+
+/// Parse the embedded `CPAL` table from `FontFace`, if present.
+pub fn FontFace.parse_cpal(face: FontFace) -> Option<CpalTable> {
+    if face.cpal_len < 12u64 { return .None }
+    let end = face.cpal_offset + face.cpal_len
+    if end > face.data.len() { return .None }
+    parse_cpal_table(face.data[face.cpal_offset..end])
+}
+
+/// Parse the embedded `COLR` table from `FontFace`, if present.
+pub fn FontFace.parse_colr(face: FontFace) -> Option<ColrTable> {
+    if face.colr_len < 14u64 { return .None }
+    let end = face.colr_offset + face.colr_len
+    if end > face.data.len() { return .None }
+    parse_colr_table(face.data[face.colr_offset..end])
+}
+
+/// Look up color layers for `glyph_id` from `FontFace`'s `COLR`/`CPAL` tables using palette `palette_index`.
+pub fn FontFace.lookup_color_layers_palette(face: FontFace, glyph_id: u16, palette_index: u16) -> Vec<ColorGlyphLayer> {
+    let .Some(colr) = face.parse_colr() else { return [] }
+    let .Some(cpal) = face.parse_cpal() else { return [] }
+    lookup_color_layers(colr, cpal, palette_index, glyph_id)
+}
+
+/// Look up color layers for `glyph_id` from `FontFace`'s `COLR`/`CPAL` tables using default palette 0.
+pub fn FontFace.lookup_color_layers(face: FontFace, glyph_id: u16) -> Vec<ColorGlyphLayer> {
+    face.lookup_color_layers_palette(glyph_id, 0u16)
+}
+
+/// Return true when `FontFace` contains a `COLR`/`CPAL` color layer definition for `glyph_id`.
+pub fn FontFace.has_color_glyph(face: FontFace, glyph_id: u16) -> bool {
+    !face.lookup_color_layers(glyph_id).is_empty()
+}
+
+/// Rasterize a `COLR`/`CPAL` color glyph by compositing each layer's anti-aliased glyph outline
+/// bottom-to-top over a straight RGBA8 bitmap. Uses `fg_color` for foreground palette entries (`0xFFFF`).
+pub fn rasterize_color_glyph(
+    face: FontFace
+    glyph_id: u16
+    px_size: f32
+    fg_color: crimson.core.Color
+) -> Option<ColorGlyphBitmap> {
+    let layers = face.lookup_color_layers(glyph_id)
+    if layers.is_empty() { return .None }
+
+    let bitmaps: Vec<GlyphBitmap> = Vec.with_capacity<GlyphBitmap>(layers.len())
+    let has_bounds = false
+    let min_x: i32 = 0
+    let min_y: i32 = 0
+    let max_x: i32 = 0
+    let max_y: i32 = 0
+
+    let style = RasterStyle {}
+    for layer in layers {
+        let bmp = face.rasterize_gid(layer.glyph_id, px_size, style)
+        if bmp.w > 0u32 && bmp.h > 0u32 {
+            let bx0 = bmp.offset_x
+            let by0 = bmp.offset_y
+            let bx1 = bx0 + bmp.w.to_i32()
+            let by1 = by0 + bmp.h.to_i32()
+            if !has_bounds {
+                min_x = bx0
+                min_y = by0
+                max_x = bx1
+                max_y = by1
+                has_bounds = true
+            } else {
+                if bx0 < min_x { min_x = bx0 }
+                if by0 < min_y { min_y = by0 }
+                if bx1 > max_x { max_x = bx1 }
+                if by1 > max_y { max_y = by1 }
+            }
+        }
+        bitmaps.push(move bmp)
+    }
+
+    let adv = face.advance_px_for_gid(glyph_id, px_size)
+    if !has_bounds || max_x <= min_x || max_y <= min_y {
+        return .Some(ColorGlyphBitmap {
+            w: 0u32
+            h: 0u32
+            offset_x: 0
+            offset_y: 0
+            advance_px: adv
+            rgba: []
+        })
+    }
+
+    let out_w = (max_x - min_x).to_u64()
+    let out_h = (max_y - min_y).to_u64()
+    if out_w > 512u64 || out_h > 512u64 { return .None }
+    let rgba: Vec<u8> = Vec.filled<u8>(out_w * out_h * 4u64, 0u8)
+
+    let n = layers.len()
+    for li in 0..n {
+        let layer = layers[li]
+        let lw = bitmaps[li].w.to_u64()
+        let lh = bitmaps[li].h.to_u64()
+        if lw == 0u64 || lh == 0u64 { continue }
+
+        let col = if layer.use_foreground {
+            let eff_a = (fg_color.a.to_u64() * layer.color.a.to_u64() + 127u64) / 255u64
+            crimson.core.Color.rgba(fg_color.r, fg_color.g, fg_color.b, eff_a.to_u8())
+        } else {
+            layer.color
+        }
+        if col.a == 0u8 { continue }
+
+        let dx = (bitmaps[li].offset_x - min_x).to_u64()
+        let dy = (bitmaps[li].offset_y - min_y).to_u64()
+        for ly in 0..lh {
+            let oy = dy + ly
+            if oy >= out_h { continue }
+            for lx in 0..lw {
+                let ox = dx + lx
+                if ox >= out_w { continue }
+                let cov = bitmaps[li].alpha[ly * lw + lx]
+                if cov == 0u8 { continue }
+                let sa = (col.a.to_u64() * cov.to_u64() + 127u64) / 255u64
+                if sa == 0u64 { continue }
+                let src = crimson.core.Color.rgba(col.r, col.g, col.b, sa.to_u8())
+                let p = (oy * out_w + ox) * 4u64
+                let dst = crimson.core.Color.rgba(rgba[p], rgba[p + 1u64], rgba[p + 2u64], rgba[p + 3u64])
+                let blended = src.blend_over(dst)
+                rgba[p] = blended.r
+                rgba[p + 1u64] = blended.g
+                rgba[p + 2u64] = blended.b
+                rgba[p + 3u64] = blended.a
+            }
+        }
+    }
+
+    .Some(ColorGlyphBitmap {
+        w: out_w.to_u32()
+        h: out_h.to_u32()
+        offset_x: min_x
+        offset_y: min_y
+        advance_px: adv
+        rgba: move rgba
+    })
+}
+
+/// Method convenience wrapper for `rasterize_color_glyph`.
+pub fn FontFace.rasterize_color_glyph(
+    face: FontFace
+    glyph_id: u16
+    px_size: f32
+    fg_color: crimson.core.Color
+) -> Option<ColorGlyphBitmap> {
+    rasterize_color_glyph(face, glyph_id, px_size, fg_color)
+}

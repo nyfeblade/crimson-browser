@@ -1,0 +1,839 @@
+/// Comprehensive Phase 7 unit tests for `crimson.font`:
+/// OpenType `CPAL` / `COLR` v0 & v1 color glyphs, RGBA8 color glyph rasterization,
+/// full `GSUB` (Types 1/2/3/4/7 + features), and full `GPOS` (Types 1/2/4/9 + Mark-to-Base).
+namespace crimson.font
+
+priv fn p7_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn p7_be16_i(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    p7_be16(mut out, u)
+}
+
+priv fn p7_be24(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn p7_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn p7_pad4(mut out: Vec<u8>) {
+    while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+}
+
+priv fn p7_bgra(mut out: Vec<u8>, r: u8, g: u8, b: u8, a: u8) {
+    out.push(b)
+    out.push(g)
+    out.push(r)
+    out.push(a)
+}
+
+/// Build a 2-palette CPAL v0 table with 3 entries per palette (6 color records total):
+/// Palette 0 (Light): [0]=Yellow(255,210,0,255), [1]=Crimson(220,20,60,255), [2]=Blue(30,100,240,200)
+/// Palette 1 (Dark):  [0]=Orange(255,140,0,255), [1]=White(250,250,250,255), [2]=Cyan(0,220,220,255)
+priv fn build_two_palette_cpal() -> Vec<u8> {
+    let out: Vec<u8> = []
+    p7_be16(mut out, 0u16)    // version = 0
+    p7_be16(mut out, 3u16)    // numPaletteEntries = 3
+    p7_be16(mut out, 2u16)    // numPalettes = 2
+    p7_be16(mut out, 6u16)    // numColorRecords = 6
+    p7_be32(mut out, 16u32)   // colorRecordsArrayOffset = 12 + 2*2 = 16
+    p7_be16(mut out, 0u16)    // palette 0 starts at 0
+    p7_be16(mut out, 3u16)    // palette 1 starts at 3
+    // Palette 0 BGRA records
+    p7_bgra(mut out, 255u8, 210u8, 0u8, 255u8)
+    p7_bgra(mut out, 220u8, 20u8, 60u8, 255u8)
+    p7_bgra(mut out, 30u8, 100u8, 240u8, 200u8)
+    // Palette 1 BGRA records
+    p7_bgra(mut out, 255u8, 140u8, 0u8, 255u8)
+    p7_bgra(mut out, 250u8, 250u8, 250u8, 255u8)
+    p7_bgra(mut out, 0u8, 220u8, 220u8, 255u8)
+    out
+}
+
+/// Build a COLR v0 table with two base glyphs:
+/// - gid 1: 2 layers -> (gid 2, pal 0 = Yellow), (gid 3, pal 1 = Crimson)
+/// - gid 4: 2 layers -> (gid 2, pal 2 = Blue), (gid 3, pal 0xFFFF = Foreground)
+priv fn build_sample_colr_v0() -> Vec<u8> {
+    let out: Vec<u8> = []
+    p7_be16(mut out, 0u16)    // version = 0
+    p7_be16(mut out, 2u16)    // numBaseGlyphRecords = 2
+    p7_be32(mut out, 14u32)   // baseGlyphRecordsOffset = 14 (2 * 6 = 12 bytes -> ends at 26)
+    p7_be32(mut out, 26u32)   // layerRecordsOffset = 26 (4 * 4 = 16 bytes -> ends at 42)
+    p7_be16(mut out, 4u16)    // numLayerRecords = 4
+    // BaseGlyphRecords (sorted by gid)
+    p7_be16(mut out, 1u16); p7_be16(mut out, 0u16); p7_be16(mut out, 2u16)
+    p7_be16(mut out, 4u16); p7_be16(mut out, 2u16); p7_be16(mut out, 2u16)
+    // LayerRecords
+    p7_be16(mut out, 2u16); p7_be16(mut out, 0u16)
+    p7_be16(mut out, 3u16); p7_be16(mut out, 1u16)
+    p7_be16(mut out, 2u16); p7_be16(mut out, 2u16)
+    p7_be16(mut out, 3u16); p7_be16(mut out, 0xFFFFu16)
+    out
+}
+
+/// Build a full synthetic `.ttf` containing real `glyf` outlines + `CPAL` + `COLR` tables:
+/// - gid 1 (U+1F600): base color emoji glyph (layers: gid 2 outer rect [100..900, 0..800] Yellow, gid 3 inner rect [300..700, 200..600] Crimson)
+/// - gid 2: outer rect outline
+/// - gid 3: inner rect outline
+/// - gid 4 (U+1F49C): base color emoji glyph (layers: gid 2 Blue, gid 3 Foreground 0xFFFF)
+priv fn build_colr_ttf(colr_bytes: [u8], cpal_bytes: [u8]) -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8 // unitsPerEm = 1000
+
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8       // ascent = 800
+    hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8  // descent = -200
+    hhea[34u64] = 0u8; hhea[35u64] = 5u8      // numHMetrics = 5
+
+    let maxp: Vec<u8> = []
+    p7_be32(mut maxp, 0x00005000u32)
+    p7_be16(mut maxp, 5u16)
+
+    let hmtx: Vec<u8> = []
+    p7_be16(mut hmtx, 500u16); p7_be16_i(mut hmtx, 0i16)   // gid 0
+    p7_be16(mut hmtx, 1000u16); p7_be16_i(mut hmtx, 0i16)  // gid 1 (U+1F600)
+    p7_be16(mut hmtx, 1000u16); p7_be16_i(mut hmtx, 0i16)  // gid 2 (outer layer)
+    p7_be16(mut hmtx, 1000u16); p7_be16_i(mut hmtx, 0i16)  // gid 3 (inner layer)
+    p7_be16(mut hmtx, 1000u16); p7_be16_i(mut hmtx, 0i16)  // gid 4 (U+1F49C)
+
+    let g_outer = make_rect_glyph(100i16, 0i16, 900i16, 800i16)
+    let g_inner = make_rect_glyph(300i16, 200i16, 700i16, 600i16)
+    let glyf: Vec<u8> = []
+    let off0 = 0u64
+    let off1 = 0u64
+    let off2 = 0u64
+    glyf.push_bytes(g_outer.view_of())
+    let off3 = glyf.len()
+    glyf.push_bytes(g_inner.view_of())
+    let off4 = glyf.len()
+    let off5 = glyf.len()
+
+    let loca: Vec<u8> = []
+    p7_be16(mut loca, (off0 / 2u64).to_u16())
+    p7_be16(mut loca, (off1 / 2u64).to_u16())
+    p7_be16(mut loca, (off2 / 2u64).to_u16())
+    p7_be16(mut loca, (off3 / 2u64).to_u16())
+    p7_be16(mut loca, (off4 / 2u64).to_u16())
+    p7_be16(mut loca, (off5 / 2u64).to_u16())
+
+    let cmap: Vec<u8> = []
+    p7_be16(mut cmap, 0u16); p7_be16(mut cmap, 1u16)
+    p7_be16(mut cmap, 3u16); p7_be16(mut cmap, 10u16); p7_be32(mut cmap, 12u32)
+    p7_be16(mut cmap, 12u16); p7_be16(mut cmap, 0u16)
+    p7_be32(mut cmap, 16u32 + 2u32 * 12u32); p7_be32(mut cmap, 0u32); p7_be32(mut cmap, 2u32)
+    p7_be32(mut cmap, 0x1F49Cu32); p7_be32(mut cmap, 0x1F49Cu32); p7_be32(mut cmap, 4u32)
+    p7_be32(mut cmap, 0x1F600u32); p7_be32(mut cmap, 0x1F600u32); p7_be32(mut cmap, 1u32)
+
+    let num_tables: u64 = 9u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+    let colr_off = dir_end + body.len(); let colr_len = colr_bytes.len(); body.push_bytes(colr_bytes); p7_pad4(mut body)
+    let cpal_off = dir_end + body.len(); let cpal_len = cpal_bytes.len(); body.push_bytes(cpal_bytes); p7_pad4(mut body)
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); p7_pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); p7_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); p7_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); p7_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); p7_pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); p7_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); p7_pad4(mut body)
+
+    let out: Vec<u8> = []
+    p7_be32(mut out, 0x00010000u32)
+    p7_be16(mut out, num_tables.to_u16())
+    p7_be16(mut out, 128u16); p7_be16(mut out, 3u16); p7_be16(mut out, 16u16)
+    p7_be32(mut out, 0x434F4C52u32); p7_be32(mut out, 0u32); p7_be32(mut out, colr_off.to_u32()); p7_be32(mut out, colr_len.to_u32())
+    p7_be32(mut out, 0x4350414Cu32); p7_be32(mut out, 0u32); p7_be32(mut out, cpal_off.to_u32()); p7_be32(mut out, cpal_len.to_u32())
+    p7_be32(mut out, 0x636D6170u32); p7_be32(mut out, 0u32); p7_be32(mut out, cmap_off.to_u32()); p7_be32(mut out, cmap_len.to_u32())
+    p7_be32(mut out, 0x676C7966u32); p7_be32(mut out, 0u32); p7_be32(mut out, glyf_off.to_u32()); p7_be32(mut out, glyf_len.to_u32())
+    p7_be32(mut out, 0x68656164u32); p7_be32(mut out, 0u32); p7_be32(mut out, head_off.to_u32()); p7_be32(mut out, head_len.to_u32())
+    p7_be32(mut out, 0x68686561u32); p7_be32(mut out, 0u32); p7_be32(mut out, hhea_off.to_u32()); p7_be32(mut out, hhea_len.to_u32())
+    p7_be32(mut out, 0x686D7478u32); p7_be32(mut out, 0u32); p7_be32(mut out, hmtx_off.to_u32()); p7_be32(mut out, hmtx_len.to_u32())
+    p7_be32(mut out, 0x6C6F6361u32); p7_be32(mut out, 0u32); p7_be32(mut out, loca_off.to_u32()); p7_be32(mut out, loca_len.to_u32())
+    p7_be32(mut out, 0x6D617870u32); p7_be32(mut out, 0u32); p7_be32(mut out, maxp_off.to_u32()); p7_be32(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Helper to wrap feature definitions + raw lookup tables into an OpenType GSUB/GPOS binary table.
+priv fn build_ot_layout_table(feat_tags: [u32], feat_lookups: [u16], raw_lookups: Vec<Vec<u8>>) -> Vec<u8> {
+    // Header: 10 bytes (major=1, minor=0, scriptList=10, featureList=12, lookupList=12+fl.len())
+    let script_list: Vec<u8> = [0u8, 0u8] // scriptCount = 0
+
+    // FeatureList: count(2) + records(count * 6) + FeatureTables (each 6 bytes: params=0, lookupCount=1, idx)
+    let fc = feat_tags.len()
+    let fl: Vec<u8> = []
+    p7_be16(mut fl, fc.to_u16())
+    let ft_base = 2u64 + fc * 6u64
+    for i in 0..fc {
+        p7_be32(mut fl, feat_tags[i])
+        p7_be16(mut fl, (ft_base + i * 6u64).to_u16())
+    }
+    for i in 0..fc {
+        p7_be16(mut fl, 0u16)           // featureParamsOffset
+        p7_be16(mut fl, 1u16)           // lookupIndexCount = 1
+        p7_be16(mut fl, feat_lookups[i])
+    }
+
+    // LookupList: count(2) + offsets(count * 2) + lookup bodies
+    let lc = raw_lookups.len()
+    let ll: Vec<u8> = []
+    p7_be16(mut ll, lc.to_u16())
+    let l_off = 2u64 + lc * 2u64
+    for i in 0..lc {
+        p7_be16(mut ll, l_off.to_u16())
+        l_off += raw_lookups[i].len()
+    }
+    for i in 0..lc {
+        ll.push_bytes(raw_lookups[i].view_of())
+    }
+
+    let script_off: u16 = 10u16
+    let fl_off: u16 = (10u64 + script_list.len()).to_u16()
+    let ll_off: u16 = (10u64 + script_list.len() + fl.len()).to_u16()
+
+    let out: Vec<u8> = []
+    p7_be16(mut out, 1u16); p7_be16(mut out, 0u16)
+    p7_be16(mut out, script_off); p7_be16(mut out, fl_off); p7_be16(mut out, ll_off)
+    out.push_bytes(script_list.view_of())
+    out.push_bytes(fl.view_of())
+    out.push_bytes(ll.view_of())
+    out
+}
+
+priv fn wrap_lookup(l_type: u16, subtable: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    p7_be16(mut out, l_type)
+    p7_be16(mut out, 0u16) // lookupFlag
+    p7_be16(mut out, 1u16) // subTableCount = 1
+    p7_be16(mut out, 8u16) // subtableOffset = 8
+    out.push_bytes(subtable)
+    out
+}
+
+// ============================================================================
+// CPAL & COLR Tests
+// ============================================================================
+
+test "CPAL parses multiple palettes and converts BGRA records to RGBA Color" {
+    let bytes = build_two_palette_cpal()
+    let .Some(cpal) = parse_cpal_table(bytes.view_of()) else { assert false; return }
+    assert cpal.version == 0u16
+    assert cpal.num_palettes == 2u16
+    assert cpal.num_palette_entries == 3u16
+    assert cpal.palettes.len() == 2u64
+    // Palette 0: Yellow, Crimson, semi-transparent Blue
+    assert cpal.palettes[0u64][0u64] == crimson.core.Color.rgba(255u8, 210u8, 0u8, 255u8)
+    assert cpal.palettes[0u64][1u64] == crimson.core.Color.rgba(220u8, 20u8, 60u8, 255u8)
+    assert cpal.palettes[0u64][2u64] == crimson.core.Color.rgba(30u8, 100u8, 240u8, 200u8)
+    // Palette 1: Orange, White, Cyan
+    assert cpal.palettes[1u64][0u64] == crimson.core.Color.rgba(255u8, 140u8, 0u8, 255u8)
+    assert cpal.palettes[1u64][1u64] == crimson.core.Color.rgba(250u8, 250u8, 250u8, 255u8)
+    assert cpal.palettes[1u64][2u64] == crimson.core.Color.rgba(0u8, 220u8, 220u8, 255u8)
+}
+
+test "CPAL rejects truncated and malformed buffers safely" {
+    let short: Vec<u8> = [0u8, 0u8, 0u8, 1u8]
+    assert parse_cpal_table(short.view_of()).is_none()
+    let bad_ver: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    bad_ver[1u64] = 9u8
+    assert parse_cpal_table(bad_ver.view_of()).is_none()
+}
+
+test "COLR v0 resolves base glyph layers across palettes and foreground 0xFFFF sentinel" {
+    let cpal_b = build_two_palette_cpal()
+    let colr_b = build_sample_colr_v0()
+    let .Some(cpal) = parse_cpal_table(cpal_b.view_of()) else { assert false; return }
+    let .Some(colr) = parse_colr_table(colr_b.view_of()) else { assert false; return }
+    assert colr.version == 0u16
+    assert colr.base_glyphs.len() == 2u64
+    assert colr.layers.len() == 4u64
+
+    // gid 1 on palette 0 -> Yellow + Crimson
+    let l0 = lookup_color_layers(colr, cpal, 0u16, 1u16)
+    assert l0.len() == 2u64
+    assert l0[0u64].glyph_id == 2u16 && !l0[0u64].use_foreground
+    assert l0[0u64].color == crimson.core.Color.rgba(255u8, 210u8, 0u8, 255u8)
+    assert l0[1u64].glyph_id == 3u16 && !l0[1u64].use_foreground
+    assert l0[1u64].color == crimson.core.Color.rgba(220u8, 20u8, 60u8, 255u8)
+
+    // gid 1 on palette 1 -> Orange + White
+    let l1 = lookup_color_layers(colr, cpal, 1u16, 1u16)
+    assert l1.len() == 2u64
+    assert l1[0u64].color == crimson.core.Color.rgba(255u8, 140u8, 0u8, 255u8)
+    assert l1[1u64].color == crimson.core.Color.rgba(250u8, 250u8, 250u8, 255u8)
+
+    // gid 4 -> Blue + Foreground sentinel (0xFFFF)
+    let l4 = lookup_color_layers(colr, cpal, 0u16, 4u16)
+    assert l4.len() == 2u64
+    assert !l4[0u64].use_foreground && l4[0u64].color.a == 200u8
+    assert l4[1u64].use_foreground && l4[1u64].glyph_id == 3u16
+
+    // Unmapped glyph returns empty
+    assert lookup_color_layers(colr, cpal, 0u16, 99u16).is_empty()
+}
+
+test "COLR v1 parses PaintColrLayers, PaintGlyph, PaintSolid (with F2Dot14 alpha), and PaintComposite" {
+    // Build a COLR v1 table (34-byte header, 0 v0 records) with 2 v1 base glyphs:
+    // - gid 1: PaintColrLayers(2 layers at layerList[0..2]) -> PaintGlyph(2, PaintSolid(pal=0, alpha=1.0)), PaintGlyph(3, PaintSolid(pal=1, alpha=0.5))
+    // - gid 4: PaintComposite(src=PaintGlyph(3, PaintSolid(0xFFFF, 1.0)), dst=PaintGlyph(2, PaintSolid(pal=2, 1.0)))
+    let bl: Vec<u8> = []
+    // BaseGlyphList header: numRecords(4) + 2 records(12) = 16 bytes
+    p7_be32(mut bl, 2u32)
+    p7_be16(mut bl, 1u16); p7_be32(mut bl, 16u32) // PaintColrLayers at bl+16 (6 bytes -> ends at 22)
+    p7_be16(mut bl, 4u16); p7_be32(mut bl, 22u32) // PaintComposite at bl+22
+    // bl+16: PaintColrLayers: fmt=1, numLayers=2, firstLayerIndex=0
+    bl.push(1u8); bl.push(2u8); p7_be32(mut bl, 0u32)
+    // bl+22: PaintComposite: fmt=32, srcOff=8 (=>30), mode=3(src_over), dstOff=19 (=>41)
+    bl.push(32u8); p7_be24(mut bl, 8u32); bl.push(3u8); p7_be24(mut bl, 19u32)
+    // bl+30: PaintGlyph(gid=3, paintOff=6 => bl+36) (6 bytes)
+    bl.push(10u8); p7_be24(mut bl, 6u32); p7_be16(mut bl, 3u16)
+    // bl+36: PaintSolid(pal=0xFFFF, alpha=16384 = 1.0) (5 bytes -> ends at 41)
+    bl.push(2u8); p7_be16(mut bl, 0xFFFFu16); p7_be16_i(mut bl, 16384i16)
+    // bl+41: PaintGlyph(gid=2, paintOff=6 => bl+47) (6 bytes)
+    bl.push(10u8); p7_be24(mut bl, 6u32); p7_be16(mut bl, 2u16)
+    // bl+47: PaintSolid(pal=2, alpha=16384 = 1.0) (5 bytes -> ends at 52)
+    bl.push(2u8); p7_be16(mut bl, 2u16); p7_be16_i(mut bl, 16384i16)
+
+    // LayerList: numLayers(4) + 2 offsets(8) = 12 bytes
+    let ll: Vec<u8> = []
+    p7_be32(mut ll, 2u32)
+    p7_be32(mut ll, 12u32) // Layer 0 at ll+12 (11 bytes -> ends at 23)
+    p7_be32(mut ll, 23u32) // Layer 1 at ll+23 (11 bytes -> ends at 34)
+    // ll+12: PaintGlyph(gid=2, paintOff=6) + PaintSolid(pal=0, alpha=16384=1.0)
+    ll.push(10u8); p7_be24(mut ll, 6u32); p7_be16(mut ll, 2u16)
+    ll.push(2u8); p7_be16(mut ll, 0u16); p7_be16_i(mut ll, 16384i16)
+    // ll+23: PaintGlyph(gid=3, paintOff=6) + PaintSolid(pal=1, alpha=8192=0.5)
+    ll.push(10u8); p7_be24(mut ll, 6u32); p7_be16(mut ll, 3u16)
+    ll.push(2u8); p7_be16(mut ll, 1u16); p7_be16_i(mut ll, 8192i16)
+
+    let colr_b: Vec<u8> = []
+    p7_be16(mut colr_b, 1u16) // version = 1
+    p7_be16(mut colr_b, 0u16) // numBaseGlyphRecords = 0
+    p7_be32(mut colr_b, 0u32) // baseGlyphRecordsOffset
+    p7_be32(mut colr_b, 0u32) // layerRecordsOffset
+    p7_be16(mut colr_b, 0u16) // numLayerRecords = 0
+    let bl_off = 34u32
+    let ll_off = bl_off + bl.len().to_u32()
+    p7_be32(mut colr_b, bl_off)
+    p7_be32(mut colr_b, ll_off)
+    p7_be32(mut colr_b, 0u32) // clipListOffset
+    p7_be32(mut colr_b, 0u32) // varIdxMapOffset
+    p7_be32(mut colr_b, 0u32) // itemVariationStoreOffset
+    colr_b.push_bytes(bl.view_of())
+    colr_b.push_bytes(ll.view_of())
+
+    let cpal_b = build_two_palette_cpal()
+    let .Some(cpal) = parse_cpal_table(cpal_b.view_of()) else { assert false; return }
+    let .Some(colr) = parse_colr_table(colr_b.view_of()) else { assert false; return }
+    assert colr.version == 1u16
+    assert colr.v1_base_glyphs.len() == 2u64
+
+    // gid 1: Layer 0 opaque yellow, Layer 1 50%-alpha crimson (alpha ~ 128)
+    let layers1 = lookup_color_layers(colr, cpal, 0u16, 1u16)
+    assert layers1.len() == 2u64
+    assert layers1[0u64].glyph_id == 2u16 && layers1[0u64].color == crimson.core.Color.rgba(255u8, 210u8, 0u8, 255u8)
+    assert layers1[1u64].glyph_id == 3u16 && layers1[1u64].color.r == 220u8
+    assert layers1[1u64].color.a >= 127u8 && layers1[1u64].color.a <= 128u8
+
+    // gid 4 (PaintComposite): backdrop gid 2 FIRST, then source gid 3 (foreground) on top
+    let layers4 = lookup_color_layers(colr, cpal, 0u16, 4u16)
+    assert layers4.len() == 2u64
+    assert layers4[0u64].glyph_id == 2u16 && !layers4[0u64].use_foreground
+    assert layers4[1u64].glyph_id == 3u16 && layers4[1u64].use_foreground
+}
+
+test "rasterize_color_glyph composites multi-layer COLR emoji into RGBA8 bitmap with foreground substitution" {
+    let colr_b = build_sample_colr_v0()
+    let cpal_b = build_two_palette_cpal()
+    let ttf = build_colr_ttf(colr_b.view_of(), cpal_b.view_of())
+    let .Some(face) = FontFace.parse(ttf.view_of()) else { assert false; return }
+
+    assert face.has_color_glyph(1u16)
+    assert face.has_color_glyph(4u16)
+    assert !face.has_color_glyph(2u16)
+
+    let fg = crimson.core.Color.rgb(10u8, 200u8, 50u8)
+    let .Some(bmp) = rasterize_color_glyph(face, 1u16, 40.0, fg) else { assert false; return }
+    assert bmp.w >= 30u32 && bmp.h >= 30u32
+    assert bmp.rgba.len() == bmp.w.to_u64() * bmp.h.to_u64() * 4u64
+
+    // Count pixels that are pure yellow (outer layer only) vs pure crimson (inner layer composited on top)
+    let yellow_px: u64 = 0u64
+    let crimson_px: u64 = 0u64
+    let total_px = bmp.w.to_u64() * bmp.h.to_u64()
+    for p in 0..total_px {
+        let r = bmp.rgba[p * 4u64]
+        let g = bmp.rgba[p * 4u64 + 1u64]
+        let b = bmp.rgba[p * 4u64 + 2u64]
+        let a = bmp.rgba[p * 4u64 + 3u64]
+        if a > 240u8 && r > 240u8 && g > 190u8 && b < 20u8 { yellow_px += 1u64 }
+        if a > 240u8 && r > 200u8 && g < 40u8 && b > 40u8 { crimson_px += 1u64 }
+    }
+    assert yellow_px > 200u64
+    assert crimson_px > 100u64
+
+    // Rasterize gid 4 where top layer uses foreground green `fg` (10, 200, 50)
+    let .Some(bmp_fg) = face.rasterize_color_glyph(4u16, 40.0, fg) else { assert false; return }
+    let fg_green_px: u64 = 0u64
+    let n_fg = bmp_fg.w.to_u64() * bmp_fg.h.to_u64()
+    for p in 0..n_fg {
+        let r = bmp_fg.rgba[p * 4u64]
+        let g = bmp_fg.rgba[p * 4u64 + 1u64]
+        let b = bmp_fg.rgba[p * 4u64 + 2u64]
+        let a = bmp_fg.rgba[p * 4u64 + 3u64]
+        if a > 240u8 && r < 25u8 && g > 180u8 && b > 35u8 && b < 70u8 { fg_green_px += 1u64 }
+    }
+    assert fg_green_px > 100u64
+
+    // Non-color glyph returns .None
+    assert rasterize_color_glyph(face, 2u16, 40.0, fg).is_none()
+}
+
+// ============================================================================
+// GSUB Tests (Types 1, 2, 3, 4, 7 + Feature Tag Filtering + Per-Glyph Arabic)
+// ============================================================================
+
+test "GSUB Type 1 Single Substitution (Format 1 delta & Format 2 array) with feature filtering" {
+    // Subtable 0 (Lookup 0, feature 'smcp'): Format 1 delta +100 for Coverage Format 2 range [10..=12]
+    let sub0: Vec<u8> = []
+    p7_be16(mut sub0, 1u16)    // substFormat = 1
+    p7_be16(mut sub0, 6u16)    // covOff = 6
+    p7_be16_i(mut sub0, 100i16) // deltaGlyphID = +100
+    // Coverage Format 2: range [10..=12] startCovIdx=0
+    p7_be16(mut sub0, 2u16); p7_be16(mut sub0, 1u16)
+    p7_be16(mut sub0, 10u16); p7_be16(mut sub0, 12u16); p7_be16(mut sub0, 0u16)
+
+    // Subtable 1 (Lookup 1, feature 'init'): Format 2 array [10 -> 200, 15 -> 250]
+    let sub1: Vec<u8> = []
+    p7_be16(mut sub1, 2u16)    // substFormat = 2
+    p7_be16(mut sub1, 10u16)   // covOff = 10
+    p7_be16(mut sub1, 2u16)    // glyphCount = 2
+    p7_be16(mut sub1, 200u16); p7_be16(mut sub1, 250u16)
+    // Coverage Format 1: [10, 15]
+    p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 10u16); p7_be16(mut sub1, 15u16)
+
+    let lookups: Vec<Vec<u8>> = []
+    lookups.push(wrap_lookup(1u16, sub0.view_of()))
+    lookups.push(wrap_lookup(1u16, sub1.view_of()))
+    let tags: Vec<u32> = [OT_TAG_SMCP, OT_TAG_INIT]
+    let lidx: Vec<u16> = [0u16, 1u16]
+    let gsub_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gsub) = parse_gsub_table(gsub_b.view_of()) else { assert false; return }
+
+    assert gsub.has_feature(OT_TAG_SMCP)
+    assert gsub.has_feature(OT_TAG_INIT)
+    assert !gsub.has_feature(OT_TAG_LIGA)
+
+    let input: Vec<u16> = [10u16, 11u16, 15u16]
+    let f_smcp: Vec<u32> = [OT_TAG_SMCP]
+    let r1 = apply_gsub_lookups(gsub, input.view_of(), f_smcp.view_of())
+    assert r1.len() == 3u64
+    assert r1[0u64] == 110u16 && r1[1u64] == 111u16 && r1[2u64] == 15u16
+
+    let f_init_str: Vec<str> = ["init"]
+    let r2 = apply_gsub_lookups_with_tags(gsub, input.view_of(), f_init_str.view_of())
+    assert r2[0u64] == 200u16 && r2[1u64] == 11u16 && r2[2u64] == 250u16
+
+    // Disabled feature leaves glyphs untouched
+    let f_none: Vec<u32> = [OT_TAG_LIGA]
+    let r3 = apply_gsub_lookups(gsub, input.view_of(), f_none.view_of())
+    assert r3[0u64] == 10u16 && r3[1u64] == 11u16 && r3[2u64] == 15u16
+}
+
+test "GSUB Type 2 Multiple Substitution decomposes 1 glyph into N glyphs" {
+    // MultipleSubst Format 1: gid 50 -> [51, 52, 53]
+    let sub: Vec<u8> = []
+    p7_be16(mut sub, 1u16)   // substFormat = 1
+    p7_be16(mut sub, 8u16)   // covOff = 8 (6 bytes -> ends at 14)
+    p7_be16(mut sub, 1u16)   // sequenceCount = 1
+    p7_be16(mut sub, 14u16)  // seqOff[0] = 14
+    // Coverage Format 1: [50]
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 1u16); p7_be16(mut sub, 50u16)
+    // SequenceTable: glyphCount=3, [51, 52, 53]
+    p7_be16(mut sub, 3u16); p7_be16(mut sub, 51u16); p7_be16(mut sub, 52u16); p7_be16(mut sub, 53u16)
+
+    let lookups: Vec<Vec<u8>> = [wrap_lookup(2u16, sub.view_of())]
+    let tags: Vec<u32> = [ot_tag_from_str("ccmp")]
+    let lidx: Vec<u16> = [0u16]
+    let gsub_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gsub) = parse_gsub_table(gsub_b.view_of()) else { assert false; return }
+
+    let input: Vec<u16> = [5u16, 50u16, 9u16]
+    let res = apply_gsub_lookups(gsub, input.view_of(), tags.view_of())
+    assert res.len() == 5u64
+    assert res[0u64] == 5u16 && res[1u64] == 51u16 && res[2u64] == 52u16 && res[3u64] == 53u16 && res[4u64] == 9u16
+}
+
+test "GSUB Type 3 Alternate Substitution substitutes default alternate and enumerates all alternates" {
+    // AlternateSubst Format 1: gid 7 -> [70, 71, 72]
+    let sub: Vec<u8> = []
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 8u16); p7_be16(mut sub, 1u16); p7_be16(mut sub, 14u16)
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 1u16); p7_be16(mut sub, 7u16)
+    p7_be16(mut sub, 3u16); p7_be16(mut sub, 70u16); p7_be16(mut sub, 71u16); p7_be16(mut sub, 72u16)
+
+    let lookups: Vec<Vec<u8>> = [wrap_lookup(3u16, sub.view_of())]
+    let salt = ot_tag_from_str("salt")
+    let tags: Vec<u32> = [salt]
+    let lidx: Vec<u16> = [0u16]
+    let gsub_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gsub) = parse_gsub_table(gsub_b.view_of()) else { assert false; return }
+
+    let alts = lookup_gsub_alternates(gsub, 7u16, salt)
+    assert alts.len() == 3u64
+    assert alts[0u64] == 70u16 && alts[1u64] == 71u16 && alts[2u64] == 72u16
+
+    let input: Vec<u16> = [1u16, 7u16, 2u16]
+    let res = apply_gsub_lookups(gsub, input.view_of(), tags.view_of())
+    assert res.len() == 3u64
+    assert res[0u64] == 1u16 && res[1u64] == 70u16 && res[2u64] == 2u16
+}
+
+test "GSUB Type 4 Ligatures + Type 7 Extension apply Latin fi/fl/ffi/ffl and Arabic per-glyph init/medi/fina + rlig Lam-Alef" {
+    // Lookup 0 ('init', Type 1 fmt 2): gid 30 (Beh) -> 31, gid 40 (Lam) -> 41
+    let sub_init: Vec<u8> = []
+    p7_be16(mut sub_init, 2u16); p7_be16(mut sub_init, 10u16); p7_be16(mut sub_init, 2u16)
+    p7_be16(mut sub_init, 31u16); p7_be16(mut sub_init, 41u16)
+    p7_be16(mut sub_init, 1u16); p7_be16(mut sub_init, 2u16); p7_be16(mut sub_init, 30u16); p7_be16(mut sub_init, 40u16)
+
+    // Lookup 1 ('medi', Type 1 fmt 2): gid 40 (Lam) -> 42
+    let sub_medi: Vec<u8> = []
+    p7_be16(mut sub_medi, 2u16); p7_be16(mut sub_medi, 8u16); p7_be16(mut sub_medi, 1u16); p7_be16(mut sub_medi, 42u16)
+    p7_be16(mut sub_medi, 1u16); p7_be16(mut sub_medi, 1u16); p7_be16(mut sub_medi, 40u16)
+
+    // Lookup 2 ('fina', Type 1 fmt 2): gid 50 (Alef) -> 51
+    let sub_fina: Vec<u8> = []
+    p7_be16(mut sub_fina, 2u16); p7_be16(mut sub_fina, 8u16); p7_be16(mut sub_fina, 1u16); p7_be16(mut sub_fina, 51u16)
+    p7_be16(mut sub_fina, 1u16); p7_be16(mut sub_fina, 1u16); p7_be16(mut sub_fina, 50u16)
+
+    // Lookup 3 ('rlig', Type 7 Extension -> Type 4 Ligature): (42 Lam.medi, 51 Alef.fina) -> 99 (LamAlef.fina)
+    let sub_lig: Vec<u8> = []
+    p7_be16(mut sub_lig, 1u16); p7_be16(mut sub_lig, 8u16); p7_be16(mut sub_lig, 1u16); p7_be16(mut sub_lig, 14u16)
+    p7_be16(mut sub_lig, 1u16); p7_be16(mut sub_lig, 1u16); p7_be16(mut sub_lig, 42u16)
+    p7_be16(mut sub_lig, 1u16); p7_be16(mut sub_lig, 4u16)
+    p7_be16(mut sub_lig, 99u16); p7_be16(mut sub_lig, 2u16); p7_be16(mut sub_lig, 51u16)
+
+    let ext_sub: Vec<u8> = []
+    p7_be16(mut ext_sub, 1u16) // extFormat = 1
+    p7_be16(mut ext_sub, 4u16) // extLookupType = 4 (Ligature)
+    p7_be32(mut ext_sub, 8u32) // extOffset = 8
+    ext_sub.push_bytes(sub_lig.view_of())
+
+    let lookups: Vec<Vec<u8>> = []
+    lookups.push(wrap_lookup(1u16, sub_init.view_of()))
+    lookups.push(wrap_lookup(1u16, sub_medi.view_of()))
+    lookups.push(wrap_lookup(1u16, sub_fina.view_of()))
+    lookups.push(wrap_lookup(7u16, ext_sub.view_of()))
+    let tags: Vec<u32> = [OT_TAG_INIT, OT_TAG_MEDI, OT_TAG_FINA, OT_TAG_RLIG]
+    let lidx: Vec<u16> = [0u16, 1u16, 2u16, 3u16]
+    let gsub_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gsub) = parse_gsub_table(gsub_b.view_of()) else { assert false; return }
+
+    // Shape "بلا" = [30(Beh), 40(Lam), 50(Alef)] with per-glyph [init, medi, fina] + global [rlig]:
+    // Step 1: init/medi/fina -> [31, 42, 51]
+    // Step 2: rlig (Type 7->4) -> [31, 99]
+    let gids: Vec<u16> = [30u16, 40u16, 50u16]
+    let per_glyph: Vec<u32> = [OT_TAG_INIT, OT_TAG_MEDI, OT_TAG_FINA]
+    let globals: Vec<u32> = [OT_TAG_RLIG]
+    let out = apply_gsub_lookups_per_glyph(gsub, gids.view_of(), per_glyph.view_of(), globals.view_of())
+    assert out.len() == 2u64
+    assert out[0u64] == 31u16 && out[1u64] == 99u16
+}
+
+// ============================================================================
+// GPOS Tests (Type 1 Single, Type 2 Pair Fmt 1 & 2, Type 4 Mark-to-Base, Type 9 Ext)
+// ============================================================================
+
+test "GPOS Type 1 Single Adjustment (Format 1 & Format 2) updates placement and advance deltas" {
+    // Subtable 0 (Format 1): vf=0x0007 (xPla, yPla, xAdv) for gid 10 -> (+15, +30, -25)
+    let sub0: Vec<u8> = []
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 12u16); p7_be16(mut sub0, 0x0007u16)
+    p7_be16_i(mut sub0, 15i16); p7_be16_i(mut sub0, 30i16); p7_be16_i(mut sub0, -25i16)
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 10u16)
+
+    // Subtable 1 (Format 2): vf=0x0003 (xPla, yPla) for [20, 21] -> [(5, -10), (-8, 40)]
+    let sub1: Vec<u8> = []
+    p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 16u16); p7_be16(mut sub1, 0x0003u16); p7_be16(mut sub1, 2u16)
+    p7_be16_i(mut sub1, 5i16); p7_be16_i(mut sub1, -10i16)
+    p7_be16_i(mut sub1, -8i16); p7_be16_i(mut sub1, 40i16)
+    p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 20u16); p7_be16(mut sub1, 21u16)
+
+    let lookups: Vec<Vec<u8>> = []
+    lookups.push(wrap_lookup(1u16, sub0.view_of()))
+    lookups.push(wrap_lookup(1u16, sub1.view_of()))
+    let tags: Vec<u32> = [OT_TAG_KERN, OT_TAG_MARK]
+    let lidx: Vec<u16> = [0u16, 1u16]
+    let gpos_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gpos) = parse_gpos_table(gpos_b.view_of()) else { assert false; return }
+
+    let pg: Vec<PositionedGlyph> = [
+        PositionedGlyph { glyph_id: 10u16 },
+        PositionedGlyph { glyph_id: 20u16 },
+        PositionedGlyph { glyph_id: 21u16 }
+    ]
+    apply_gpos_lookups(gpos, mut pg)
+    assert pg[0u64].x_offset == 15i16 && pg[0u64].y_offset == 30i16 && pg[0u64].x_advance_delta == -25i16
+    assert pg[1u64].x_offset == 5i16 && pg[1u64].y_offset == -10i16
+    assert pg[2u64].x_offset == -8i16 && pg[2u64].y_offset == 40i16
+}
+
+test "GPOS Type 2 Pair Adjustment (Format 1 with Value1+Value2 & Format 2 ClassDef Format 2)" {
+    // Lookup 0: PairPos Format 1: (1, 2) -> v1.xAdv=-80, v2.xPla=-10
+    // vf1=4 (xAdv), vf2=1 (xPla)
+    let sub0: Vec<u8> = []
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 12u16); p7_be16(mut sub0, 4u16); p7_be16(mut sub0, 1u16)
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 18u16)
+    // Coverage at 12: [1]
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 1u16)
+    // PairSet at 18: count=1, secondGid=2, v1.xAdv=-80, v2.xPla=-10
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 2u16); p7_be16_i(mut sub0, -80i16); p7_be16_i(mut sub0, -10i16)
+
+    // Lookup 1: PairPos Format 2 with ClassDef Format 2 ranges:
+    // class1([5..=7] -> 1), class2([8..=9] -> 1) -> xAdv = -45
+    let sub1: Vec<u8> = []
+    p7_be16(mut sub1, 2u16)   // fmt = 2
+    p7_be16(mut sub1, 24u16)  // covOff = 24 (16 header + 8 matrix)
+    p7_be16(mut sub1, 4u16); p7_be16(mut sub1, 0u16) // vf1=xAdv, vf2=0
+    p7_be16(mut sub1, 34u16)  // classDef1 = 34 (cov fmt 2 is 10 bytes: 24..34)
+    p7_be16(mut sub1, 44u16)  // classDef2 = 44 (cd1 fmt 2 is 10 bytes: 34..44)
+    p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 2u16) // c1Count=2, c2Count=2
+    // Class matrix (8 bytes)
+    p7_be16_i(mut sub1, 0i16); p7_be16_i(mut sub1, 0i16)
+    p7_be16_i(mut sub1, 0i16); p7_be16_i(mut sub1, -45i16)
+    // Coverage Format 2 at 24 (10 bytes): [5..=7]
+    p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 5u16); p7_be16(mut sub1, 7u16); p7_be16(mut sub1, 0u16)
+    // ClassDef1 Format 2 at 34 (10 bytes): [5..=7] -> class 1
+    p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 5u16); p7_be16(mut sub1, 7u16); p7_be16(mut sub1, 1u16)
+    // ClassDef2 Format 2 at 44 (10 bytes): [8..=9] -> class 1
+    p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 8u16); p7_be16(mut sub1, 9u16); p7_be16(mut sub1, 1u16)
+
+    let lookups: Vec<Vec<u8>> = []
+    lookups.push(wrap_lookup(2u16, sub0.view_of()))
+    lookups.push(wrap_lookup(2u16, sub1.view_of()))
+    let tags: Vec<u32> = [OT_TAG_KERN, OT_TAG_KERN]
+    let lidx: Vec<u16> = [0u16, 1u16]
+    let gpos_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gpos) = parse_gpos_table(gpos_b.view_of()) else { assert false; return }
+
+    let pg: Vec<PositionedGlyph> = [
+        PositionedGlyph { glyph_id: 1u16 },
+        PositionedGlyph { glyph_id: 2u16 },
+        PositionedGlyph { glyph_id: 6u16 },
+        PositionedGlyph { glyph_id: 9u16 }
+    ]
+    let f_kern: Vec<u32> = [OT_TAG_KERN]
+    apply_gpos_features(gpos, mut pg, f_kern.view_of())
+    assert pg[0u64].x_advance_delta == -80i16
+    assert pg[1u64].x_offset == -10i16
+    assert pg[2u64].x_advance_delta == -45i16
+    assert pg[3u64].x_advance_delta == 0i16
+}
+
+test "GPOS Type 4 Mark-to-Base (wrapped in Type 9 Extension) anchors single and stacked diacritics" {
+    // MarkBasePos Format 1:
+    // - markCoverage: [20 (above-mark, class 0), 21 (below-mark, class 1)]
+    // - baseCoverage: [10 (base glyph)]
+    // - markClassCount = 2
+    // - MarkArray:
+    //   mark 0 (gid 20): class 0, anchor (50, 100)
+    //   mark 1 (gid 21): class 1, anchor (40, -20)
+    // - BaseArray:
+    //   base 0 (gid 10): class 0 anchor (250, 620), class 1 anchor (240, -120)
+    // Expected mark offsets relative to base 0:
+    //   gid 20 -> dx = 250 - 50 = 200, dy = 620 - 100 = 520, attached_base_index = 0
+    //   gid 21 (stacked after gid 20!) -> dx = 240 - 40 = 200, dy = -120 - (-20) = -100, attached_base_index = 0
+    let sub: Vec<u8> = []
+    // Header (12 bytes):
+    // mcov=12 (8 bytes -> 20), bcov=20 (6 bytes -> 26), mArr=26 (22 bytes -> 48), bArr=48
+    p7_be16(mut sub, 1u16)   // posFormat = 1
+    p7_be16(mut sub, 12u16)  // markCoverageOffset
+    p7_be16(mut sub, 20u16)  // baseCoverageOffset
+    p7_be16(mut sub, 2u16)   // markClassCount = 2
+    p7_be16(mut sub, 26u16)  // markArrayOffset
+    p7_be16(mut sub, 48u16)  // baseArrayOffset
+    // MarkCoverage at 12 (8 bytes): [20, 21]
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 2u16); p7_be16(mut sub, 20u16); p7_be16(mut sub, 21u16)
+    // BaseCoverage at 20 (6 bytes): [10]
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 1u16); p7_be16(mut sub, 10u16)
+    // MarkArray at 26 (2 + 2*4 + 2*6 = 22 bytes -> ends at 48)
+    p7_be16(mut sub, 2u16)                       // markCount = 2
+    p7_be16(mut sub, 0u16); p7_be16(mut sub, 10u16) // mark 0: class 0, anchor at mArr+10
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 16u16) // mark 1: class 1, anchor at mArr+16
+    p7_be16(mut sub, 1u16); p7_be16_i(mut sub, 50i16); p7_be16_i(mut sub, 100i16)  // Anchor 0
+    p7_be16(mut sub, 1u16); p7_be16_i(mut sub, 40i16); p7_be16_i(mut sub, -20i16)  // Anchor 1
+    // BaseArray at 48 (2 + 2*2 + 2*6 = 18 bytes)
+    p7_be16(mut sub, 1u16)                       // baseCount = 1
+    p7_be16(mut sub, 6u16); p7_be16(mut sub, 12u16) // base 0: class 0 anchor at bArr+6, class 1 at bArr+12
+    p7_be16(mut sub, 1u16); p7_be16_i(mut sub, 250i16); p7_be16_i(mut sub, 620i16) // Anchor class 0
+    p7_be16(mut sub, 1u16); p7_be16_i(mut sub, 240i16); p7_be16_i(mut sub, -120i16) // Anchor class 1
+
+    // Wrap inside GPOS Type 9 Extension Positioning
+    let ext: Vec<u8> = []
+    p7_be16(mut ext, 1u16); p7_be16(mut ext, 4u16); p7_be32(mut ext, 8u32)
+    ext.push_bytes(sub.view_of())
+
+    let lookups: Vec<Vec<u8>> = [wrap_lookup(9u16, ext.view_of())]
+    let tags: Vec<u32> = [OT_TAG_MARK]
+    let lidx: Vec<u16> = [0u16]
+    let gpos_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gpos) = parse_gpos_table(gpos_b.view_of()) else { assert false; return }
+    assert gpos.has_feature(OT_TAG_MARK)
+
+    let pg: Vec<PositionedGlyph> = [
+        PositionedGlyph { glyph_id: 10u16 },
+        PositionedGlyph { glyph_id: 20u16 },
+        PositionedGlyph { glyph_id: 21u16 }
+    ]
+    apply_gpos_lookups(gpos, mut pg)
+    assert pg[0u64].attached_base_index == -1
+    assert pg[1u64].attached_base_index == 0
+    assert pg[1u64].x_offset == 200i16 && pg[1u64].y_offset == 520i16
+    // Stacked second mark skips mark 20 and attaches to base 10!
+    assert pg[2u64].attached_base_index == 0
+    assert pg[2u64].x_offset == 200i16 && pg[2u64].y_offset == -100i16
+}
+
+test "ot_tag and ot_tag_from_str pack 4-byte OpenType tags accurately" {
+    assert ot_tag_from_str("liga") == OT_TAG_LIGA
+    assert ot_tag_from_str("clig") == OT_TAG_CLIG
+    assert ot_tag_from_str("init") == OT_TAG_INIT
+    assert ot_tag_from_str("medi") == OT_TAG_MEDI
+    assert ot_tag_from_str("fina") == OT_TAG_FINA
+    assert ot_tag_from_str("isol") == OT_TAG_ISOL
+    assert ot_tag_from_str("smcp") == OT_TAG_SMCP
+    assert ot_tag_from_str("kern") == OT_TAG_KERN
+    assert ot_tag_from_str("mark") == OT_TAG_MARK
+    assert ot_tag_from_str("ab") == 0u32
+    assert ot_tag(108u8, 105u8, 103u8, 97u8) == OT_TAG_LIGA
+}
+
+test "COLR v0 out-of-range palette index falls back to palette 0 cleanly" {
+    let cpal_b = build_two_palette_cpal()
+    let colr_b = build_sample_colr_v0()
+    let .Some(cpal) = parse_cpal_table(cpal_b.view_of()) else { assert false; return }
+    let .Some(colr) = parse_colr_table(colr_b.view_of()) else { assert false; return }
+
+    let fallback = lookup_color_layers(colr, cpal, 99u16, 1u16)
+    assert fallback.len() == 2u64
+    assert fallback[0u64].color == crimson.core.Color.rgba(255u8, 210u8, 0u8, 255u8)
+    assert fallback[1u64].color == crimson.core.Color.rgba(220u8, 20u8, 60u8, 255u8)
+}
+
+test "GSUB executes active lookups in ascending LookupList order regardless of active_features order" {
+    // Lookup 0 ('smcp'): gid 10 -> 20
+    let sub0: Vec<u8> = []
+    p7_be16(mut sub0, 2u16); p7_be16(mut sub0, 8u16); p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 20u16)
+    p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 1u16); p7_be16(mut sub0, 10u16)
+    // Lookup 1 ('liga'): gid 20 + 21 -> 99
+    let sub1: Vec<u8> = []
+    p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 8u16); p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 14u16)
+    p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 20u16)
+    p7_be16(mut sub1, 1u16); p7_be16(mut sub1, 4u16)
+    p7_be16(mut sub1, 99u16); p7_be16(mut sub1, 2u16); p7_be16(mut sub1, 21u16)
+
+    let lookups: Vec<Vec<u8>> = []
+    lookups.push(wrap_lookup(1u16, sub0.view_of()))
+    lookups.push(wrap_lookup(4u16, sub1.view_of()))
+    let f_tags: Vec<u32> = [OT_TAG_SMCP, OT_TAG_LIGA]
+    let f_idx: Vec<u16> = [0u16, 1u16]
+    let gsub_b = build_ot_layout_table(f_tags.view_of(), f_idx.view_of(), lookups)
+    let .Some(gsub) = parse_gsub_table(gsub_b.view_of()) else { assert false; return }
+
+    // Pass features in reverse order [liga, smcp]: Lookup 0 (10->20) MUST still run before Lookup 1 (20+21->99)
+    let req: Vec<u32> = [OT_TAG_LIGA, OT_TAG_SMCP]
+    let input: Vec<u16> = [10u16, 21u16]
+    let out = apply_gsub_lookups(gsub, input.view_of(), req.view_of())
+    assert out.len() == 1u64 && out[0u64] == 99u16
+}
+
+test "GSUB Type 4 applies standard Latin fi/fl/ffi/ffl ligatures with longest match priority" {
+    // gids: f=3, i=4, l=5; ligatures: ffi=8, ffl=9, fi=6, fl=7
+    let sub: Vec<u8> = []
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 8u16); p7_be16(mut sub, 1u16); p7_be16(mut sub, 14u16)
+    // Coverage at 8 (6 bytes -> ends at 14): [3]
+    p7_be16(mut sub, 1u16); p7_be16(mut sub, 1u16); p7_be16(mut sub, 3u16)
+    // LigatureSet at 14: count=4, offsets: 10 (=>24), 18 (=>32), 26 (=>40), 32 (=>46)
+    p7_be16(mut sub, 4u16); p7_be16(mut sub, 10u16); p7_be16(mut sub, 18u16); p7_be16(mut sub, 26u16); p7_be16(mut sub, 32u16)
+    p7_be16(mut sub, 8u16); p7_be16(mut sub, 3u16); p7_be16(mut sub, 3u16); p7_be16(mut sub, 4u16) // ffi -> 8
+    p7_be16(mut sub, 9u16); p7_be16(mut sub, 3u16); p7_be16(mut sub, 3u16); p7_be16(mut sub, 5u16) // ffl -> 9
+    p7_be16(mut sub, 6u16); p7_be16(mut sub, 2u16); p7_be16(mut sub, 4u16)                        // fi -> 6
+    p7_be16(mut sub, 7u16); p7_be16(mut sub, 2u16); p7_be16(mut sub, 5u16)                        // fl -> 7
+
+    let lookups: Vec<Vec<u8>> = [wrap_lookup(4u16, sub.view_of())]
+    let tags: Vec<u32> = [OT_TAG_LIGA]
+    let lidx: Vec<u16> = [0u16]
+    let gsub_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gsub) = parse_gsub_table(gsub_b.view_of()) else { assert false; return }
+
+    // Sequence: f f i f f l f i f l -> [8, 9, 6, 7]
+    let input: Vec<u16> = [3u16, 3u16, 4u16, 3u16, 3u16, 5u16, 3u16, 4u16, 3u16, 5u16]
+    let out = apply_gsub_lookups(gsub, input.view_of(), tags.view_of())
+    assert out.len() == 4u64
+    assert out[0u64] == 8u16 && out[1u64] == 9u16 && out[2u64] == 6u16 && out[3u64] == 7u16
+}
+
+test "GPOS Mark-to-Base skips NULL anchors and apply_gpos_features filters mark vs kern" {
+    // Lookup 0 ('kern', PairPos fmt 1): (1, 2) -> xAdv = -50
+    let sub_k: Vec<u8> = []
+    p7_be16(mut sub_k, 1u16); p7_be16(mut sub_k, 12u16); p7_be16(mut sub_k, 4u16); p7_be16(mut sub_k, 0u16)
+    p7_be16(mut sub_k, 1u16); p7_be16(mut sub_k, 18u16)
+    p7_be16(mut sub_k, 1u16); p7_be16(mut sub_k, 1u16); p7_be16(mut sub_k, 1u16)
+    p7_be16(mut sub_k, 1u16); p7_be16(mut sub_k, 2u16); p7_be16_i(mut sub_k, -50i16)
+
+    // Lookup 1 ('mark', MarkBasePos fmt 1): base 10 has NULL anchor (0), base 11 has anchor (300, 500), mark 20 has (50, 50)
+    let sub_m: Vec<u8> = []
+    p7_be16(mut sub_m, 1u16); p7_be16(mut sub_m, 12u16); p7_be16(mut sub_m, 18u16); p7_be16(mut sub_m, 1u16)
+    p7_be16(mut sub_m, 26u16); p7_be16(mut sub_m, 38u16)
+    // MarkCov at 12 (6 bytes): [20]
+    p7_be16(mut sub_m, 1u16); p7_be16(mut sub_m, 1u16); p7_be16(mut sub_m, 20u16)
+    // BaseCov at 18 (8 bytes): [10, 11]
+    p7_be16(mut sub_m, 1u16); p7_be16(mut sub_m, 2u16); p7_be16(mut sub_m, 10u16); p7_be16(mut sub_m, 11u16)
+    // MarkArray at 26 (12 bytes -> ends at 38)
+    p7_be16(mut sub_m, 1u16); p7_be16(mut sub_m, 0u16); p7_be16(mut sub_m, 6u16)
+    p7_be16(mut sub_m, 1u16); p7_be16_i(mut sub_m, 50i16); p7_be16_i(mut sub_m, 50i16)
+    // BaseArray at 38: base 0 anchor = 0 (NULL), base 1 anchor at bArr+6 = (300, 500)
+    p7_be16(mut sub_m, 2u16); p7_be16(mut sub_m, 0u16); p7_be16(mut sub_m, 6u16)
+    p7_be16(mut sub_m, 1u16); p7_be16_i(mut sub_m, 300i16); p7_be16_i(mut sub_m, 500i16)
+
+    let lookups: Vec<Vec<u8>> = []
+    lookups.push(wrap_lookup(2u16, sub_k.view_of()))
+    lookups.push(wrap_lookup(4u16, sub_m.view_of()))
+    let tags: Vec<u32> = [OT_TAG_KERN, OT_TAG_MARK]
+    let lidx: Vec<u16> = [0u16, 1u16]
+    let gpos_b = build_ot_layout_table(tags.view_of(), lidx.view_of(), lookups)
+    let .Some(gpos) = parse_gpos_table(gpos_b.view_of()) else { assert false; return }
+
+    // Enable only 'kern': mark 20 stays unattached
+    let pg1: Vec<PositionedGlyph> = [
+        PositionedGlyph { glyph_id: 1u16 },
+        PositionedGlyph { glyph_id: 2u16 },
+        PositionedGlyph { glyph_id: 11u16 },
+        PositionedGlyph { glyph_id: 20u16 }
+    ]
+    let only_kern: Vec<u32> = [OT_TAG_KERN]
+    apply_gpos_features(gpos, mut pg1, only_kern.view_of())
+    assert pg1[0u64].x_advance_delta == -50i16
+    assert pg1[3u64].attached_base_index == -1
+
+    // Enable 'mark': base 10 has NULL anchor so mark after 10 stays unattached; mark after 11 attaches
+    let pg2: Vec<PositionedGlyph> = [
+        PositionedGlyph { glyph_id: 10u16 },
+        PositionedGlyph { glyph_id: 20u16 },
+        PositionedGlyph { glyph_id: 11u16 },
+        PositionedGlyph { glyph_id: 20u16 }
+    ]
+    let only_mark: Vec<u32> = [OT_TAG_MARK]
+    apply_gpos_features(gpos, mut pg2, only_mark.view_of())
+    assert pg2[1u64].attached_base_index == -1 && pg2[1u64].x_offset == 0i16
+    assert pg2[3u64].attached_base_index == 2 && pg2[3u64].x_offset == 250i16 && pg2[3u64].y_offset == 450i16
+}
+
