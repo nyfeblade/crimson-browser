@@ -4,14 +4,14 @@
 
 **A blazing-fast, insanely light, cross-platform human web browser engine written completely from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**117,770+ lines** of pure Blood across **24 modular packages**. Zero `unsafe`. Zero C/C++ FFI. **21 capability-firewalled (`caps: []`)** core packages. Full multi-tab desktop browser (macOS / Linux / Windows) with live HTML5 `<canvas>` 2D JS rendering, persistent ES2025 JS + queued `fetch()`, live `GET`/`POST` `<form>` submission & `<details>` toggling, `display: contents` + named CSS Grid lines, `gzip`/`deflate`/`br` compression, Tabbed Visual DevTools (with Accessibility Auditor & Box Model), Reader Mode, Find, Zoom & Bookmarks in **6.70 MB** (`crimson-cli` **5.84 MB**) — verified live on **10 real production websites** (**Blood-lang.org, Rust-lang.org, MDN Web Docs, arXiv, Ziglang.org, Python Docs, Hacker News, Wikipedia, GitHub, and Lobsters**).
+**154,000+ lines** of pure Blood across **26 modular packages**. Zero `unsafe`. Zero C/C++ FFI. **23 capability-firewalled (`caps: []`)** core packages — including pure-Blood **WebAssembly 1.0 VM (`pkg/wasm`)**, **GPU Layer Compositor & WebGPU IR (`pkg/gpu`)**, **JS Hidden Classes / Inline Caches / Bytecode Optimizer / ES Modules (`pkg/js`)**, **WebAudio DSP & FLAC/H.264/VP9/AV1 (`pkg/media`)**, **OpenType `GSUB`/`GPOS` + `COLR` Color Emoji + Arabic/Devanagari/UAX #9 BiDi (`pkg/font`, `pkg/shaper`)**, **Shadow DOM + IndexedDB + RFC 6455 WebSocket + Streams (`pkg/webapi`)**, and **Site Isolation + CRC32 Framed IPC + CSP L3 / HSTS (`pkg/ipc`, `pkg/sandbox`)** — verified live on **10 real production websites** (**Blood-lang.org, Rust-lang.org, MDN Web Docs, arXiv, Ziglang.org, Python Docs, Hacker News, Wikipedia, GitHub, and Lobsters**).
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-117%2C770%2B%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-154K%2B%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-858%2F858-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C194%2F1%2C194-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![Conformance](https://img.shields.io/badge/Test262%20%7C%20html5lib%20%7C%20WPT-138%2F138-16a34a?style=flat-square)](tools/conformance/scorecard.py)
-[![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(21%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
+[![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(23%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
 
 <br />
