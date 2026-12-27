@@ -1,0 +1,243 @@
+/// Monomorphic & Polymorphic Inline Caches (`IcState`, `IcEntry`, `PropertyIc`, `CallIc`, `IcTable`)
+/// for `crimson.js` bytecode property access and method dispatch (zero unsafe, `caps: []`).
+/// State machine: `Uninitialized` -> `Monomorphic` -> `Polymorphic` (up to 4 shapes) -> `Megamorphic`.
+namespace crimson.js
+
+/// Maximum number of distinct shapes cached in a polymorphic `PropertyIc` before transitioning
+/// to `Megamorphic` fallback.
+pub const IC_POLY_LIMIT: u64 = 4u64
+
+/// Sentinel indicating a bytecode offset has no allocated inline cache site.
+pub const IC_NO_SLOT: u32 = 0xFFFF_FFFFu32
+
+/// Inline cache specialization state.
+@derive(Copy, Eq, Show)
+pub enum IcState {
+    Uninitialized
+    Monomorphic
+    Polymorphic
+    Megamorphic
+}
+
+/// Single `(ShapeId -> property slot index)` entry in a `PropertyIc`.
+@derive(Copy, Eq, Show)
+pub struct IcEntry {
+    pub shape: ShapeId
+    pub slot: u32
+}
+
+/// Per-site property read inline cache supporting monomorphic and up to 4-way polymorphic lookup.
+pub struct PropertyIc {
+    pub state: IcState
+    pub entries: Vec<IcEntry>
+    pub hits: u64
+    pub misses: u64
+}
+
+/// Per-site method/function call inline cache specializing `(ShapeId -> func_id)`.
+@derive(Copy, Eq, Show)
+pub struct CallIc {
+    pub state: IcState
+    pub shape: ShapeId
+    pub func_id: u32
+    pub hits: u64
+    pub misses: u64
+}
+
+/// Table of all property and call inline caches owned by a `Vm` instance.
+pub struct IcTable {
+    pub prop_ics: Vec<PropertyIc>
+    pub call_ics: Vec<CallIc>
+    hits: u64
+    misses: u64
+}
+
+pub fn PropertyIc.new() -> PropertyIc {
+    PropertyIc {
+        state: .Uninitialized
+        entries: []
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+pub fn CallIc.new() -> CallIc {
+    CallIc {
+        state: .Uninitialized
+        shape: ShapeId.root()
+        func_id: 0u32
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+pub fn IcTable.new() -> IcTable {
+    IcTable {
+        prop_ics: []
+        call_ics: []
+        hits: 0u64
+        misses: 0u64
+    }
+}
+
+/// Allocate a fresh `Uninitialized` property inline cache site and return its index.
+pub fn IcTable.alloc_prop_ic(mut table: IcTable) -> u32 {
+    let idx = table.prop_ics.len().to_u32()
+    table.prop_ics.push(PropertyIc.new())
+    idx
+}
+
+/// Allocate a fresh `Uninitialized` call inline cache site and return its index.
+pub fn IcTable.alloc_call_ic(mut table: IcTable) -> u32 {
+    let idx = table.call_ics.len().to_u32()
+    table.call_ics.push(CallIc.new())
+    idx
+}
+
+/// Probe property IC site `ic_idx` for `shape`.
+/// Returns `.Some(slot)` on hit (incrementing hit counters) or `.None` on miss (incrementing miss counters).
+pub fn IcTable.lookup_prop(mut table: IcTable, ic_idx: u32, shape: ShapeId) -> Option<u32> {
+    let idx = ic_idx.to_u64()
+    if idx >= table.prop_ics.len() {
+        table.misses += 1u64
+        return .None
+    }
+    let st = table.prop_ics[idx].state
+    if st is .Uninitialized || st is .Megamorphic {
+        table.prop_ics[idx].misses += 1u64
+        table.misses += 1u64
+        return .None
+    }
+    let en = table.prop_ics[idx].entries.len()
+    for i in 0..en {
+        if table.prop_ics[idx].entries[i].shape == shape {
+            let slot = table.prop_ics[idx].entries[i].slot
+            table.prop_ics[idx].hits += 1u64
+            table.hits += 1u64
+            return .Some(slot)
+        }
+    }
+    table.prop_ics[idx].misses += 1u64
+    table.misses += 1u64
+    .None
+}
+
+/// Record a `(shape -> slot)` observation at property IC site `ic_idx`, advancing state:
+/// `Uninitialized` -> `Monomorphic` -> `Polymorphic` (2..4 shapes) -> `Megamorphic` (>4 shapes).
+pub fn IcTable.update_prop(mut table: IcTable, ic_idx: u32, shape: ShapeId, slot: u32) {
+    let idx = ic_idx.to_u64()
+    if idx >= table.prop_ics.len() { return }
+    match table.prop_ics[idx].state {
+        .Uninitialized => {
+            table.prop_ics[idx].entries.push(IcEntry { shape, slot })
+            table.prop_ics[idx].state = .Monomorphic
+        }
+        .Monomorphic => {
+            if !table.prop_ics[idx].entries.is_empty() && table.prop_ics[idx].entries[0u64].shape == shape {
+                table.prop_ics[idx].entries[0u64].slot = slot
+            } else {
+                table.prop_ics[idx].entries.push(IcEntry { shape, slot })
+                table.prop_ics[idx].state = .Polymorphic
+            }
+        }
+        .Polymorphic => {
+            let en = table.prop_ics[idx].entries.len()
+            for i in 0..en {
+                if table.prop_ics[idx].entries[i].shape == shape {
+                    table.prop_ics[idx].entries[i].slot = slot
+                    return
+                }
+            }
+            if en < IC_POLY_LIMIT {
+                table.prop_ics[idx].entries.push(IcEntry { shape, slot })
+            } else {
+                table.prop_ics[idx].entries.clear()
+                table.prop_ics[idx].state = .Megamorphic
+            }
+        }
+        .Megamorphic => ()
+    }
+}
+
+/// Probe call IC site `ic_idx` for receiver `shape`.
+pub fn IcTable.lookup_call(mut table: IcTable, ic_idx: u32, shape: ShapeId) -> Option<u32> {
+    let idx = ic_idx.to_u64()
+    if idx >= table.call_ics.len() {
+        table.misses += 1u64
+        return .None
+    }
+    if table.call_ics[idx].state is .Monomorphic && table.call_ics[idx].shape == shape {
+        let fid = table.call_ics[idx].func_id
+        table.call_ics[idx].hits += 1u64
+        table.hits += 1u64
+        return .Some(fid)
+    }
+    table.call_ics[idx].misses += 1u64
+    table.misses += 1u64
+    .None
+}
+
+/// Record a `(shape -> func_id)` observation at call IC site `ic_idx`.
+pub fn IcTable.update_call(mut table: IcTable, ic_idx: u32, shape: ShapeId, func_id: u32) {
+    let idx = ic_idx.to_u64()
+    if idx >= table.call_ics.len() { return }
+    match table.call_ics[idx].state {
+        .Uninitialized => {
+            table.call_ics[idx].shape = shape
+            table.call_ics[idx].func_id = func_id
+            table.call_ics[idx].state = .Monomorphic
+        }
+        .Monomorphic => {
+            if table.call_ics[idx].shape == shape {
+                table.call_ics[idx].func_id = func_id
+            } else {
+                table.call_ics[idx].state = .Megamorphic
+            }
+        }
+        .Polymorphic => {
+            table.call_ics[idx].state = .Megamorphic
+        }
+        .Megamorphic => ()
+    }
+}
+
+/// Return the current `IcState` of property IC site `ic_idx`.
+pub fn IcTable.prop_state(table: IcTable, ic_idx: u32) -> IcState {
+    let idx = ic_idx.to_u64()
+    if idx >= table.prop_ics.len() { return .Uninitialized }
+    table.prop_ics[idx].state
+}
+
+/// Return the current `IcState` of call IC site `ic_idx`.
+pub fn IcTable.call_state(table: IcTable, ic_idx: u32) -> IcState {
+    let idx = ic_idx.to_u64()
+    if idx >= table.call_ics.len() { return .Uninitialized }
+    table.call_ics[idx].state
+}
+
+/// Return the total number of allocated property IC sites.
+pub fn IcTable.prop_ic_count(table: IcTable) -> u64 {
+    table.prop_ics.len()
+}
+
+/// Return the total number of allocated call IC sites.
+pub fn IcTable.call_ic_count(table: IcTable) -> u64 {
+    table.call_ics.len()
+}
+
+/// Cumulative inline cache hits across all property and call IC sites.
+pub fn IcTable.total_hits(table: IcTable) -> u64 {
+    table.hits
+}
+
+/// Cumulative inline cache misses across all property and call IC sites.
+pub fn IcTable.total_misses(table: IcTable) -> u64 {
+    table.misses
+}
+
+/// Ratio `hits / (hits + misses)` in `[0.0, 1.0]` (`0.0` when no lookups have occurred).
+pub fn IcTable.hit_rate(table: IcTable) -> f64 {
+    let total = table.hits + table.misses
+    if total == 0u64 { return 0.0 }
+    table.hits.to_f64() / total.to_f64()
+}

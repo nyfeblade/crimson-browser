@@ -1,0 +1,483 @@
+/// CSS `@keyframes` & Transition Animation Timeline Engine (`crimson.gpu`).
+/// Implements accurate Newton-Raphson + bisection cubic-bezier easing, `steps(...)`,
+/// direction/fill-mode/play-state semantics, and smooth multi-stop property interpolation.
+/// Strictly `caps: []`, zero `unsafe`.
+namespace crimson.gpu
+
+@derive(Copy, Eq, Show)
+pub enum TimingFunction {
+    Linear
+    Ease
+    EaseIn
+    EaseOut
+    EaseInOut
+    CubicBezier { x1: f32, y1: f32, x2: f32, y2: f32 }
+    Steps { count: u32, jump_start: bool }
+}
+
+/// Evaluate 1D cubic Bezier with endpoints `(0, 0)` and `(1, 1)` and control coordinates `(p1, p2)`.
+@inline
+priv fn eval_cubic_1d(u: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1
+    let b = 3.0 * (p2 - p1) - c
+    let a = 1.0 - c - b
+    ((a * u + b) * u + c) * u
+}
+
+/// Derivative `d/du` of 1D cubic Bezier `eval_cubic_1d`.
+@inline
+priv fn eval_cubic_deriv_1d(u: f64, p1: f64, p2: f64) -> f64 {
+    let c = 3.0 * p1
+    let b = 3.0 * (p2 - p1) - c
+    let a = 1.0 - c - b
+    (3.0 * a * u + 2.0 * b) * u + c
+}
+
+/// Solve `B_x(u) = target_x` using Newton-Raphson with guaranteed bisection fallback,
+/// then return `B_y(u)`. Supports elastic overshoot control points (`y1`/`y2` outside `[0, 1]`).
+priv fn solve_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+
+    let px1 = crimson.core.clamp_f32(x1, 0.0, 1.0).to_f64()
+    let px2 = crimson.core.clamp_f32(x2, 0.0, 1.0).to_f64()
+    let py1 = y1.to_f64()
+    let py2 = y2.to_f64()
+    let tx = t.to_f64()
+
+    // Phase 1: Newton-Raphson (up to 8 iterations)
+    let u = tx
+    let converged = false
+    let iter: u32 = 0u32
+    while iter < 8u32 {
+        let err = eval_cubic_1d(u, px1, px2) - tx
+        if std.f64.abs(err) < 0.000001 {
+            converged = true
+            break
+        }
+        let deriv = eval_cubic_deriv_1d(u, px1, px2)
+        if std.f64.abs(deriv) < 0.000001 {
+            break
+        }
+        let next_u = u - err / deriv
+        if next_u < 0.0 || next_u > 1.0 {
+            break
+        }
+        u = next_u
+        iter += 1u32
+    }
+
+    // Phase 2: Guaranteed bisection fallback if Newton-Raphson did not converge
+    if !converged {
+        let lo: f64 = 0.0
+        let hi: f64 = 1.0
+        u = tx
+        let bi: u32 = 0u32
+        while bi < 28u32 {
+            let mid = (lo + hi) * 0.5
+            let val = eval_cubic_1d(mid, px1, px2)
+            let err = val - tx
+            u = mid
+            if std.f64.abs(err) < 0.0000005 {
+                break
+            }
+            if val < tx {
+                lo = mid
+            } else {
+                hi = mid
+            }
+            bi += 1u32
+        }
+    }
+
+    eval_cubic_1d(u, py1, py2).to_f32()
+}
+
+/// Evaluate a CSS easing `TimingFunction` at normalized progress `t` in `[0.0 .. 1.0]`.
+pub fn eval_timing_function(tf: TimingFunction, t: f32) -> f32 {
+    match tf {
+        .Linear => crimson.core.clamp_f32(t, 0.0, 1.0)
+        .Ease => solve_cubic_bezier(0.25, 0.1, 0.25, 1.0, t)
+        .EaseIn => solve_cubic_bezier(0.42, 0.0, 1.0, 1.0, t)
+        .EaseOut => solve_cubic_bezier(0.0, 0.0, 0.58, 1.0, t)
+        .EaseInOut => solve_cubic_bezier(0.42, 0.0, 0.58, 1.0, t)
+        .CubicBezier { x1, y1, x2, y2 } => solve_cubic_bezier(x1, y1, x2, y2, t)
+        .Steps { count, jump_start } => {
+            if count == 0u32 { return crimson.core.clamp_f32(t, 0.0, 1.0) }
+            if t < 0.0 { return 0.0 }
+            if t >= 1.0 { return 1.0 }
+            let n = count.to_f64()
+            let cur_step = std.f64.floor(t.to_f64() * n)
+            let adj = if jump_start { cur_step + 1.0 } else { cur_step }
+            crimson.core.clamp_f32((adj / n).to_f32(), 0.0, 1.0)
+        }
+    }
+}
+
+/// A single CSS `@keyframes` stop at normalized `offset` in `[0.0 .. 1.0]`.
+@derive(Copy, Eq, Show)
+pub struct KeyframeStop {
+    pub offset: f32 = 0.0
+    pub opacity: Option<f32> = .None
+    pub tx: Option<f32> = .None
+    pub ty: Option<f32> = .None
+    pub scale_x: Option<f32> = .None
+    pub scale_y: Option<f32> = .None
+    pub rotate_deg: Option<f32> = .None
+    pub bg_color: Option<crimson.core.Color> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimDirection {
+    Normal
+    Reverse
+    Alternate
+    AlternateReverse
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimFillMode {
+    None
+    Forwards
+    Backwards
+    Both
+}
+
+@derive(Copy, Eq, Show)
+pub enum AnimPlayState {
+    Running
+    Paused
+}
+
+/// Active or scheduled CSS `@keyframes` animation bound to a compositor layer.
+pub struct KeyframeAnimation {
+    pub id: u32 = 0u32
+    pub target_layer_id: u32 = 0u32
+    pub name: str = ""
+    pub start_ms: f64 = 0.0
+    pub delay_ms: f64 = 0.0
+    pub duration_ms: f64 = 1000.0
+    pub iteration_count: f32 = 1.0
+    pub infinite: bool = false
+    pub timing: TimingFunction = .Ease
+    pub direction: AnimDirection = .Normal
+    pub fill_mode: AnimFillMode = .None
+    pub play_state: AnimPlayState = .Running
+    pub paused_at_ms: f64 = 0.0
+    pub paused_accum_ms: f64 = 0.0
+    pub stops: Vec<KeyframeStop> = []
+}
+
+/// Interpolated animation values sampled at a specific timeline timestamp.
+@derive(Copy, Eq, Show)
+pub struct SampledAnimState {
+    pub animation_id: u32 = 0u32
+    pub target_layer_id: u32 = 0u32
+    pub active: bool = false
+    pub finished: bool = false
+    pub progress: f32 = 0.0
+    pub opacity: Option<f32> = .None
+    pub tx: Option<f32> = .None
+    pub ty: Option<f32> = .None
+    pub scale_x: Option<f32> = .None
+    pub scale_y: Option<f32> = .None
+    pub rotate_deg: Option<f32> = .None
+    pub bg_color: Option<crimson.core.Color> = .None
+}
+
+/// Multi-animation timeline managing scheduling, pause/resume, and keyframe interpolation.
+pub struct AnimationTimeline {
+    pub animations: Vec<KeyframeAnimation>
+    next_id: u32 = 1u32
+}
+
+pub fn AnimationTimeline.new() -> AnimationTimeline {
+    AnimationTimeline { animations: [], next_id: 1u32 }
+}
+
+priv fn sort_stops_ascending(mut stops: Vec<KeyframeStop>) {
+    let n = stops.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && stops[j - 1u64].offset > stops[j].offset {
+            let a = stops[j - 1u64]
+            let b = stops[j]
+            stops[j - 1u64] = b
+            stops[j] = a
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Add a `KeyframeAnimation` to `tl`, sorting its stops by `offset` and returning its assigned ID.
+pub fn AnimationTimeline.add_animation(mut tl: AnimationTimeline, anim: KeyframeAnimation) -> u32 {
+    let assigned = if anim.id == 0u32 {
+        let cur = tl.next_id
+        tl.next_id += 1u32
+        cur
+    } else {
+        if anim.id >= tl.next_id {
+            tl.next_id = anim.id + 1u32
+        }
+        anim.id
+    }
+    let stops = anim.stops.clone()
+    sort_stops_ascending(mut stops)
+    tl.animations.push(KeyframeAnimation {
+        id: assigned
+        target_layer_id: anim.target_layer_id
+        name: anim.name.clone()
+        start_ms: anim.start_ms
+        delay_ms: anim.delay_ms
+        duration_ms: anim.duration_ms
+        iteration_count: anim.iteration_count
+        infinite: anim.infinite
+        timing: anim.timing
+        direction: anim.direction
+        fill_mode: anim.fill_mode
+        play_state: anim.play_state
+        paused_at_ms: anim.paused_at_ms
+        paused_accum_ms: anim.paused_accum_ms
+        stops: move stops
+    })
+    assigned
+}
+
+/// Pause animation `anim_id` at timestamp `now_ms`.
+pub fn AnimationTimeline.pause(mut tl: AnimationTimeline, anim_id: u32, now_ms: f64) {
+    let i: u64 = 0u64
+    while i < tl.animations.len() {
+        if tl.animations[i].id == anim_id {
+            if tl.animations[i].play_state is .Running {
+                tl.animations[i].play_state = .Paused
+                tl.animations[i].paused_at_ms = now_ms
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Resume paused animation `anim_id` at timestamp `now_ms`, preserving accumulated pause duration.
+pub fn AnimationTimeline.resume(mut tl: AnimationTimeline, anim_id: u32, now_ms: f64) {
+    let i: u64 = 0u64
+    while i < tl.animations.len() {
+        if tl.animations[i].id == anim_id {
+            if tl.animations[i].play_state is .Paused {
+                let paused_span = now_ms - tl.animations[i].paused_at_ms
+                if paused_span > 0.0 {
+                    tl.animations[i].paused_accum_ms += paused_span
+                }
+                tl.animations[i].play_state = .Running
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+@inline
+priv fn apply_direction(dir: AnimDirection, iter_idx: u64, frac: f32) -> f32 {
+    let is_odd = (iter_idx % 2u64) == 1u64
+    match dir {
+        .Normal => frac
+        .Reverse => 1.0 - frac
+        .Alternate => if is_odd { 1.0 - frac } else { frac }
+        .AlternateReverse => if is_odd { frac } else { 1.0 - frac }
+    }
+}
+
+priv fn lerp_f32_channel(stops: Vec<KeyframeStop>, p: f32, field_id: u8) -> Option<f32> {
+    let prev_off: f32 = -1.0
+    let prev_val: Option<f32> = .None
+    let next_off: f32 = 2.0
+    let next_val: Option<f32> = .None
+
+    let i: u64 = 0u64
+    while i < stops.len() {
+        let st = stops[i]
+        let v: Option<f32> = if field_id == 0u8 { st.opacity }
+            else if field_id == 1u8 { st.tx }
+            else if field_id == 2u8 { st.ty }
+            else if field_id == 3u8 { st.scale_x }
+            else if field_id == 4u8 { st.scale_y }
+            else { st.rotate_deg }
+        if v is .Some(fv) {
+            if st.offset <= p {
+                prev_off = st.offset
+                prev_val = .Some(fv)
+            }
+            if st.offset >= p && next_val.is_none() {
+                next_off = st.offset
+                next_val = .Some(fv)
+            }
+        }
+        i += 1u64
+    }
+
+    match (prev_val, next_val) {
+        (.Some(a), .Some(b)) => {
+            let span = next_off - prev_off
+            if span <= 0.00001 {
+                .Some(b)
+            } else {
+                let k = (p - prev_off) / span
+                .Some(a + (b - a) * k)
+            }
+        }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+priv fn lerp_color_channel(stops: Vec<KeyframeStop>, p: f32) -> Option<crimson.core.Color> {
+    let prev_off: f32 = -1.0
+    let prev_val: Option<crimson.core.Color> = .None
+    let next_off: f32 = 2.0
+    let next_val: Option<crimson.core.Color> = .None
+
+    let i: u64 = 0u64
+    while i < stops.len() {
+        let st = stops[i]
+        if st.bg_color is .Some(cv) {
+            if st.offset <= p {
+                prev_off = st.offset
+                prev_val = .Some(cv)
+            }
+            if st.offset >= p && next_val.is_none() {
+                next_off = st.offset
+                next_val = .Some(cv)
+            }
+        }
+        i += 1u64
+    }
+
+    match (prev_val, next_val) {
+        (.Some(a), .Some(b)) => {
+            let span = next_off - prev_off
+            if span <= 0.00001 {
+                .Some(b)
+            } else {
+                let k = (p - prev_off) / span
+                let inv = 1.0 - k
+                .Some(crimson.core.Color.rgba(
+                    crimson.core.clamp_f32(a.r.to_f32() * inv + b.r.to_f32() * k + 0.5, 0.0, 255.0).to_u8()
+                    crimson.core.clamp_f32(a.g.to_f32() * inv + b.g.to_f32() * k + 0.5, 0.0, 255.0).to_u8()
+                    crimson.core.clamp_f32(a.b.to_f32() * inv + b.b.to_f32() * k + 0.5, 0.0, 255.0).to_u8()
+                    crimson.core.clamp_f32(a.a.to_f32() * inv + b.a.to_f32() * k + 0.5, 0.0, 255.0).to_u8()
+                ))
+            }
+        }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        (.None, .None) => .None
+    }
+}
+
+/// Sample all animations in `tl` that are active or applying via `fill-mode` at `now_ms`.
+pub fn AnimationTimeline.sample_at(tl: AnimationTimeline, now_ms: f64) -> Vec<SampledAnimState> {
+    let out: Vec<SampledAnimState> = []
+    let i: u64 = 0u64
+    while i < tl.animations.len() {
+        let anim = tl.animations[i]
+        let eff_now = if anim.play_state is .Paused { anim.paused_at_ms } else { now_ms }
+        let elapsed = eff_now - anim.start_ms - anim.paused_accum_ms - anim.delay_ms
+        let iter_count = if anim.iteration_count < 0.0 { 0.0 } else { anim.iteration_count }
+
+        if !anim.infinite && iter_count <= 0.0 {
+            i += 1u64
+            continue
+        }
+
+        let dir_t: f32 = 0.0
+        let is_active = false
+        let is_finished = false
+        let should_apply = false
+
+        if elapsed < 0.0 {
+            if anim.fill_mode is .Backwards || anim.fill_mode is .Both {
+                dir_t = apply_direction(anim.direction, 0u64, 0.0)
+                is_active = true
+                should_apply = true
+            }
+        } else if anim.duration_ms <= 0.0 {
+            if anim.fill_mode is .Forwards || anim.fill_mode is .Both {
+                let last_iter = if anim.infinite {
+                    0u64
+                } else {
+                    let c = std.f64.ceil(iter_count.to_f64()).to_u64()
+                    if c > 0u64 { c - 1u64 } else { 0u64 }
+                }
+                dir_t = apply_direction(anim.direction, last_iter, 1.0)
+                is_finished = true
+                should_apply = true
+            }
+        } else {
+            let total_dur = anim.duration_ms * iter_count.to_f64()
+            if !anim.infinite && elapsed >= total_dur {
+                if anim.fill_mode is .Forwards || anim.fill_mode is .Both {
+                    let ceiled = std.f64.ceil(iter_count.to_f64()).to_u64()
+                    let last_iter = if ceiled > 0u64 { ceiled - 1u64 } else { 0u64 }
+                    let final_frac_f64 = iter_count.to_f64() - last_iter.to_f64()
+                    let final_frac = crimson.core.clamp_f32(final_frac_f64.to_f32(), 0.0, 1.0)
+                    dir_t = apply_direction(anim.direction, last_iter, final_frac)
+                    is_finished = true
+                    should_apply = true
+                }
+            } else {
+                let raw_iters = elapsed / anim.duration_ms
+                let iter_idx = std.f64.floor(raw_iters).to_u64()
+                let frac = crimson.core.clamp_f32((raw_iters - iter_idx.to_f64()).to_f32(), 0.0, 1.0)
+                dir_t = apply_direction(anim.direction, iter_idx, frac)
+                is_active = true
+                should_apply = true
+            }
+        }
+
+        if should_apply {
+            let eased = eval_timing_function(anim.timing, dir_t)
+            out.push(SampledAnimState {
+                animation_id: anim.id
+                target_layer_id: anim.target_layer_id
+                active: is_active
+                finished: is_finished
+                progress: eased
+                opacity: lerp_f32_channel(anim.stops, eased, 0u8)
+                tx: lerp_f32_channel(anim.stops, eased, 1u8)
+                ty: lerp_f32_channel(anim.stops, eased, 2u8)
+                scale_x: lerp_f32_channel(anim.stops, eased, 3u8)
+                scale_y: lerp_f32_channel(anim.stops, eased, 4u8)
+                rotate_deg: lerp_f32_channel(anim.stops, eased, 5u8)
+                bg_color: lerp_color_channel(anim.stops, eased)
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns `true` if at least one animation is running and has not yet completed at `now_ms`.
+pub fn AnimationTimeline.has_running_animations(tl: AnimationTimeline, now_ms: f64) -> bool {
+    for anim in tl.animations {
+        if anim.play_state is .Paused {
+            continue
+        }
+        if anim.infinite {
+            break true
+        }
+        let iter_count = if anim.iteration_count < 0.0 { 0.0 } else { anim.iteration_count }
+        if iter_count <= 0.0 {
+            continue
+        }
+        let elapsed = now_ms - anim.start_ms - anim.paused_accum_ms - anim.delay_ms
+        let total_dur = if anim.duration_ms > 0.0 { anim.duration_ms * iter_count.to_f64() } else { 0.0 }
+        if elapsed < total_dur {
+            break true
+        }
+    } else {
+        false
+    }
+}

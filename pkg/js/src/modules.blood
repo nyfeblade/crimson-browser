@@ -1,0 +1,1917 @@
+/// Pure-Blood ES Modules (`import`/`export`) parser, relative specifier resolver, dependency
+/// graph linker, cycle-safe evaluator, and live-binding runtime for `crimson.js`
+/// (zero unsafe, `caps: []`).
+namespace crimson.js
+
+/// Raw module registration entry (`specifier` + ES module source text).
+pub struct ModuleSource {
+    pub specifier: str
+    pub source: str
+}
+
+/// Kind of ES module `export` declaration.
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Local
+    Default
+    ReExportNamed
+    ReExportAll
+    ReExportNamespace
+}
+
+/// Single parsed `export` binding or re-export directive from an ES module.
+pub struct ModuleExport {
+    pub export_name: str
+    pub local_name: str
+    pub source_specifier: Option<str>
+    pub kind: ExportKind
+}
+
+/// Kind of ES module `import` binding.
+@derive(Copy, Eq, Show)
+pub enum ImportKind {
+    Default
+    Named
+    Namespace
+    SideEffect
+}
+
+/// Single parsed `import` binding or side-effect import from an ES module.
+pub struct ModuleImport {
+    pub specifier: str
+    pub resolved: str
+    pub import_name: str
+    pub local_name: str
+    pub kind: ImportKind
+}
+
+/// Parsed static representation of a single ES module.
+pub struct ModuleRecord {
+    pub specifier: str
+    pub source: str
+    pub imports: Vec<ModuleImport>
+    pub exports: Vec<ModuleExport>
+    pub dependencies: Vec<str>
+    pub transformed_body: str
+    hoisted_vars: Vec<str>
+    hoisted_fns: Vec<str>
+    body_stmts: Vec<str>
+}
+
+/// Result returned by evaluating a linked ES module graph from an entry specifier.
+pub struct ModuleEvalResult {
+    pub entry: str
+    pub exports: Map<str, str>
+    pub export_names: Vec<str>
+    pub logs: Vec<str>
+    pub eval_order: Vec<str>
+    pub ic_hits: u64 = 0u64
+    pub ic_misses: u64 = 0u64
+}
+
+/// Look up an exported value by name from a `ModuleEvalResult`.
+pub fn ModuleEvalResult.get_export(res: ModuleEvalResult, name: str) -> Option<str> {
+    if res.exports.get_view_str(name) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+/// In-memory ES module registry storing source files by normalized specifier.
+pub struct ModuleRegistry {
+    modules: Map<str, str>
+    order: Vec<str>
+}
+
+// ============================================================================
+// Safe Byte-Range Copy & Relative Specifier Resolution
+// ============================================================================
+
+priv fn copy_byte_range(src: str, start: u64, end: u64) -> str {
+    let n = src.len()
+    let s = if start < n { start } else { n }
+    let e = if end <= n { end } else { n }
+    if e <= s { return "" }
+    let buf = std.bytes.Bytes.with_capacity(e - s)
+    for i in s..e {
+        buf.push_byte(src.byte(i))
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn js_quote_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    buf.push_byte(34u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(34u8)
+        } else if b == 92u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(92u8)
+        } else if b == 10u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(110u8)
+        } else if b == 13u8 {
+            buf.push_byte(92u8)
+            buf.push_byte(114u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.push_byte(34u8)
+    buf.to_str() ?? "\"\""
+}
+
+priv fn split_slash_segments(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 47u8 {
+            out.push(buf.to_str() ?? "")
+            buf = std.bytes.Bytes.new()
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    out.push(buf.to_str() ?? "")
+    out
+}
+
+/// Canonicalize a module path by collapsing `.`, `..`, and duplicate `/` separators.
+pub fn normalize_module_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let leading_slash = path.byte(0u64) == 47u8
+    let segs = split_slash_segments(path)
+    let stack: Vec<str> = []
+    for seg in segs {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+                let _ = stack.pop() ?? ""
+            } else if !leading_slash {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    let out = if leading_slash { "/" } else { "" }
+    for i in 0..stack.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(stack[i])
+    }
+    out
+}
+
+/// Resolve a relative (`./`, `../`), root-relative (`/`), or bare specifier against `importer`.
+pub fn resolve_module_specifier(importer: str, raw_specifier: str) -> str {
+    if raw_specifier.starts_with("./") || raw_specifier.starts_with("../") {
+        let norm_imp = normalize_module_path(importer)
+        let last_slash: Option<u64> = .None
+        for i in 0..norm_imp.len() {
+            if norm_imp.byte(i) == 47u8 { last_slash = .Some(i) }
+        }
+        let dir = if last_slash is .Some(pos) {
+            copy_byte_range(norm_imp, 0u64, pos + 1u64)
+        } else {
+            ""
+        }
+        return normalize_module_path("${dir}${raw_specifier}")
+    }
+    normalize_module_path(raw_specifier)
+}
+
+// ============================================================================
+// Span-Preserving ES Module Scanner
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum ModTokKind {
+    Ident
+    Str
+    Other
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semi
+    Comma
+    Dot
+    QuestionDot
+    Colon
+    Star
+    Eq
+    Arrow
+    DotDotDot
+    Eof
+}
+
+priv struct ModTok {
+    kind: ModTokKind
+    text: str
+    start: u64
+    end: u64
+    has_nl: bool
+}
+
+priv fn mod_prev_allows_regex(out: [ModTok], last_rparen_ctrl: bool) -> bool {
+    if out.is_empty() { return true }
+    let last = out[out.len() - 1u64]
+    match last.kind {
+        .Str | .RBracket => false
+        .RParen => last_rparen_ctrl
+        .Ident => is_regex_preceding_kw(last.text)
+        .Other => {
+            let t = last.text
+            if t.is_empty() { return true }
+            let b0 = t.byte(0u64)
+            if crimson.core.is_ascii_digit(b0) || b0 == 96u8 || b0 == 35u8 { return false }
+            if t == "++" || t == "--" { return false }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn mod_scan_template_seg(
+    src: str
+    seg_start: u64
+    scan_from: u64
+    had_nl: bool
+    mut out: Vec<ModTok>
+    mut tmpl_braces: Vec<u64>
+) -> u64 {
+    let n = src.len()
+    let i = scan_from
+    while i < n {
+        let b = src.byte(i)
+        if b == 96u8 {
+            i += 1u64
+            out.push(ModTok { kind: .Other, text: "`", start: seg_start, end: i, has_nl: had_nl })
+            return i
+        }
+        if b == 36u8 && i + 1u64 < n && src.byte(i + 1u64) == 123u8 {
+            i += 2u64
+            tmpl_braces.push(0u64)
+            out.push(ModTok { kind: .Other, text: "tmpl_head", start: seg_start, end: i, has_nl: had_nl })
+            return i
+        }
+        if b == 92u8 && i + 1u64 < n {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(ModTok { kind: .Other, text: "`", start: seg_start, end: i, has_nl: had_nl })
+    i
+}
+
+priv fn lex_module_tokens(src: str) -> Vec<ModTok> {
+    let out: Vec<ModTok> = []
+    let tmpl_braces: Vec<u64> = []
+    let paren_ctrl: Vec<bool> = []
+    let last_rparen_ctrl = false
+    let n = src.len()
+    let i: u64 = 0u64
+    let seen_nl = false
+
+    while i < n {
+        let b = src.byte(i)
+        if crimson.core.is_ascii_whitespace(b) {
+            if b == 10u8 || b == 13u8 { seen_nl = true }
+            i += 1u64
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            while i < n && src.byte(i) != 10u8 { i += 1u64 }
+            continue
+        }
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 42u8 {
+            i += 2u64
+            while i + 1u64 < n && !(src.byte(i) == 42u8 && src.byte(i + 1u64) == 47u8) {
+                if src.byte(i) == 10u8 || src.byte(i) == 13u8 { seen_nl = true }
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 }
+            continue
+        }
+
+        let nl = seen_nl
+        seen_nl = false
+        let tok_start = i
+
+        // RegExp literal
+        if b == 47u8 && mod_prev_allows_regex(out.view_of(), last_rparen_ctrl) {
+            i += 1u64
+            let in_cls = false
+            while i < n {
+                let c = src.byte(i)
+                if c == 10u8 || c == 13u8 { break }
+                if c == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if in_cls {
+                    if c == 93u8 { in_cls = false }
+                    i += 1u64
+                } else if c == 91u8 {
+                    in_cls = true
+                    i += 1u64
+                } else if c == 47u8 {
+                    i += 1u64
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            while i < n && crimson.core.is_ascii_alpha(src.byte(i)) { i += 1u64 }
+            out.push(ModTok { kind: .Other, text: "/re/", start: tok_start, end: i, has_nl: nl })
+            last_rparen_ctrl = false
+            continue
+        }
+
+        // Template literal
+        if b == 96u8 {
+            i = mod_scan_template_seg(src, tok_start, i + 1u64, nl, mut out, mut tmpl_braces)
+            last_rparen_ctrl = false
+            continue
+        }
+
+        // Braces with template interpolation tracking
+        if b == 123u8 {
+            if !tmpl_braces.is_empty() {
+                let top = tmpl_braces.len() - 1u64
+                tmpl_braces[top] += 1u64
+            }
+            out.push(ModTok { kind: .LBrace, text: "{", start: tok_start, end: i + 1u64, has_nl: nl })
+            last_rparen_ctrl = false
+            i += 1u64
+            continue
+        }
+        if b == 125u8 {
+            if !tmpl_braces.is_empty() {
+                let top = tmpl_braces.len() - 1u64
+                if tmpl_braces[top] == 0u64 {
+                    let _ = tmpl_braces.pop() ?? 0u64
+                    i = mod_scan_template_seg(src, tok_start, i + 1u64, false, mut out, mut tmpl_braces)
+                    last_rparen_ctrl = false
+                    continue
+                } else {
+                    tmpl_braces[top] -= 1u64
+                }
+            }
+            out.push(ModTok { kind: .RBrace, text: "}", start: tok_start, end: i + 1u64, has_nl: nl })
+            last_rparen_ctrl = false
+            i += 1u64
+            continue
+        }
+
+        // String literal
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            while i < n && src.byte(i) != quote {
+                if src.byte(i) == 92u8 && i + 1u64 < n {
+                    i = lex_escape(src, i + 1u64, mut buf)
+                } else {
+                    buf.push_byte(src.byte(i))
+                    i += 1u64
+                }
+            }
+            if i < n { i += 1u64 }
+            out.push(ModTok { kind: .Str, text: buf.to_str() ?? "", start: tok_start, end: i, has_nl: nl })
+            last_rparen_ctrl = false
+            continue
+        }
+
+        // Number / BigInt
+        let lead_dot = b == 46u8 && i + 1u64 < n && crimson.core.is_ascii_digit(src.byte(i + 1u64))
+        if crimson.core.is_ascii_digit(b) || lead_dot {
+            if b == 48u8 && i + 1u64 < n && (src.byte(i + 1u64) == 120u8 || src.byte(i + 1u64) == 88u8) {
+                i += 2u64
+                while i < n && (crimson.core.is_ascii_hex(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+            } else {
+                while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+                if i < n && src.byte(i) == 46u8 {
+                    i += 1u64
+                    while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+                }
+                if i < n && (src.byte(i) == 101u8 || src.byte(i) == 69u8) {
+                    let epos = i
+                    i += 1u64
+                    if i < n && (src.byte(i) == 43u8 || src.byte(i) == 45u8) { i += 1u64 }
+                    if i < n && crimson.core.is_ascii_digit(src.byte(i)) {
+                        while i < n && (crimson.core.is_ascii_digit(src.byte(i)) || src.byte(i) == 95u8) { i += 1u64 }
+                    } else {
+                        i = epos
+                    }
+                }
+            }
+            if i < n && src.byte(i) == 110u8 { i += 1u64 }
+            out.push(ModTok { kind: .Other, text: copy_byte_range(src, tok_start, i), start: tok_start, end: i, has_nl: nl })
+            last_rparen_ctrl = false
+            continue
+        }
+
+        // Private identifier `#ident`
+        if b == 35u8 && i + 1u64 < n && (crimson.core.is_ascii_alpha(src.byte(i + 1u64)) || src.byte(i + 1u64) == 95u8 || src.byte(i + 1u64) == 36u8) {
+            i += 2u64
+            while i < n && (crimson.core.is_ascii_alnum(src.byte(i)) || src.byte(i) == 95u8 || src.byte(i) == 36u8) { i += 1u64 }
+            out.push(ModTok { kind: .Other, text: copy_byte_range(src, tok_start, i), start: tok_start, end: i, has_nl: nl })
+            last_rparen_ctrl = false
+            continue
+        }
+
+        // Identifier / keyword
+        if crimson.core.is_ascii_alpha(b) || b == 95u8 || b == 36u8 {
+            while i < n && (crimson.core.is_ascii_alnum(src.byte(i)) || src.byte(i) == 95u8 || src.byte(i) == 36u8) {
+                i += 1u64
+            }
+            out.push(ModTok { kind: .Ident, text: copy_byte_range(src, tok_start, i), start: tok_start, end: i, has_nl: nl })
+            last_rparen_ctrl = false
+            continue
+        }
+
+        // Punctuation & multi-char operators
+        let b2 = if i + 1u64 < n { src.byte(i + 1u64) } else { 0u8 }
+        let b3 = if i + 2u64 < n { src.byte(i + 2u64) } else { 0u8 }
+
+        if b == 46u8 && b2 == 46u8 && b3 == 46u8 {
+            out.push(ModTok { kind: .DotDotDot, text: "...", start: tok_start, end: i + 3u64, has_nl: nl })
+            i += 3u64
+            last_rparen_ctrl = false
+        } else if b == 61u8 && b2 == 62u8 {
+            out.push(ModTok { kind: .Arrow, text: "=>", start: tok_start, end: i + 2u64, has_nl: nl })
+            i += 2u64
+            last_rparen_ctrl = false
+        } else if b == 63u8 && b2 == 46u8 && !(i + 2u64 < n && crimson.core.is_ascii_digit(b3)) {
+            out.push(ModTok { kind: .QuestionDot, text: "?.", start: tok_start, end: i + 2u64, has_nl: nl })
+            i += 2u64
+            last_rparen_ctrl = false
+        } else if (b == 61u8 && b2 == 61u8 && b3 == 61u8) || (b == 33u8 && b2 == 61u8 && b3 == 61u8)
+            || (b == 63u8 && b2 == 63u8 && b3 == 61u8) || (b == 124u8 && b2 == 124u8 && b3 == 61u8)
+            || (b == 38u8 && b2 == 38u8 && b3 == 61u8) || (b == 42u8 && b2 == 42u8 && b3 == 61u8)
+            || (b == 62u8 && b2 == 62u8 && b3 == 62u8) {
+            let end_p = i + 3u64
+            out.push(ModTok { kind: .Other, text: copy_byte_range(src, tok_start, end_p), start: tok_start, end: end_p, has_nl: nl })
+            i = end_p
+            last_rparen_ctrl = false
+        } else if (b == 61u8 && b2 == 61u8) || (b == 33u8 && b2 == 61u8)
+            || (b == 60u8 && b2 == 61u8) || (b == 62u8 && b2 == 61u8)
+            || (b == 38u8 && b2 == 38u8) || (b == 124u8 && b2 == 124u8)
+            || (b == 63u8 && b2 == 63u8) || (b == 43u8 && b2 == 43u8)
+            || (b == 45u8 && b2 == 45u8) || (b == 43u8 && b2 == 61u8)
+            || (b == 45u8 && b2 == 61u8) || (b == 42u8 && b2 == 61u8)
+            || (b == 47u8 && b2 == 61u8) || (b == 37u8 && b2 == 61u8)
+            || (b == 42u8 && b2 == 42u8) || (b == 60u8 && b2 == 60u8)
+            || (b == 62u8 && b2 == 62u8) {
+            let end_p = i + 2u64
+            out.push(ModTok { kind: .Other, text: copy_byte_range(src, tok_start, end_p), start: tok_start, end: end_p, has_nl: nl })
+            i = end_p
+            last_rparen_ctrl = false
+        } else if b == 40u8 {
+            let is_ctrl = if !out.is_empty() && out[out.len() - 1u64].kind is .Ident {
+                let kt = out[out.len() - 1u64].text
+                kt == "if" || kt == "while" || kt == "for" || kt == "with"
+            } else {
+                false
+            }
+            paren_ctrl.push(is_ctrl)
+            out.push(ModTok { kind: .LParen, text: "(", start: tok_start, end: i + 1u64, has_nl: nl })
+            last_rparen_ctrl = false
+            i += 1u64
+        } else if b == 41u8 {
+            last_rparen_ctrl = paren_ctrl.pop() ?? false
+            out.push(ModTok { kind: .RParen, text: ")", start: tok_start, end: i + 1u64, has_nl: nl })
+            i += 1u64
+        } else if b == 91u8 {
+            out.push(ModTok { kind: .LBracket, text: "[", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 93u8 {
+            out.push(ModTok { kind: .RBracket, text: "]", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 59u8 {
+            out.push(ModTok { kind: .Semi, text: ";", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 44u8 {
+            out.push(ModTok { kind: .Comma, text: ",", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 46u8 {
+            out.push(ModTok { kind: .Dot, text: ".", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 58u8 {
+            out.push(ModTok { kind: .Colon, text: ":", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 42u8 {
+            out.push(ModTok { kind: .Star, text: "*", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else if b == 61u8 {
+            out.push(ModTok { kind: .Eq, text: "=", start: tok_start, end: i + 1u64, has_nl: nl }); i += 1u64; last_rparen_ctrl = false
+        } else {
+            out.push(ModTok { kind: .Other, text: copy_byte_range(src, tok_start, i + 1u64), start: tok_start, end: i + 1u64, has_nl: nl })
+            i += 1u64
+            last_rparen_ctrl = false
+        }
+    }
+    out.push(ModTok { kind: .Eof, text: "", start: n, end: n, has_nl: seen_nl })
+    out
+}
+
+// ============================================================================
+// ES Module Statement Parser
+// ============================================================================
+
+priv fn push_unique_str(mut list: Vec<str>, item: str) {
+    let exists = for existing in list {
+        if existing == item { break true }
+    } else {
+        false
+    }
+    if !exists { list.push(item.clone()) }
+}
+
+priv fn mod_find_matching(toks: [ModTok], open_pos: u64) -> u64 {
+    let n = toks.len()
+    let depth: u64 = 1u64
+    let i = open_pos + 1u64
+    while i < n && depth > 0u64 {
+        let k = toks[i].kind
+        if k is .LParen || k is .LBracket || k is .LBrace {
+            depth += 1u64
+        } else if k is .RParen || k is .RBracket || k is .RBrace {
+            depth -= 1u64
+            if depth == 0u64 { return i }
+        } else if k is .Eof {
+            break
+        }
+        i += 1u64
+    }
+    if i < n { i } else { n - 1u64 }
+}
+
+priv fn mod_scan_decl_block_end(toks: [ModTok], start: u64) -> u64 {
+    let n = toks.len()
+    let i = start
+    let pdepth: u64 = 0u64
+    while i < n && !(toks[i].kind is .Eof) {
+        let k = toks[i].kind
+        if k is .LParen || k is .LBracket {
+            pdepth += 1u64
+        } else if k is .RParen || k is .RBracket {
+            if pdepth > 0u64 { pdepth -= 1u64 }
+        } else if pdepth == 0u64 && k is .LBrace {
+            let close = mod_find_matching(toks, i)
+            return if close + 1u64 < n { close + 1u64 } else { close }
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_expr_ender(tok: ModTok) -> bool {
+    match tok.kind {
+        .Ident | .Str | .RParen | .RBracket | .RBrace => true
+        .Other => {
+            let t = tok.text
+            if t.is_empty() { return false }
+            let b0 = t.byte(0u64)
+            crimson.core.is_ascii_digit(b0) || b0 == 96u8 || b0 == 35u8 || t == "/re/" || t == "++" || t == "--"
+        }
+        _ => false
+    }
+}
+
+priv fn is_stmt_starter_kw(s: str) -> bool {
+    s == "import" || s == "export" || s == "const" || s == "let" || s == "var"
+        || s == "function" || s == "class" || s == "if" || s == "for"
+        || s == "while" || s == "do" || s == "switch" || s == "try"
+        || s == "return" || s == "throw" || s == "async"
+}
+
+priv fn is_expr_continuation(tok: ModTok) -> bool {
+    match tok.kind {
+        .Dot | .QuestionDot | .Colon | .Arrow | .Star | .Eq => true
+        .Other => {
+            let t = tok.text
+            t == "+" || t == "-" || t == "/" || t == "%" || t == "?" || t == "&&" || t == "||"
+                || t == "??" || t == "==" || t == "===" || t == "!=" || t == "!=="
+                || t == "<" || t == "<=" || t == ">" || t == ">=" || t == "&" || t == "|" || t == "^"
+        }
+        _ => false
+    }
+}
+
+priv fn mod_scan_expr_end(toks: [ModTok], start: u64, stop_on_comma: bool) -> u64 {
+    let n = toks.len()
+    let i = start
+    let depth: u64 = 0u64
+    while i < n && !(toks[i].kind is .Eof) {
+        let k = toks[i].kind
+        if depth == 0u64 {
+            if k is .Semi || k is .RParen || k is .RBracket || k is .RBrace { return i }
+            if stop_on_comma && k is .Comma { return i }
+            if i > start && toks[i].has_nl {
+                if is_expr_ender(toks[i - 1u64]) && !is_expr_continuation(toks[i]) {
+                    return i
+                }
+                if toks[i].kind is .Ident && is_stmt_starter_kw(toks[i].text) && is_expr_ender(toks[i - 1u64]) {
+                    return i
+                }
+            }
+        }
+        if k is .LParen || k is .LBracket || k is .LBrace {
+            depth += 1u64
+        } else if k is .RParen || k is .RBracket || k is .RBrace {
+            if depth > 0u64 { depth -= 1u64 }
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn mod_scan_stmt_end(toks: [ModTok], start: u64) -> u64 {
+    let n = toks.len()
+    if start >= n || toks[start].kind is .Eof { return start }
+    let first = toks[start]
+    if first.kind is .LBrace {
+        let close = mod_find_matching(toks, start)
+        return if close + 1u64 < n { close + 1u64 } else { close }
+    }
+    if first.kind is .Ident && (first.text == "if" || first.text == "for" || first.text == "while" || first.text == "switch") {
+        let i = start + 1u64
+        if i < n && toks[i].kind is .LParen {
+            i = mod_find_matching(toks, i) + 1u64
+        }
+        if i < n && toks[i].kind is .LBrace {
+            i = mod_find_matching(toks, i) + 1u64
+        } else {
+            i = mod_scan_stmt_end(toks, i)
+        }
+        if first.text == "if" && i < n && toks[i].kind is .Ident && toks[i].text == "else" {
+            i = mod_scan_stmt_end(toks, i + 1u64)
+        }
+        return i
+    }
+    if first.kind is .Ident && first.text == "try" {
+        let i = start + 1u64
+        if i < n && toks[i].kind is .LBrace {
+            i = mod_find_matching(toks, i) + 1u64
+        }
+        if i < n && toks[i].kind is .Ident && toks[i].text == "catch" {
+            i += 1u64
+            if i < n && toks[i].kind is .LParen { i = mod_find_matching(toks, i) + 1u64 }
+            if i < n && toks[i].kind is .LBrace { i = mod_find_matching(toks, i) + 1u64 }
+        }
+        if i < n && toks[i].kind is .Ident && toks[i].text == "finally" {
+            i += 1u64
+            if i < n && toks[i].kind is .LBrace { i = mod_find_matching(toks, i) + 1u64 }
+        }
+        return i
+    }
+    if first.kind is .Ident && first.text == "do" {
+        let i = mod_scan_stmt_end(toks, start + 1u64)
+        if i < n && toks[i].kind is .Ident && toks[i].text == "while" {
+            i += 1u64
+            if i < n && toks[i].kind is .LParen { i = mod_find_matching(toks, i) + 1u64 }
+            if i < n && toks[i].kind is .Semi { i += 1u64 }
+        }
+        return i
+    }
+    let end_i = mod_scan_expr_end(toks, start, false)
+    if end_i < n && toks[end_i].kind is .Semi { return end_i + 1u64 }
+    end_i
+}
+
+/// Extract all bound identifier names from a JS destructuring or identifier pattern.
+priv fn collect_pattern_names(toks: [ModTok], start: u64, end: u64, mut names: Vec<str>) {
+    let i = start
+    while i < end {
+        let k = toks[i].kind
+        if k is .DotDotDot {
+            i += 1u64
+            continue
+        }
+        if k is .Ident {
+            // Check if this ident is an object property key followed by `:`
+            if i + 1u64 < end && toks[i + 1u64].kind is .Colon {
+                i += 2u64
+                continue
+            }
+            push_unique_str(mut names, toks[i].text)
+            i += 1u64
+            // Skip optional `= defaultExpr` up to `,` at current pattern depth
+            if i < end && toks[i].kind is .Eq {
+                i += 1u64
+                let d: u64 = 0u64
+                while i < end {
+                    let dk = toks[i].kind
+                    if d == 0u64 && dk is .Comma { break }
+                    if dk is .LParen || dk is .LBracket || dk is .LBrace { d += 1u64 }
+                    else if dk is .RParen || dk is .RBracket || dk is .RBrace {
+                        if d == 0u64 { break }
+                        d -= 1u64
+                    }
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if k is .LBracket {
+            let close = mod_find_matching(toks, i)
+            if close < end && close + 1u64 < end && toks[close + 1u64].kind is .Colon {
+                // Computed object key `[expr]: target`
+                i = close + 2u64
+                continue
+            }
+            let inner_end = if close < end { close } else { end }
+            collect_pattern_names(toks, i + 1u64, inner_end, mut names)
+            i = if close + 1u64 <= end { close + 1u64 } else { end }
+            if i < end && toks[i].kind is .Eq {
+                i += 1u64
+                let d: u64 = 0u64
+                while i < end {
+                    let dk = toks[i].kind
+                    if d == 0u64 && dk is .Comma { break }
+                    if dk is .LParen || dk is .LBracket || dk is .LBrace { d += 1u64 }
+                    else if dk is .RParen || dk is .RBracket || dk is .RBrace {
+                        if d == 0u64 { break }
+                        d -= 1u64
+                    }
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        if k is .LBrace {
+            let close = mod_find_matching(toks, i)
+            let inner_end = if close < end { close } else { end }
+            collect_pattern_names(toks, i + 1u64, inner_end, mut names)
+            i = if close + 1u64 <= end { close + 1u64 } else { end }
+            if i < end && toks[i].kind is .Eq {
+                i += 1u64
+                let d: u64 = 0u64
+                while i < end {
+                    let dk = toks[i].kind
+                    if d == 0u64 && dk is .Comma { break }
+                    if dk is .LParen || dk is .LBracket || dk is .LBrace { d += 1u64 }
+                    else if dk is .RParen || dk is .RBracket || dk is .RBrace {
+                        if d == 0u64 { break }
+                        d -= 1u64
+                    }
+                    i += 1u64
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn parse_top_level_var_decl(
+    source: str
+    toks: [ModTok]
+    start_after_kw: u64
+    mut hoisted_vars: Vec<str>
+    mut body_stmts: Vec<str>
+    mut out_bound: Vec<str>
+) -> u64 {
+    let n = toks.len()
+    let pos = start_after_kw
+    while pos < n && !(toks[pos].kind is .Eof) {
+        let pat_start = pos
+        let pat_end = pos
+        if toks[pos].kind is .LBrace || toks[pos].kind is .LBracket {
+            let close = mod_find_matching(toks, pos)
+            pat_end = close + 1u64
+            collect_pattern_names(toks, pos, pat_end, mut out_bound)
+            pos = pat_end
+        } else if toks[pos].kind is .Ident {
+            push_unique_str(mut out_bound, toks[pos].text)
+            pat_end = pos + 1u64
+            pos = pat_end
+        } else {
+            break
+        }
+
+        if pos < n && toks[pos].kind is .Eq {
+            pos += 1u64
+            let init_start = pos
+            let init_end = mod_scan_expr_end(toks, init_start, true)
+            if init_end > init_start && pat_end > pat_start {
+                let pat_s = copy_byte_range(source, toks[pat_start].start, toks[pat_end - 1u64].end)
+                let init_s = copy_byte_range(source, toks[init_start].start, toks[init_end - 1u64].end)
+                body_stmts.push("(${pat_s} = (${init_s}));")
+            }
+            pos = init_end
+        }
+        if pos < n && toks[pos].kind is .Comma {
+            pos += 1u64
+            continue
+        }
+        if pos < n && toks[pos].kind is .Semi {
+            pos += 1u64
+        }
+        break
+    }
+    for nm in out_bound {
+        push_unique_str(mut hoisted_vars, nm)
+    }
+    pos
+}
+
+priv fn parse_brace_specifier_list(toks: [ModTok], lbrace_pos: u64) -> Result<(Vec<(str, str)>, u64), str> {
+    let n = toks.len()
+    let pairs: Vec<(str, str)> = []
+    let pos = lbrace_pos + 1u64
+    while pos < n && !(toks[pos].kind is .RBrace) && !(toks[pos].kind is .Eof) {
+        if !(toks[pos].kind is .Ident) && !(toks[pos].kind is .Str) {
+            return .Err("Expected identifier in import/export specifier list")
+        }
+        let left_name = toks[pos].text.clone()
+        pos += 1u64
+        let right_name = left_name.clone()
+        if pos < n && toks[pos].kind is .Ident && toks[pos].text == "as" {
+            pos += 1u64
+            if pos >= n || (!(toks[pos].kind is .Ident) && !(toks[pos].kind is .Str)) {
+                return .Err("Expected alias identifier after 'as'")
+            }
+            right_name = toks[pos].text.clone()
+            pos += 1u64
+        }
+        pairs.push((left_name, right_name))
+        if pos < n && toks[pos].kind is .Comma { pos += 1u64 }
+    }
+    if pos >= n || !(toks[pos].kind is .RBrace) {
+        return .Err("Unterminated '{ ... }' specifier list")
+    }
+    .Ok((move pairs, pos + 1u64))
+}
+
+priv fn is_fn_decl_start(toks: [ModTok], pos: u64) -> bool {
+    let n = toks.len()
+    if pos >= n || !(toks[pos].kind is .Ident) { return false }
+    if toks[pos].text == "function" { return true }
+    if toks[pos].text == "async" && pos + 1u64 < n && toks[pos + 1u64].kind is .Ident
+        && toks[pos + 1u64].text == "function" && !toks[pos + 1u64].has_nl {
+        return true
+    }
+    false
+}
+
+priv fn extract_fn_decl_name(toks: [ModTok], fn_start: u64) -> Option<str> {
+    let n = toks.len()
+    let i = fn_start
+    if i < n && toks[i].kind is .Ident && toks[i].text == "async" { i += 1u64 }
+    if i < n && toks[i].kind is .Ident && toks[i].text == "function" { i += 1u64 }
+    if i < n && toks[i].kind is .Star { i += 1u64 }
+    if i < n && toks[i].kind is .Ident { return .Some(toks[i].text.clone()) }
+    .None
+}
+
+priv fn extract_class_decl_name(toks: [ModTok], cls_start: u64) -> Option<str> {
+    let n = toks.len()
+    let i = cls_start + 1u64
+    if i < n && toks[i].kind is .Ident && toks[i].text != "extends" {
+        return .Some(toks[i].text.clone())
+    }
+    .None
+}
+
+/// Parse an ES module's `import`/`export` syntax and prepare its transformed declaration/body sections.
+pub fn parse_module(mod_src: ModuleSource) -> Result<ModuleRecord, str> {
+    let specifier = normalize_module_path(mod_src.specifier)
+    let source = mod_src.source.clone()
+    let toks = lex_module_tokens(source)
+    let n = toks.len()
+    let imports: Vec<ModuleImport> = []
+    let exports: Vec<ModuleExport> = []
+    let dependencies: Vec<str> = []
+    let hoisted_vars: Vec<str> = []
+    let hoisted_fns: Vec<str> = []
+    let body_stmts: Vec<str> = []
+
+    let pos: u64 = 0u64
+    while pos < n && !(toks[pos].kind is .Eof) {
+        if toks[pos].kind is .Semi {
+            pos += 1u64
+            continue
+        }
+
+        // 1. `import` declaration (excluding `import(...)` / `import.meta`)
+        if toks[pos].kind is .Ident && toks[pos].text == "import"
+            && pos + 1u64 < n && !(toks[pos + 1u64].kind is .LParen) && !(toks[pos + 1u64].kind is .Dot) {
+            pos += 1u64
+            // Side-effect import: `import "./side.js";`
+            if pos < n && toks[pos].kind is .Str {
+                let raw_spec = toks[pos].text.clone()
+                let resolved = resolve_module_specifier(specifier, raw_spec)
+                imports.push(ModuleImport {
+                    specifier: raw_spec
+                    resolved: resolved.clone()
+                    import_name: ""
+                    local_name: ""
+                    kind: .SideEffect
+                })
+                push_unique_str(mut dependencies, resolved)
+                pos += 1u64
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+
+            let pending: Vec<(ImportKind, str, str)> = []
+            // Optional default import
+            if pos < n && toks[pos].kind is .Ident {
+                let def_local = toks[pos].text.clone()
+                pending.push((.Default, "default", def_local))
+                pos += 1u64
+                if pos < n && toks[pos].kind is .Comma { pos += 1u64 }
+            }
+            // Optional `* as ns`
+            if pos < n && toks[pos].kind is .Star {
+                pos += 1u64
+                if pos >= n || !(toks[pos].kind is .Ident) || toks[pos].text != "as" {
+                    return .Err("Expected 'as' after 'import *' in '${specifier}'")
+                }
+                pos += 1u64
+                if pos >= n || !(toks[pos].kind is .Ident) {
+                    return .Err("Expected namespace identifier after 'import * as' in '${specifier}'")
+                }
+                let ns_local = toks[pos].text.clone()
+                pending.push((.Namespace, "*", ns_local))
+                pos += 1u64
+            } else if pos < n && toks[pos].kind is .LBrace {
+                match parse_brace_specifier_list(toks.view_of(), pos) {
+                    .Ok((pairs, next_pos)) => {
+                        for pair in pairs {
+                            let (orig, local_nm) = pair
+                            let ikind: ImportKind = if orig == "default" { .Default } else { .Named }
+                            pending.push((ikind, orig.clone(), local_nm.clone()))
+                        }
+                        pos = next_pos
+                    }
+                    .Err(e) => return .Err("${e} in '${specifier}'")
+                }
+            }
+            if pos >= n || !(toks[pos].kind is .Ident) || toks[pos].text != "from" {
+                return .Err("Expected 'from' in import declaration in '${specifier}'")
+            }
+            pos += 1u64
+            if pos >= n || !(toks[pos].kind is .Str) {
+                return .Err("Expected module specifier string after 'from' in '${specifier}'")
+            }
+            let raw_spec = toks[pos].text.clone()
+            let resolved = resolve_module_specifier(specifier, raw_spec)
+            for item in pending {
+                let (ikind, orig, loc) = item
+                imports.push(ModuleImport {
+                    specifier: raw_spec.clone()
+                    resolved: resolved.clone()
+                    import_name: orig.clone()
+                    local_name: loc.clone()
+                    kind: ikind
+                })
+            }
+            push_unique_str(mut dependencies, resolved)
+            pos += 1u64
+            if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+            continue
+        }
+
+        // 2. `export` declaration
+        if toks[pos].kind is .Ident && toks[pos].text == "export" {
+            pos += 1u64
+            if pos >= n || toks[pos].kind is .Eof {
+                return .Err("Unexpected end of module after 'export' in '${specifier}'")
+            }
+
+            // 2a. `export default ...`
+            if toks[pos].kind is .Ident && toks[pos].text == "default" {
+                pos += 1u64
+                if is_fn_decl_start(toks.view_of(), pos) {
+                    let decl_end = mod_scan_decl_block_end(toks.view_of(), pos)
+                    let fn_src = copy_byte_range(source, toks[pos].start, toks[decl_end - 1u64].end)
+                    if extract_fn_decl_name(toks.view_of(), pos) is .Some(fname) {
+                        exports.push(ModuleExport {
+                            export_name: "default"
+                            local_name: fname
+                            source_specifier: .None
+                            kind: .Default
+                        })
+                        hoisted_fns.push(fn_src)
+                    } else {
+                        push_unique_str(mut hoisted_vars, "__crimson_default_export")
+                        exports.push(ModuleExport {
+                            export_name: "default"
+                            local_name: "__crimson_default_export"
+                            source_specifier: .None
+                            kind: .Default
+                        })
+                        body_stmts.push("__crimson_default_export = (${fn_src});")
+                    }
+                    pos = decl_end
+                    if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                    continue
+                }
+                if toks[pos].kind is .Ident && toks[pos].text == "class" {
+                    let decl_end = mod_scan_decl_block_end(toks.view_of(), pos)
+                    let cls_src = copy_byte_range(source, toks[pos].start, toks[decl_end - 1u64].end)
+                    if extract_class_decl_name(toks.view_of(), pos) is .Some(cname) {
+                        push_unique_str(mut hoisted_vars, cname)
+                        exports.push(ModuleExport {
+                            export_name: "default"
+                            local_name: cname.clone()
+                            source_specifier: .None
+                            kind: .Default
+                        })
+                        body_stmts.push("${cname} = ${cls_src};")
+                    } else {
+                        push_unique_str(mut hoisted_vars, "__crimson_default_export")
+                        exports.push(ModuleExport {
+                            export_name: "default"
+                            local_name: "__crimson_default_export"
+                            source_specifier: .None
+                            kind: .Default
+                        })
+                        body_stmts.push("__crimson_default_export = (${cls_src});")
+                    }
+                    pos = decl_end
+                    if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                    continue
+                }
+                let expr_end = mod_scan_expr_end(toks.view_of(), pos, false)
+                let expr_src = if expr_end > pos {
+                    copy_byte_range(source, toks[pos].start, toks[expr_end - 1u64].end)
+                } else {
+                    "undefined"
+                }
+                push_unique_str(mut hoisted_vars, "__crimson_default_export")
+                exports.push(ModuleExport {
+                    export_name: "default"
+                    local_name: "__crimson_default_export"
+                    source_specifier: .None
+                    kind: .Default
+                })
+                body_stmts.push("__crimson_default_export = (${expr_src});")
+                pos = expr_end
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+
+            // 2b. `export * [as ns] from "./other.js";`
+            if toks[pos].kind is .Star {
+                pos += 1u64
+                let ns_opt: Option<str> = .None
+                if pos < n && toks[pos].kind is .Ident && toks[pos].text == "as" {
+                    pos += 1u64
+                    if pos >= n || !(toks[pos].kind is .Ident) {
+                        return .Err("Expected namespace identifier after 'export * as' in '${specifier}'")
+                    }
+                    ns_opt = .Some(toks[pos].text.clone())
+                    pos += 1u64
+                }
+                if pos >= n || !(toks[pos].kind is .Ident) || toks[pos].text != "from" {
+                    return .Err("Expected 'from' after 'export *' in '${specifier}'")
+                }
+                pos += 1u64
+                if pos >= n || !(toks[pos].kind is .Str) {
+                    return .Err("Expected module specifier string after 'export * from' in '${specifier}'")
+                }
+                let resolved = resolve_module_specifier(specifier, toks[pos].text)
+                push_unique_str(mut dependencies, resolved)
+                if ns_opt is .Some(ns_name) {
+                    exports.push(ModuleExport {
+                        export_name: ns_name
+                        local_name: "*"
+                        source_specifier: .Some(resolved)
+                        kind: .ReExportNamespace
+                    })
+                } else {
+                    exports.push(ModuleExport {
+                        export_name: "*"
+                        local_name: "*"
+                        source_specifier: .Some(resolved)
+                        kind: .ReExportAll
+                    })
+                }
+                pos += 1u64
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+
+            // 2c. `export { a, b as c } [from "./other.js"];`
+            if toks[pos].kind is .LBrace {
+                let pairs_res = parse_brace_specifier_list(toks.view_of(), pos)
+                let (pairs, next_pos) = match pairs_res {
+                    .Ok(v) => v
+                    .Err(e) => return .Err("${e} in '${specifier}'")
+                }
+                pos = next_pos
+                if pos < n && toks[pos].kind is .Ident && toks[pos].text == "from" {
+                    pos += 1u64
+                    if pos >= n || !(toks[pos].kind is .Str) {
+                        return .Err("Expected module specifier string after 'export { ... } from' in '${specifier}'")
+                    }
+                    let resolved = resolve_module_specifier(specifier, toks[pos].text)
+                    push_unique_str(mut dependencies, resolved)
+                    for pair in pairs {
+                        let (orig, exp_nm) = pair
+                        exports.push(ModuleExport {
+                            export_name: exp_nm.clone()
+                            local_name: orig.clone()
+                            source_specifier: .Some(resolved.clone())
+                            kind: .ReExportNamed
+                        })
+                    }
+                    pos += 1u64
+                } else {
+                    for pair in pairs {
+                        let (loc, exp_nm) = pair
+                        let ekind: ExportKind = if exp_nm == "default" { .Default } else { .Local }
+                        exports.push(ModuleExport {
+                            export_name: exp_nm.clone()
+                            local_name: loc.clone()
+                            source_specifier: .None
+                            kind: ekind
+                        })
+                    }
+                }
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+
+            // 2d. `export const/let/var ...;`
+            if toks[pos].kind is .Ident && (toks[pos].text == "const" || toks[pos].text == "let" || toks[pos].text == "var") {
+                let bound: Vec<str> = []
+                pos = parse_top_level_var_decl(source, toks.view_of(), pos + 1u64, mut hoisted_vars, mut body_stmts, mut bound)
+                for nm in bound {
+                    exports.push(ModuleExport {
+                        export_name: nm.clone()
+                        local_name: nm.clone()
+                        source_specifier: .None
+                        kind: .Local
+                    })
+                }
+                continue
+            }
+
+            // 2e. `export [async] function [*] foo(...) { ... }`
+            if is_fn_decl_start(toks.view_of(), pos) {
+                let decl_end = mod_scan_decl_block_end(toks.view_of(), pos)
+                let fn_src = copy_byte_range(source, toks[pos].start, toks[decl_end - 1u64].end)
+                if extract_fn_decl_name(toks.view_of(), pos) is .Some(fname) {
+                    exports.push(ModuleExport {
+                        export_name: fname.clone()
+                        local_name: fname
+                        source_specifier: .None
+                        kind: .Local
+                    })
+                    hoisted_fns.push(fn_src)
+                } else {
+                    return .Err("Exported function declaration must have a name in '${specifier}'")
+                }
+                pos = decl_end
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+
+            // 2f. `export class Bar [extends ...] { ... }`
+            if toks[pos].kind is .Ident && toks[pos].text == "class" {
+                let decl_end = mod_scan_decl_block_end(toks.view_of(), pos)
+                let cls_src = copy_byte_range(source, toks[pos].start, toks[decl_end - 1u64].end)
+                if extract_class_decl_name(toks.view_of(), pos) is .Some(cname) {
+                    push_unique_str(mut hoisted_vars, cname)
+                    exports.push(ModuleExport {
+                        export_name: cname.clone()
+                        local_name: cname.clone()
+                        source_specifier: .None
+                        kind: .Local
+                    })
+                    body_stmts.push("${cname} = ${cls_src};")
+                } else {
+                    return .Err("Exported class declaration must have a name in '${specifier}'")
+                }
+                pos = decl_end
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+
+            return .Err("Unsupported export syntax near '${toks[pos].text}' in '${specifier}'")
+        }
+
+        // 3. Regular top-level declarations (hoisted into module closure for live bindings)
+        if toks[pos].kind is .Ident && (toks[pos].text == "const" || toks[pos].text == "let" || toks[pos].text == "var") {
+            let bound: Vec<str> = []
+            pos = parse_top_level_var_decl(source, toks.view_of(), pos + 1u64, mut hoisted_vars, mut body_stmts, mut bound)
+            continue
+        }
+        if is_fn_decl_start(toks.view_of(), pos) {
+            let decl_end = mod_scan_decl_block_end(toks.view_of(), pos)
+            if extract_fn_decl_name(toks.view_of(), pos).is_some() {
+                hoisted_fns.push(copy_byte_range(source, toks[pos].start, toks[decl_end - 1u64].end))
+                pos = decl_end
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+        }
+        if toks[pos].kind is .Ident && toks[pos].text == "class" {
+            let decl_end = mod_scan_decl_block_end(toks.view_of(), pos)
+            if extract_class_decl_name(toks.view_of(), pos) is .Some(cname) {
+                let cls_src = copy_byte_range(source, toks[pos].start, toks[decl_end - 1u64].end)
+                push_unique_str(mut hoisted_vars, cname)
+                body_stmts.push("${cname} = ${cls_src};")
+                pos = decl_end
+                if pos < n && toks[pos].kind is .Semi { pos += 1u64 }
+                continue
+            }
+        }
+
+        // 4. General top-level statement
+        let stmt_end = mod_scan_stmt_end(toks.view_of(), pos)
+        if stmt_end > pos {
+            body_stmts.push(copy_byte_range(source, toks[pos].start, toks[stmt_end - 1u64].end))
+            pos = stmt_end
+        } else {
+            pos += 1u64
+        }
+    }
+
+    let transformed = ""
+    for fn_s in hoisted_fns {
+        transformed.push(fn_s)
+        transformed.push("\n")
+    }
+    for st in body_stmts {
+        transformed.push(st)
+        transformed.push("\n")
+    }
+
+    .Ok(ModuleRecord {
+        specifier
+        source
+        imports: move imports
+        exports: move exports
+        dependencies: move dependencies
+        transformed_body: transformed
+        hoisted_vars: move hoisted_vars
+        hoisted_fns: move hoisted_fns
+        body_stmts: move body_stmts
+    })
+}
+
+// ============================================================================
+// Live-Binding Import Identifier Rewriter
+// ============================================================================
+
+priv fn is_expr_preceding_brace(tok: ModTok) -> bool {
+    match tok.kind {
+        .Eq | .LParen | .LBracket | .Comma | .Colon | .Arrow | .Star => true
+        .Ident => {
+            let t = tok.text
+            t == "return" || t == "throw" || t == "yield" || t == "await" || t == "case" || t == "typeof" || t == "void"
+        }
+        .Other => {
+            let t = tok.text
+            t == "+" || t == "-" || t == "!" || t == "?" || t == "&&" || t == "||" || t == "??"
+                || t == "==" || t == "===" || t == "!=" || t == "!=="
+        }
+        _ => false
+    }
+}
+
+priv fn is_name_shadowed(scopes: [Vec<str>], name: str) -> bool {
+    for sc in scopes {
+        for nm in sc {
+            if nm == name { return true }
+        }
+    }
+    false
+}
+
+/// Rewrite free identifier references matching live named/default imports in `code_chunk`
+/// into live namespace property accesses `(__mods[dep_id]["orig"])`, preserving property
+/// accesses (`obj.x`), object keys (`{ x: 1 }`), object shorthands (`{ x }` -> `{ x: (...) }`),
+/// and inner function/block parameter shadowing.
+priv fn rewrite_imported_refs(code_chunk: str, import_exprs: Map<str, str>) -> str {
+    if import_exprs.len() == 0u64 { return code_chunk.clone() }
+    let toks = lex_module_tokens(code_chunk)
+    let n = toks.len()
+    let out = std.bytes.Bytes.with_capacity(code_chunk.len() + 32u64)
+    let cursor: u64 = 0u64
+
+    // Brace kind stack: 0 = block, 1 = object literal, 2 = class body
+    let brace_kinds: Vec<u8> = []
+    let scopes: Vec<Vec<str>> = []
+    let pending_params: Vec<str> = []
+    let i: u64 = 0u64
+
+    while i < n && !(toks[i].kind is .Eof) {
+        let tok = toks[i]
+
+        // Collect shadowed parameter names on `function [name](params)` or `catch (e)`
+        if tok.kind is .Ident && (tok.text == "function" || tok.text == "catch") {
+            let j = i + 1u64
+            if tok.text == "function" && j < n && toks[j].kind is .Star { j += 1u64 }
+            if tok.text == "function" && j < n && toks[j].kind is .Ident { j += 1u64 }
+            if j < n && toks[j].kind is .LParen {
+                let close = mod_find_matching(toks.view_of(), j)
+                collect_pattern_names(toks.view_of(), j + 1u64, close, mut pending_params)
+                i = close + 1u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        // Collect shadowed parameter names on object/class method definitions `m(params) { ... }`
+        let cur_bkind: u8 = if brace_kinds.is_empty() { 0u8 } else { brace_kinds[brace_kinds.len() - 1u64] }
+        if (cur_bkind == 1u8 || cur_bkind == 2u8) && tok.kind is .Ident
+            && i + 1u64 < n && toks[i + 1u64].kind is .LParen {
+            let close = mod_find_matching(toks.view_of(), i + 1u64)
+            if close + 1u64 < n && toks[close + 1u64].kind is .LBrace {
+                collect_pattern_names(toks.view_of(), i + 2u64, close, mut pending_params)
+                i = close + 1u64
+                continue
+            }
+        }
+
+        // Collect arrow function parameters `(a, b) =>`
+        if tok.kind is .LParen {
+            let close = mod_find_matching(toks.view_of(), i)
+            if close + 1u64 < n && toks[close + 1u64].kind is .Arrow {
+                let pnames: Vec<str> = []
+                collect_pattern_names(toks.view_of(), i + 1u64, close, mut pnames)
+                if close + 2u64 < n && toks[close + 2u64].kind is .LBrace {
+                    for pn in pnames { push_unique_str(mut pending_params, pn) }
+                    i = close + 2u64
+                    continue
+                } else {
+                    // Single-expression arrow: rewrite body with params shadowed
+                    let body_end = mod_scan_expr_end(toks.view_of(), close + 2u64, true)
+                    if body_end > close + 2u64 {
+                        let before_body = toks[close + 2u64].start
+                        if before_body > cursor {
+                            out.push_str(copy_byte_range(code_chunk, cursor, before_body))
+                        }
+                        let sub_map: Map<str, str> = Map.new<str, str>()
+                        for (k, v) in import_exprs.entries() {
+                            let is_p = for pn in pnames {
+                                if pn == k { break true }
+                            } else {
+                                false
+                            }
+                            if !is_p { sub_map.insert(k.clone(), v.clone()) }
+                        }
+                        let body_slice = copy_byte_range(code_chunk, before_body, toks[body_end - 1u64].end)
+                        out.push_str(rewrite_imported_refs(body_slice, sub_map))
+                        cursor = toks[body_end - 1u64].end
+                        i = body_end
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+
+        // Single-param arrow `x => ...`
+        if tok.kind is .Ident && i + 1u64 < n && toks[i + 1u64].kind is .Arrow {
+            let pname = tok.text.clone()
+            if i + 2u64 < n && toks[i + 2u64].kind is .LBrace {
+                push_unique_str(mut pending_params, pname)
+                i += 2u64
+                continue
+            }
+            let body_end = mod_scan_expr_end(toks.view_of(), i + 2u64, true)
+            if body_end > i + 2u64 {
+                let before_body = toks[i + 2u64].start
+                if before_body > cursor {
+                    out.push_str(copy_byte_range(code_chunk, cursor, before_body))
+                }
+                let sub_map: Map<str, str> = Map.new<str, str>()
+                for (k, v) in import_exprs.entries() {
+                    if k != pname { sub_map.insert(k.clone(), v.clone()) }
+                }
+                let body_slice = copy_byte_range(code_chunk, before_body, toks[body_end - 1u64].end)
+                out.push_str(rewrite_imported_refs(body_slice, sub_map))
+                cursor = toks[body_end - 1u64].end
+                i = body_end
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        // Track `{` and `}` scopes and object literals vs blocks vs class bodies
+        if tok.kind is .LBrace {
+            let bkind: u8 = if i > 0u64 && is_expr_preceding_brace(toks[i - 1u64]) {
+                1u8
+            } else if i > 0u64 && toks[i - 1u64].kind is .Ident && toks[i - 1u64].text == "class" {
+                2u8
+            } else if i > 1u64 && toks[i - 2u64].kind is .Ident && toks[i - 2u64].text == "class" {
+                2u8
+            } else if i > 2u64 && toks[i - 2u64].kind is .Ident && toks[i - 2u64].text == "extends" {
+                2u8
+            } else {
+                0u8
+            }
+            brace_kinds.push(bkind)
+            let sc: Vec<str> = []
+            for p in pending_params { sc.push(p.clone()) }
+            pending_params.clear()
+            scopes.push(move sc)
+            i += 1u64
+            continue
+        }
+        if tok.kind is .RBrace {
+            let _ = brace_kinds.pop() ?? 0u8
+            let _ = scopes.pop() ?? []
+            i += 1u64
+            continue
+        }
+
+        // Track nested `const`/`let`/`var` local shadowing inside blocks
+        if tok.kind is .Ident && !scopes.is_empty()
+            && (tok.text == "const" || tok.text == "let" || tok.text == "var") {
+            let j = i + 1u64
+            if j < n && toks[j].kind is .Ident {
+                let top = scopes.len() - 1u64
+                push_unique_str(mut scopes[top], toks[j].text)
+            }
+            i += 1u64
+            continue
+        }
+
+        // Check candidate imported identifier reference
+        if tok.kind is .Ident {
+            if import_exprs.get_view_str(tok.text) is .Some(repl_view) {
+                if !is_name_shadowed(scopes.view_of(), tok.text) {
+                    let prev_is_member = i > 0u64 && (toks[i - 1u64].kind is .Dot || toks[i - 1u64].kind is .QuestionDot)
+                    let prev_is_decl = i > 0u64 && toks[i - 1u64].kind is .Ident
+                        && (toks[i - 1u64].text == "function" || toks[i - 1u64].text == "class"
+                            || toks[i - 1u64].text == "const" || toks[i - 1u64].text == "let" || toks[i - 1u64].text == "var")
+                    let cur_brace: u8 = if brace_kinds.is_empty() { 0u8 } else { brace_kinds[brace_kinds.len() - 1u64] }
+                    let next_k: ModTokKind = if i + 1u64 < n { toks[i + 1u64].kind } else { ModTokKind.Eof }
+                    let prev_k: ModTokKind = if i > 0u64 { toks[i - 1u64].kind } else { ModTokKind.Eof }
+
+                    let is_obj_key = cur_brace == 1u8
+                        && (prev_k is .LBrace || prev_k is .Comma)
+                        && (next_k is .Colon || next_k is .LParen)
+                    let is_class_member = cur_brace == 2u8
+                        && (next_k is .LParen || next_k is .Eq || next_k is .Semi)
+                        && (prev_k is .LBrace || prev_k is .RBrace || prev_k is .Semi
+                            || (prev_k is .Ident && (toks[i - 1u64].text == "static" || toks[i - 1u64].text == "get"
+                                || toks[i - 1u64].text == "set" || toks[i - 1u64].text == "async")))
+
+                    if !prev_is_member && !prev_is_decl && !is_obj_key && !is_class_member {
+                        let is_shorthand = cur_brace == 1u8
+                            && (prev_k is .LBrace || prev_k is .Comma)
+                            && (next_k is .Comma || next_k is .RBrace)
+                        if tok.start > cursor {
+                            out.push_str(copy_byte_range(code_chunk, cursor, tok.start))
+                        }
+                        if is_shorthand {
+                            out.push_str("${tok.text}: ${repl_view.to_owned()}")
+                        } else {
+                            out.push_str(repl_view.to_owned())
+                        }
+                        cursor = tok.end
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    if cursor < code_chunk.len() {
+        out.push_str(copy_byte_range(code_chunk, cursor, code_chunk.len()))
+    }
+    out.to_str() ?? code_chunk.clone()
+}
+
+// ============================================================================
+// Dependency Graph Linker, Static Validator & Live Runtime Evaluator
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum DefaultExportMode {
+    IncludeDefault
+    ExcludeDefault
+}
+
+priv enum ExportTarget {
+    LocalBinding { mod_id: u64, export_name: str }
+    NamespaceOf { target_mod_id: u64 }
+}
+
+priv fn has_visited_pair(visited: [(u64, str)], mod_id: u64, name: str) -> bool {
+    for p in visited {
+        let (mid, nm) = p
+        if mid == mod_id && nm == name { return true }
+    }
+    false
+}
+
+priv fn resolve_export_target(
+    parsed: [ModuleRecord]
+    spec_to_id: Map<str, u64>
+    mod_id: u64
+    name: str
+    mut visited: Vec<(u64, str)>
+) -> Option<ExportTarget> {
+    if mod_id >= parsed.len() || has_visited_pair(visited.view_of(), mod_id, name) {
+        return .None
+    }
+    visited.push((mod_id, name.clone()))
+
+    // 1. Direct exports (Local, Default, ReExportNamespace, ReExportNamed)
+    for exp in parsed[mod_id].exports {
+        match exp.kind {
+            .Local | .Default => {
+                if exp.export_name == name {
+                    return .Some(.LocalBinding { mod_id, export_name: name.clone() })
+                }
+            }
+            .ReExportNamespace => {
+                if exp.export_name == name {
+                    if exp.source_specifier is .Some(dep_spec) {
+                        if spec_to_id.get_view_str(dep_spec) is .Some(did) {
+                            return .Some(.NamespaceOf { target_mod_id: did.to_owned() })
+                        }
+                    }
+                }
+            }
+            .ReExportNamed => {
+                if exp.export_name == name {
+                    if exp.source_specifier is .Some(dep_spec) {
+                        if spec_to_id.get_view_str(dep_spec) is .Some(did) {
+                            return resolve_export_target(parsed, spec_to_id, did.to_owned(), exp.local_name, mut visited)
+                        }
+                    }
+                }
+            }
+            .ReExportAll => ()
+        }
+    }
+
+    // 2. Transitive `export * from` (never forwards `"default"` per ES specification)
+    if name != "default" {
+        for exp in parsed[mod_id].exports {
+            if exp.kind is .ReExportAll {
+                if exp.source_specifier is .Some(dep_spec) {
+                    if spec_to_id.get_view_str(dep_spec) is .Some(did) {
+                        let sub = resolve_export_target(parsed, spec_to_id, did.to_owned(), name, mut visited)
+                        if sub.is_some() { return sub }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_all_export_names(
+    parsed: [ModuleRecord]
+    spec_to_id: Map<str, u64>
+    mod_id: u64
+    mode: DefaultExportMode
+    mut visited_mods: Vec<u64>
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if mod_id >= parsed.len() { return out }
+    let seen = for m in visited_mods {
+        if m == mod_id { break true }
+    } else {
+        false
+    }
+    if seen { return out }
+    visited_mods.push(mod_id)
+
+    for exp in parsed[mod_id].exports {
+        match exp.kind {
+            .Local | .Default | .ReExportNamed | .ReExportNamespace => {
+                if (mode is .ExcludeDefault) && exp.export_name == "default" { continue }
+                push_unique_str(mut out, exp.export_name)
+            }
+            .ReExportAll => ()
+        }
+    }
+    for exp in parsed[mod_id].exports {
+        if exp.kind is .ReExportAll {
+            if exp.source_specifier is .Some(dep_spec) {
+                if spec_to_id.get_view_str(dep_spec) is .Some(did) {
+                    let sub = collect_all_export_names(parsed, spec_to_id, did.to_owned(), .ExcludeDefault, mut visited_mods)
+                    for nm in sub {
+                        push_unique_str(mut out, nm)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dfs_post_order(
+    parsed: [ModuleRecord]
+    spec_to_id: Map<str, u64>
+    mod_id: u64
+    mut color: Vec<u8>
+    mut order: Vec<u64>
+) {
+    color[mod_id] = 1u8
+    for dep in parsed[mod_id].dependencies {
+        if spec_to_id.get_view_str(dep) is .Some(did_view) {
+            let dep_id = did_view.to_owned()
+            if color[dep_id] == 0u8 {
+                dfs_post_order(parsed, spec_to_id, dep_id, mut color, mut order)
+            }
+        }
+    }
+    color[mod_id] = 2u8
+    order.push(mod_id)
+}
+
+priv fn emit_live_getter(mut js: std.bytes.Bytes, export_name: str, expr: str) {
+    js.push_str("Object.defineProperty(__exports, ${js_quote_str(export_name)}, { enumerable: true, configurable: true, get() { return ${expr}; } });\n")
+}
+
+/// Create an empty `ModuleRegistry`.
+pub fn ModuleRegistry.new() -> ModuleRegistry {
+    ModuleRegistry {
+        modules: Map.new<str, str>()
+        order: []
+    }
+}
+
+/// Register (or overwrite) an ES module source in `reg` under its normalized specifier.
+pub fn ModuleRegistry.register(mut reg: ModuleRegistry, mod_src: ModuleSource) {
+    let key = normalize_module_path(mod_src.specifier)
+    let existed = reg.modules.get_view_str(key).is_some()
+    reg.modules.insert(key.clone(), mod_src.source.clone())
+    if !existed {
+        reg.order.push(key)
+    }
+}
+
+/// Return `true` if `specifier` (after path normalization) is registered in `reg`.
+pub fn ModuleRegistry.has_module(reg: ModuleRegistry, specifier: str) -> bool {
+    let key = normalize_module_path(specifier)
+    reg.modules.get_view_str(key).is_some()
+}
+
+/// Return the number of registered modules in `reg`.
+pub fn ModuleRegistry.module_count(reg: ModuleRegistry) -> u64 {
+    reg.order.len()
+}
+
+/// Link and evaluate the ES module graph rooted at `entry_specifier` inside a fresh `JsSession`.
+pub fn ModuleRegistry.evaluate(reg: ModuleRegistry, entry_specifier: str) -> Result<ModuleEvalResult, str> {
+    let sess = JsSession.new()
+    reg.evaluate_in_session(mut sess, entry_specifier)
+}
+
+/// Link and evaluate the ES module graph rooted at `entry_specifier` inside `sess`,
+/// preserving live namespace/export bindings and returning the entry module's exports.
+pub fn ModuleRegistry.evaluate_in_session(
+    reg: ModuleRegistry
+    mut sess: JsSession
+    entry_specifier: str
+) -> Result<ModuleEvalResult, str> {
+    let entry_norm = normalize_module_path(entry_specifier)
+    let entry_src = match reg.modules.get_view_str(entry_norm) {
+        .Some(s) => s.to_owned()
+        .None => return .Err("Module not found: '${entry_norm}'")
+    }
+
+    // 1. Discover and parse all reachable modules
+    let parsed: Vec<ModuleRecord> = []
+    let spec_to_id: Map<str, u64> = Map.new<str, u64>()
+    let entry_rec = match parse_module(ModuleSource { specifier: entry_norm.clone(), source: entry_src }) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    spec_to_id.insert(entry_norm.clone(), 0u64)
+    parsed.push(move entry_rec)
+
+    let qi: u64 = 0u64
+    while qi < parsed.len() {
+        let deps_copy: Vec<str> = []
+        for d in parsed[qi].dependencies { deps_copy.push(d.clone()) }
+        let cur_spec = parsed[qi].specifier.clone()
+        for dep in deps_copy {
+            if spec_to_id.get_view_str(dep).is_none() {
+                let dep_src = match reg.modules.get_view_str(dep) {
+                    .Some(s) => s.to_owned()
+                    .None => return .Err("Module not found: '${dep}' (imported from '${cur_spec}')")
+                }
+                let dep_rec = match parse_module(ModuleSource { specifier: dep.clone(), source: dep_src }) {
+                    .Ok(r) => r
+                    .Err(e) => return .Err(e)
+                }
+                let new_id = parsed.len()
+                spec_to_id.insert(dep.clone(), new_id)
+                parsed.push(move dep_rec)
+            }
+        }
+        qi += 1u64
+    }
+
+    // 2. Statically validate all named/default imports and re-exports before execution
+    let mod_count = parsed.len()
+    for mid in 0..mod_count {
+        let cur_spec = parsed[mid].specifier.clone()
+        for exp in parsed[mid].exports {
+            if exp.kind is .ReExportNamed {
+                if exp.source_specifier is .Some(dep_spec) {
+                    if spec_to_id.get_view_str(dep_spec) is .Some(did_v) {
+                        let visited: Vec<(u64, str)> = []
+                        if resolve_export_target(parsed.view_of(), spec_to_id, did_v.to_owned(), exp.local_name, mut visited).is_none() {
+                            return .Err("Module '${dep_spec}' does not provide an export named '${exp.local_name}' (re-exported by '${cur_spec}')")
+                        }
+                    }
+                }
+            }
+        }
+        for imp in parsed[mid].imports {
+            match imp.kind {
+                .Default => {
+                    if spec_to_id.get_view_str(imp.resolved) is .Some(did_v) {
+                        let visited: Vec<(u64, str)> = []
+                        if resolve_export_target(parsed.view_of(), spec_to_id, did_v.to_owned(), "default", mut visited).is_none() {
+                            return .Err("Module '${imp.resolved}' does not provide a default export (imported by '${cur_spec}')")
+                        }
+                    }
+                }
+                .Named => {
+                    if spec_to_id.get_view_str(imp.resolved) is .Some(did_v) {
+                        let visited: Vec<(u64, str)> = []
+                        if resolve_export_target(parsed.view_of(), spec_to_id, did_v.to_owned(), imp.import_name, mut visited).is_none() {
+                            return .Err("Module '${imp.resolved}' does not provide an export named '${imp.import_name}' (imported by '${cur_spec}')")
+                        }
+                    }
+                }
+                .Namespace | .SideEffect => ()
+            }
+        }
+    }
+
+    // 3. Topological / DFS post-order evaluation schedule (cycle-safe for circular imports)
+    let color = Vec.filled<u8>(mod_count, 0u8)
+    let order_ids: Vec<u64> = []
+    dfs_post_order(parsed.view_of(), spec_to_id, 0u64, mut color, mut order_ids)
+
+    let eval_order: Vec<str> = []
+    for mid in order_ids {
+        eval_order.push(parsed[mid].specifier.clone())
+    }
+
+    // 4. Generate two-phase (Instantiate + Evaluate) live-binding JS bundle
+    let js = std.bytes.Bytes.new()
+    js.push_str("const __crimson_mods = [];\n")
+    js.push_str("for (let __mi = 0; __mi < ${mod_count}; __mi++) { __crimson_mods.push({}); }\n")
+
+    for mid in 0..mod_count {
+        // Build live-reference rewrite map for named/default imports of module `mid`
+        let import_exprs: Map<str, str> = Map.new<str, str>()
+        let ns_bindings: Vec<(str, u64)> = []
+        for imp in parsed[mid].imports {
+            if spec_to_id.get_view_str(imp.resolved) is .Some(did_v) {
+                let dep_id = did_v.to_owned()
+                match imp.kind {
+                    .Default => {
+                        import_exprs.insert(imp.local_name.clone(), "(__mods[${dep_id}][\"default\"])")
+                    }
+                    .Named => {
+                        import_exprs.insert(imp.local_name.clone(), "(__mods[${dep_id}][${js_quote_str(imp.import_name)}])")
+                    }
+                    .Namespace => {
+                        ns_bindings.push((imp.local_name.clone(), dep_id))
+                    }
+                    .SideEffect => ()
+                }
+            }
+        }
+
+        js.push_str("const __crimson_eval_${mid} = (function(__exports, __mods) {\n")
+
+        // Hoisted top-level variable bindings
+        for hv in parsed[mid].hoisted_vars {
+            js.push_str("  let ${hv};\n")
+        }
+
+        // Namespace import bindings (`import * as ns from ...`)
+        for nb in ns_bindings {
+            let (ns_local, dep_id) = nb
+            js.push_str("  const ${ns_local} = __mods[${dep_id}];\n")
+        }
+
+        // Direct exports & re-exports live getters
+        let direct_exported_names: Vec<str> = []
+        for exp in parsed[mid].exports {
+            match exp.kind {
+                .Local | .Default => {
+                    push_unique_str(mut direct_exported_names, exp.export_name)
+                    if import_exprs.get_view_str(exp.local_name) is .Some(imp_e) {
+                        emit_live_getter(mut js, exp.export_name, imp_e.to_owned())
+                    } else {
+                        emit_live_getter(mut js, exp.export_name, exp.local_name)
+                    }
+                }
+                .ReExportNamed => {
+                    push_unique_str(mut direct_exported_names, exp.export_name)
+                    if exp.source_specifier is .Some(dep_spec) {
+                        if spec_to_id.get_view_str(dep_spec) is .Some(did_v) {
+                            let dep_id = did_v.to_owned()
+                            emit_live_getter(mut js, exp.export_name, "__mods[${dep_id}][${js_quote_str(exp.local_name)}]")
+                        }
+                    }
+                }
+                .ReExportNamespace => {
+                    push_unique_str(mut direct_exported_names, exp.export_name)
+                    if exp.source_specifier is .Some(dep_spec) {
+                        if spec_to_id.get_view_str(dep_spec) is .Some(did_v) {
+                            let dep_id = did_v.to_owned()
+                            emit_live_getter(mut js, exp.export_name, "__mods[${dep_id}]")
+                        }
+                    }
+                }
+                .ReExportAll => ()
+            }
+        }
+
+        // Star re-exports (`export * from ...`) excluding direct exports & `"default"`
+        for exp in parsed[mid].exports {
+            if exp.kind is .ReExportAll {
+                if exp.source_specifier is .Some(dep_spec) {
+                    if spec_to_id.get_view_str(dep_spec) is .Some(did_v) {
+                        let dep_id = did_v.to_owned()
+                        let vmods: Vec<u64> = []
+                        let star_names = collect_all_export_names(parsed.view_of(), spec_to_id, dep_id, .ExcludeDefault, mut vmods)
+                        for nm in star_names {
+                            let already = for dn in direct_exported_names {
+                                if dn == nm { break true }
+                            } else {
+                                false
+                            }
+                            if !already {
+                                push_unique_str(mut direct_exported_names, nm)
+                                emit_live_getter(mut js, nm, "__mods[${dep_id}][${js_quote_str(nm)}]")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hoisted top-level function declarations (available immediately for circular imports!)
+        for fn_s in parsed[mid].hoisted_fns {
+            let rewritten = rewrite_imported_refs(fn_s, import_exprs)
+            js.push_str("  ${rewritten}\n")
+        }
+
+        // Phase 2 evaluation body thunk
+        js.push_str("  return function() {\n")
+        for st in parsed[mid].body_stmts {
+            let rewritten = rewrite_imported_refs(st, import_exprs)
+            js.push_str("    ${rewritten}\n")
+        }
+        js.push_str("  };\n")
+        js.push_str("})(__crimson_mods[${mid}], __crimson_mods);\n")
+    }
+
+    for mid in order_ids {
+        js.push_str("__crimson_eval_${mid}();\n")
+    }
+    js.push_str("var __crimson_entry_exports = __crimson_mods[0];\n")
+
+    let bundle = js.to_str() ?? ""
+    let eval_res = sess.eval(bundle)
+    if eval_res.error is .Some(err_msg) {
+        return .Err(err_msg)
+    }
+
+    // 5. Materialize entry module's live exports from `sess.vm`
+    let vmods: Vec<u64> = []
+    let entry_export_names = collect_all_export_names(parsed.view_of(), spec_to_id, 0u64, .IncludeDefault, mut vmods)
+    let exports_map: Map<str, str> = Map.new<str, str>()
+    if sess.vm.heap.env_get(sess.vm.global_env_id, "__crimson_entry_exports") is .Some(ns_val) {
+        for exp_nm in entry_export_names {
+            sess.vm.has_exception = false
+            let prop_v = vm_get_property(mut sess.vm, ns_val, PropKey.from_str(exp_nm), ns_val, 0u64)
+            if sess.vm.has_exception {
+                let err_s = vm_format_exception(sess.vm, sess.vm.exception_val)
+                sess.vm.has_exception = false
+                return .Err("Error reading export '${exp_nm}': ${err_s}")
+            }
+            exports_map.insert(exp_nm.clone(), sess.vm.heap.val_to_string(prop_v))
+        }
+    }
+
+    .Ok(ModuleEvalResult {
+        entry: entry_norm
+        exports: move exports_map
+        export_names: move entry_export_names
+        logs: eval_res.logs
+        eval_order: move eval_order
+        ic_hits: eval_res.ic_hits
+        ic_misses: eval_res.ic_misses
+    })
+}

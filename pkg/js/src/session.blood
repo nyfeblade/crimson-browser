@@ -464,6 +464,11 @@ priv fn remap_op(op: Op, str_map: [u32], chunk_base: u32) -> Op {
         .CallPrivate { brand_id, name_id, argc } => .CallPrivate { brand_id, name_id: remap_str_id(name_id, str_map), argc }
         .CallPrivateSpread { brand_id, name_id } => .CallPrivateSpread { brand_id, name_id: remap_str_id(name_id, str_map) }
         .ThrowPrivateError { name_id } => .ThrowPrivateError { name_id: remap_str_id(name_id, str_map) }
+        .LoadGetProp { var_id, prop_id } => .LoadGetProp {
+            var_id: remap_str_id(var_id, str_map)
+            prop_id: remap_str_id(prop_id, str_map)
+        }
+        .StorePopVar { name_id } => .StorePopVar { name_id: remap_str_id(name_id, str_map) }
         _ => op
     }
 }
@@ -491,6 +496,9 @@ priv fn compile_and_append_script(mut vm: Vm, source: str) -> Result<u64, str> {
     if c.error is .Some(err_msg) {
         return .Err(err_msg)
     }
+    if vm.enable_optimizer {
+        let _ = optimize_chunks(mut c.chunks)
+    }
     vm.next_brand_id = c.next_brand_id
     vm.tmp_counter = c.tmp_counter
 
@@ -514,8 +522,15 @@ priv fn compile_and_append_script(mut vm: Vm, source: str) -> Result<u64, str> {
     let chunk_base = vm.chunks.len().to_u32()
     for ch in c.chunks {
         let new_code: Vec<Op> = []
+        let ic_slots: Vec<u32> = []
         for op in ch.code {
-            new_code.push(remap_op(op, str_map.view_of(), chunk_base))
+            let mapped_op = remap_op(op, str_map.view_of(), chunk_base)
+            let slot_id = match mapped_op {
+                .GetProp { .. } | .LoadGetProp { .. } => vm.ic_table.alloc_prop_ic()
+                _ => IC_NO_SLOT
+            }
+            ic_slots.push(slot_id)
+            new_code.push(mapped_op)
         }
         let new_consts: Vec<JsVal> = []
         for cv in ch.consts {
@@ -530,6 +545,7 @@ priv fn compile_and_append_script(mut vm: Vm, source: str) -> Result<u64, str> {
             rest_param: move new_rest
             code: move new_code
             consts: move new_consts
+            ic_slots: move ic_slots
             is_arrow: ch.is_arrow
             is_named_expr: ch.is_named_expr
             is_async: ch.is_async
@@ -584,6 +600,12 @@ priv fn finish_turn_result(
     let live = vm.heap.live_object_count()
     let gc_runs = vm.heap.gc_runs - gc_runs_before
     let gc_reclaimed = vm.heap.gc_reclaimed - gc_reclaimed_before
+    let ic_hits_now = vm.ic_table.total_hits()
+    let ic_misses_now = vm.ic_table.total_misses()
+    let ic_hits = ic_hits_now - vm.turn_ic_hits_start
+    let ic_misses = ic_misses_now - vm.turn_ic_misses_start
+    vm.turn_ic_hits_start = ic_hits_now
+    vm.turn_ic_misses_start = ic_misses_now
     EvalResult {
         value: val_str
         logs: move out_logs
@@ -593,6 +615,8 @@ priv fn finish_turn_result(
         gc_runs
         gc_reclaimed
         live_objects: live
+        ic_hits
+        ic_misses
     }
 }
 
@@ -606,6 +630,13 @@ pub fn JsSession.new() -> JsSession {
     JsSession { vm: vm_new() }
 }
 
+/// Create a fresh persistent JavaScript session with bytecode peephole optimization disabled.
+pub fn JsSession.new_unoptimized() -> JsSession {
+    let vm = vm_new()
+    vm.enable_optimizer = false
+    JsSession { vm: move vm }
+}
+
 /// Compile and evaluate `src` inside this persistent VM's heap and global scope,
 /// draining microtasks before returning the turn's `EvalResult`.
 pub fn JsSession.eval(mut sess: JsSession, src: str) -> EvalResult {
@@ -615,6 +646,8 @@ pub fn JsSession.eval(mut sess: JsSession, src: str) -> EvalResult {
     sess.vm.has_exception = false
     sess.vm.exception_val = .Undefined
     sess.vm.steps = 0u64
+    sess.vm.turn_ic_hits_start = sess.vm.ic_table.total_hits()
+    sess.vm.turn_ic_misses_start = sess.vm.ic_table.total_misses()
     let gc_runs_before = sess.vm.heap.gc_runs
     let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
 
@@ -696,6 +729,8 @@ pub fn JsSession.dispatch_event(mut sess: JsSession, target_id: str, event_type:
     sess.vm.has_exception = false
     sess.vm.exception_val = .Undefined
     sess.vm.steps = 0u64
+    sess.vm.turn_ic_hits_start = sess.vm.ic_table.total_hits()
+    sess.vm.turn_ic_misses_start = sess.vm.ic_table.total_misses()
     let gc_runs_before = sess.vm.heap.gc_runs
     let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
 
@@ -919,4 +954,42 @@ pub fn JsSession.pending_timer_count(sess: JsSession) -> u64 {
         if !t.cancelled { count += 1u64 }
     }
     count
+}
+
+/// Return the total number of hidden-class shapes allocated in this session's heap.
+pub fn JsSession.shape_count(sess: JsSession) -> u64 {
+    sess.vm.heap.shapes.shape_count()
+}
+
+/// Return cumulative inline cache hits across all turns in this session.
+pub fn JsSession.ic_hits(sess: JsSession) -> u64 {
+    sess.vm.ic_table.total_hits()
+}
+
+/// Return cumulative inline cache misses across all turns in this session.
+pub fn JsSession.ic_misses(sess: JsSession) -> u64 {
+    sess.vm.ic_table.total_misses()
+}
+
+/// Return cumulative inline cache hit rate in `[0.0, 1.0]` for this session.
+pub fn JsSession.ic_hit_rate(sess: JsSession) -> f64 {
+    sess.vm.ic_table.hit_rate()
+}
+
+/// Inspect the `ShapeId` of a global object binding `name`, if it holds an object.
+pub fn JsSession.var_shape_id(sess: JsSession, name: str) -> Option<ShapeId> {
+    if sess.vm.heap.env_get(sess.vm.global_env_id, name) is .Some(val) {
+        if val is .Obj { id } && id.is_some() && id.index() < sess.vm.heap.objects.len() {
+            return .Some(sess.vm.heap.objects[id.index()].shape_id)
+        }
+    }
+    .None
+}
+
+/// Return `true` if global object binding `name` is currently in dictionary shape mode.
+pub fn JsSession.is_var_dictionary_shape(sess: JsSession, name: str) -> bool {
+    if sess.var_shape_id(name) is .Some(sid) {
+        return sess.vm.heap.shapes.is_dictionary(sid)
+    }
+    false
 }

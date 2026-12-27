@@ -1,0 +1,692 @@
+/// GPU Layer-Tree Compositor, 256x256 LRU Tile Cache, Damage-Rect Coalescing Tracker,
+/// and Software Reference RGBA/BGRA Layer Compositor (`crimson.gpu`).
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.gpu
+
+pub const TILE_SIZE_PX: u32 = 256u32
+pub const TILE_BYTES: u64 = 262144u64
+pub const DEFAULT_TILE_BUDGET_BYTES: u64 = 67108864u64
+
+@derive(Copy, Eq, Show)
+pub enum BlendMode {
+    Normal
+    Multiply
+    Screen
+    Overlay
+    Darken
+    Lighten
+}
+
+@inline
+priv fn rect_union(a: crimson.core.Rect, b: crimson.core.Rect) -> crimson.core.Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = crimson.core.min_f32(a.x, b.x)
+    let y0 = crimson.core.min_f32(a.y, b.y)
+    let x1 = crimson.core.max_f32(a.right(), b.right())
+    let y1 = crimson.core.max_f32(a.bottom(), b.bottom())
+    crimson.core.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+@inline
+priv fn rects_touch_or_overlap(a: crimson.core.Rect, b: crimson.core.Rect) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
+}
+
+/// Screen-space damage rectangle accumulator with automatic overlap coalescing.
+pub struct DamageTracker {
+    pub rects: Vec<crimson.core.Rect>
+}
+
+pub fn DamageTracker.new() -> DamageTracker {
+    DamageTracker { rects: [] }
+}
+
+pub fn DamageTracker.clear(mut dt: DamageTracker) {
+    dt.rects.clear()
+}
+
+pub fn DamageTracker.is_empty(dt: DamageTracker) -> bool {
+    dt.rects.is_empty()
+}
+
+/// Record a dirty screen rectangle, coalescing any overlapping or touching rects into their union.
+pub fn DamageTracker.mark_dirty(mut dt: DamageTracker, rect: crimson.core.Rect) {
+    if rect.is_empty() { return }
+    let merged = rect
+    let keep_merging = true
+    while keep_merging {
+        keep_merging = false
+        let i: u64 = 0u64
+        while i < dt.rects.len() {
+            if rects_touch_or_overlap(merged, dt.rects[i]) {
+                merged = rect_union(merged, dt.rects[i])
+                let last_idx = dt.rects.len() - 1u64
+                if i < last_idx {
+                    dt.rects[i] = dt.rects[last_idx]
+                }
+                dt.rects.truncate(last_idx)
+                keep_merging = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    dt.rects.push(merged)
+    if dt.rects.len() > 16u64 {
+        let all = dt.bounding_rect()
+        dt.rects.clear()
+        if !all.is_empty() {
+            dt.rects.push(all)
+        }
+    }
+}
+
+/// Returns `true` if `rect` intersects any recorded dirty region.
+pub fn DamageTracker.intersects(dt: DamageTracker, rect: crimson.core.Rect) -> bool {
+    if rect.is_empty() { return false }
+    for dr in dt.rects {
+        if !crimson.core.Rect.intersect(dr, rect).is_empty() {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+/// Returns the tight bounding union of all recorded dirty rects (or `Rect.zero()` if empty).
+pub fn DamageTracker.bounding_rect(dt: DamageTracker) -> crimson.core.Rect {
+    let acc = crimson.core.Rect.zero()
+    for dr in dt.rects {
+        acc = rect_union(acc, dr)
+    }
+    acc
+}
+
+/// Unique 256x256 tile coordinate for a compositor layer.
+@derive(Copy, Eq, Hash, Show)
+pub struct TileKey {
+    pub layer_id: u32 = 0u32
+    pub tx: u32 = 0u32
+    pub ty: u32 = 0u32
+}
+
+@derive(Copy)
+priv struct TileEntry {
+    key: TileKey
+    dirty: bool = false
+    last_used_tick: u64 = 0u64
+    byte_size: u64 = TILE_BYTES
+}
+
+/// 256x256 compositor tile cache with deterministic LRU eviction bounded by `max_bytes`.
+pub struct TileCache {
+    pub max_bytes: u64 = DEFAULT_TILE_BUDGET_BYTES
+    pub current_bytes: u64 = 0u64
+    pub hit_count: u64 = 0u64
+    pub miss_count: u64 = 0u64
+    pub eviction_count: u64 = 0u64
+    tick: u64 = 0u64
+    entries: Vec<TileEntry> = []
+}
+
+pub fn TileCache.new(max_bytes: u64) -> TileCache {
+    TileCache { max_bytes }
+}
+
+pub fn TileCache.with_default_budget() -> TileCache {
+    TileCache { max_bytes: DEFAULT_TILE_BUDGET_BYTES }
+}
+
+pub fn TileCache.len(tc: TileCache) -> u64 {
+    tc.entries.len()
+}
+
+priv fn tile_find_index(tc: TileCache, key: TileKey) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tc.entries.len() {
+        if tc.entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn TileCache.contains(tc: TileCache, key: TileKey) -> bool {
+    tile_find_index(tc, key).is_some()
+}
+
+/// Evict least-recently-used entries until `current_bytes <= max_bytes`, preserving `protected_key`.
+priv fn tile_evict_lru(mut tc: TileCache, protected_key: TileKey) {
+    while tc.current_bytes > tc.max_bytes && tc.entries.len() > 1u64 {
+        let victim: Option<u64> = .None
+        let oldest_tick: u64 = 18446744073709551615u64
+        let i: u64 = 0u64
+        while i < tc.entries.len() {
+            if tc.entries[i].key != protected_key && tc.entries[i].last_used_tick <= oldest_tick {
+                oldest_tick = tc.entries[i].last_used_tick
+                victim = .Some(i)
+            }
+            i += 1u64
+        }
+        let .Some(vi) = victim else { break }
+        let removed_bytes = tc.entries[vi].byte_size
+        let last_idx = tc.entries.len() - 1u64
+        if vi < last_idx {
+            tc.entries[vi] = tc.entries[last_idx]
+        }
+        tc.entries.truncate(last_idx)
+        if tc.current_bytes >= removed_bytes {
+            tc.current_bytes -= removed_bytes
+        } else {
+            tc.current_bytes = 0u64
+        }
+        tc.eviction_count += 1u64
+    }
+}
+
+/// Access a cached tile. Returns `true` on a clean cache hit, or `false` on a miss / dirty tile
+/// (inserting or refreshing it as clean and enforcing `max_bytes` via LRU eviction).
+pub fn TileCache.touch_or_insert(mut tc: TileCache, key: TileKey) -> bool {
+    tc.tick += 1u64
+    let now = tc.tick
+    if tile_find_index(tc, key) is .Some(idx) {
+        tc.entries[idx].last_used_tick = now
+        if !tc.entries[idx].dirty {
+            tc.hit_count += 1u64
+            return true
+        }
+        tc.entries[idx].dirty = false
+        tc.miss_count += 1u64
+        return false
+    }
+    tc.miss_count += 1u64
+    let sz = TILE_BYTES
+    tc.entries.push(TileEntry {
+        key
+        dirty: false
+        last_used_tick: now
+        byte_size: sz
+    })
+    tc.current_bytes += sz
+    tile_evict_lru(mut tc, key)
+    false
+}
+
+/// Insert or update a tile with an explicit byte size, enforcing `max_bytes` via LRU eviction.
+pub fn TileCache.put_tile(mut tc: TileCache, key: TileKey, byte_size: u64) {
+    tc.tick += 1u64
+    let now = tc.tick
+    if tile_find_index(tc, key) is .Some(idx) {
+        let old_sz = tc.entries[idx].byte_size
+        if tc.current_bytes >= old_sz {
+            tc.current_bytes -= old_sz
+        } else {
+            tc.current_bytes = 0u64
+        }
+        tc.entries[idx].byte_size = byte_size
+        tc.entries[idx].dirty = false
+        tc.entries[idx].last_used_tick = now
+        tc.current_bytes += byte_size
+        tile_evict_lru(mut tc, key)
+        return
+    }
+    tc.entries.push(TileEntry {
+        key
+        dirty: false
+        last_used_tick: now
+        byte_size
+    })
+    tc.current_bytes += byte_size
+    tile_evict_lru(mut tc, key)
+}
+
+/// Mark a single cached tile dirty so the next frame re-rasterizes it.
+pub fn TileCache.mark_tile_dirty(mut tc: TileCache, key: TileKey) {
+    if tile_find_index(tc, key) is .Some(idx) {
+        tc.entries[idx].dirty = true
+    }
+}
+
+/// Mark every cached tile belonging to `layer_id` dirty.
+pub fn TileCache.mark_layer_dirty(mut tc: TileCache, layer_id: u32) {
+    let i: u64 = 0u64
+    while i < tc.entries.len() {
+        if tc.entries[i].key.layer_id == layer_id {
+            tc.entries[i].dirty = true
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` if `key` is not in the cache or has been marked dirty.
+pub fn TileCache.is_tile_dirty(tc: TileCache, key: TileKey) -> bool {
+    if tile_find_index(tc, key) is .Some(idx) {
+        tc.entries[idx].dirty
+    } else {
+        true
+    }
+}
+
+/// Enumerate all dirty (or uncached) 256x256 tiles of `layer_id` intersecting `viewport`.
+pub fn TileCache.dirty_tiles_in_viewport(
+    tc: TileCache
+    layer_id: u32
+    layer_bounds: crimson.core.Rect
+    viewport: crimson.core.Rect
+) -> Vec<TileKey> {
+    let out: Vec<TileKey> = []
+    let vis = crimson.core.Rect.intersect(layer_bounds, viewport)
+    if vis.is_empty() { return out }
+
+    let tile_f = TILE_SIZE_PX.to_f32()
+    let lx0 = crimson.core.max_f32(0.0, vis.x - layer_bounds.x)
+    let ly0 = crimson.core.max_f32(0.0, vis.y - layer_bounds.y)
+    let lx1 = crimson.core.max_f32(lx0, vis.right() - layer_bounds.x)
+    let ly1 = crimson.core.max_f32(ly0, vis.bottom() - layer_bounds.y)
+    if lx1 <= lx0 || ly1 <= ly0 { return out }
+
+    let tx0 = std.f64.floor((lx0 / tile_f).to_f64()).to_u32()
+    let ty0 = std.f64.floor((ly0 / tile_f).to_f64()).to_u32()
+    let tx1 = std.f64.floor(((lx1 - 0.001) / tile_f).to_f64()).to_u32()
+    let ty1 = std.f64.floor(((ly1 - 0.001) / tile_f).to_f64()).to_u32()
+
+    // Cap per-layer tile enumeration to avoid pathological huge-layer loops
+    let max_tx = if tx1 - tx0 > 64u32 { tx0 + 64u32 } else { tx1 }
+    let max_ty = if ty1 - ty0 > 64u32 { ty0 + 64u32 } else { ty1 }
+
+    let ty = ty0
+    while ty <= max_ty {
+        let tx = tx0
+        while tx <= max_tx {
+            let key = TileKey { layer_id, tx, ty }
+            if tc.is_tile_dirty(key) {
+                out.push(key)
+            }
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+    out
+}
+
+/// Compositor layer node in the hierarchical render tree.
+/// `parent_id == 0u32` denotes a root-level layer.
+@derive(Copy, Eq, Show)
+pub struct RenderLayer {
+    pub id: u32 = 0u32
+    pub parent_id: u32 = 0u32
+    pub bounds: crimson.core.Rect = crimson.core.Rect {}
+    pub clip_rect: crimson.core.Rect = crimson.core.Rect {}
+    pub has_clip: bool = false
+    pub opacity: f32 = 1.0
+    pub transform: Mat4 = Mat4 {}
+    pub blend_mode: BlendMode = .Normal
+    pub z_index: i32 = 0
+    pub will_change_promote: bool = false
+    pub blur_radius: f32 = 0.0
+    pub backdrop_blur_radius: f32 = 0.0
+    pub visible: bool = true
+    pub backface_hidden: bool = false
+}
+
+/// Flattened, frustum-culled, z-sorted GPU draw call produced by `CompositorScene.build_frame`.
+pub struct GpuDrawCall {
+    pub layer_id: u32
+    pub world_transform: Mat4
+    pub screen_bounds: crimson.core.Rect
+    pub clip_rect: crimson.core.Rect
+    pub opacity: f32
+    pub blend_mode: BlendMode
+    pub z_index: i32
+    pub blur_radius: f32
+    pub backdrop_blur_radius: f32
+    pub tile_coords: Vec<TileKey>
+}
+
+/// Output of a single compositor frame pass.
+pub struct CompositorFrame {
+    pub draw_calls: Vec<GpuDrawCall>
+    pub culled_layers: u64
+    pub dirty_tiles: u64
+}
+
+/// Retained compositor layer scene paired with its 256x256 `TileCache`.
+pub struct CompositorScene {
+    pub layers: Vec<RenderLayer>
+    pub tile_cache: TileCache
+}
+
+pub fn CompositorScene.new() -> CompositorScene {
+    CompositorScene {
+        layers: []
+        tile_cache: TileCache.with_default_budget()
+    }
+}
+
+pub fn CompositorScene.with_tile_budget(max_bytes: u64) -> CompositorScene {
+    CompositorScene {
+        layers: []
+        tile_cache: TileCache.new(max_bytes)
+    }
+}
+
+pub fn CompositorScene.add_layer(mut sc: CompositorScene, layer: RenderLayer) {
+    sc.layers.push(layer)
+}
+
+priv fn find_layer_index(layers: Vec<RenderLayer>, id: u32) -> Option<u64> {
+    if id == 0u32 { return .None }
+    let i: u64 = 0u64
+    while i < layers.len() {
+        if layers[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct ResolvedLayerState {
+    world_transform: Mat4
+    world_opacity: f32
+    eff_clip: crimson.core.Rect
+    visible: bool
+}
+
+/// Resolve hierarchical world transform, cumulative opacity, ancestor visibility, and clip rect.
+priv fn resolve_layer_hierarchy(
+    layers: Vec<RenderLayer>
+    idx: u64
+    viewport: crimson.core.Rect
+) -> ResolvedLayerState {
+    // Collect ancestor chain [self, parent, grandparent, ...] up to depth 64
+    let chain: [u64; 64] = [0u64; 64]
+    let depth: u64 = 0u64
+    let cur_idx = idx
+    while depth < 64u64 {
+        chain[depth] = cur_idx
+        depth += 1u64
+        let pid = layers[cur_idx].parent_id
+        if pid == 0u32 || pid == layers[cur_idx].id {
+            break
+        }
+        if find_layer_index(layers, pid) is .Some(pidx) {
+            cur_idx = pidx
+        } else {
+            break
+        }
+    }
+
+    let world_m = Mat4.identity()
+    let world_op: f32 = 1.0
+    let clip = viewport
+    let vis = true
+
+    // Walk top-down from root ancestor to leaf
+    let step = depth
+    while step > 0u64 {
+        step -= 1u64
+        let l = layers[chain[step]]
+        if !l.visible {
+            vis = false
+        }
+        world_m = Mat4.mul(world_m, l.transform)
+        world_op = world_op * crimson.core.clamp_f32(l.opacity, 0.0, 1.0)
+        if l.has_clip {
+            let world_clip = Mat4.project_bounds(world_m, l.clip_rect)
+            clip = crimson.core.Rect.intersect(clip, world_clip)
+        }
+    }
+
+    ResolvedLayerState {
+        world_transform: world_m
+        world_opacity: world_op
+        eff_clip: clip
+        visible: vis
+    }
+}
+
+@derive(Copy)
+priv struct SurvivingLayer {
+    layer_idx: u64
+    z_index: i32
+    world_transform: Mat4
+    screen_bounds: crimson.core.Rect
+    clip_rect: crimson.core.Rect
+    opacity: f32
+}
+
+/// Build a frustum-culled, damage-filtered, z-ordered `CompositorFrame` from `sc`.
+pub fn CompositorScene.build_frame(
+    sc: CompositorScene
+    viewport: crimson.core.Rect
+    damage: DamageTracker
+) -> CompositorFrame {
+    let survivors: Vec<SurvivingLayer> = []
+    let culled: u64 = 0u64
+    let has_damage = !damage.is_empty()
+
+    let i: u64 = 0u64
+    while i < sc.layers.len() {
+        let layer = sc.layers[i]
+        let st = resolve_layer_hierarchy(sc.layers, i, viewport)
+        if !st.visible || st.world_opacity <= 0.001 {
+            culled += 1u64
+            i += 1u64
+            continue
+        }
+        if layer.backface_hidden && Mat4.is_backface_visible(st.world_transform) {
+            culled += 1u64
+            i += 1u64
+            continue
+        }
+        let screen_bounds = Mat4.project_bounds(st.world_transform, layer.bounds)
+        let clipped_bounds = crimson.core.Rect.intersect(screen_bounds, st.eff_clip)
+        if clipped_bounds.is_empty() {
+            culled += 1u64
+            i += 1u64
+            continue
+        }
+        if has_damage && !damage.intersects(clipped_bounds) {
+            culled += 1u64
+            i += 1u64
+            continue
+        }
+
+        survivors.push(SurvivingLayer {
+            layer_idx: i
+            z_index: layer.z_index
+            world_transform: st.world_transform
+            screen_bounds
+            clip_rect: st.eff_clip
+            opacity: st.world_opacity
+        })
+        i += 1u64
+    }
+
+    // Stable insertion sort by ascending z_index (preserves layer order on ties)
+    let n = survivors.len()
+    let si: u64 = 1u64
+    while si < n {
+        let j = si
+        while j > 0u64 && survivors[j - 1u64].z_index > survivors[j].z_index {
+            let tmp_a = survivors[j - 1u64]
+            let tmp_b = survivors[j]
+            survivors[j - 1u64] = tmp_b
+            survivors[j] = tmp_a
+            j -= 1u64
+        }
+        si += 1u64
+    }
+
+    let calls: Vec<GpuDrawCall> = []
+    let total_dirty_tiles: u64 = 0u64
+    for sv in survivors {
+        let layer = sc.layers[sv.layer_idx]
+        let tiles = sc.tile_cache.dirty_tiles_in_viewport(layer.id, sv.screen_bounds, sv.clip_rect)
+        total_dirty_tiles += tiles.len()
+        calls.push(GpuDrawCall {
+            layer_id: layer.id
+            world_transform: sv.world_transform
+            screen_bounds: sv.screen_bounds
+            clip_rect: sv.clip_rect
+            opacity: sv.opacity
+            blend_mode: layer.blend_mode
+            z_index: layer.z_index
+            blur_radius: layer.blur_radius
+            backdrop_blur_radius: layer.backdrop_blur_radius
+            tile_coords: move tiles
+        })
+    }
+
+    CompositorFrame {
+        draw_calls: move calls
+        culled_layers: culled
+        dirty_tiles: total_dirty_tiles
+    }
+}
+
+@inline
+priv fn gpu_div255_round(x: u64) -> u8 {
+    let v = x + 128u64
+    let r = (v + (v >> 8u64)) >> 8u64
+    if r > 255u64 { 255u8 } else { r.to_u8() }
+}
+
+@inline
+priv fn gpu_blend_channel(dst: u8, src: u8, mode: BlendMode) -> u8 {
+    match mode {
+        .Normal => src
+        .Multiply => gpu_div255_round(dst.to_u64() * src.to_u64())
+        .Screen => 255u8 - gpu_div255_round((255u64 - dst.to_u64()) * (255u64 - src.to_u64()))
+        .Overlay => {
+            let d = dst.to_f32() / 255.0
+            let s = src.to_f32() / 255.0
+            let res = if d <= 0.5 { 2.0 * d * s } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - s) }
+            crimson.core.clamp_f32(res * 255.0 + 0.5, 0.0, 255.0).to_u8()
+        }
+        .Darken => if dst < src { dst } else { src }
+        .Lighten => if dst > src { dst } else { src }
+    }
+}
+
+priv fn gpu_blend_pixel(dst: crimson.core.Color, src: crimson.core.Color, mode: BlendMode) -> crimson.core.Color {
+    if src.a == 0u8 { return dst }
+    if mode is .Normal { return crimson.core.Color.blend_over(src, dst) }
+    if dst.a == 0u8 { return src }
+
+    let br = gpu_blend_channel(dst.r, src.r, mode)
+    let bg = gpu_blend_channel(dst.g, src.g, mode)
+    let bb = gpu_blend_channel(dst.b, src.b, mode)
+    if dst.a == 255u8 && src.a == 255u8 {
+        return crimson.core.Color.rgba(br, bg, bb, 255u8)
+    }
+
+    let sa = src.a.to_f32() / 255.0
+    let da = dst.a.to_f32() / 255.0
+    let inv_sa = 1.0 - sa
+    let inv_da = 1.0 - da
+    let out_a = sa + da * inv_sa
+    if out_a <= 0.0001 {
+        return crimson.core.Color.transparent()
+    }
+    let eff_r = inv_da * src.r.to_f32() + da * br.to_f32()
+    let eff_g = inv_da * src.g.to_f32() + da * bg.to_f32()
+    let eff_b = inv_da * src.b.to_f32() + da * bb.to_f32()
+    let out_r = (sa * eff_r + da * inv_sa * dst.r.to_f32()) / out_a
+    let out_g = (sa * eff_g + da * inv_sa * dst.g.to_f32()) / out_a
+    let out_b = (sa * eff_b + da * inv_sa * dst.b.to_f32()) / out_a
+    crimson.core.Color.rgba(
+        crimson.core.clamp_f32(out_r + 0.5, 0.0, 255.0).to_u8()
+        crimson.core.clamp_f32(out_g + 0.5, 0.0, 255.0).to_u8()
+        crimson.core.clamp_f32(out_b + 0.5, 0.0, 255.0).to_u8()
+        crimson.core.clamp_f32(out_a * 255.0 + 0.5, 0.0, 255.0).to_u8()
+    )
+}
+
+/// Software reference compositor: optionally applies `backdrop_blur_radius` to `dst` behind the
+/// layer's footprint, then composites `src` onto `dst` at `(dst_x, dst_y)` with `opacity` and `blend_mode`.
+/// Respects both RGBA8 and BGRA8 channel ordering on `src` and `dst`.
+pub fn composite_layer_rgba(
+    mut dst: crimson.paint.Framebuffer
+    src: crimson.paint.Framebuffer
+    dst_x: i32
+    dst_y: i32
+    opacity: f32
+    blend_mode: BlendMode
+    backdrop_blur_radius: f32
+) {
+    let op = crimson.core.clamp_f32(opacity, 0.0, 1.0)
+    if op <= 0.001 || dst.width == 0u32 || dst.height == 0u32 || src.width == 0u32 || src.height == 0u32 {
+        return
+    }
+    let dx0 = if dst_x < 0 { 0 } else { dst_x.to_i64() }
+    let dy0 = if dst_y < 0 { 0 } else { dst_y.to_i64() }
+    let raw_dx1 = dst_x.to_i64() + src.width.to_i64()
+    let raw_dy1 = dst_y.to_i64() + src.height.to_i64()
+    let dx1 = if raw_dx1 > dst.width.to_i64() { dst.width.to_i64() } else { raw_dx1 }
+    let dy1 = if raw_dy1 > dst.height.to_i64() { dst.height.to_i64() } else { raw_dy1 }
+    if dx1 <= dx0 || dy1 <= dy0 { return }
+
+    if backdrop_blur_radius >= 0.5 {
+        let blur_rect = crimson.core.Rect.new(
+            dx0.to_f32()
+            dy0.to_f32()
+            (dx1 - dx0).to_f32()
+            (dy1 - dy0).to_f32()
+        )
+        crimson.paint.apply_separable_blur(mut dst, blur_rect, backdrop_blur_radius)
+    }
+
+    let dst_stride = dst.width.to_u64() * 4u64
+    let src_stride = src.width.to_u64() * 4u64
+    let dr_off: u64 = if dst.bgra_order { 2u64 } else { 0u64 }
+    let db_off: u64 = if dst.bgra_order { 0u64 } else { 2u64 }
+    let sr_off: u64 = if src.bgra_order { 2u64 } else { 0u64 }
+    let sb_off: u64 = if src.bgra_order { 0u64 } else { 2u64 }
+
+    let y = dy0
+    while y < dy1 {
+        let sy = (y - dst_y.to_i64()).to_u64()
+        let dst_row = y.to_u64() * dst_stride
+        let src_row = sy * src_stride
+        let x = dx0
+        while x < dx1 {
+            let sx = (x - dst_x.to_i64()).to_u64()
+            let soff = src_row + sx * 4u64
+            let raw_sa = src.rgba[soff + 3u64]
+            if raw_sa > 0u8 {
+                let eff_sa = if op >= 0.999 {
+                    raw_sa
+                } else {
+                    crimson.core.clamp_f32(raw_sa.to_f32() * op + 0.5, 0.0, 255.0).to_u8()
+                }
+                if eff_sa > 0u8 {
+                    let doff = dst_row + x.to_u64() * 4u64
+                    let dst_col = crimson.core.Color.rgba(
+                        dst.rgba[doff + dr_off]
+                        dst.rgba[doff + 1u64]
+                        dst.rgba[doff + db_off]
+                        dst.rgba[doff + 3u64]
+                    )
+                    let src_col = crimson.core.Color.rgba(
+                        src.rgba[soff + sr_off]
+                        src.rgba[soff + 1u64]
+                        src.rgba[soff + sb_off]
+                        eff_sa
+                    )
+                    let out = gpu_blend_pixel(dst_col, src_col, blend_mode)
+                    dst.rgba[doff + dr_off] = out.r
+                    dst.rgba[doff + 1u64] = out.g
+                    dst.rgba[doff + db_off] = out.b
+                    dst.rgba[doff + 3u64] = out.a
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
