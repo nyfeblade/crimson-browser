@@ -1,0 +1,572 @@
+/// OpenType CFF (`CFF `) table parser and Type 2 CharString cubic Bézier outline extractor (`crimson.font`).
+/// Flattens CFF cubic Bézier segments into on-curve `Contour` polylines for the analytical scanline rasterizer.
+namespace crimson.font
+
+@derive(Copy, Eq, Show)
+priv struct CffInfo {
+    charstrings_off: u64
+    global_subrs_off: u64
+    local_subrs_off: u64
+    num_glyphs: u16
+}
+
+priv fn cff_read_offset(b: [u8], off: u64, off_size: u64) -> u64 {
+    if off + off_size > b.len() { return 0u64 }
+    let v: u64 = 0u64
+    for i in 0..off_size {
+        v = (v << 8u64) | b[off + i].to_u64()
+    }
+    v
+}
+
+priv fn cff_index_skip(b: [u8], off: u64, end: u64) -> Option<u64> {
+    if off + 2u64 > end { return .None }
+    let count = be_u16(b, off).to_u64()
+    if count == 0u64 { return .Some(off + 2u64) }
+    if off + 3u64 > end { return .None }
+    let off_size = b[off + 2u64].to_u64()
+    if off_size < 1u64 || off_size > 4u64 { return .None }
+    let offsets_base = off + 3u64
+    let data_base = offsets_base + (count + 1u64) * off_size
+    if data_base > end { return .None }
+    let last_off = cff_read_offset(b, offsets_base + count * off_size, off_size)
+    if last_off < 1u64 { return .None }
+    let next = data_base + last_off - 1u64
+    if next > end { return .None }
+    .Some(next)
+}
+
+priv fn cff_index_item(b: [u8], idx_off: u64, end: u64, item: u64) -> Option<(u64, u64)> {
+    if idx_off == 0u64 || idx_off + 2u64 > end { return .None }
+    let count = be_u16(b, idx_off).to_u64()
+    if item >= count || idx_off + 3u64 > end { return .None }
+    let off_size = b[idx_off + 2u64].to_u64()
+    if off_size < 1u64 || off_size > 4u64 { return .None }
+    let offsets_base = idx_off + 3u64
+    let data_base = offsets_base + (count + 1u64) * off_size
+    if data_base > end { return .None }
+    let o0 = cff_read_offset(b, offsets_base + item * off_size, off_size)
+    let o1 = cff_read_offset(b, offsets_base + (item + 1u64) * off_size, off_size)
+    if o0 < 1u64 || o1 < o0 { return .None }
+    let s = data_base + o0 - 1u64
+    let e = data_base + o1 - 1u64
+    if e > end { return .None }
+    .Some((s, e))
+}
+
+priv fn cff_subr_bias(count: u64) -> i64 {
+    if count < 1240u64 { 107 } else if count < 33900u64 { 1131 } else { 32768 }
+}
+
+priv fn cff_dict_read_int(b: [u8], pos: u64, end: u64) -> Option<(i64, u64)> {
+    if pos >= end { return .None }
+    let b0 = b[pos].to_i64()
+    if b0 >= 32 && b0 <= 246 {
+        return .Some((b0 - 139, pos + 1u64))
+    }
+    if b0 >= 247 && b0 <= 250 {
+        if pos + 2u64 > end { return .None }
+        let b1 = b[pos + 1u64].to_i64()
+        return .Some(((b0 - 247) * 256 + b1 + 108, pos + 2u64))
+    }
+    if b0 >= 251 && b0 <= 254 {
+        if pos + 2u64 > end { return .None }
+        let b1 = b[pos + 1u64].to_i64()
+        return .Some((-(b0 - 251) * 256 - b1 - 108, pos + 2u64))
+    }
+    if b0 == 28 {
+        if pos + 3u64 > end { return .None }
+        return .Some((be_i16(b, pos + 1u64).to_i64(), pos + 3u64))
+    }
+    if b0 == 29 {
+        if pos + 5u64 > end { return .None }
+        let u = be_u32(b, pos + 1u64).to_i64()
+        let v = if u >= 2147483648 { u - 4294967296 } else { u }
+        return .Some((v, pos + 5u64))
+    }
+    if b0 == 30 {
+        // BCD real number: consume nibbles until 0xF terminator
+        let p = pos + 1u64
+        while p < end {
+            let nb = b[p]
+            p += 1u64
+            if ((nb >> 4u8) & 0x0Fu8) == 0x0Fu8 || (nb & 0x0Fu8) == 0x0Fu8 {
+                return .Some((0, p))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Parse CFF v1 header, Name/TopDICT/String/GlobalSubr INDEXes, and optional Private DICT.
+priv fn parse_cff_header_info(b: [u8], cff_off: u64, cff_len: u64) -> Option<CffInfo> {
+    if cff_len < 4u64 || cff_off + cff_len > b.len() { return .None }
+    let cff_end = cff_off + cff_len
+    let major = b[cff_off]
+    let hdr_size = b[cff_off + 2u64].to_u64()
+    if major != 1u8 || hdr_size < 4u64 || cff_off + hdr_size > cff_end { return .None }
+
+    let pos = cff_off + hdr_size
+    // 1. Name INDEX
+    let .Some(after_name) = cff_index_skip(b, pos, cff_end) else { return .None }
+    // 2. Top DICT INDEX (entry 0)
+    let .Some((td_s, td_e)) = cff_index_item(b, after_name, cff_end, 0u64) else { return .None }
+    let .Some(after_top) = cff_index_skip(b, after_name, cff_end) else { return .None }
+    // 3. String INDEX
+    let .Some(after_str) = cff_index_skip(b, after_top, cff_end) else { return .None }
+    // 4. Global Subr INDEX
+    let global_subrs_off = after_str
+
+    // Scan Top DICT for CharStrings (op 17) and Private (op 18)
+    let charstrings_rel: i64 = -1
+    let priv_size: i64 = 0
+    let priv_rel: i64 = -1
+    let args: Vec<i64> = []
+    let p = td_s
+    while p < td_e {
+        let byte0 = b[p]
+        if byte0 <= 21u8 {
+            p += 1u64
+            let op: u16 = if byte0 == 12u8 {
+                if p >= td_e { break }
+                let sub = b[p].to_u16()
+                p += 1u64
+                0x0C00u16 | sub
+            } else {
+                byte0.to_u16()
+            }
+            if op == 17u16 && !args.is_empty() {
+                charstrings_rel = args[args.len() - 1u64]
+            } else if op == 18u16 && args.len() >= 2u64 {
+                priv_size = args[args.len() - 2u64]
+                priv_rel = args[args.len() - 1u64]
+            }
+            args.clear()
+        } else {
+            let .Some((val, next_p)) = cff_dict_read_int(b, p, td_e) else { break }
+            args.push(val)
+            p = next_p
+        }
+    }
+
+    if charstrings_rel <= 0 { return .None }
+    let charstrings_off = cff_off + charstrings_rel.to_u64()
+    if charstrings_off + 2u64 > cff_end { return .None }
+    let num_glyphs = be_u16(b, charstrings_off)
+
+    // Optional Private DICT -> Local Subr INDEX (op 19, offset relative to Private DICT)
+    let local_subrs_off: u64 = 0u64
+    if priv_size > 0 && priv_rel > 0 {
+        let priv_off = cff_off + priv_rel.to_u64()
+        let priv_end = priv_off + priv_size.to_u64()
+        if priv_end <= cff_end {
+            args.clear()
+            let pp = priv_off
+            while pp < priv_end {
+                let byte0 = b[pp]
+                if byte0 <= 21u8 {
+                    pp += 1u64
+                    let op: u16 = if byte0 == 12u8 {
+                        if pp >= priv_end { break }
+                        let sub = b[pp].to_u16()
+                        pp += 1u64
+                        0x0C00u16 | sub
+                    } else {
+                        byte0.to_u16()
+                    }
+                    if op == 19u16 && !args.is_empty() {
+                        let sub_rel = args[args.len() - 1u64]
+                        if sub_rel > 0 && priv_off + sub_rel.to_u64() + 2u64 <= cff_end {
+                            local_subrs_off = priv_off + sub_rel.to_u64()
+                        }
+                    }
+                    args.clear()
+                } else {
+                    let .Some((val, next_p)) = cff_dict_read_int(b, pp, priv_end) else { break }
+                    args.push(val)
+                    pp = next_p
+                }
+            }
+        }
+    }
+
+    .Some(CffInfo {
+        charstrings_off
+        global_subrs_off
+        local_subrs_off
+        num_glyphs
+    })
+}
+
+priv struct CffPathState {
+    cx: f32
+    cy: f32
+    have_width: bool
+    num_stems: u64
+    ended: bool
+    stack: Vec<f32>
+    cur_pts: Vec<CurvePoint>
+    contours: Vec<Contour>
+}
+
+priv fn cff_finish_contour(mut st: CffPathState) {
+    if st.cur_pts.len() >= 2u64 {
+        let pts = move st.cur_pts
+        st.cur_pts = []
+        st.contours.push(Contour { points: move pts })
+    } else {
+        st.cur_pts.clear()
+    }
+}
+
+priv fn cff_move_to(mut st: CffPathState, dx: f32, dy: f32) {
+    cff_finish_contour(mut st)
+    st.cx += dx
+    st.cy += dy
+    st.cur_pts.push(CurvePoint { x: st.cx, y: st.cy, on_curve: true })
+}
+
+priv fn cff_line_to(mut st: CffPathState, dx: f32, dy: f32) {
+    st.cx += dx
+    st.cy += dy
+    st.cur_pts.push(CurvePoint { x: st.cx, y: st.cy, on_curve: true })
+}
+
+/// Flatten a cubic Bézier curve `(x0, y0) -> (c1) -> (c2) -> (x3, y3)` into 8 on-curve segments.
+priv fn cff_cubic_to(mut st: CffPathState, dx1: f32, dy1: f32, dx2: f32, dy2: f32, dx3: f32, dy3: f32) {
+    let x0 = st.cx
+    let y0 = st.cy
+    let c1x = x0 + dx1
+    let c1y = y0 + dy1
+    let c2x = c1x + dx2
+    let c2y = c1y + dy2
+    let x3 = c2x + dx3
+    let y3 = c2y + dy3
+
+    let steps: u64 = 8u64
+    for i in 1..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let mt = 1.0 - t
+        let mt2 = mt * mt
+        let t2 = t * t
+        let nx = mt2 * mt * x0 + 3.0 * mt2 * t * c1x + 3.0 * mt * t2 * c2x + t2 * t * x3
+        let ny = mt2 * mt * y0 + 3.0 * mt2 * t * c1y + 3.0 * mt * t2 * c2y + t2 * t * y3
+        st.cur_pts.push(CurvePoint { x: nx, y: ny, on_curve: true })
+    }
+    st.cx = x3
+    st.cy = y3
+}
+
+/// Execute Type 2 CharString bytecode slice `b[cs_start..cs_end]` (with bounded subroutine recursion).
+priv fn cff_exec_charstring(face: FontFace, cs_start: u64, cs_end: u64, mut st: CffPathState, depth: u64) {
+    if depth > 10u64 || st.ended { return }
+    let b = face.data.view_of()
+    let cff_end = face.cff_offset + face.cff_len
+    let pos = cs_start
+
+    while pos < cs_end && !st.ended {
+        let b0 = b[pos]
+        pos += 1u64
+
+        // Type 2 number encodings
+        if b0 >= 32u8 && b0 <= 246u8 {
+            st.stack.push((b0.to_i64() - 139).to_f32())
+            continue
+        }
+        if b0 >= 247u8 && b0 <= 250u8 {
+            if pos >= cs_end { break }
+            let b1 = b[pos].to_i64()
+            pos += 1u64
+            st.stack.push(((b0.to_i64() - 247) * 256 + b1 + 108).to_f32())
+            continue
+        }
+        if b0 >= 251u8 && b0 <= 254u8 {
+            if pos >= cs_end { break }
+            let b1 = b[pos].to_i64()
+            pos += 1u64
+            st.stack.push((-(b0.to_i64() - 251) * 256 - b1 - 108).to_f32())
+            continue
+        }
+        if b0 == 28u8 {
+            if pos + 2u64 > cs_end { break }
+            st.stack.push(be_i16(b, pos).to_f32())
+            pos += 2u64
+            continue
+        }
+        if b0 == 255u8 {
+            if pos + 4u64 > cs_end { break }
+            let u = be_u32(b, pos).to_i64()
+            let signed = if u >= 2147483648 { u - 4294967296 } else { u }
+            st.stack.push(signed.to_f32() / 65536.0)
+            pos += 4u64
+            continue
+        }
+
+        // Type 2 operators
+        let n = st.stack.len()
+        if b0 == 1u8 || b0 == 3u8 || b0 == 18u8 || b0 == 23u8 {
+            // hstem, vstem, hstemhm, vstemhm
+            if !st.have_width && (n % 2u64) == 1u64 { st.have_width = true }
+            st.num_stems += n / 2u64
+            st.stack.clear()
+        } else if b0 == 19u8 || b0 == 20u8 {
+            // hintmask, cntrmask
+            if n > 0u64 {
+                if !st.have_width && (n % 2u64) == 1u64 { st.have_width = true }
+                st.num_stems += n / 2u64
+            }
+            st.stack.clear()
+            let mask_bytes = (st.num_stems + 7u64) / 8u64
+            pos += mask_bytes
+        } else if b0 == 21u8 {
+            // rmoveto: [width?] dx dy
+            let idx: u64 = if !st.have_width && n == 3u64 { st.have_width = true; 1u64 } else { 0u64 }
+            if idx + 2u64 <= n {
+                cff_move_to(mut st, st.stack[idx], st.stack[idx + 1u64])
+            }
+            st.stack.clear()
+        } else if b0 == 22u8 {
+            // hmoveto: [width?] dx
+            let idx: u64 = if !st.have_width && n == 2u64 { st.have_width = true; 1u64 } else { 0u64 }
+            if idx < n {
+                cff_move_to(mut st, st.stack[idx], 0.0)
+            }
+            st.stack.clear()
+        } else if b0 == 4u8 {
+            // vmoveto: [width?] dy
+            let idx: u64 = if !st.have_width && n == 2u64 { st.have_width = true; 1u64 } else { 0u64 }
+            if idx < n {
+                cff_move_to(mut st, 0.0, st.stack[idx])
+            }
+            st.stack.clear()
+        } else if b0 == 5u8 {
+            // rlineto: (dx dy)+
+            let i: u64 = 0u64
+            while i + 2u64 <= n {
+                cff_line_to(mut st, st.stack[i], st.stack[i + 1u64])
+                i += 2u64
+            }
+            st.stack.clear()
+        } else if b0 == 6u8 {
+            // hlineto: dx (dy dx)*
+            let horiz = true
+            for i in 0..n {
+                if horiz {
+                    cff_line_to(mut st, st.stack[i], 0.0)
+                } else {
+                    cff_line_to(mut st, 0.0, st.stack[i])
+                }
+                horiz = !horiz
+            }
+            st.stack.clear()
+        } else if b0 == 7u8 {
+            // vlineto: dy (dx dy)*
+            let horiz = false
+            for i in 0..n {
+                if horiz {
+                    cff_line_to(mut st, st.stack[i], 0.0)
+                } else {
+                    cff_line_to(mut st, 0.0, st.stack[i])
+                }
+                horiz = !horiz
+            }
+            st.stack.clear()
+        } else if b0 == 8u8 {
+            // rrcurveto: (dx1 dy1 dx2 dy2 dx3 dy3)+
+            let i: u64 = 0u64
+            while i + 6u64 <= n {
+                cff_cubic_to(
+                    mut st
+                    st.stack[i]
+                    st.stack[i + 1u64]
+                    st.stack[i + 2u64]
+                    st.stack[i + 3u64]
+                    st.stack[i + 4u64]
+                    st.stack[i + 5u64]
+                )
+                i += 6u64
+            }
+            st.stack.clear()
+        } else if b0 == 24u8 {
+            // rcurveline: (dx1..dy3)+ dx dy
+            let i: u64 = 0u64
+            while i + 8u64 <= n {
+                cff_cubic_to(
+                    mut st
+                    st.stack[i]
+                    st.stack[i + 1u64]
+                    st.stack[i + 2u64]
+                    st.stack[i + 3u64]
+                    st.stack[i + 4u64]
+                    st.stack[i + 5u64]
+                )
+                i += 6u64
+            }
+            if i + 2u64 <= n {
+                cff_line_to(mut st, st.stack[i], st.stack[i + 1u64])
+            }
+            st.stack.clear()
+        } else if b0 == 25u8 {
+            // rlinecurve: (dx dy)+ dx1..dy3
+            let i: u64 = 0u64
+            while i + 8u64 <= n {
+                cff_line_to(mut st, st.stack[i], st.stack[i + 1u64])
+                i += 2u64
+            }
+            if i + 6u64 <= n {
+                cff_cubic_to(
+                    mut st
+                    st.stack[i]
+                    st.stack[i + 1u64]
+                    st.stack[i + 2u64]
+                    st.stack[i + 3u64]
+                    st.stack[i + 4u64]
+                    st.stack[i + 5u64]
+                )
+            }
+            st.stack.clear()
+        } else if b0 == 26u8 {
+            // vvcurveto: dx1? (dy1 dx2 dy2 dy3)+
+            let i: u64 = 0u64
+            let dx1: f32 = 0.0
+            if (n % 4u64) == 1u64 {
+                dx1 = st.stack[0u64]
+                i = 1u64
+            }
+            while i + 4u64 <= n {
+                cff_cubic_to(mut st, dx1, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], 0.0, st.stack[i + 3u64])
+                dx1 = 0.0
+                i += 4u64
+            }
+            st.stack.clear()
+        } else if b0 == 27u8 {
+            // hhcurveto: dy1? (dx1 dx2 dy2 dx3)+
+            let i: u64 = 0u64
+            let dy1: f32 = 0.0
+            if (n % 4u64) == 1u64 {
+                dy1 = st.stack[0u64]
+                i = 1u64
+            }
+            while i + 4u64 <= n {
+                cff_cubic_to(mut st, st.stack[i], dy1, st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], 0.0)
+                dy1 = 0.0
+                i += 4u64
+            }
+            st.stack.clear()
+        } else if b0 == 30u8 || b0 == 31u8 {
+            // vhcurveto (30) / hvcurveto (31)
+            let start_vert = b0 == 30u8
+            let i: u64 = 0u64
+            while i + 4u64 <= n {
+                let rem = n - i
+                let last_extra: f32 = if rem == 5u64 { st.stack[i + 4u64] } else { 0.0 }
+                if start_vert {
+                    cff_cubic_to(mut st, 0.0, st.stack[i], st.stack[i + 1u64], st.stack[i + 2u64], st.stack[i + 3u64], last_extra)
+                } else {
+                    cff_cubic_to(mut st, st.stack[i], 0.0, st.stack[i + 1u64], st.stack[i + 2u64], last_extra, st.stack[i + 3u64])
+                }
+                i += if rem == 5u64 { 5u64 } else { 4u64 }
+                start_vert = !start_vert
+            }
+            st.stack.clear()
+        } else if b0 == 10u8 || b0 == 29u8 {
+            // callsubr (10) / callgsubr (29)
+            if n > 0u64 {
+                let raw_idx = (st.stack.pop() ?? 0.0).to_i64()
+                let sub_idx_off = if b0 == 10u8 { face.cff_local_subrs_off } else { face.cff_global_subrs_off }
+                if sub_idx_off > 0u64 && sub_idx_off + 2u64 <= cff_end {
+                    let scount = be_u16(b, sub_idx_off).to_u64()
+                    let actual = raw_idx + cff_subr_bias(scount)
+                    if actual >= 0 && actual.to_u64() < scount {
+                        if cff_index_item(b, sub_idx_off, cff_end, actual.to_u64()) is .Some((ss, se)) {
+                            cff_exec_charstring(face, ss, se, mut st, depth + 1u64)
+                        }
+                    }
+                }
+            }
+        } else if b0 == 11u8 {
+            // return from subroutine
+            return
+        } else if b0 == 14u8 {
+            // endchar
+            cff_finish_contour(mut st)
+            st.ended = true
+            st.stack.clear()
+            return
+        } else if b0 == 12u8 {
+            // Two-byte escape operators (handle flex variants cleanly, ignore arithmetic/others)
+            if pos >= cs_end { break }
+            let op2 = b[pos]
+            pos += 1u64
+            if op2 == 35u8 && n >= 12u64 {
+                // flex: dx1..dy6 fd
+                cff_cubic_to(mut st, st.stack[0u64], st.stack[1u64], st.stack[2u64], st.stack[3u64], st.stack[4u64], st.stack[5u64])
+                cff_cubic_to(mut st, st.stack[6u64], st.stack[7u64], st.stack[8u64], st.stack[9u64], st.stack[10u64], st.stack[11u64])
+            } else if op2 == 34u8 && n >= 7u64 {
+                // hflex
+                cff_cubic_to(mut st, st.stack[0u64], 0.0, st.stack[1u64], st.stack[2u64], st.stack[3u64], 0.0)
+                cff_cubic_to(mut st, st.stack[4u64], 0.0, st.stack[5u64], -st.stack[2u64], st.stack[6u64], 0.0)
+            }
+            st.stack.clear()
+        } else {
+            st.stack.clear()
+        }
+    }
+}
+
+/// Extract a vector outline from an OpenType CFF (`CFF `) face for glyph `gid`.
+priv fn cff_glyph_outline(face: FontFace, gid: u16) -> Option<GlyphOutline> {
+    if !face.is_cff || face.cff_charstrings_off == 0u64 { return .None }
+    let b = face.data.view_of()
+    let cff_end = face.cff_offset + face.cff_len
+    let .Some((cs_s, cs_e)) = cff_index_item(b, face.cff_charstrings_off, cff_end, gid.to_u64()) else {
+        return .None
+    }
+
+    let st = CffPathState {
+        cx: 0.0
+        cy: 0.0
+        have_width: false
+        num_stems: 0u64
+        ended: false
+        stack: Vec.with_capacity<f32>(48u64)
+        cur_pts: []
+        contours: []
+    }
+    cff_exec_charstring(face, cs_s, cs_e, mut st, 0u64)
+    cff_finish_contour(mut st)
+    if st.contours.is_empty() { return .None }
+
+    // Compute exact bounding box over all flattened outline points
+    let first = true
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for c in st.contours {
+        for p in c.points {
+            if first {
+                min_x = p.x
+                max_x = p.x
+                min_y = p.y
+                max_y = p.y
+                first = false
+            } else {
+                if p.x < min_x { min_x = p.x }
+                if p.x > max_x { max_x = p.x }
+                if p.y < min_y { min_y = p.y }
+                if p.y > max_y { max_y = p.y }
+            }
+        }
+    }
+    if first { return .None }
+
+    .Some(GlyphOutline {
+        x_min: (min_x - 1.0).to_i64().to_i16()
+        y_min: (min_y - 1.0).to_i64().to_i16()
+        x_max: (max_x + 1.0).to_i64().to_i16()
+        y_max: (max_y + 1.0).to_i64().to_i16()
+        contours: move st.contours
+    })
+}

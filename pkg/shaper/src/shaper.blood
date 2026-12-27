@@ -1,4 +1,4 @@
-/// Unicode BiDi run segmentation, line-break opportunities, and kerned glyph shaping (`crimson.shaper`).
+/// Unicode BiDi run segmentation, UAX #14 line breaking, OpenType GSUB ligatures & GPOS/kern shaping (`crimson.shaper`).
 namespace crimson.shaper
 
 @derive(Copy, Eq, Show)
@@ -13,6 +13,7 @@ pub struct ShapedGlyph {
     pub x_offset: f32
     pub x_advance: f32
     pub cluster_byte: u64
+    pub glyph_id: u16 = 0u16
 }
 
 pub struct ShapedRun {
@@ -21,43 +22,224 @@ pub struct ShapedRun {
     pub total_advance: f32
 }
 
-/// Classify whether a Unicode scalar belongs to strong RTL scripts (Hebrew/Arabic/Syriac/Thaana).
-pub fn is_rtl_codepoint(cp: u32) -> bool {
-    (cp >= 0x0590u32 && cp <= 0x08FFu32) || (cp >= 0xFB1Du32 && cp <= 0xFEFFu32)
+/// Look up OpenType `GPOS` Format 1 / Format 2 horizontal pair kerning in CSS pixels.
+pub fn gpos_kern_px(face: crimson.font.FontFace, left_gid: u16, right_gid: u16, size_px: f32) -> f32 {
+    let ku = face.gpos_kern_units(left_gid, right_gid)
+    if ku == 0i16 { return 0.0 }
+    ku.to_f32() * face.scale_for_px(size_px)
 }
 
-/// Detect dominant base direction of `text` per UAX #9 P2/P3 first strong character rule.
-pub fn detect_direction(text: str) -> TextDirection {
-    for cp in text.chars() {
-        let c: u32 = cp + 0u32
-        if is_rtl_codepoint(c) { return .Rtl }
-        if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) { return .Ltr }
+/// Look up an OpenType `GSUB` Lookup Type 4 ligature matching a prefix of `gids`.
+/// Returns `.Some((ligature_gid, consumed_count))` when a ligature matches.
+pub fn gsub_ligature_match(face: crimson.font.FontFace, gids: [u16]) -> Option<(u16, u64)> {
+    face.gsub_ligature_gid(gids)
+}
+
+/// Match common Latin typographic ligature sequences (`ffi`, `ffl`, `fi`, `fl`) starting at `idx`.
+/// Returns `.Some((unicode_ligature_cp, consumed_count))` if matched.
+priv fn match_common_latin_ligature(cps: [u32], idx: u64) -> Option<(u32, u64)> {
+    let n = cps.len()
+    if idx + 1u64 >= n || cps[idx] != 102u32 { return .None } // must start with 'f'
+    if idx + 2u64 < n && cps[idx + 1u64] == 102u32 {
+        if cps[idx + 2u64] == 105u32 { return .Some((0xFB03u32, 3u64)) } // ffi
+        if cps[idx + 2u64] == 108u32 { return .Some((0xFB04u32, 3u64)) } // ffl
     }
-    .Ltr
+    if cps[idx + 1u64] == 105u32 { return .Some((0xFB01u32, 2u64)) } // fi
+    if cps[idx + 1u64] == 108u32 { return .Some((0xFB02u32, 2u64)) } // fl
+    .None
 }
 
-/// Shape `text` into positioned `ShapedGlyph` entries honoring TrueType pair kerning (`kern`).
-pub fn shape_run(text: str, fonts: crimson.font.FontSet, spec: crimson.core.FontSpec) -> ShapedRun {
-    let dir = detect_direction(text)
+priv fn shape_with_face(
+    face: crimson.font.FontFace
+    cps: [u32]
+    byte_offs: [u64]
+    fonts: crimson.font.FontSet
+    spec: crimson.core.FontSpec
+    dir: TextDirection
+) -> ShapedRun {
+    let n = cps.len()
+    let raw_gids: Vec<u16> = Vec.with_capacity<u16>(n)
+    for i in 0..n {
+        raw_gids.push(face.glyph_id(cps[i]))
+    }
+    let scale = face.scale_for_px(spec.size_px)
     let glyphs: Vec<ShapedGlyph> = []
     let total: f32 = 0.0
-    let prev_cp: u32 = 0u32
-    let byte_off: u64 = 0u64
-    for cp in text.chars() {
-        let c: u32 = cp + 0u32
-        let kern = if prev_cp != 0u32 { fonts.kern_advance_px(prev_cp, c, spec) } else { 0.0 }
-        let adv = fonts.glyph_advance_px(c, spec) + kern
+    let prev_gid: u16 = 0u16
+    let has_prev = false
+    let i: u64 = 0u64
+
+    while i < n {
+        let cluster_byte = byte_offs[i]
+        let out_cp = cps[i]
+        let out_gid = raw_gids[i]
+        let consumed: u64 = 1u64
+        let is_ligature = false
+
+        // 1. OpenType GSUB Lookup Type 4 ligature substitution
+        if face.gsub_len >= 10u64 && i + 1u64 < n {
+            if face.gsub_ligature_gid(raw_gids[i..n]) is .Some((lgid, cnt)) {
+                out_gid = lgid
+                consumed = cnt
+                is_ligature = true
+                if match_common_latin_ligature(cps, i) is .Some((lcp, lcnt)) {
+                    if lcnt == cnt { out_cp = lcp }
+                }
+            }
+        }
+        // 2. Fallback common Latin ligature (`ffi`, `ffl`, `fi`, `fl`) when mapped in face `cmap`
+        if !is_ligature && i + 1u64 < n {
+            if match_common_latin_ligature(cps, i) is .Some((lcp, lcnt)) {
+                let lgid = face.glyph_id(lcp)
+                if lgid != 0u16 {
+                    out_cp = lcp
+                    out_gid = lgid
+                    consumed = lcnt
+                    is_ligature = true
+                }
+            }
+        }
+
+        let kern: f32 = if has_prev && out_gid != 0u16 && prev_gid != 0u16 {
+            let ku = face.kern_units(prev_gid, out_gid)
+            if ku != 0i16 { ku.to_f32() * scale } else { 0.0 }
+        } else {
+            0.0
+        }
+
+        let base_adv: f32 = if is_ligature {
+            face.advance_px_for_gid(out_gid, spec.size_px)
+        } else {
+            fonts.glyph_advance_px(out_cp, spec)
+        }
+        let adv = base_adv + kern
         glyphs.push(ShapedGlyph {
-            codepoint: c
+            codepoint: out_cp
             x_offset: total + kern
             x_advance: adv
-            cluster_byte: byte_off
+            cluster_byte
+            glyph_id: out_gid
         })
         total += adv
-        prev_cp = c
-        byte_off += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+        prev_gid = out_gid
+        has_prev = true
+        i += consumed
+    }
+
+    ShapedRun { direction: dir, glyphs: move glyphs, total_advance: total }
+}
+
+/// Shape `text` into positioned `ShapedGlyph` entries honoring TrueType `kern` / OpenType `GPOS`
+/// pair kerning and OpenType `GSUB` Lookup Type 4 / common Latin ligatures (`fi`, `fl`, `ffi`, `ffl`).
+pub fn shape_run(text: str, fonts: crimson.font.FontSet, spec: crimson.core.FontSpec) -> ShapedRun {
+    let dir = detect_direction(text)
+    let cps: Vec<u32> = []
+    let byte_offs: Vec<u64> = []
+    let boff: u64 = 0u64
+    for cp in text.chars() {
+        let c: u32 = cp + 0u32
+        cps.push(c)
+        byte_offs.push(boff)
+        boff += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+    }
+
+    if spec.monospace && fonts.mono is .Some(f) {
+        return shape_with_face(f, cps.view_of(), byte_offs.view_of(), fonts, spec, dir)
+    }
+    if spec.bold && fonts.bold is .Some(f) {
+        return shape_with_face(f, cps.view_of(), byte_offs.view_of(), fonts, spec, dir)
+    }
+    if spec.italic && fonts.italic is .Some(f) {
+        return shape_with_face(f, cps.view_of(), byte_offs.view_of(), fonts, spec, dir)
+    }
+    if fonts.regular is .Some(f) {
+        return shape_with_face(f, cps.view_of(), byte_offs.view_of(), fonts, spec, dir)
+    }
+    if fonts.fallback is .Some(f) {
+        return shape_with_face(f, cps.view_of(), byte_offs.view_of(), fonts, spec, dir)
+    }
+
+    // Portable fallback shaping when no font face is loaded
+    let glyphs: Vec<ShapedGlyph> = []
+    let total: f32 = 0.0
+    let n = cps.len()
+    for i in 0..n {
+        let c = cps[i]
+        let adv = fonts.glyph_advance_px(c, spec)
+        glyphs.push(ShapedGlyph {
+            codepoint: c
+            x_offset: total
+            x_advance: adv
+            cluster_byte: byte_offs[i]
+            glyph_id: 0u16
+        })
+        total += adv
     }
     ShapedRun { direction: dir, glyphs: move glyphs, total_advance: total }
+}
+
+/// Shape mixed bidirectional `text` into visually ordered `ShapedRun`s using UAX #9 BiDi
+/// segmentation & L2 reordering (reversing glyphs and mirroring brackets inside RTL runs).
+pub fn shape_bidi_runs(
+    text: str
+    fonts: crimson.font.FontSet
+    spec: crimson.core.FontSpec
+    base_dir: Option<TextDirection>
+) -> Vec<ShapedRun> {
+    let vruns = bidi_visual_runs(text, base_dir)
+    let all_cps: Vec<u32> = []
+    let all_bytes: Vec<u64> = []
+    let boff: u64 = 0u64
+    for cp in text.chars() {
+        let c: u32 = cp + 0u32
+        all_cps.push(c)
+        all_bytes.push(boff)
+        boff += if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+    }
+
+    let out: Vec<ShapedRun> = Vec.with_capacity<ShapedRun>(vruns.len())
+    for br in vruns {
+        let slice_cps: Vec<u32> = []
+        let slice_bytes: Vec<u64> = []
+        if br.direction == .Rtl {
+            // Visual order for RTL run: iterate logical characters in reverse & mirror paired brackets (L4)
+            let idx = br.end_char
+            while idx > br.start_char {
+                idx -= 1u64
+                slice_cps.push(bidi_mirror_codepoint(all_cps[idx]))
+                slice_bytes.push(all_bytes[idx])
+            }
+        } else {
+            for idx in br.start_char..br.end_char {
+                slice_cps.push(all_cps[idx])
+                slice_bytes.push(all_bytes[idx])
+            }
+        }
+
+        let shaped: ShapedRun = if spec.monospace && fonts.mono is .Some(f) {
+            shape_with_face(f, slice_cps.view_of(), slice_bytes.view_of(), fonts, spec, br.direction)
+        } else if spec.bold && fonts.bold is .Some(f) {
+            shape_with_face(f, slice_cps.view_of(), slice_bytes.view_of(), fonts, spec, br.direction)
+        } else if spec.italic && fonts.italic is .Some(f) {
+            shape_with_face(f, slice_cps.view_of(), slice_bytes.view_of(), fonts, spec, br.direction)
+        } else if fonts.regular is .Some(f) {
+            shape_with_face(f, slice_cps.view_of(), slice_bytes.view_of(), fonts, spec, br.direction)
+        } else if fonts.fallback is .Some(f) {
+            shape_with_face(f, slice_cps.view_of(), slice_bytes.view_of(), fonts, spec, br.direction)
+        } else {
+            let gs: Vec<ShapedGlyph> = []
+            let tot: f32 = 0.0
+            for j in 0..slice_cps.len() {
+                let c = slice_cps[j]
+                let adv = fonts.glyph_advance_px(c, spec)
+                gs.push(ShapedGlyph { codepoint: c, x_offset: tot, x_advance: adv, cluster_byte: slice_bytes[j], glyph_id: 0u16 })
+                tot += adv
+            }
+            ShapedRun { direction: br.direction, glyphs: move gs, total_advance: tot }
+        }
+        out.push(move shaped)
+    }
+    out
 }
 
 test "shaper detects LTR/RTL direction and produces monotonic glyph advances" {
