@@ -1,0 +1,854 @@
+/// 2D affine transforms, adaptive Bézier/arc/ellipse/round-rect path tessellation,
+/// dashed polyline splitting, thick stroke-to-polygon expansion (caps + joins), and
+/// 4x vertical-supersampled analytical scanline polygon rasterization (`crimson.canvas`).
+namespace crimson.canvas
+
+@derive(Copy, Eq, Show)
+pub enum LineCap {
+    Butt
+    Round
+    Square
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineJoin {
+    Miter
+    Round
+    Bevel
+}
+
+@derive(Copy, Eq, Show)
+pub enum FillRule {
+    NonZero
+    EvenOdd
+}
+
+/// 2D affine transform matrix `[a, b, c, d, e, f]`:
+/// `x' = a*x + c*y + e`, `y' = b*x + d*y + f` (exact HTML5 Canvas2D convention).
+@derive(Copy, Eq, Show)
+pub struct Affine2D {
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+}
+
+pub fn Affine2D.identity() -> Affine2D {
+    Affine2D {}
+}
+
+pub fn Affine2D.apply(m: Affine2D, x: f32, y: f32) -> (f32, f32) {
+    (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+pub fn Affine2D.multiply(m1: Affine2D, m2: Affine2D) -> Affine2D {
+    Affine2D {
+        a: m1.a * m2.a + m1.c * m2.b
+        b: m1.b * m2.a + m1.d * m2.b
+        c: m1.a * m2.c + m1.c * m2.d
+        d: m1.b * m2.c + m1.d * m2.d
+        e: m1.a * m2.e + m1.c * m2.f + m1.e
+        f: m1.b * m2.e + m1.d * m2.f + m1.f
+    }
+}
+
+pub fn Affine2D.invert(m: Affine2D) -> Option<Affine2D> {
+    let det = m.a * m.d - m.b * m.c
+    let adet = if det < 0.0 { -det } else { det }
+    if adet < 0.000001 { return .None }
+    let inv = 1.0 / det
+    .Some(Affine2D {
+        a: m.d * inv
+        b: -m.b * inv
+        c: -m.c * inv
+        d: m.a * inv
+        e: (m.c * m.f - m.d * m.e) * inv
+        f: (m.b * m.e - m.a * m.f) * inv
+    })
+}
+
+pub fn Affine2D.is_translation_only(m: Affine2D) -> bool {
+    let da = if m.a - 1.0 < 0.0 { -(m.a - 1.0) } else { m.a - 1.0 }
+    let dd = if m.d - 1.0 < 0.0 { -(m.d - 1.0) } else { m.d - 1.0 }
+    let ab = if m.b < 0.0 { -m.b } else { m.b }
+    let ac = if m.c < 0.0 { -m.c } else { m.c }
+    da < 0.0001 && dd < 0.0001 && ab < 0.0001 && ac < 0.0001
+}
+
+pub fn Affine2D.is_axis_aligned(m: Affine2D) -> bool {
+    let ab = if m.b < 0.0 { -m.b } else { m.b }
+    let ac = if m.c < 0.0 { -m.c } else { m.c }
+    ab < 0.0001 && ac < 0.0001 && m.a > 0.0 && m.d > 0.0
+}
+
+pub fn Affine2D.max_scale(m: Affine2D) -> f32 {
+    let sx = std.f32.sqrt(m.a * m.a + m.b * m.b)
+    let sy = std.f32.sqrt(m.c * m.c + m.d * m.d)
+    crimson.core.max_f32(sx, sy)
+}
+
+pub fn Affine2D.avg_scale(m: Affine2D) -> f32 {
+    let sx = std.f32.sqrt(m.a * m.a + m.b * m.b)
+    let sy = std.f32.sqrt(m.c * m.c + m.d * m.d)
+    (sx + sy) * 0.5
+}
+
+@derive(Copy, Eq, Show)
+pub struct PathPoint {
+    pub x: f32
+    pub y: f32
+    pub move_cmd: bool = false
+    pub close_cmd: bool = false
+}
+
+@derive(Copy)
+priv struct CanvasEdge {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+}
+
+@derive(Copy)
+priv struct Crossing {
+    x: f32
+    dir: i32
+}
+
+@derive(Copy)
+priv struct SubpathPoly {
+    pts_start: u64
+    pts_len: u64
+    closed: bool
+}
+
+@inline
+priv fn cv_abs(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// Adaptive de Casteljau quadratic Bézier flattening into pixel-space `path` points.
+priv fn flatten_quad_rec(
+    mut path: Vec<PathPoint>
+    x0: f32
+    y0: f32
+    cx: f32
+    cy: f32
+    x1: f32
+    y1: f32
+    depth: u32
+) {
+    let err = cv_abs(x0 - 2.0 * cx + x1) + cv_abs(y0 - 2.0 * cy + y1)
+    if depth >= 10u32 || err <= 0.35 {
+        path.push(PathPoint { x: x1, y: y1, move_cmd: false, close_cmd: false })
+        return
+    }
+    let q0x = (x0 + cx) * 0.5
+    let q0y = (y0 + cy) * 0.5
+    let q1x = (cx + x1) * 0.5
+    let q1y = (cy + y1) * 0.5
+    let mx = (q0x + q1x) * 0.5
+    let my = (q0y + q1y) * 0.5
+    flatten_quad_rec(mut path, x0, y0, q0x, q0y, mx, my, depth + 1u32)
+    flatten_quad_rec(mut path, mx, my, q1x, q1y, x1, y1, depth + 1u32)
+}
+
+/// Adaptive de Casteljau cubic Bézier flattening into pixel-space `path` points.
+priv fn flatten_cubic_rec(
+    mut path: Vec<PathPoint>
+    x0: f32
+    y0: f32
+    c1x: f32
+    c1y: f32
+    c2x: f32
+    c2y: f32
+    x1: f32
+    y1: f32
+    depth: u32
+) {
+    let d1 = cv_abs(3.0 * c1x - 2.0 * x0 - x1) + cv_abs(3.0 * c1y - 2.0 * y0 - y1)
+    let d2 = cv_abs(3.0 * c2x - x0 - 2.0 * x1) + cv_abs(3.0 * c2y - y0 - 2.0 * y1)
+    let err = crimson.core.max_f32(d1, d2)
+    if depth >= 10u32 || err <= 0.7 {
+        path.push(PathPoint { x: x1, y: y1, move_cmd: false, close_cmd: false })
+        return
+    }
+    let m01x = (x0 + c1x) * 0.5
+    let m01y = (y0 + c1y) * 0.5
+    let m12x = (c1x + c2x) * 0.5
+    let m12y = (c1y + c2y) * 0.5
+    let m23x = (c2x + x1) * 0.5
+    let m23y = (c2y + y1) * 0.5
+    let l2x = (m01x + m12x) * 0.5
+    let l2y = (m01y + m12y) * 0.5
+    let r1x = (m12x + m23x) * 0.5
+    let r1y = (m12y + m23y) * 0.5
+    let midx = (l2x + r1x) * 0.5
+    let midy = (l2y + r1y) * 0.5
+    flatten_cubic_rec(mut path, x0, y0, m01x, m01y, l2x, l2y, midx, midy, depth + 1u32)
+    flatten_cubic_rec(mut path, midx, midy, r1x, r1y, m23x, m23y, x1, y1, depth + 1u32)
+}
+
+/// Append a rotated elliptical arc (or circle arc when `rx == ry` and `rotation == 0`) to `path`.
+priv fn append_ellipse_arc(
+    mut path: Vec<PathPoint>
+    mat: Affine2D
+    cx: f32
+    cy: f32
+    rx: f32
+    ry: f32
+    rotation: f32
+    start_angle: f32
+    end_angle: f32
+    ccw: bool
+) {
+    if rx < 0.0 || ry < 0.0 { return }
+    let two_pi = std.f64.PI * 2.0
+    let sa = start_angle.to_f64()
+    let ea = end_angle.to_f64()
+    let delta = ea - sa
+    let sweep: f64 = if !ccw && delta >= two_pi {
+        two_pi
+    } else if ccw && delta <= -two_pi {
+        -two_pi
+    } else {
+        let q = std.f64.floor(delta / two_pi)
+        let rem = delta - q * two_pi
+        if !ccw {
+            if rem <= 0.0 && delta > 0.0 { two_pi } else if rem < 0.0 { rem + two_pi } else { rem }
+        } else {
+            let neg = if rem > 0.0 { rem - two_pi } else { rem }
+            if neg >= 0.0 && delta < 0.0 { -two_pi } else { neg }
+        }
+    }
+
+    let max_r = crimson.core.max_f32(rx, ry) * crimson.core.max_f32(1.0, mat.max_scale())
+    let abs_sweep = if sweep < 0.0 { -sweep } else { sweep }
+    let raw_steps = std.f64.ceil(abs_sweep * std.f32.sqrt(crimson.core.max_f32(1.0, max_r)).to_f64() * 1.6).to_u64()
+    let steps = if raw_steps < 8u64 { 8u64 } else if raw_steps > 256u64 { 256u64 } else { raw_steps }
+
+    let cos_rot = std.f64.cos(rotation.to_f64())
+    let sin_rot = std.f64.sin(rotation.to_f64())
+    let rx_d = rx.to_f64()
+    let ry_d = ry.to_f64()
+    let cx_d = cx.to_f64()
+    let cy_d = cy.to_f64()
+
+    let is_first_move = path.is_empty()
+    let i: u64 = 0u64
+    while i <= steps {
+        let ang = sa + sweep * (i.to_f64() / steps.to_f64())
+        let lx = rx_d * std.f64.cos(ang)
+        let ly = ry_d * std.f64.sin(ang)
+        let wx = (cx_d + lx * cos_rot - ly * sin_rot).to_f32()
+        let wy = (cy_d + lx * sin_rot + ly * cos_rot).to_f32()
+        let (px, py) = mat.apply(wx, wy)
+        path.push(PathPoint {
+            x: px
+            y: py
+            move_cmd: i == 0u64 && is_first_move
+            close_cmd: false
+        })
+        i += 1u64
+    }
+}
+
+/// Extract closed fill edges from `path` (implicitly closing each open subpath per HTML5 Canvas spec).
+priv fn extract_fill_edges(path: Vec<PathPoint>) -> Vec<CanvasEdge> {
+    let edges: Vec<CanvasEdge> = []
+    let n = path.len()
+    if n < 2u64 { return edges }
+    let sub_start_x = path[0u64].x
+    let sub_start_y = path[0u64].y
+    let prev_x = sub_start_x
+    let prev_y = sub_start_y
+    let sub_count: u64 = 1u64
+
+    let i: u64 = 1u64
+    while i < n {
+        let pt = path[i]
+        if pt.move_cmd {
+            if sub_count >= 2u64 && (cv_abs(prev_x - sub_start_x) > 0.0001 || cv_abs(prev_y - sub_start_y) > 0.0001) {
+                if cv_abs(sub_start_y - prev_y) > 0.00001 {
+                    edges.push(CanvasEdge { x0: prev_x, y0: prev_y, x1: sub_start_x, y1: sub_start_y })
+                }
+            }
+            sub_start_x = pt.x
+            sub_start_y = pt.y
+            prev_x = pt.x
+            prev_y = pt.y
+            sub_count = 1u64
+        } else {
+            if cv_abs(pt.y - prev_y) > 0.00001 {
+                edges.push(CanvasEdge { x0: prev_x, y0: prev_y, x1: pt.x, y1: pt.y })
+            }
+            prev_x = pt.x
+            prev_y = pt.y
+            sub_count += 1u64
+        }
+        i += 1u64
+    }
+    if sub_count >= 2u64 && (cv_abs(prev_x - sub_start_x) > 0.0001 || cv_abs(prev_y - sub_start_y) > 0.0001) {
+        if cv_abs(sub_start_y - prev_y) > 0.00001 {
+            edges.push(CanvasEdge { x0: prev_x, y0: prev_y, x1: sub_start_x, y1: sub_start_y })
+        }
+    }
+    edges
+}
+
+/// Emit a closed convex/simple polygon ring `(xs, ys)` into `edges` with consistent CCW winding
+/// so overlapping stroke caps/joins/segments never cancel under NonZero winding.
+priv fn emit_poly_edges(mut edges: Vec<CanvasEdge>, pts_x: Vec<f32>, pts_y: Vec<f32>) {
+    let n = pts_x.len()
+    if n < 3u64 { return }
+    // Ensure consistent positive signed area (clockwise in Y-down) so union parts reinforce
+    let area2: f32 = 0.0
+    let k: u64 = 0u64
+    while k < n {
+        let nxt = if k + 1u64 < n { k + 1u64 } else { 0u64 }
+        area2 += pts_x[k] * pts_y[nxt] - pts_x[nxt] * pts_y[k]
+        k += 1u64
+    }
+    if cv_abs(area2) < 0.00001 { return }
+    let flip = area2 < 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let j = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let ax = if flip { pts_x[j] } else { pts_x[i] }
+        let ay = if flip { pts_y[j] } else { pts_y[i] }
+        let bx = if flip { pts_x[i] } else { pts_x[j] }
+        let by = if flip { pts_y[i] } else { pts_y[j] }
+        if cv_abs(by - ay) > 0.00001 {
+            edges.push(CanvasEdge { x0: ax, y0: ay, x1: bx, y1: by })
+        }
+        i += 1u64
+    }
+}
+
+/// Emit a circular disk polygon centered at `(cx, cy)` with radius `r` for Round caps and joins.
+priv fn emit_disk_edges(mut edges: Vec<CanvasEdge>, cx: f32, cy: f32, r: f32) {
+    if r <= 0.1 { return }
+    let raw_s = (r * 3.5).to_u64()
+    let segs = if raw_s < 8u64 { 8u64 } else if raw_s > 48u64 { 48u64 } else { raw_s }
+    let px: Vec<f32> = Vec.with_capacity<f32>(segs)
+    let py: Vec<f32> = Vec.with_capacity<f32>(segs)
+    let two_pi = std.f64.PI * 2.0
+    let i: u64 = 0u64
+    while i < segs {
+        let ang = two_pi * (i.to_f64() / segs.to_f64())
+        px.push(cx + r * std.f64.cos(ang).to_f32())
+        py.push(cy + r * std.f64.sin(ang).to_f32())
+        i += 1u64
+    }
+    emit_poly_edges(mut edges, px, py)
+}
+
+/// Emit a single thick stroked segment quad with optional square extension at start/end.
+priv fn emit_segment_quad(
+    mut edges: Vec<CanvasEdge>
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    half_w: f32
+    ext_start: f32
+    ext_end: f32
+) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.0001 { return }
+    let tx = dx / len
+    let ty = dy / len
+    let nx = -ty * half_w
+    let ny = tx * half_w
+    let ax = x0 - tx * ext_start
+    let ay = y0 - ty * ext_start
+    let bx = x1 + tx * ext_end
+    let by = y1 + ty * ext_end
+    let qx: Vec<f32> = [ax + nx, bx + nx, bx - nx, ax - nx]
+    let qy: Vec<f32> = [ay + ny, by + ny, by - ny, ay - ny]
+    emit_poly_edges(mut edges, qx, qy)
+}
+
+/// Emit a line join polygon at vertex `(vx, vy)` between unit tangents `(t1x, t1y)` -> `(t2x, t2y)`.
+priv fn emit_line_join(
+    mut edges: Vec<CanvasEdge>
+    vx: f32
+    vy: f32
+    t1x: f32
+    t1y: f32
+    t2x: f32
+    t2y: f32
+    half_w: f32
+    join: LineJoin
+    miter_limit: f32
+) {
+    let cross = t1x * t2y - t1y * t2x
+    if cv_abs(cross) < 0.0005 { return }
+    // Outer side normals depend on turn direction
+    let sign: f32 = if cross > 0.0 { -1.0 } else { 1.0 }
+    let n1x = -t1y * sign
+    let n1y = t1x * sign
+    let n2x = -t2y * sign
+    let n2y = t2x * sign
+    let o1x = vx + n1x * half_w
+    let o1y = vy + n1y * half_w
+    let o2x = vx + n2x * half_w
+    let o2y = vy + n2y * half_w
+
+    match join {
+        .Round => {
+            emit_disk_edges(mut edges, vx, vy, half_w)
+        }
+        .Bevel => {
+            let bx: Vec<f32> = [vx, o1x, o2x]
+            let by: Vec<f32> = [vy, o1y, o2y]
+            emit_poly_edges(mut edges, bx, by)
+        }
+        .Miter => {
+            // Bisector normal & miter ratio = 1 / cos(theta/2)
+            let bnx = n1x + n2x
+            let bny = n1y + n2y
+            let bn_len = std.f32.sqrt(bnx * bnx + bny * bny)
+            if bn_len < 0.001 {
+                let fx: Vec<f32> = [vx, o1x, o2x]
+                let fy: Vec<f32> = [vy, o1y, o2y]
+                emit_poly_edges(mut edges, fx, fy)
+                return
+            }
+            let ux = bnx / bn_len
+            let uy = bny / bn_len
+            let cos_half = ux * n1x + uy * n1y
+            if cos_half > 0.001 && (1.0 / cos_half) <= miter_limit {
+                let m_dist = half_w / cos_half
+                let mx = vx + ux * m_dist
+                let my = vy + uy * m_dist
+                let qx: Vec<f32> = [vx, o1x, mx, o2x]
+                let qy: Vec<f32> = [vy, o1y, my, o2y]
+                emit_poly_edges(mut edges, qx, qy)
+            } else {
+                let fx: Vec<f32> = [vx, o1x, o2x]
+                let fy: Vec<f32> = [vy, o1y, o2y]
+                emit_poly_edges(mut edges, fx, fy)
+            }
+        }
+    }
+}
+
+/// Split an open or closed polyline `(sub_x, sub_y)` into dashed sub-polylines according to `dash_pat`.
+priv fn dash_polyline(
+    sub_x: Vec<f32>
+    sub_y: Vec<f32>
+    closed: bool
+    dash_pat: Vec<f32>
+    dash_offset: f32
+    mut out_x: Vec<f32>
+    mut out_y: Vec<f32>
+    mut out_subs: Vec<SubpathPoly>
+) {
+    let n = sub_x.len()
+    if n < 2u64 { return }
+    // HTML5 Canvas repeats an odd-length dash array once so draw/gap pairs balance
+    let pat: Vec<f32> = []
+    let total_pat: f32 = 0.0
+    for d in dash_pat {
+        let v = if d < 0.0 { 0.0 } else { d }
+        pat.push(v)
+        total_pat += v
+    }
+    if (pat.len() % 2u64) == 1u64 {
+        let pn = pat.len()
+        for i in 0..pn {
+            pat.push(pat[i])
+            total_pat += pat[i]
+        }
+    }
+    if pat.is_empty() || total_pat <= 0.0001 {
+        let start = out_x.len()
+        for i in 0..n {
+            out_x.push(sub_x[i])
+            out_y.push(sub_y[i])
+        }
+        out_subs.push(SubpathPoly { pts_start: start, pts_len: n, closed })
+        return
+    }
+
+    // Normalize initial offset into [0..total_pat)
+    let off_q = std.f64.floor((dash_offset / total_pat).to_f64()).to_f32()
+    let rem_off = dash_offset - off_q * total_pat
+    let pat_idx: u64 = 0u64
+    let pat_rem: f32 = pat[0u64]
+    while rem_off > 0.0 {
+        if rem_off >= pat_rem {
+            rem_off -= pat_rem
+            pat_idx = (pat_idx + 1u64) % pat.len()
+            pat_rem = pat[pat_idx]
+        } else {
+            pat_rem -= rem_off
+            rem_off = 0.0
+        }
+    }
+    let drawing = (pat_idx % 2u64) == 0u64
+    let cur_start = out_x.len()
+    let cur_len: u64 = 0u64
+
+    let seg_count = if closed { n } else { n - 1u64 }
+    let si: u64 = 0u64
+    while si < seg_count {
+        let x0 = sub_x[si]
+        let y0 = sub_y[si]
+        let ni = if si + 1u64 < n { si + 1u64 } else { 0u64 }
+        let x1 = sub_x[ni]
+        let y1 = sub_y[ni]
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let seg_len = std.f32.sqrt(dx * dx + dy * dy)
+        if seg_len > 0.0001 {
+            let walked: f32 = 0.0
+            while walked < seg_len - 0.0001 {
+                let left = seg_len - walked
+                let step = if pat_rem <= 0.0001 { 0.0 } else if pat_rem < left { pat_rem } else { left }
+                let t0 = walked / seg_len
+                let t1 = (walked + step) / seg_len
+                let px0 = x0 + dx * t0
+                let py0 = y0 + dy * t0
+                let px1 = x0 + dx * t1
+                let py1 = y0 + dy * t1
+                if drawing && step > 0.0 {
+                    if cur_len == 0u64 {
+                        cur_start = out_x.len()
+                        out_x.push(px0)
+                        out_y.push(py0)
+                        cur_len = 1u64
+                    }
+                    out_x.push(px1)
+                    out_y.push(py1)
+                    cur_len += 1u64
+                }
+                walked += step
+                pat_rem -= step
+                if pat_rem <= 0.0001 {
+                    if drawing && cur_len >= 2u64 {
+                        out_subs.push(SubpathPoly { pts_start: cur_start, pts_len: cur_len, closed: false })
+                    }
+                    cur_len = 0u64
+                    pat_idx = (pat_idx + 1u64) % pat.len()
+                    pat_rem = pat[pat_idx]
+                    drawing = (pat_idx % 2u64) == 0u64
+                }
+            }
+        }
+        si += 1u64
+    }
+    if drawing && cur_len >= 2u64 {
+        out_subs.push(SubpathPoly { pts_start: cur_start, pts_len: cur_len, closed: false })
+    }
+}
+
+/// Expand all subpaths in `path` into thick anti-aliased stroke polygons respecting
+/// `line_width`, `LineCap`, `LineJoin`, `miter_limit`, and dashed patterns.
+priv fn expand_stroke_to_edges(
+    path: Vec<PathPoint>
+    line_width: f32
+    cap: LineCap
+    join: LineJoin
+    miter_limit: f32
+    dash_pat: Vec<f32>
+    dash_offset: f32
+) -> Vec<CanvasEdge> {
+    let edges: Vec<CanvasEdge> = []
+    let n = path.len()
+    if n < 2u64 || line_width <= 0.0 { return edges }
+    let half_w = crimson.core.max_f32(0.5, line_width * 0.5)
+
+    // 1. Collect logical subpaths from path points
+    let raw_x: Vec<f32> = []
+    let raw_y: Vec<f32> = []
+    let subs: Vec<SubpathPoly> = []
+
+    let s_start: u64 = 0u64
+    let cur_closed = false
+    let i: u64 = 0u64
+    while i < n {
+        let pt = path[i]
+        if pt.move_cmd && i > 0u64 {
+            let s_len = raw_x.len() - s_start
+            if s_len >= 2u64 {
+                subs.push(SubpathPoly { pts_start: s_start, pts_len: s_len, closed: cur_closed })
+            }
+            s_start = raw_x.len()
+            cur_closed = false
+        }
+        raw_x.push(pt.x)
+        raw_y.push(pt.y)
+        if pt.close_cmd {
+            cur_closed = true
+        }
+        i += 1u64
+    }
+    let tail_len = raw_x.len() - s_start
+    if tail_len >= 2u64 {
+        subs.push(SubpathPoly { pts_start: s_start, pts_len: tail_len, closed: cur_closed })
+    }
+
+    // 2. Apply dashing if active
+    let work_x: Vec<f32> = []
+    let work_y: Vec<f32> = []
+    let work_subs: Vec<SubpathPoly> = []
+    if dash_pat.is_empty() {
+        work_x = move raw_x
+        work_y = move raw_y
+        work_subs = move subs
+    } else {
+        for sub in subs {
+            let sx: Vec<f32> = []
+            let sy: Vec<f32> = []
+            for k in 0..sub.pts_len {
+                sx.push(raw_x[sub.pts_start + k])
+                sy.push(raw_y[sub.pts_start + k])
+            }
+            dash_polyline(sx, sy, sub.closed, dash_pat, dash_offset, mut work_x, mut work_y, mut work_subs)
+        }
+    }
+
+    // 3. Expand each polyline into segment quads + caps + joins
+    for sub in work_subs {
+        let m = sub.pts_len
+        if m < 2u64 { continue }
+
+        // Deduplicate consecutive identical points so tangents are well-defined
+        let px: Vec<f32> = []
+        let py: Vec<f32> = []
+        for k in 0..m {
+            let vx = work_x[sub.pts_start + k]
+            let vy = work_y[sub.pts_start + k]
+            if px.is_empty() || cv_abs(vx - px[px.len() - 1u64]) > 0.0001 || cv_abs(vy - py[py.len() - 1u64]) > 0.0001 {
+                px.push(vx)
+                py.push(vy)
+            }
+        }
+        let closed = sub.closed
+        if closed && px.len() >= 2u64
+            && cv_abs(px[px.len() - 1u64] - px[0u64]) <= 0.0001
+            && cv_abs(py[py.len() - 1u64] - py[0u64]) <= 0.0001
+        {
+            px.truncate(px.len() - 1u64)
+            py.truncate(py.len() - 1u64)
+        }
+        let pn = px.len()
+        if pn < 2u64 {
+            if pn == 1u64 && cap is .Round {
+                emit_disk_edges(mut edges, px[0u64], py[0u64], half_w)
+            }
+            continue
+        }
+
+        // Crisp 1px axis-aligned integer hairline centering: maps y=40.0 -> 40.5 so row 40 is 100% covered
+        if half_w <= 0.55 {
+            for k in 0..pn {
+                let fx = px[k]
+                let fy = py[k]
+                if cv_abs(fx - std.f64.floor(fx.to_f64()).to_f32()) < 0.01 {
+                    px[k] = fx + 0.5
+                }
+                if cv_abs(fy - std.f64.floor(fy.to_f64()).to_f32()) < 0.01 {
+                    py[k] = fy + 0.5
+                }
+            }
+        }
+
+        let seg_n = if closed { pn } else { pn - 1u64 }
+        let ext_sq = if cap is .Square { half_w } else { 0.0 }
+        let si: u64 = 0u64
+        while si < seg_n {
+            let ni = if si + 1u64 < pn { si + 1u64 } else { 0u64 }
+            let es = if !closed && si == 0u64 { ext_sq } else { 0.0 }
+            let ee = if !closed && si + 1u64 == seg_n { ext_sq } else { 0.0 }
+            emit_segment_quad(mut edges, px[si], py[si], px[ni], py[ni], half_w, es, ee)
+            si += 1u64
+        }
+
+        // Round caps on open ends
+        if !closed && cap is .Round {
+            emit_disk_edges(mut edges, px[0u64], py[0u64], half_w)
+            emit_disk_edges(mut edges, px[pn - 1u64], py[pn - 1u64], half_w)
+        }
+
+        // Joins between consecutive segments
+        let join_count = if closed { pn } else if pn > 2u64 { pn - 2u64 } else { 0u64 }
+        let ji: u64 = 0u64
+        while ji < join_count {
+            let v_idx = if closed { ji } else { ji + 1u64 }
+            let prev_idx = if v_idx == 0u64 { pn - 1u64 } else { v_idx - 1u64 }
+            let next_idx = if v_idx + 1u64 < pn { v_idx + 1u64 } else { 0u64 }
+            let d1x = px[v_idx] - px[prev_idx]
+            let d1y = py[v_idx] - py[prev_idx]
+            let d2x = px[next_idx] - px[v_idx]
+            let d2y = py[next_idx] - py[v_idx]
+            let l1 = std.f32.sqrt(d1x * d1x + d1y * d1y)
+            let l2 = std.f32.sqrt(d2x * d2x + d2y * d2y)
+            if l1 > 0.0001 && l2 > 0.0001 {
+                emit_line_join(mut edges, px[v_idx], py[v_idx], d1x / l1, d1y / l1, d2x / l2, d2y / l2, half_w, join, miter_limit)
+            }
+            ji += 1u64
+        }
+    }
+    edges
+}
+
+/// Sort scanline crossings in ascending order of `x` (insertion sort — tiny N, cache friendly).
+priv fn sort_crossings(mut xs: Vec<Crossing>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].x > key.x {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+/// Evaluate analytical horizontal sub-pixel coverage for a single sub-scanline `[sx0..sx1]`
+/// into `cov_row[0..row_w)` (shifted by `x0`), adding `0.25 * frac` per pixel.
+priv fn accumulate_span_cov(mut cov_row: Vec<f32>, x0: i64, x1: i64, sx0: f32, sx1: f32) {
+    if sx1 <= sx0 { return }
+    let x0_f = x0.to_f32()
+    let x1_f = x1.to_f32()
+    let cl0 = crimson.core.max_f32(x0_f, sx0)
+    let cl1 = crimson.core.min_f32(x1_f, sx1)
+    if cl1 <= cl0 { return }
+
+    let ix0 = std.f64.floor(cl0.to_f64()).to_i64()
+    let ix1 = std.f64.floor(cl1.to_f64()).to_i64()
+    if ix0 == ix1 {
+        if ix0 >= x0 && ix0 < x1 {
+            let idx = (ix0 - x0).to_u64()
+            cov_row[idx] += (cl1 - cl0) * 0.25
+        }
+        return
+    }
+    if ix0 >= x0 && ix0 < x1 {
+        let idx = (ix0 - x0).to_u64()
+        cov_row[idx] += ((ix0 + 1).to_f32() - cl0) * 0.25
+    }
+    let px = if ix0 + 1 < x0 { x0 } else { ix0 + 1 }
+    let mid_end = if ix1 > x1 { x1 } else { ix1 }
+    while px < mid_end {
+        let idx = (px - x0).to_u64()
+        cov_row[idx] += 0.25
+        px += 1
+    }
+    if ix1 >= x0 && ix1 < x1 {
+        let frac = cl1 - ix1.to_f32()
+        if frac > 0.0 {
+            let idx = (ix1 - x0).to_u64()
+            cov_row[idx] += frac * 0.25
+        }
+    }
+}
+
+/// Compute 4x vertical-supersampled coverage row for scanline `y` over pixel columns `[x0..x1)`.
+priv fn compute_scanline_coverage(
+    edges: Vec<CanvasEdge>
+    y: i64
+    x0: i64
+    x1: i64
+    rule: FillRule
+    mut cov_row: Vec<f32>
+    mut crossings: Vec<Crossing>
+) {
+    let rw = (x1 - x0).to_u64()
+    for i in 0..rw { cov_row[i] = 0.0 }
+    let yf = y.to_f32()
+    let en = edges.len()
+
+    let s: i64 = 0
+    while s < 4 {
+        let sy = yf + (s.to_f32() + 0.5) * 0.25
+        crossings.clear()
+        let ei: u64 = 0u64
+        while ei < en {
+            let e = edges[ei]
+            if (e.y0 <= sy && e.y1 > sy) || (e.y1 <= sy && e.y0 > sy) {
+                let ix = e.x0 + (sy - e.y0) * (e.x1 - e.x0) / (e.y1 - e.y0)
+                let dir = if e.y1 > e.y0 { 1 } else { -1 }
+                crossings.push(Crossing { x: ix, dir })
+            }
+            ei += 1u64
+        }
+        if crossings.len() >= 2u64 {
+            sort_crossings(mut crossings)
+            let winding: i32 = 0
+            let prev_inside = false
+            let span_start: f32 = 0.0
+            let cn = crossings.len()
+            let ci: u64 = 0u64
+            while ci < cn {
+                let cr = crossings[ci]
+                winding += cr.dir
+                let inside = match rule {
+                    .NonZero => winding != 0
+                    .EvenOdd => (winding & 1) != 0
+                }
+                if !prev_inside && inside {
+                    span_start = cr.x
+                } else if prev_inside && !inside {
+                    accumulate_span_cov(mut cov_row, x0, x1, span_start, cr.x)
+                }
+                prev_inside = inside
+                ci += 1u64
+            }
+        }
+        s += 1
+    }
+}
+
+/// Compute tight bounding box `(x0, y0, x1, y1)` of `edges` clamped to `[0..fb_w) x [0..fb_h)` and optional `clip`.
+priv fn edges_pixel_bounds(
+    edges: Vec<CanvasEdge>
+    fb_w: u32
+    fb_h: u32
+    has_clip: bool
+    clip: crimson.core.Rect
+) -> (i64, i64, i64, i64) {
+    if edges.is_empty() || fb_w == 0u32 || fb_h == 0u32 { return (0, 0, 0, 0) }
+    let min_x = edges[0u64].x0
+    let max_x = edges[0u64].x0
+    let min_y = edges[0u64].y0
+    let max_y = edges[0u64].y0
+    for e in edges {
+        if e.x0 < min_x { min_x = e.x0 }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x0 > max_x { max_x = e.x0 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+    let bx0 = std.f64.floor(min_x.to_f64()).to_i64()
+    let by0 = std.f64.floor(min_y.to_f64()).to_i64()
+    let bx1 = std.f64.ceil(max_x.to_f64()).to_i64()
+    let by1 = std.f64.ceil(max_y.to_f64()).to_i64()
+
+    let cx0: i64 = if has_clip { std.f64.floor(clip.x.to_f64()).to_i64() } else { 0 }
+    let cy0: i64 = if has_clip { std.f64.floor(clip.y.to_f64()).to_i64() } else { 0 }
+    let cx1: i64 = if has_clip { std.f64.ceil(clip.right().to_f64()).to_i64() } else { fb_w.to_i64() }
+    let cy1: i64 = if has_clip { std.f64.ceil(clip.bottom().to_f64()).to_i64() } else { fb_h.to_i64() }
+
+    let x0 = if bx0 > cx0 { bx0 } else { cx0 }
+    let y0 = if by0 > cy0 { by0 } else { cy0 }
+    let x1 = if bx1 < cx1 { bx1 } else { cx1 }
+    let y1 = if by1 < cy1 { by1 } else { cy1 }
+
+    let fx0 = if x0 < 0 { 0 } else if x0 > fb_w.to_i64() { fb_w.to_i64() } else { x0 }
+    let fy0 = if y0 < 0 { 0 } else if y0 > fb_h.to_i64() { fb_h.to_i64() } else { y0 }
+    let fx1 = if x1 < fx0 { fx0 } else if x1 > fb_w.to_i64() { fb_w.to_i64() } else { x1 }
+    let fy1 = if y1 < fy0 { fy0 } else if y1 > fb_h.to_i64() { fb_h.to_i64() } else { y1 }
+    (fx0, fy0, fx1, fy1)
+}
