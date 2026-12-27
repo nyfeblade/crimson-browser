@@ -1,0 +1,526 @@
+/// Portable WebGPU Command-Buffer IR, Encoder, and Memory-Safe Validator (`crimson.gpu`).
+/// Designed for clean lowering to Metal, Vulkan, or D3D12 while enforcing WebGPU pass balance,
+/// pipeline existence, workgroup limits, and zero out-of-bounds GPU buffer reads/writes.
+/// Strictly `caps: []`, zero `unsafe`.
+namespace crimson.gpu
+
+pub const MAX_WORKGROUPS_PER_DIM: u32 = 65535u32
+pub const MAX_BIND_GROUPS: u32 = 4u32
+pub const MAX_VERTEX_SLOTS: u32 = 8u32
+
+pub const BUF_USAGE_VERTEX: u32 = 1u32
+pub const BUF_USAGE_INDEX: u32 = 2u32
+pub const BUF_USAGE_UNIFORM: u32 = 4u32
+pub const BUF_USAGE_STORAGE: u32 = 8u32
+pub const BUF_USAGE_COPY_SRC: u32 = 16u32
+pub const BUF_USAGE_COPY_DST: u32 = 32u32
+
+/// WebGPU buffer usage bitflags (`VERTEX | INDEX | UNIFORM | STORAGE | COPY_SRC | COPY_DST`).
+@derive(Copy, Eq, Show)
+pub struct GpuBufferUsage {
+    pub bits: u32 = 0u32
+}
+
+pub fn GpuBufferUsage.vertex() -> GpuBufferUsage { GpuBufferUsage { bits: BUF_USAGE_VERTEX } }
+pub fn GpuBufferUsage.index() -> GpuBufferUsage { GpuBufferUsage { bits: BUF_USAGE_INDEX } }
+pub fn GpuBufferUsage.uniform() -> GpuBufferUsage { GpuBufferUsage { bits: BUF_USAGE_UNIFORM } }
+pub fn GpuBufferUsage.storage() -> GpuBufferUsage { GpuBufferUsage { bits: BUF_USAGE_STORAGE } }
+pub fn GpuBufferUsage.copy_src() -> GpuBufferUsage { GpuBufferUsage { bits: BUF_USAGE_COPY_SRC } }
+pub fn GpuBufferUsage.copy_dst() -> GpuBufferUsage { GpuBufferUsage { bits: BUF_USAGE_COPY_DST } }
+
+pub fn GpuBufferUsage.with(a: GpuBufferUsage, b: GpuBufferUsage) -> GpuBufferUsage {
+    GpuBufferUsage { bits: a.bits | b.bits }
+}
+
+pub fn GpuBufferUsage.contains(a: GpuBufferUsage, flag: GpuBufferUsage) -> bool {
+    (a.bits & flag.bits) == flag.bits
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuTextureFormat {
+    Rgba8Unorm
+    Bgra8Unorm
+    Rgba16Float
+    Depth24Plus
+    R8Unorm
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuIndexFormat {
+    Uint16
+    Uint32
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuBufferDesc {
+    pub id: u32 = 0u32
+    pub size_bytes: u64 = 0u64
+    pub usage: GpuBufferUsage = GpuBufferUsage {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuTextureDesc {
+    pub id: u32 = 0u32
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub format: GpuTextureFormat = .Rgba8Unorm
+    pub mip_levels: u32 = 1u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuBlendFactor {
+    Zero
+    One
+    SrcAlpha
+    OneMinusSrcAlpha
+    DstAlpha
+    OneMinusDstAlpha
+    DstColor
+    SrcColor
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuBlendOp {
+    Add
+    Subtract
+    ReverseSubtract
+    Min
+    Max
+}
+
+@derive(Copy, Eq, Show)
+pub struct GpuBlendState {
+    pub src_factor: GpuBlendFactor = .SrcAlpha
+    pub dst_factor: GpuBlendFactor = .OneMinusSrcAlpha
+    pub op: GpuBlendOp = .Add
+    pub alpha_src_factor: GpuBlendFactor = .One
+    pub alpha_dst_factor: GpuBlendFactor = .OneMinusSrcAlpha
+    pub alpha_op: GpuBlendOp = .Add
+}
+
+pub fn GpuBlendState.alpha_blend() -> GpuBlendState {
+    GpuBlendState {}
+}
+
+pub fn GpuBlendState.replace() -> GpuBlendState {
+    GpuBlendState {
+        src_factor: .One
+        dst_factor: .Zero
+        op: .Add
+        alpha_src_factor: .One
+        alpha_dst_factor: .Zero
+        alpha_op: .Add
+    }
+}
+
+@derive(Eq, Show)
+pub struct GpuRenderPipelineDesc {
+    pub id: u32 = 0u32
+    pub label: str = ""
+    pub vertex_entry: str = "vs_main"
+    pub fragment_entry: str = "fs_main"
+    pub target_format: GpuTextureFormat = .Bgra8Unorm
+    pub blend: GpuBlendState = GpuBlendState {}
+    pub vertex_stride: u32 = 16u32
+}
+
+@derive(Eq, Show)
+pub struct GpuComputePipelineDesc {
+    pub id: u32 = 0u32
+    pub label: str = ""
+    pub entry_point: str = "cs_main"
+    pub workgroup_size_x: u32 = 64u32
+    pub workgroup_size_y: u32 = 1u32
+    pub workgroup_size_z: u32 = 1u32
+}
+
+/// Collection of registered render and compute pipelines passed to `validate_command_buffer`.
+pub struct GpuPipelineSet {
+    pub render: Vec<GpuRenderPipelineDesc> = []
+    pub compute: Vec<GpuComputePipelineDesc> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuBindGroupEntry {
+    Buffer { binding: u32, buffer_id: u32, offset: u64, size: u64 }
+    Texture { binding: u32, texture_id: u32 }
+    Sampler { binding: u32, sampler_id: u32 }
+}
+
+/// Portable WebGPU command-buffer instruction set.
+@derive(Copy, Eq, Show)
+pub enum GpuCommand {
+    BeginRenderPass { target_texture_id: u32, clear_color: crimson.core.Color }
+    SetRenderPipeline { pipeline_id: u32 }
+    SetBindGroup { index: u32, bind_group_id: u32 }
+    SetVertexBuffer { slot: u32, buffer_id: u32, offset: u64, size: u64 }
+    SetIndexBuffer { buffer_id: u32, offset: u64, size: u64, format: GpuIndexFormat }
+    SetScissorRect { x: u32, y: u32, w: u32, h: u32 }
+    SetViewport { x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32 }
+    Draw { vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32 }
+    DrawIndexed { index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32 }
+    EndRenderPass
+    BeginComputePass
+    SetComputePipeline { pipeline_id: u32 }
+    DispatchWorkgroups { x: u32, y: u32, z: u32 }
+    EndComputePass
+    CopyBufferToBuffer { src_id: u32, src_offset: u64, dst_id: u32, dst_offset: u64, size: u64 }
+}
+
+/// Finished portable GPU command buffer ready for validation and backend lowering.
+pub struct GpuCommandBuffer {
+    pub label: str = ""
+    pub commands: Vec<GpuCommand> = []
+}
+
+/// Ergonomic builder for constructing a `GpuCommandBuffer`.
+pub struct GpuCommandEncoder {
+    label: str = ""
+    commands: Vec<GpuCommand> = []
+}
+
+pub fn GpuCommandEncoder.new() -> GpuCommandEncoder {
+    GpuCommandEncoder {}
+}
+
+pub fn GpuCommandEncoder.with_label(label: str) -> GpuCommandEncoder {
+    GpuCommandEncoder { label: label.clone() }
+}
+
+pub fn GpuCommandEncoder.begin_render_pass(mut enc: GpuCommandEncoder, target_texture_id: u32, clear_color: crimson.core.Color) {
+    enc.commands.push(.BeginRenderPass { target_texture_id, clear_color })
+}
+
+pub fn GpuCommandEncoder.set_render_pipeline(mut enc: GpuCommandEncoder, pipeline_id: u32) {
+    enc.commands.push(.SetRenderPipeline { pipeline_id })
+}
+
+pub fn GpuCommandEncoder.set_bind_group(mut enc: GpuCommandEncoder, index: u32, bind_group_id: u32) {
+    enc.commands.push(.SetBindGroup { index, bind_group_id })
+}
+
+pub fn GpuCommandEncoder.set_vertex_buffer(mut enc: GpuCommandEncoder, slot: u32, buffer_id: u32, offset: u64, size: u64) {
+    enc.commands.push(.SetVertexBuffer { slot, buffer_id, offset, size })
+}
+
+pub fn GpuCommandEncoder.set_index_buffer(mut enc: GpuCommandEncoder, buffer_id: u32, offset: u64, size: u64, format: GpuIndexFormat) {
+    enc.commands.push(.SetIndexBuffer { buffer_id, offset, size, format })
+}
+
+pub fn GpuCommandEncoder.set_scissor_rect(mut enc: GpuCommandEncoder, x: u32, y: u32, w: u32, h: u32) {
+    enc.commands.push(.SetScissorRect { x, y, w, h })
+}
+
+pub fn GpuCommandEncoder.set_viewport(mut enc: GpuCommandEncoder, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) {
+    enc.commands.push(.SetViewport { x, y, w, h, min_depth, max_depth })
+}
+
+pub fn GpuCommandEncoder.draw(mut enc: GpuCommandEncoder, vertex_count: u32, instance_count: u32, first_vertex: u32, first_instance: u32) {
+    enc.commands.push(.Draw { vertex_count, instance_count, first_vertex, first_instance })
+}
+
+pub fn GpuCommandEncoder.draw_indexed(mut enc: GpuCommandEncoder, index_count: u32, instance_count: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    enc.commands.push(.DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance })
+}
+
+pub fn GpuCommandEncoder.end_render_pass(mut enc: GpuCommandEncoder) {
+    enc.commands.push(.EndRenderPass)
+}
+
+pub fn GpuCommandEncoder.begin_compute_pass(mut enc: GpuCommandEncoder) {
+    enc.commands.push(.BeginComputePass)
+}
+
+pub fn GpuCommandEncoder.set_compute_pipeline(mut enc: GpuCommandEncoder, pipeline_id: u32) {
+    enc.commands.push(.SetComputePipeline { pipeline_id })
+}
+
+pub fn GpuCommandEncoder.dispatch_workgroups(mut enc: GpuCommandEncoder, x: u32, y: u32, z: u32) {
+    enc.commands.push(.DispatchWorkgroups { x, y, z })
+}
+
+pub fn GpuCommandEncoder.end_compute_pass(mut enc: GpuCommandEncoder) {
+    enc.commands.push(.EndComputePass)
+}
+
+pub fn GpuCommandEncoder.copy_buffer_to_buffer(mut enc: GpuCommandEncoder, src_id: u32, src_offset: u64, dst_id: u32, dst_offset: u64, size: u64) {
+    enc.commands.push(.CopyBufferToBuffer { src_id, src_offset, dst_id, dst_offset, size })
+}
+
+pub fn GpuCommandEncoder.finish(mut enc: GpuCommandEncoder) -> GpuCommandBuffer {
+    let cmds = enc.commands.clone()
+    let lbl = enc.label.clone()
+    enc.commands.clear()
+    GpuCommandBuffer { label: move lbl, commands: move cmds }
+}
+
+/// Summary statistics returned when a `GpuCommandBuffer` passes all safety checks.
+@derive(Copy, Eq, Show)
+pub struct GpuValidationSummary {
+    pub render_passes: u32 = 0u32
+    pub compute_passes: u32 = 0u32
+    pub draw_calls: u32 = 0u32
+    pub compute_dispatches: u32 = 0u32
+    pub buffer_copies: u32 = 0u32
+    pub total_commands: u64 = 0u64
+}
+
+@derive(Copy)
+priv enum PassState {
+    Outside
+    InRender
+    InCompute
+}
+
+priv fn find_buffer_desc(buffers: Vec<GpuBufferDesc>, id: u32) -> Option<GpuBufferDesc> {
+    for b in buffers {
+        if b.id == id { return .Some(b) }
+    }
+    .None
+}
+
+priv fn find_render_pipeline_stride(pipelines: GpuPipelineSet, id: u32) -> Option<u32> {
+    for p in pipelines.render {
+        if p.id == id { return .Some(p.vertex_stride) }
+    }
+    .None
+}
+
+priv fn has_compute_pipeline(pipelines: GpuPipelineSet, id: u32) -> bool {
+    for p in pipelines.compute {
+        if p.id == id { break true }
+    } else {
+        false
+    }
+}
+
+/// Validate `cmd_buf` against declared `buffers` and `pipelines`, enforcing:
+/// - Pass balance and non-nesting (render/compute passes cannot overlap or remain unclosed)
+/// - Pipeline existence and binding before `Draw` / `DrawIndexed` / `DispatchWorkgroups`
+/// - Zero out-of-bounds vertex, index, and buffer-to-buffer copy accesses (overflow-safe)
+/// - WebGPU workgroup dispatch dimension limits (`<= 65535` per axis) and 4-byte copy alignment
+pub fn validate_command_buffer(
+    cmd_buf: GpuCommandBuffer
+    buffers: Vec<GpuBufferDesc>
+    pipelines: GpuPipelineSet
+) -> Result<GpuValidationSummary, str> {
+    let state: PassState = .Outside
+    let cur_render_stride: Option<u32> = .None
+    let cur_compute_bound = false
+    let vb0_bound = false
+    let vb0_size: u64 = 0u64
+    let ib_bound = false
+    let ib_size: u64 = 0u64
+    let ib_elem_bytes: u64 = 2u64
+
+    let summary = GpuValidationSummary {
+        total_commands: cmd_buf.commands.len()
+    }
+
+    let i: u64 = 0u64
+    while i < cmd_buf.commands.len() {
+        match cmd_buf.commands[i] {
+            .BeginRenderPass { .. } => {
+                if !(state is .Outside) {
+                    return .Err("BeginRenderPass cannot be nested inside an active pass")
+                }
+                state = .InRender
+                cur_render_stride = .None
+                vb0_bound = false
+                vb0_size = 0u64
+                ib_bound = false
+                ib_size = 0u64
+                summary.render_passes += 1u32
+            }
+            .EndRenderPass => {
+                if !(state is .InRender) {
+                    return .Err("EndRenderPass without a matching BeginRenderPass")
+                }
+                state = .Outside
+                cur_render_stride = .None
+                vb0_bound = false
+                ib_bound = false
+            }
+            .BeginComputePass => {
+                if !(state is .Outside) {
+                    return .Err("BeginComputePass cannot be nested inside an active pass")
+                }
+                state = .InCompute
+                cur_compute_bound = false
+                summary.compute_passes += 1u32
+            }
+            .EndComputePass => {
+                if !(state is .InCompute) {
+                    return .Err("EndComputePass without a matching BeginComputePass")
+                }
+                state = .Outside
+                cur_compute_bound = false
+            }
+            .SetRenderPipeline { pipeline_id } => {
+                if !(state is .InRender) {
+                    return .Err("SetRenderPipeline must be encoded inside a render pass")
+                }
+                if find_render_pipeline_stride(pipelines, pipeline_id) is .Some(stride) {
+                    cur_render_stride = .Some(stride)
+                } else {
+                    return .Err("SetRenderPipeline references unknown render pipeline id")
+                }
+            }
+            .SetComputePipeline { pipeline_id } => {
+                if !(state is .InCompute) {
+                    return .Err("SetComputePipeline must be encoded inside a compute pass")
+                }
+                if !has_compute_pipeline(pipelines, pipeline_id) {
+                    return .Err("SetComputePipeline references unknown compute pipeline id")
+                }
+                cur_compute_bound = true
+            }
+            .SetBindGroup { index, .. } => {
+                if state is .Outside {
+                    return .Err("SetBindGroup must be encoded inside a render or compute pass")
+                }
+                if index >= MAX_BIND_GROUPS {
+                    return .Err("SetBindGroup index exceeds WebGPU maxBindGroups (4)")
+                }
+            }
+            .SetVertexBuffer { slot, buffer_id, offset, size } => {
+                if !(state is .InRender) {
+                    return .Err("SetVertexBuffer must be encoded inside a render pass")
+                }
+                if slot >= MAX_VERTEX_SLOTS {
+                    return .Err("SetVertexBuffer slot exceeds maximum vertex buffer slots (8)")
+                }
+                let .Some(buf) = find_buffer_desc(buffers, buffer_id) else {
+                    return .Err("SetVertexBuffer references unknown buffer id")
+                }
+                if !buf.usage.contains(GpuBufferUsage.vertex()) {
+                    return .Err("SetVertexBuffer buffer missing VERTEX usage flag")
+                }
+                if offset > buf.size_bytes || size > buf.size_bytes - offset {
+                    return .Err("SetVertexBuffer range exceeds buffer bounds")
+                }
+                if slot == 0u32 {
+                    vb0_bound = true
+                    vb0_size = size
+                }
+            }
+            .SetIndexBuffer { buffer_id, offset, size, format } => {
+                if !(state is .InRender) {
+                    return .Err("SetIndexBuffer must be encoded inside a render pass")
+                }
+                let .Some(buf) = find_buffer_desc(buffers, buffer_id) else {
+                    return .Err("SetIndexBuffer references unknown buffer id")
+                }
+                if !buf.usage.contains(GpuBufferUsage.index()) {
+                    return .Err("SetIndexBuffer buffer missing INDEX usage flag")
+                }
+                if offset > buf.size_bytes || size > buf.size_bytes - offset {
+                    return .Err("SetIndexBuffer range exceeds buffer bounds")
+                }
+                ib_bound = true
+                ib_size = size
+                ib_elem_bytes = if format is .Uint32 { 4u64 } else { 2u64 }
+            }
+            .SetScissorRect { .. } => {
+                if !(state is .InRender) {
+                    return .Err("SetScissorRect must be encoded inside a render pass")
+                }
+            }
+            .SetViewport { w, h, min_depth, max_depth, .. } => {
+                if !(state is .InRender) {
+                    return .Err("SetViewport must be encoded inside a render pass")
+                }
+                if w <= 0.0 || h <= 0.0 || min_depth < 0.0 || max_depth > 1.0 || min_depth > max_depth {
+                    return .Err("SetViewport dimensions or depth range invalid")
+                }
+            }
+            .Draw { vertex_count, first_vertex, .. } => {
+                if !(state is .InRender) {
+                    return .Err("Draw must be encoded inside a render pass")
+                }
+                let .Some(stride) = cur_render_stride else {
+                    return .Err("Draw called without an active render pipeline")
+                }
+                if vb0_bound && stride > 0u32 && vertex_count > 0u32 {
+                    let end_vertex = first_vertex.to_u64() + vertex_count.to_u64()
+                    let needed = end_vertex * stride.to_u64()
+                    if needed > vb0_size {
+                        return .Err("Draw vertex range exceeds bound vertex buffer size")
+                    }
+                }
+                summary.draw_calls += 1u32
+            }
+            .DrawIndexed { index_count, first_index, .. } => {
+                if !(state is .InRender) {
+                    return .Err("DrawIndexed must be encoded inside a render pass")
+                }
+                if cur_render_stride.is_none() {
+                    return .Err("DrawIndexed called without an active render pipeline")
+                }
+                if !ib_bound {
+                    return .Err("DrawIndexed called without a bound index buffer")
+                }
+                if index_count > 0u32 {
+                    let end_idx = first_index.to_u64() + index_count.to_u64()
+                    let needed = end_idx * ib_elem_bytes
+                    if needed > ib_size {
+                        return .Err("DrawIndexed range exceeds bound index buffer size")
+                    }
+                }
+                summary.draw_calls += 1u32
+            }
+            .DispatchWorkgroups { x, y, z } => {
+                if !(state is .InCompute) {
+                    return .Err("DispatchWorkgroups must be encoded inside a compute pass")
+                }
+                if !cur_compute_bound {
+                    return .Err("DispatchWorkgroups called without an active compute pipeline")
+                }
+                if x > MAX_WORKGROUPS_PER_DIM || y > MAX_WORKGROUPS_PER_DIM || z > MAX_WORKGROUPS_PER_DIM {
+                    return .Err("DispatchWorkgroups exceeds WebGPU maxComputeWorkgroupsPerDimension (65535)")
+                }
+                summary.compute_dispatches += 1u32
+            }
+            .CopyBufferToBuffer { src_id, src_offset, dst_id, dst_offset, size } => {
+                if !(state is .Outside) {
+                    return .Err("CopyBufferToBuffer must be encoded outside render/compute passes")
+                }
+                if src_id == dst_id {
+                    return .Err("CopyBufferToBuffer source and destination buffers must differ")
+                }
+                if (src_offset % 4u64) != 0u64 || (dst_offset % 4u64) != 0u64 || (size % 4u64) != 0u64 {
+                    return .Err("CopyBufferToBuffer offsets and size must be 4-byte aligned")
+                }
+                let .Some(src_buf) = find_buffer_desc(buffers, src_id) else {
+                    return .Err("CopyBufferToBuffer references unknown source buffer id")
+                }
+                let .Some(dst_buf) = find_buffer_desc(buffers, dst_id) else {
+                    return .Err("CopyBufferToBuffer references unknown destination buffer id")
+                }
+                if !src_buf.usage.contains(GpuBufferUsage.copy_src()) {
+                    return .Err("CopyBufferToBuffer source buffer missing COPY_SRC usage")
+                }
+                if !dst_buf.usage.contains(GpuBufferUsage.copy_dst()) {
+                    return .Err("CopyBufferToBuffer destination buffer missing COPY_DST usage")
+                }
+                if src_offset > src_buf.size_bytes || size > src_buf.size_bytes - src_offset {
+                    return .Err("CopyBufferToBuffer source range exceeds source buffer bounds")
+                }
+                if dst_offset > dst_buf.size_bytes || size > dst_buf.size_bytes - dst_offset {
+                    return .Err("CopyBufferToBuffer destination range exceeds destination buffer bounds")
+                }
+                summary.buffer_copies += 1u32
+            }
+        }
+        i += 1u64
+    }
+
+    if state is .InRender {
+        return .Err("Unclosed render pass at end of command buffer")
+    }
+    if state is .InCompute {
+        return .Err("Unclosed compute pass at end of command buffer")
+    }
+
+    .Ok(summary)
+}

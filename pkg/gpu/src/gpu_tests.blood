@@ -1,0 +1,866 @@
+/// Comprehensive unit tests for `crimson.gpu`:
+/// - `Mat4` 3D transforms, perspective projection, bounds projection, and backface culling
+/// - `DamageTracker` coalescing, intersection, and bounding-rect computation
+/// - `TileCache` 256x256 dirty tracking, hit/miss accounting, and bounded LRU eviction
+/// - `CompositorScene` hierarchical transforms, frustum/clip/backface/damage culling, z-sorting
+/// - `composite_layer_rgba` software reference blend modes + opacity + backdrop blur
+/// - `AnimationTimeline` Newton-Raphson + bisection cubic-bezier, steps, direction, fill-mode, pause/resume
+/// - `GpuCommandEncoder` + `validate_command_buffer` pass balance, pipeline checks, and OOB safety
+namespace crimson.gpu
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { -d } else { d }
+    ad <= eps
+}
+
+// =========================================================================
+// 1. Mat4 3D Transform Matrix Math (10 tests)
+// =========================================================================
+
+test "Mat4.identity preserves points and reports 2D/3D identity and front-facing" {
+    let m = Mat4.identity()
+    assert m.is_identity()
+    assert m.is_2d_identity()
+    assert !m.is_backface_visible()
+    assert m.is_front_facing()
+    let (x, y, z) = m.transform_point3(12.5, -7.25, 3.0)
+    assert approx_eq(x, 12.5, 0.001) && approx_eq(y, -7.25, 0.001) && approx_eq(z, 3.0, 0.001)
+}
+
+test "Mat4.translate3d translates 3D points and projects 2D bounds accurately" {
+    let m = Mat4.translate3d(25.0, -10.0, 40.0)
+    assert !m.is_2d_identity()
+    assert !m.is_identity()
+    let (x, y, z) = m.transform_point3(5.0, 15.0, 2.0)
+    assert approx_eq(x, 30.0, 0.001) && approx_eq(y, 5.0, 0.001) && approx_eq(z, 42.0, 0.001)
+
+    let b = m.project_bounds(crimson.core.Rect.new(10.0, 20.0, 100.0, 50.0))
+    assert approx_eq(b.x, 35.0, 0.001) && approx_eq(b.y, 10.0, 0.001)
+    assert approx_eq(b.w, 100.0, 0.001) && approx_eq(b.h, 50.0, 0.001)
+
+    // Pure Z translation with no perspective is still 2D-identity on z=0
+    let tz_only = Mat4.translate3d(0.0, 0.0, 80.0)
+    assert tz_only.is_2d_identity()
+    assert !tz_only.is_identity()
+}
+
+test "Mat4.scale3d scales coordinates, bounds, and detects negative-scale backface flip" {
+    let m = Mat4.scale3d(2.0, 3.0, 0.5)
+    let (x, y, z) = m.transform_point3(4.0, 5.0, 10.0)
+    assert approx_eq(x, 8.0, 0.001) && approx_eq(y, 15.0, 0.001) && approx_eq(z, 5.0, 0.001)
+    assert !m.is_backface_visible()
+
+    let b = m.project_bounds(crimson.core.Rect.new(10.0, 20.0, 30.0, 40.0))
+    assert approx_eq(b.x, 20.0, 0.001) && approx_eq(b.y, 60.0, 0.001)
+    assert approx_eq(b.w, 60.0, 0.001) && approx_eq(b.h, 120.0, 0.001)
+
+    // Mirror flip on X exposes backface
+    let flip_x = Mat4.scale3d(-1.0, 1.0, 1.0)
+    assert flip_x.is_backface_visible()
+}
+
+test "Mat4.rotate_z rotates clockwise in screen space and expands AABB" {
+    let half_pi = (std.f64.PI * 0.5).to_f32()
+    let m = Mat4.rotate_z(half_pi)
+    let (px, py) = m.project_point2(10.0, 0.0)
+    assert approx_eq(px, 0.0, 0.001) && approx_eq(py, 10.0, 0.001)
+    assert !m.is_backface_visible()
+
+    // 45deg rotation of 100x100 square centered at origin produces ~141.42x141.42 AABB
+    let q_pi = (std.f64.PI * 0.25).to_f32()
+    let r45 = Mat4.rotate_z(q_pi)
+    let b = r45.project_bounds(crimson.core.Rect.new(-50.0, -50.0, 100.0, 100.0))
+    assert approx_eq(b.w, 141.42135, 0.05)
+    assert approx_eq(b.h, 141.42135, 0.05)
+}
+
+test "Mat4.rotate_x and rotate_y detect backface culling past 90 degrees" {
+    let pi = std.f64.PI.to_f32()
+    let q_pi = (std.f64.PI * 0.25).to_f32()
+    let ry_45 = Mat4.rotate_y(q_pi)
+    assert !ry_45.is_backface_visible()
+
+    let ry_180 = Mat4.rotate_y(pi)
+    assert ry_180.is_backface_visible()
+
+    let rx_180 = Mat4.rotate_x(pi)
+    assert rx_180.is_backface_visible()
+
+    // In-plane 180deg Z rotation never flips the back face toward the camera
+    let rz_180 = Mat4.rotate_z(pi)
+    assert !rz_180.is_backface_visible()
+}
+
+test "Mat4.perspective foreshortens distant points and enlarges closer points" {
+    let p = Mat4.perspective(500.0)
+    // z = +250 (halfway to camera at +500): w = 1 - 250/500 = 0.5 -> coordinates double!
+    let (cx, cy, _) = p.transform_point3(100.0, 40.0, 250.0)
+    assert approx_eq(cx, 200.0, 0.01) && approx_eq(cy, 80.0, 0.01)
+
+    // z = -500 (away from camera): w = 1 - (-500)/500 = 2.0 -> coordinates halve!
+    let (fx, fy, _) = p.transform_point3(100.0, 40.0, -500.0)
+    assert approx_eq(fx, 50.0, 0.01) && approx_eq(fy, 20.0, 0.01)
+
+    // Composing perspective * translate3d(0, 0, 250) scales a z=0 rect by 2x
+    let comp = Mat4.mul(p, Mat4.translate3d(0.0, 0.0, 250.0))
+    assert !comp.is_2d_identity()
+    let b = comp.project_bounds(crimson.core.Rect.new(-10.0, -20.0, 20.0, 40.0))
+    assert approx_eq(b.w, 40.0, 0.01) && approx_eq(b.h, 80.0, 0.01)
+
+    // Non-positive perspective falls back cleanly to identity
+    assert Mat4.perspective(0.0).is_identity()
+    assert Mat4.perspective(-100.0).is_identity()
+}
+
+test "Mat4.skew shears coordinates and guards 90-degree tan singularity" {
+    let q_pi = (std.f64.PI * 0.25).to_f32()
+    let sk = Mat4.skew(q_pi, 0.0)
+    let (px, py) = sk.project_point2(10.0, 20.0)
+    // tan(45deg) = 1.0 -> x' = 10 + 20 * 1 = 30, y' = 20
+    assert approx_eq(px, 30.0, 0.01) && approx_eq(py, 20.0, 0.01)
+
+    let half_pi = (std.f64.PI * 0.5).to_f32()
+    let singular = Mat4.skew(half_pi, half_pi)
+    assert !std.f32.is_nan(singular.m01) && !std.f32.is_nan(singular.m10)
+}
+
+test "Mat4.mul enforces right-to-left composition and exports WGSL column-major layout" {
+    let t = Mat4.translate3d(10.0, 0.0, 0.0)
+    let s = Mat4.scale3d(2.0, 2.0, 1.0)
+    // (T * S) * (5, 0) = T * (10, 0) = (20, 0)
+    let ts = Mat4.mul(t, s)
+    let (x1, _) = ts.project_point2(5.0, 0.0)
+    assert approx_eq(x1, 20.0, 0.001)
+
+    // (S * T) * (5, 0) = S * (15, 0) = (30, 0)
+    let st = Mat4.mul(s, t)
+    let (x2, _) = st.project_point2(5.0, 0.0)
+    assert approx_eq(x2, 30.0, 0.001)
+
+    // WGSL column-major puts translation (m03, m13, m23, m33) in indices 12..15
+    let cm = ts.to_col_major_array()
+    assert approx_eq(cm[0u64], 2.0, 0.001)
+    assert approx_eq(cm[5u64], 2.0, 0.001)
+    assert approx_eq(cm[12u64], 10.0, 0.001)
+    assert approx_eq(cm[15u64], 1.0, 0.001)
+}
+
+test "Mat4.from_css_transform composes perspective, translate3d, rotateZ, and scale3d" {
+    let m = Mat4.from_css_transform(20.0, 30.0, 0.0, 2.0, 1.0, 90.0, 0.0)
+    // Point (10, 0): scale -> (20, 0), rotateZ(90deg) -> (0, 20), translate -> (20, 50)
+    let (px, py) = m.project_point2(10.0, 0.0)
+    assert approx_eq(px, 20.0, 0.01) && approx_eq(py, 50.0, 0.01)
+}
+
+test "Mat4.project_bounds returns empty Rect for empty input" {
+    let m = Mat4.translate3d(100.0, 100.0, 0.0)
+    assert m.project_bounds(crimson.core.Rect.zero()).is_empty()
+}
+
+// =========================================================================
+// 2. DamageTracker & TileCache (6 tests)
+// =========================================================================
+
+test "DamageTracker coalesces overlapping and touching rects while preserving disjoint rects" {
+    let dt = DamageTracker.new()
+    assert dt.is_empty()
+    dt.mark_dirty(crimson.core.Rect.new(10.0, 10.0, 40.0, 40.0))
+    dt.mark_dirty(crimson.core.Rect.new(30.0, 30.0, 40.0, 40.0))
+    assert dt.rects.len() == 1u64
+    let u = dt.rects[0u64]
+    assert approx_eq(u.x, 10.0, 0.01) && approx_eq(u.y, 10.0, 0.01)
+    assert approx_eq(u.w, 60.0, 0.01) && approx_eq(u.h, 60.0, 0.01)
+
+    // Add disjoint rect -> 2 separate rects
+    dt.mark_dirty(crimson.core.Rect.new(200.0, 200.0, 20.0, 20.0))
+    assert dt.rects.len() == 2u64
+    // Bridging rect touches both -> coalesces all back into 1 rect!
+    dt.mark_dirty(crimson.core.Rect.new(70.0, 70.0, 130.0, 130.0))
+    assert dt.rects.len() == 1u64
+    let bb = dt.bounding_rect()
+    assert approx_eq(bb.x, 10.0, 0.01) && approx_eq(bb.right(), 220.0, 0.01)
+}
+
+test "DamageTracker intersects, clear, empty-rect ignore, and >16 rect collapse" {
+    let dt = DamageTracker.new()
+    dt.mark_dirty(crimson.core.Rect.zero())
+    assert dt.is_empty()
+
+    dt.mark_dirty(crimson.core.Rect.new(0.0, 0.0, 50.0, 50.0))
+    assert dt.intersects(crimson.core.Rect.new(40.0, 40.0, 20.0, 20.0))
+    assert !dt.intersects(crimson.core.Rect.new(60.0, 60.0, 20.0, 20.0))
+
+    dt.clear()
+    assert dt.is_empty()
+    assert dt.bounding_rect().is_empty()
+
+    // Insert 20 disjoint rects -> collapses into bounded 1 union rect
+    let i: u32 = 0u32
+    while i < 20u32 {
+        let fx = (i * 100u32).to_f32()
+        dt.mark_dirty(crimson.core.Rect.new(fx, 0.0, 10.0, 10.0))
+        i += 1u32
+    }
+    assert dt.rects.len() <= 16u64
+    assert approx_eq(dt.bounding_rect().right(), 1910.0, 0.01)
+}
+
+test "TileCache tracks hits, misses, single-tile dirtying, and whole-layer invalidation" {
+    let tc = TileCache.with_default_budget()
+    let k0 = TileKey { layer_id: 1u32, tx: 0u32, ty: 0u32 }
+    let k1 = TileKey { layer_id: 1u32, tx: 1u32, ty: 0u32 }
+    let k2 = TileKey { layer_id: 2u32, tx: 0u32, ty: 0u32 }
+
+    assert tc.is_tile_dirty(k0)
+    assert !tc.touch_or_insert(k0)
+    assert tc.miss_count == 1u64 && tc.hit_count == 0u64
+    assert !tc.is_tile_dirty(k0)
+
+    // Second touch is a hit
+    assert tc.touch_or_insert(k0)
+    assert tc.hit_count == 1u64 && tc.miss_count == 1u64
+
+    // Marking dirty forces miss on next touch
+    tc.mark_tile_dirty(k0)
+    assert tc.is_tile_dirty(k0)
+    assert !tc.touch_or_insert(k0)
+    assert tc.miss_count == 2u64
+
+    // Layer invalidation marks layer 1 tiles dirty without touching layer 2
+    let _ = tc.touch_or_insert(k1)
+    let _ = tc.touch_or_insert(k2)
+    tc.mark_layer_dirty(1u32)
+    assert tc.is_tile_dirty(k0) && tc.is_tile_dirty(k1) && !tc.is_tile_dirty(k2)
+}
+
+test "TileCache enforces configurable byte budget via deterministic LRU eviction" {
+    // Budget holds exactly 3 tiles
+    let tc = TileCache.new(TILE_BYTES * 3u64)
+    let t0 = TileKey { layer_id: 1u32, tx: 0u32, ty: 0u32 }
+    let t1 = TileKey { layer_id: 1u32, tx: 1u32, ty: 0u32 }
+    let t2 = TileKey { layer_id: 1u32, tx: 2u32, ty: 0u32 }
+    let t3 = TileKey { layer_id: 1u32, tx: 3u32, ty: 0u32 }
+
+    let _ = tc.touch_or_insert(t0)
+    let _ = tc.touch_or_insert(t1)
+    let _ = tc.touch_or_insert(t2)
+    assert tc.len() == 3u64 && tc.current_bytes == TILE_BYTES * 3u64
+
+    // Refresh t0 so t1 becomes the least-recently-used tile
+    assert tc.touch_or_insert(t0)
+
+    // Inserting t3 must evict t1 (NOT t0!) and stay within budget
+    let _ = tc.touch_or_insert(t3)
+    assert tc.len() == 3u64
+    assert tc.current_bytes <= TILE_BYTES * 3u64
+    assert tc.eviction_count == 1u64
+    assert tc.contains(t0) && !tc.contains(t1) && tc.contains(t2) && tc.contains(t3)
+}
+
+test "TileCache.dirty_tiles_in_viewport computes exact 256x256 tile grid and skips clean tiles" {
+    let tc = TileCache.with_default_budget()
+    let layer_bounds = crimson.core.Rect.new(0.0, 0.0, 600.0, 600.0)
+    let viewport = crimson.core.Rect.new(0.0, 0.0, 512.0, 512.0)
+
+    // 512x512 viewport covers 2x2 = 4 tiles (0,0), (1,0), (0,1), (1,1)
+    let all_dirty = tc.dirty_tiles_in_viewport(7u32, layer_bounds, viewport)
+    assert all_dirty.len() == 4u64
+
+    // Cache two tiles clean -> only 2 remain dirty
+    let _ = tc.touch_or_insert(TileKey { layer_id: 7u32, tx: 0u32, ty: 0u32 })
+    let _ = tc.touch_or_insert(TileKey { layer_id: 7u32, tx: 1u32, ty: 1u32 })
+    let rem = tc.dirty_tiles_in_viewport(7u32, layer_bounds, viewport)
+    assert rem.len() == 2u64
+}
+
+// =========================================================================
+// 3. CompositorScene & Software Reference Compositor (7 tests)
+// =========================================================================
+
+test "CompositorScene.build_frame composes hierarchical transforms and cumulative opacity" {
+    let sc = CompositorScene.new()
+    sc.add_layer(RenderLayer {
+        id: 1u32
+        parent_id: 0u32
+        bounds: crimson.core.Rect.new(0.0, 0.0, 100.0, 100.0)
+        opacity: 0.5
+        transform: Mat4.translate3d(40.0, 20.0, 0.0)
+    })
+    sc.add_layer(RenderLayer {
+        id: 2u32
+        parent_id: 1u32
+        bounds: crimson.core.Rect.new(0.0, 0.0, 50.0, 50.0)
+        opacity: 0.5
+        transform: Mat4.translate3d(10.0, 30.0, 0.0)
+    })
+
+    let vp = crimson.core.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let frame = sc.build_frame(vp, DamageTracker.new())
+    assert frame.draw_calls.len() == 2u64
+    assert frame.culled_layers == 0u64
+
+    let child = frame.draw_calls[1u64]
+    assert child.layer_id == 2u32
+    // World translation = (40+10, 20+30) = (50, 50); cumulative opacity = 0.5 * 0.5 = 0.25
+    assert approx_eq(child.screen_bounds.x, 50.0, 0.01)
+    assert approx_eq(child.screen_bounds.y, 50.0, 0.01)
+    assert approx_eq(child.opacity, 0.25, 0.001)
+}
+
+test "CompositorScene.build_frame performs viewport frustum, clip, visibility, and opacity culling" {
+    let sc = CompositorScene.new()
+    // Layer 1: visible onscreen
+    sc.add_layer(RenderLayer {
+        id: 1u32
+        bounds: crimson.core.Rect.new(10.0, 10.0, 100.0, 100.0)
+    })
+    // Layer 2: offscreen right -> frustum culled
+    sc.add_layer(RenderLayer {
+        id: 2u32
+        bounds: crimson.core.Rect.new(900.0, 10.0, 100.0, 100.0)
+    })
+    // Layer 3: invisible -> culled
+    sc.add_layer(RenderLayer {
+        id: 3u32
+        bounds: crimson.core.Rect.new(10.0, 10.0, 100.0, 100.0)
+        visible: false
+    })
+    // Layer 4: zero opacity -> culled
+    sc.add_layer(RenderLayer {
+        id: 4u32
+        bounds: crimson.core.Rect.new(10.0, 10.0, 100.0, 100.0)
+        opacity: 0.0
+    })
+    // Layer 5: clipped out by own clip_rect -> culled
+    sc.add_layer(RenderLayer {
+        id: 5u32
+        bounds: crimson.core.Rect.new(10.0, 10.0, 40.0, 40.0)
+        clip_rect: crimson.core.Rect.new(200.0, 200.0, 40.0, 40.0)
+        has_clip: true
+    })
+
+    let vp = crimson.core.Rect.new(0.0, 0.0, 800.0, 600.0)
+    let frame = sc.build_frame(vp, DamageTracker.new())
+    assert frame.draw_calls.len() == 1u64
+    assert frame.draw_calls[0u64].layer_id == 1u32
+    assert frame.culled_layers == 4u64
+}
+
+test "CompositorScene.build_frame culls back-facing layers when backface_hidden is enabled" {
+    let sc = CompositorScene.new()
+    let pi = std.f64.PI.to_f32()
+    sc.add_layer(RenderLayer {
+        id: 1u32
+        bounds: crimson.core.Rect.new(-50.0, -50.0, 100.0, 100.0)
+        transform: Mat4.mul(Mat4.translate3d(200.0, 200.0, 0.0), Mat4.rotate_y(pi))
+        backface_hidden: true
+    })
+    sc.add_layer(RenderLayer {
+        id: 2u32
+        bounds: crimson.core.Rect.new(-50.0, -50.0, 100.0, 100.0)
+        transform: Mat4.translate3d(200.0, 200.0, 0.0)
+        backface_hidden: true
+    })
+
+    let vp = crimson.core.Rect.new(0.0, 0.0, 500.0, 500.0)
+    let frame = sc.build_frame(vp, DamageTracker.new())
+    assert frame.draw_calls.len() == 1u64
+    assert frame.draw_calls[0u64].layer_id == 2u32
+    assert frame.culled_layers == 1u64
+}
+
+test "CompositorScene.build_frame filters layers against active DamageTracker" {
+    let sc = CompositorScene.new()
+    sc.add_layer(RenderLayer { id: 1u32, bounds: crimson.core.Rect.new(0.0, 0.0, 100.0, 100.0) })
+    sc.add_layer(RenderLayer { id: 2u32, bounds: crimson.core.Rect.new(300.0, 300.0, 100.0, 100.0) })
+
+    let dmg = DamageTracker.new()
+    dmg.mark_dirty(crimson.core.Rect.new(320.0, 320.0, 20.0, 20.0))
+
+    let frame = sc.build_frame(crimson.core.Rect.new(0.0, 0.0, 800.0, 600.0), dmg)
+    assert frame.draw_calls.len() == 1u64
+    assert frame.draw_calls[0u64].layer_id == 2u32
+    assert frame.culled_layers == 1u64
+}
+
+test "CompositorScene.build_frame stably sorts draw calls by ascending z_index" {
+    let sc = CompositorScene.new()
+    sc.add_layer(RenderLayer { id: 10u32, bounds: crimson.core.Rect.new(0.0, 0.0, 50.0, 50.0), z_index: 5 })
+    sc.add_layer(RenderLayer { id: 20u32, bounds: crimson.core.Rect.new(0.0, 0.0, 50.0, 50.0), z_index: -2 })
+    sc.add_layer(RenderLayer { id: 30u32, bounds: crimson.core.Rect.new(0.0, 0.0, 50.0, 50.0), z_index: 0 })
+    sc.add_layer(RenderLayer { id: 40u32, bounds: crimson.core.Rect.new(0.0, 0.0, 50.0, 50.0), z_index: 0 })
+
+    let frame = sc.build_frame(crimson.core.Rect.new(0.0, 0.0, 200.0, 200.0), DamageTracker.new())
+    assert frame.draw_calls.len() == 4u64
+    assert frame.draw_calls[0u64].layer_id == 20u32
+    assert frame.draw_calls[1u64].layer_id == 30u32
+    assert frame.draw_calls[2u64].layer_id == 40u32
+    assert frame.draw_calls[3u64].layer_id == 10u32
+}
+
+test "composite_layer_rgba supports Multiply, Screen, Darken, Lighten, opacity, and BGRA8 parity" {
+    let dst_rgba = crimson.paint.Framebuffer.new(20u32, 20u32, crimson.core.Color.rgb(200u8, 100u8, 50u8))
+    let dst_bgra = crimson.paint.Framebuffer.empty()
+    dst_bgra.reset(20u32, 20u32, crimson.core.Color.rgb(200u8, 100u8, 50u8), true)
+
+    let src = crimson.paint.Framebuffer.new(10u32, 10u32, crimson.core.Color.rgb(128u8, 255u8, 100u8))
+    composite_layer_rgba(mut dst_rgba, src, 5, 5, 1.0, .Multiply, 0.0)
+    composite_layer_rgba(mut dst_bgra, src, 5, 5, 1.0, .Multiply, 0.0)
+
+    let p_r = dst_rgba.get_pixel(8u32, 8u32)
+    let p_b = dst_bgra.get_pixel(8u32, 8u32)
+    assert p_r == p_b
+    // R = 200*128/255 ≈ 100, G = 100*255/255 = 100, B = 50*100/255 ≈ 20
+    assert p_r.r >= 99u8 && p_r.r <= 101u8
+    assert p_r.g == 100u8
+    assert p_r.b >= 19u8 && p_r.b <= 21u8
+    // Outside layer footprint remains untouched
+    assert dst_rgba.get_pixel(1u32, 1u32) == crimson.core.Color.rgb(200u8, 100u8, 50u8)
+
+    // Screen mode brightens
+    let dst_scr = crimson.paint.Framebuffer.new(10u32, 10u32, crimson.core.Color.rgb(100u8, 100u8, 100u8))
+    let src_scr = crimson.paint.Framebuffer.new(10u32, 10u32, crimson.core.Color.rgb(100u8, 100u8, 100u8))
+    composite_layer_rgba(mut dst_scr, src_scr, 0, 0, 1.0, .Screen, 0.0)
+    assert dst_scr.get_pixel(5u32, 5u32).r > 155u8
+}
+
+test "composite_layer_rgba applies backdrop_blur_radius behind translucent overlay" {
+    // Build a 40x20 background: left half black, right half white
+    let dst = crimson.paint.Framebuffer.new(40u32, 20u32, crimson.core.Color.black())
+    let y: u32 = 0u32
+    while y < 20u32 {
+        let x: u32 = 20u32
+        while x < 40u32 {
+            let off = (y.to_u64() * 40u64 + x.to_u64()) * 4u64
+            dst.rgba[off] = 255u8
+            dst.rgba[off + 1u64] = 255u8
+            dst.rgba[off + 2u64] = 255u8
+            dst.rgba[off + 3u64] = 255u8
+            x += 1u32
+        }
+        y += 1u32
+    }
+
+    // Translucent glass panel covering x=10..30 with backdrop_blur_radius = 6.0
+    let glass = crimson.paint.Framebuffer.new(20u32, 16u32, crimson.core.Color.rgba(255u8, 255u8, 255u8, 40u8))
+    composite_layer_rgba(mut dst, glass, 10, 2, 1.0, .Normal, 6.0)
+
+    // At the formerly sharp seam (x=19), blur must lift luminance well above 40 (the tint alone)
+    let seam_left = dst.get_pixel(19u32, 10u32)
+    assert seam_left.r > 90u8 && seam_left.r < 220u8
+    // Outside panel (y=0, x=19) stays crisp black
+    assert dst.get_pixel(19u32, 0u32) == crimson.core.Color.black()
+}
+
+// =========================================================================
+// 4. CSS @keyframes Animation Timeline Engine (7 tests)
+// =========================================================================
+
+test "eval_timing_function satisfies boundary conditions and standard CSS easing profiles" {
+    assert approx_eq(eval_timing_function(.Linear, 0.0), 0.0, 0.0001)
+    assert approx_eq(eval_timing_function(.Linear, 0.5), 0.5, 0.0001)
+    assert approx_eq(eval_timing_function(.Linear, 1.0), 1.0, 0.0001)
+
+    let ease_in_mid = eval_timing_function(.EaseIn, 0.5)
+    let ease_out_mid = eval_timing_function(.EaseOut, 0.5)
+    let ease_inout_mid = eval_timing_function(.EaseInOut, 0.5)
+    let ease_mid = eval_timing_function(.Ease, 0.5)
+
+    // Standard CSS properties: ease-in lags linear, ease-out leads linear, ease-in-out is symmetric at 0.5, ease leads at 0.5 (~0.802)
+    assert ease_in_mid < 0.35
+    assert ease_out_mid > 0.65
+    assert approx_eq(ease_inout_mid, 0.5, 0.005)
+    assert ease_mid > 0.78 && ease_mid < 0.83
+}
+
+test "eval_timing_function Newton-Raphson + bisection handles steep curves and elastic overshoot" {
+    // Steep curve with flat start/end derivatives (forces bisection robustness)
+    let steep = TimingFunction.CubicBezier { x1: 0.95, y1: 0.0, x2: 0.05, y2: 1.0 }
+    assert approx_eq(eval_timing_function(steep, 0.0), 0.0, 0.0001)
+    assert approx_eq(eval_timing_function(steep, 0.5), 0.5, 0.01)
+    assert approx_eq(eval_timing_function(steep, 1.0), 1.0, 0.0001)
+
+    // Elastic overshoot curve: y2 = 1.6 produces value > 1.0 near t = 0.7
+    let overshoot = TimingFunction.CubicBezier { x1: 0.34, y1: 1.56, x2: 0.64, y2: 1.0 }
+    let peak = eval_timing_function(overshoot, 0.6)
+    assert peak > 1.05
+}
+
+test "eval_timing_function evaluates Steps jump_start false and true accurately" {
+    let jump_end = TimingFunction.Steps { count: 4u32, jump_start: false }
+    assert approx_eq(eval_timing_function(jump_end, 0.0), 0.0, 0.001)
+    assert approx_eq(eval_timing_function(jump_end, 0.24), 0.0, 0.001)
+    assert approx_eq(eval_timing_function(jump_end, 0.25), 0.25, 0.001)
+    assert approx_eq(eval_timing_function(jump_end, 0.76), 0.75, 0.001)
+    assert approx_eq(eval_timing_function(jump_end, 1.0), 1.0, 0.001)
+
+    let jump_start = TimingFunction.Steps { count: 4u32, jump_start: true }
+    assert approx_eq(eval_timing_function(jump_start, 0.0), 0.25, 0.001)
+    assert approx_eq(eval_timing_function(jump_start, 0.26), 0.5, 0.001)
+    assert approx_eq(eval_timing_function(jump_start, 0.76), 1.0, 0.001)
+}
+
+test "AnimationTimeline interpolates unsorted and sparse multi-stop keyframes smoothly" {
+    let tl = AnimationTimeline.new()
+    // Supply stops intentionally unsorted and sparse (bg_color only at 0 & 1, opacity has 0.5 peak)
+    let anim = KeyframeAnimation {
+        target_layer_id: 42u32
+        name: "fade-slide"
+        start_ms: 100.0
+        duration_ms: 1000.0
+        timing: .Linear
+        stops: [
+            KeyframeStop { offset: 1.0, opacity: .Some(0.0), tx: .Some(200.0), rotate_deg: .Some(180.0), bg_color: .Some(crimson.core.Color.rgb(0u8, 0u8, 200u8)) }
+            KeyframeStop { offset: 0.0, opacity: .Some(0.0), tx: .Some(0.0), rotate_deg: .Some(0.0), bg_color: .Some(crimson.core.Color.rgb(200u8, 0u8, 0u8)) }
+            KeyframeStop { offset: 0.5, opacity: .Some(1.0) }
+        ]
+    }
+    let aid = tl.add_animation(anim)
+    assert aid == 1u32
+
+    // Sample at t = 600ms -> elapsed 500ms -> progress 0.5
+    let s50 = tl.sample_at(600.0)
+    assert s50.len() == 1u64
+    assert s50[0u64].active && !s50[0u64].finished
+    assert s50[0u64].opacity is .Some(op50) && approx_eq(op50, 1.0, 0.001)
+    assert s50[0u64].tx is .Some(tx50) && approx_eq(tx50, 100.0, 0.01)
+    assert s50[0u64].rotate_deg is .Some(rot50) && approx_eq(rot50, 90.0, 0.01)
+    assert s50[0u64].bg_color is .Some(c50) && c50.r == 100u8 && c50.b == 100u8
+
+    // Sample at t = 850ms -> elapsed 750ms -> progress 0.75 (opacity descends 1 -> 0 -> 0.5)
+    let s75 = tl.sample_at(850.0)
+    assert s75[0u64].opacity is .Some(op75) && approx_eq(op75, 0.5, 0.001)
+    assert s75[0u64].tx is .Some(tx75) && approx_eq(tx75, 150.0, 0.01)
+}
+
+test "AnimationTimeline honors Reverse, Alternate, and AlternateReverse directions" {
+    let tl = AnimationTimeline.new()
+    let stops: Vec<KeyframeStop> = [
+        KeyframeStop { offset: 0.0, tx: .Some(0.0) }
+        KeyframeStop { offset: 1.0, tx: .Some(100.0) }
+    ]
+    let _ = tl.add_animation(KeyframeAnimation {
+        target_layer_id: 1u32
+        duration_ms: 100.0
+        iteration_count: 2.0
+        timing: .Linear
+        direction: .Alternate
+        stops: stops.clone()
+    })
+    let _ = tl.add_animation(KeyframeAnimation {
+        target_layer_id: 2u32
+        duration_ms: 100.0
+        iteration_count: 2.0
+        timing: .Linear
+        direction: .Reverse
+        stops: stops.clone()
+    })
+    let _ = tl.add_animation(KeyframeAnimation {
+        target_layer_id: 3u32
+        duration_ms: 100.0
+        iteration_count: 2.0
+        timing: .Linear
+        direction: .AlternateReverse
+        stops: move stops
+    })
+
+    // First iteration t=25ms (frac=0.25): Alternate=25, Reverse=75, AlternateReverse=75
+    let r1 = tl.sample_at(25.0)
+    assert r1.len() == 3u64
+    assert r1[0u64].tx is .Some(a1) && approx_eq(a1, 25.0, 0.01)
+    assert r1[1u64].tx is .Some(b1) && approx_eq(b1, 75.0, 0.01)
+    assert r1[2u64].tx is .Some(c1) && approx_eq(c1, 75.0, 0.01)
+
+    // Second iteration t=125ms (iter=1, frac=0.25): Alternate reverses -> 75, Reverse -> 75, AlternateReverse goes forward -> 25
+    let r2 = tl.sample_at(125.0)
+    assert r2[0u64].tx is .Some(a2) && approx_eq(a2, 75.0, 0.01)
+    assert r2[1u64].tx is .Some(b2) && approx_eq(b2, 75.0, 0.01)
+    assert r2[2u64].tx is .Some(c2) && approx_eq(c2, 25.0, 0.01)
+}
+
+test "AnimationTimeline enforces None, Forwards, Backwards, and Both fill modes" {
+    let tl = AnimationTimeline.new()
+    let stops: Vec<KeyframeStop> = [
+        KeyframeStop { offset: 0.0, opacity: .Some(0.2) }
+        KeyframeStop { offset: 1.0, opacity: .Some(0.9) }
+    ]
+    let _ = tl.add_animation(KeyframeAnimation { target_layer_id: 1u32, delay_ms: 100.0, duration_ms: 200.0, timing: .Linear, fill_mode: .None, stops: stops.clone() })
+    let _ = tl.add_animation(KeyframeAnimation { target_layer_id: 2u32, delay_ms: 100.0, duration_ms: 200.0, timing: .Linear, fill_mode: .Backwards, stops: stops.clone() })
+    let _ = tl.add_animation(KeyframeAnimation { target_layer_id: 3u32, delay_ms: 100.0, duration_ms: 200.0, timing: .Linear, fill_mode: .Forwards, stops: stops.clone() })
+    let _ = tl.add_animation(KeyframeAnimation { target_layer_id: 4u32, delay_ms: 100.0, duration_ms: 200.0, timing: .Linear, fill_mode: .Both, stops: move stops })
+
+    // During delay (t = 50ms): only Backwards (layer 2) and Both (layer 4) apply start stop (0.2)
+    let before = tl.sample_at(50.0)
+    assert before.len() == 2u64
+    assert before[0u64].target_layer_id == 2u32 && before[0u64].opacity is .Some(o2) && approx_eq(o2, 0.2, 0.001)
+    assert before[1u64].target_layer_id == 4u32 && before[1u64].opacity is .Some(o4) && approx_eq(o4, 0.2, 0.001)
+
+    // After end (t = 500ms): only Forwards (layer 3) and Both (layer 4) apply end stop (0.9)
+    let after = tl.sample_at(500.0)
+    assert after.len() == 2u64
+    assert after[0u64].target_layer_id == 3u32 && after[0u64].finished && after[0u64].opacity is .Some(o3) && approx_eq(o3, 0.9, 0.001)
+    assert after[1u64].target_layer_id == 4u32 && after[1u64].finished && after[1u64].opacity is .Some(o4b) && approx_eq(o4b, 0.9, 0.001)
+}
+
+test "AnimationTimeline pause, resume, and has_running_animations track pause time accurately" {
+    let tl = AnimationTimeline.new()
+    let id = tl.add_animation(KeyframeAnimation {
+        target_layer_id: 9u32
+        start_ms: 0.0
+        duration_ms: 1000.0
+        timing: .Linear
+        fill_mode: .Forwards
+        stops: [
+            KeyframeStop { offset: 0.0, scale_x: .Some(1.0) }
+            KeyframeStop { offset: 1.0, scale_x: .Some(3.0) }
+        ]
+    })
+
+    assert tl.has_running_animations(250.0)
+    // Pause at 250ms (progress 0.25 -> scale_x = 1.5)
+    tl.pause(id, 250.0)
+    assert !tl.has_running_animations(500.0)
+
+    // Even at t=900ms, paused animation remains frozen at scale_x = 1.5
+    let frozen = tl.sample_at(900.0)
+    assert frozen.len() == 1u64
+    assert frozen[0u64].scale_x is .Some(sf) && approx_eq(sf, 1.5, 0.001)
+
+    // Resume at 750ms (500ms paused accumulated) -> at t=1000ms effective elapsed is 500ms -> scale_x = 2.0
+    tl.resume(id, 750.0)
+    assert tl.has_running_animations(1000.0)
+    let resumed = tl.sample_at(1000.0)
+    assert resumed[0u64].scale_x is .Some(sr) && approx_eq(sr, 2.0, 0.001)
+
+    // At t=1600ms effective elapsed is 1100ms > 1000ms -> no longer running
+    assert !tl.has_running_animations(1600.0)
+}
+
+// =========================================================================
+// 5. WebGPU Command-Buffer IR & Memory-Safe Validator (8 tests)
+// =========================================================================
+
+priv fn make_sample_gpu_resources() -> (Vec<GpuBufferDesc>, GpuPipelineSet) {
+    let bufs: Vec<GpuBufferDesc> = [
+        GpuBufferDesc { id: 1u32, size_bytes: 256u64, usage: GpuBufferUsage.vertex().with(GpuBufferUsage.copy_dst()) }
+        GpuBufferDesc { id: 2u32, size_bytes: 64u64, usage: GpuBufferUsage.index().with(GpuBufferUsage.copy_dst()) }
+        GpuBufferDesc { id: 3u32, size_bytes: 256u64, usage: GpuBufferUsage.copy_src().with(GpuBufferUsage.storage()) }
+    ]
+    let pipes = GpuPipelineSet {
+        render: [
+            GpuRenderPipelineDesc { id: 10u32, label: "quad", target_format: .Bgra8Unorm, blend: GpuBlendState.alpha_blend(), vertex_stride: 16u32 }
+        ]
+        compute: [
+            GpuComputePipelineDesc { id: 20u32, label: "blur_cs", workgroup_size_x: 64u32 }
+        ]
+    }
+    (move bufs, move pipes)
+}
+
+test "GpuCommandEncoder + validate_command_buffer accepts valid render, compute, and copy pipeline" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+    let enc = GpuCommandEncoder.with_label("frame-0")
+    enc.copy_buffer_to_buffer(3u32, 0u64, 1u32, 0u64, 128u64)
+    enc.begin_compute_pass()
+    enc.set_compute_pipeline(20u32)
+    enc.set_bind_group(0u32, 100u32)
+    enc.dispatch_workgroups(8u32, 8u32, 1u32)
+    enc.end_compute_pass()
+    enc.begin_render_pass(1u32, crimson.core.Color.white())
+    enc.set_render_pipeline(10u32)
+    enc.set_viewport(0.0, 0.0, 800.0, 600.0, 0.0, 1.0)
+    enc.set_scissor_rect(0u32, 0u32, 800u32, 600u32)
+    enc.set_vertex_buffer(0u32, 1u32, 0u64, 96u64)
+    enc.set_index_buffer(2u32, 0u64, 12u64, .Uint16)
+    enc.draw(6u32, 1u32, 0u32, 0u32)
+    enc.draw_indexed(6u32, 1u32, 0u32, 0, 0u32)
+    enc.end_render_pass()
+
+    let cmd_buf = enc.finish()
+    let res = validate_command_buffer(cmd_buf, bufs, pipes)
+    assert res is .Ok(sum)
+        && sum.render_passes == 1u32
+        && sum.compute_passes == 1u32
+        && sum.draw_calls == 2u32
+        && sum.compute_dispatches == 1u32
+        && sum.buffer_copies == 1u32
+}
+
+test "validate_command_buffer rejects unclosed, mismatched, and nested render/compute passes" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+
+    // Unclosed render pass
+    let e1 = GpuCommandEncoder.new()
+    e1.begin_render_pass(1u32, crimson.core.Color.black())
+    assert validate_command_buffer(e1.finish(), bufs, pipes).is_err()
+
+    // Stray EndRenderPass outside pass
+    let e2 = GpuCommandEncoder.new()
+    e2.end_render_pass()
+    assert validate_command_buffer(e2.finish(), bufs, pipes).is_err()
+
+    // Nested BeginComputePass inside BeginRenderPass
+    let e3 = GpuCommandEncoder.new()
+    e3.begin_render_pass(1u32, crimson.core.Color.black())
+    e3.begin_compute_pass()
+    e3.end_compute_pass()
+    e3.end_render_pass()
+    assert validate_command_buffer(e3.finish(), bufs, pipes).is_err()
+
+    // CopyBufferToBuffer illegally encoded inside render pass
+    let e4 = GpuCommandEncoder.new()
+    e4.begin_render_pass(1u32, crimson.core.Color.black())
+    e4.copy_buffer_to_buffer(3u32, 0u64, 1u32, 0u64, 16u64)
+    e4.end_render_pass()
+    assert validate_command_buffer(e4.finish(), bufs, pipes).is_err()
+}
+
+test "validate_command_buffer rejects unknown pipelines and draw/dispatch without active pipeline" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+
+    // Unknown render pipeline ID
+    let e1 = GpuCommandEncoder.new()
+    e1.begin_render_pass(1u32, crimson.core.Color.black())
+    e1.set_render_pipeline(999u32)
+    e1.end_render_pass()
+    assert validate_command_buffer(e1.finish(), bufs, pipes).is_err()
+
+    // Draw without SetRenderPipeline
+    let e2 = GpuCommandEncoder.new()
+    e2.begin_render_pass(1u32, crimson.core.Color.black())
+    e2.draw(3u32, 1u32, 0u32, 0u32)
+    e2.end_render_pass()
+    assert validate_command_buffer(e2.finish(), bufs, pipes).is_err()
+
+    // DispatchWorkgroups without SetComputePipeline
+    let e3 = GpuCommandEncoder.new()
+    e3.begin_compute_pass()
+    e3.dispatch_workgroups(1u32, 1u32, 1u32)
+    e3.end_compute_pass()
+    assert validate_command_buffer(e3.finish(), bufs, pipes).is_err()
+}
+
+test "validate_command_buffer prevents out-of-bounds vertex buffer and Draw accesses" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+
+    // SetVertexBuffer exceeds 256-byte buffer size
+    let e1 = GpuCommandEncoder.new()
+    e1.begin_render_pass(1u32, crimson.core.Color.black())
+    e1.set_render_pipeline(10u32)
+    e1.set_vertex_buffer(0u32, 1u32, 200u64, 100u64)
+    e1.end_render_pass()
+    assert validate_command_buffer(e1.finish(), bufs, pipes).is_err()
+
+    // Draw asks for 10 vertices * 16 bytes = 160 bytes from a 96-byte vertex slice -> OOB!
+    let e2 = GpuCommandEncoder.new()
+    e2.begin_render_pass(1u32, crimson.core.Color.black())
+    e2.set_render_pipeline(10u32)
+    e2.set_vertex_buffer(0u32, 1u32, 0u64, 96u64)
+    e2.draw(10u32, 1u32, 0u32, 0u32)
+    e2.end_render_pass()
+    assert validate_command_buffer(e2.finish(), bufs, pipes).is_err()
+
+    // Buffer missing VERTEX usage flag
+    let e3 = GpuCommandEncoder.new()
+    e3.begin_render_pass(1u32, crimson.core.Color.black())
+    e3.set_vertex_buffer(0u32, 3u32, 0u64, 32u64)
+    e3.end_render_pass()
+    assert validate_command_buffer(e3.finish(), bufs, pipes).is_err()
+}
+
+test "validate_command_buffer prevents out-of-bounds index buffer and DrawIndexed accesses" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+
+    // DrawIndexed with Uint32 format: 10 indices * 4 bytes = 40 bytes > 24-byte bound slice -> OOB!
+    let e1 = GpuCommandEncoder.new()
+    e1.begin_render_pass(1u32, crimson.core.Color.black())
+    e1.set_render_pipeline(10u32)
+    e1.set_index_buffer(2u32, 0u64, 24u64, .Uint32)
+    e1.draw_indexed(10u32, 1u32, 0u32, 0, 0u32)
+    e1.end_render_pass()
+    assert validate_command_buffer(e1.finish(), bufs, pipes).is_err()
+
+    // DrawIndexed without bound index buffer
+    let e2 = GpuCommandEncoder.new()
+    e2.begin_render_pass(1u32, crimson.core.Color.black())
+    e2.set_render_pipeline(10u32)
+    e2.draw_indexed(3u32, 1u32, 0u32, 0, 0u32)
+    e2.end_render_pass()
+    assert validate_command_buffer(e2.finish(), bufs, pipes).is_err()
+}
+
+test "validate_command_buffer catches OOB, overflow, unaligned, and invalid-usage buffer copies" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+
+    // Source OOB
+    let e1 = GpuCommandEncoder.new()
+    e1.copy_buffer_to_buffer(3u32, 200u64, 1u32, 0u64, 64u64)
+    assert validate_command_buffer(e1.finish(), bufs, pipes).is_err()
+
+    // Destination OOB
+    let e2 = GpuCommandEncoder.new()
+    e2.copy_buffer_to_buffer(3u32, 0u64, 2u32, 32u64, 64u64)
+    assert validate_command_buffer(e2.finish(), bufs, pipes).is_err()
+
+    // u64 addition wrap-around attack (offset + size would overflow u64 if not checked safely!)
+    let e3 = GpuCommandEncoder.new()
+    e3.copy_buffer_to_buffer(3u32, 16u64, 1u32, 0u64, 18446744073709551612u64)
+    assert validate_command_buffer(e3.finish(), bufs, pipes).is_err()
+
+    // Unaligned copy size (not multiple of 4)
+    let e4 = GpuCommandEncoder.new()
+    e4.copy_buffer_to_buffer(3u32, 0u64, 1u32, 0u64, 6u64)
+    assert validate_command_buffer(e4.finish(), bufs, pipes).is_err()
+
+    // Missing COPY_SRC usage on buffer 1
+    let e5 = GpuCommandEncoder.new()
+    e5.copy_buffer_to_buffer(1u32, 0u64, 2u32, 0u64, 16u64)
+    assert validate_command_buffer(e5.finish(), bufs, pipes).is_err()
+
+    // Self-copy rejected
+    let e6 = GpuCommandEncoder.new()
+    e6.copy_buffer_to_buffer(3u32, 0u64, 3u32, 16u64, 16u64)
+    assert validate_command_buffer(e6.finish(), bufs, pipes).is_err()
+}
+
+test "validate_command_buffer enforces WebGPU dispatch limits, bind group slots, and viewport range" {
+    let (bufs, pipes) = make_sample_gpu_resources()
+
+    // Dispatch exceeding 65535 per dimension
+    let e1 = GpuCommandEncoder.new()
+    e1.begin_compute_pass()
+    e1.set_compute_pipeline(20u32)
+    e1.dispatch_workgroups(65536u32, 1u32, 1u32)
+    e1.end_compute_pass()
+    assert validate_command_buffer(e1.finish(), bufs, pipes).is_err()
+
+    // Bind group slot >= 4
+    let e2 = GpuCommandEncoder.new()
+    e2.begin_compute_pass()
+    e2.set_compute_pipeline(20u32)
+    e2.set_bind_group(4u32, 1u32)
+    e2.end_compute_pass()
+    assert validate_command_buffer(e2.finish(), bufs, pipes).is_err()
+
+    // Invalid viewport depth range (min_depth > max_depth)
+    let e3 = GpuCommandEncoder.new()
+    e3.begin_render_pass(1u32, crimson.core.Color.black())
+    e3.set_viewport(0.0, 0.0, 100.0, 100.0, 0.8, 0.2)
+    e3.end_render_pass()
+    assert validate_command_buffer(e3.finish(), bufs, pipes).is_err()
+}
+
+test "GpuBufferUsage bitmask operations and GpuTextureDesc/GpuBindGroupEntry constructs" {
+    let u = GpuBufferUsage.vertex().with(GpuBufferUsage.uniform()).with(GpuBufferUsage.copy_dst())
+    assert u.contains(GpuBufferUsage.vertex())
+    assert u.contains(GpuBufferUsage.uniform())
+    assert u.contains(GpuBufferUsage.copy_dst())
+    assert !u.contains(GpuBufferUsage.storage())
+    assert !u.contains(GpuBufferUsage.copy_src())
+
+    let tex = GpuTextureDesc { id: 5u32, width: 512u32, height: 512u32, format: .Rgba16Float, mip_levels: 4u32 }
+    assert tex.width == 512u32 && tex.format is .Rgba16Float
+    let bg = GpuBindGroupEntry.Buffer { binding: 0u32, buffer_id: 1u32, offset: 0u64, size: 64u64 }
+    assert bg is .Buffer { binding: 0u32, .. }
+}
