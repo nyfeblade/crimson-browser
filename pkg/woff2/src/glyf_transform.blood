@@ -1,0 +1,482 @@
+/// WOFF 2.0 transformed `glyf`/`loca` & `hmtx` stream reconstruction (`crimson.woff2`).
+/// Implements W3C WOFF File Format 2.0 Sections 5.1, 5.2 (128-entry triplet table), and 5.4.
+namespace crimson.woff2
+
+priv struct ReconstructedGlyfLoca {
+    glyf: Vec<u8>
+    loca: Vec<u8>
+    index_format: u16
+    glyph_xmins: Vec<i16>
+}
+
+@derive(Copy, Eq, Show)
+pub struct TripletDelta {
+    pub dx: i32
+    pub dy: i32
+    pub bytes_consumed: u64
+}
+
+priv fn gt_be_u16(b: [u8], off: u64) -> u16 {
+    if off + 2u64 > b.len() { return 0u16 }
+    (b[off].to_u16() << 8u16) | b[off + 1u64].to_u16()
+}
+
+priv fn gt_be_i16(b: [u8], off: u64) -> i16 {
+    let u = gt_be_u16(b, off).to_i64()
+    if u >= 32768 { (u - 65536).to_i16() } else { u.to_i16() }
+}
+
+priv fn gt_be_u32(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1u64].to_u32() << 16u32)
+        | (b[off + 2u64].to_u32() << 8u32)
+        | b[off + 3u64].to_u32()
+}
+
+priv fn gt_push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn gt_push_be16_i(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    gt_push_be16(mut out, u)
+}
+
+priv fn gt_push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+/// Decode a single point's `(dx, dy)` delta using WOFF 2.0's 128-entry triplet coordinate table
+/// (W3C WOFF 2.0 Section 5.2, Table 3). `flag_index` is `flag_byte & 0x7F` (`0..=127`).
+pub fn decode_triplet_delta(flag_index: u8, glyph_stream: [u8], pos: u64) -> Option<TripletDelta> {
+    let f = (flag_index & 0x7Fu8).to_i32()
+    if f < 10 {
+        // 0..=9: dx = 0, dy = sign * ((f >> 1) * 256 + b0), 1 byte
+        if pos + 1u64 > glyph_stream.len() { return .None }
+        let b0 = glyph_stream[pos].to_i32()
+        let mag = (f >> 1) * 256 + b0
+        let dy = if (f & 1) == 0 { -mag } else { mag }
+        return .Some(TripletDelta { dx: 0, dy, bytes_consumed: 1u64 })
+    }
+    if f < 20 {
+        // 10..=19: dy = 0, dx = sign * (((f - 10) >> 1) * 256 + b0), 1 byte
+        if pos + 1u64 > glyph_stream.len() { return .None }
+        let i = f - 10
+        let b0 = glyph_stream[pos].to_i32()
+        let mag = (i >> 1) * 256 + b0
+        let dx = if (i & 1) == 0 { -mag } else { mag }
+        return .Some(TripletDelta { dx, dy: 0, bytes_consumed: 1u64 })
+    }
+    if f < 84 {
+        // 20..=83: 1 byte packed (4-bit x, 4-bit y), 16-unit buckets starting at 1
+        if pos + 1u64 > glyph_stream.len() { return .None }
+        let i = f - 20
+        let b0 = glyph_stream[pos].to_i32()
+        let dx_base = 1 + (i >> 4) * 16
+        let dy_base = 1 + ((i >> 2) & 3) * 16
+        let x_mag = dx_base + ((b0 >> 4) & 0x0F)
+        let y_mag = dy_base + (b0 & 0x0F)
+        let dx = if (i & 1) == 0 { -x_mag } else { x_mag }
+        let dy = if (i & 2) == 0 { -y_mag } else { y_mag }
+        return .Some(TripletDelta { dx, dy, bytes_consumed: 1u64 })
+    }
+    if f < 120 {
+        // 84..=119: 2 bytes (8-bit x, 8-bit y), 256-unit buckets starting at 1
+        if pos + 2u64 > glyph_stream.len() { return .None }
+        let i = f - 84
+        let b0 = glyph_stream[pos].to_i32()
+        let b1 = glyph_stream[pos + 1u64].to_i32()
+        let pair = i >> 2
+        let dx_base = 1 + (pair / 3) * 256
+        let dy_base = 1 + (pair % 3) * 256
+        let x_mag = dx_base + b0
+        let y_mag = dy_base + b1
+        let dx = if (i & 1) == 0 { -x_mag } else { x_mag }
+        let dy = if (i & 2) == 0 { -y_mag } else { y_mag }
+        return .Some(TripletDelta { dx, dy, bytes_consumed: 2u64 })
+    }
+    if f < 124 {
+        // 120..=123: 3 bytes (12-bit x, 12-bit y), base 0
+        if pos + 3u64 > glyph_stream.len() { return .None }
+        let i = f - 120
+        let b0 = glyph_stream[pos].to_i32()
+        let b1 = glyph_stream[pos + 1u64].to_i32()
+        let b2 = glyph_stream[pos + 2u64].to_i32()
+        let x_mag = (b0 << 4) | (b1 >> 4)
+        let y_mag = ((b1 & 0x0F) << 8) | b2
+        let dx = if (i & 1) == 0 { -x_mag } else { x_mag }
+        let dy = if (i & 2) == 0 { -y_mag } else { y_mag }
+        return .Some(TripletDelta { dx, dy, bytes_consumed: 3u64 })
+    }
+    // 124..=127: 4 bytes (16-bit x, 16-bit y), base 0
+    if pos + 4u64 > glyph_stream.len() { return .None }
+    let i = f - 124
+    let b0 = glyph_stream[pos].to_i32()
+    let b1 = glyph_stream[pos + 1u64].to_i32()
+    let b2 = glyph_stream[pos + 2u64].to_i32()
+    let b3 = glyph_stream[pos + 3u64].to_i32()
+    let x_mag = (b0 << 8) | b1
+    let y_mag = (b2 << 8) | b3
+    let dx = if (i & 1) == 0 { -x_mag } else { x_mag }
+    let dy = if (i & 2) == 0 { -y_mag } else { y_mag }
+    .Some(TripletDelta { dx, dy, bytes_consumed: 4u64 })
+}
+
+priv fn clamp_i16(v: i64) -> i16 {
+    if v < -32768 { -32768i16 } else if v > 32767 { 32767i16 } else { v.to_i16() }
+}
+
+priv fn bbox_bit_set(bitmap: [u8], gid: u64) -> bool {
+    let byte_idx = gid >> 3u64
+    if byte_idx >= bitmap.len() { return false }
+    let bit_mask: u8 = 1u8 << (7u8 - (gid & 7u64).to_u8())
+    (bitmap[byte_idx] & bit_mask) != 0u8
+}
+
+/// Reconstruct standard SFNT `glyf` and `loca` tables from a WOFF 2.0 transformed `glyf` table.
+priv fn reconstruct_glyf_loca(raw: [u8]) -> Option<ReconstructedGlyfLoca> {
+    if raw.len() < 36u64 { return .None }
+    let num_glyphs = gt_be_u16(raw, 4u64).to_u64()
+    let index_format = gt_be_u16(raw, 6u64)
+    if index_format > 1u16 { return .None }
+
+    let n_contour_size = gt_be_u32(raw, 8u64).to_u64()
+    let n_points_size = gt_be_u32(raw, 12u64).to_u64()
+    let flag_size = gt_be_u32(raw, 16u64).to_u64()
+    let glyph_size = gt_be_u32(raw, 20u64).to_u64()
+    let composite_size = gt_be_u32(raw, 24u64).to_u64()
+    let bbox_size = gt_be_u32(raw, 28u64).to_u64()
+    let inst_size = gt_be_u32(raw, 32u64).to_u64()
+
+    let off0 = 36u64
+    let off1 = off0 + n_contour_size
+    let off2 = off1 + n_points_size
+    let off3 = off2 + flag_size
+    let off4 = off3 + glyph_size
+    let off5 = off4 + composite_size
+    let off6 = off5 + bbox_size
+    let off7 = off6 + inst_size
+    if off7 > raw.len() { return .None }
+    if n_contour_size < num_glyphs * 2u64 { return .None }
+
+    let n_contour_stream = raw[off0..off1]
+    let n_points_stream = raw[off1..off2]
+    let flag_stream = raw[off2..off3]
+    let glyph_stream = raw[off3..off4]
+    let composite_stream = raw[off4..off5]
+    let bbox_stream = raw[off5..off6]
+    let inst_stream = raw[off6..off7]
+
+    let bbox_bitmap_len = ((num_glyphs + 31u64) / 32u64) * 4u64
+    if bbox_bitmap_len > bbox_stream.len() { return .None }
+    let bbox_bitmap = bbox_stream[0u64..bbox_bitmap_len]
+
+    let np_pos: u64 = 0u64
+    let fl_pos: u64 = 0u64
+    let gl_pos: u64 = 0u64
+    let cp_pos: u64 = 0u64
+    let bb_pos: u64 = bbox_bitmap_len
+    let in_pos: u64 = 0u64
+
+    let glyf_out: Vec<u8> = []
+    let loca_offsets: Vec<u64> = Vec.with_capacity<u64>(num_glyphs + 1u64)
+    let glyph_xmins: Vec<i16> = Vec.with_capacity<i16>(num_glyphs)
+
+    for gid in 0..num_glyphs {
+        loca_offsets.push(glyf_out.len())
+        let n_contours = gt_be_i16(n_contour_stream, gid * 2u64)
+        let has_bbox = bbox_bit_set(bbox_bitmap, gid)
+
+        if n_contours == 0i16 {
+            // Empty glyph: must not have explicit bbox in well-formed WOFF2
+            if has_bbox { return .None }
+            glyph_xmins.push(0i16)
+        } else if n_contours == -1i16 {
+            // Composite glyph: explicit bbox is required by WOFF2 spec
+            if !has_bbox || bb_pos + 8u64 > bbox_stream.len() { return .None }
+            let xmin = gt_be_i16(bbox_stream, bb_pos)
+            let ymin = gt_be_i16(bbox_stream, bb_pos + 2u64)
+            let xmax = gt_be_i16(bbox_stream, bb_pos + 4u64)
+            let ymax = gt_be_i16(bbox_stream, bb_pos + 6u64)
+            bb_pos += 8u64
+            glyph_xmins.push(xmin)
+
+            // Scan component records in composite_stream
+            let comp_start = cp_pos
+            let have_instructions = false
+            let more = true
+            let comp_guard: u64 = 0u64
+            while more {
+                comp_guard += 1u64
+                if comp_guard > 256u64 || cp_pos + 4u64 > composite_stream.len() { return .None }
+                let cflags = gt_be_u16(composite_stream, cp_pos)
+                cp_pos += 4u64
+                // Arguments: 4 bytes if ARG_1_AND_2_ARE_WORDS (0x0001), else 2 bytes
+                let arg_bytes: u64 = if (cflags & 0x0001u16) != 0u16 { 4u64 } else { 2u64 }
+                // Transform: 2 (scale), 4 (xy scale), 8 (2x2), or 0
+                let xform_bytes: u64 = if (cflags & 0x0008u16) != 0u16 {
+                    2u64
+                } else if (cflags & 0x0040u16) != 0u16 {
+                    4u64
+                } else if (cflags & 0x0080u16) != 0u16 {
+                    8u64
+                } else {
+                    0u64
+                }
+                if cp_pos + arg_bytes + xform_bytes > composite_stream.len() { return .None }
+                cp_pos += arg_bytes + xform_bytes
+                if (cflags & 0x0100u16) != 0u16 { have_instructions = true }
+                more = (cflags & 0x0020u16) != 0u16
+            }
+
+            gt_push_be16_i(mut glyf_out, -1i16)
+            gt_push_be16_i(mut glyf_out, xmin)
+            gt_push_be16_i(mut glyf_out, ymin)
+            gt_push_be16_i(mut glyf_out, xmax)
+            gt_push_be16_i(mut glyf_out, ymax)
+            glyf_out.push_bytes(composite_stream[comp_start..cp_pos])
+
+            if have_instructions {
+                let .Some((ilen, next_gl)) = read_255_uint16(glyph_stream, gl_pos) else { return .None }
+                gl_pos = next_gl
+                let ilen_u64 = ilen.to_u64()
+                if in_pos + ilen_u64 > inst_stream.len() { return .None }
+                gt_push_be16(mut glyf_out, ilen)
+                glyf_out.push_bytes(inst_stream[in_pos..in_pos + ilen_u64])
+                in_pos += ilen_u64
+            }
+            while (glyf_out.len() % 4u64) != 0u64 { glyf_out.push(0u8) }
+        } else if n_contours > 0i16 {
+            let nc = n_contours.to_u64()
+            let end_pts: Vec<u16> = Vec.with_capacity<u16>(nc)
+            let total_pts: u64 = 0u64
+            for _ in 0..nc {
+                let .Some((cnt, next_np)) = read_255_uint16(n_points_stream, np_pos) else { return .None }
+                np_pos = next_np
+                if cnt == 0u16 { return .None }
+                total_pts += cnt.to_u64()
+                if total_pts > 65535u64 { return .None }
+                end_pts.push((total_pts - 1u64).to_u16())
+            }
+
+            if fl_pos + total_pts > flag_stream.len() { return .None }
+
+            let on_curves: Vec<u8> = Vec.with_capacity<u8>(total_pts)
+            let dxs: Vec<i32> = Vec.with_capacity<i32>(total_pts)
+            let dys: Vec<i32> = Vec.with_capacity<i32>(total_pts)
+
+            let cur_x: i64 = 0
+            let cur_y: i64 = 0
+            let calc_xmin: i64 = 0
+            let calc_ymin: i64 = 0
+            let calc_xmax: i64 = 0
+            let calc_ymax: i64 = 0
+
+            for pi in 0..total_pts {
+                let fb = flag_stream[fl_pos]
+                fl_pos += 1u64
+                // In WOFF2 flagStream, bit 7 == 0 means ON-curve, bit 7 == 1 means OFF-curve
+                let on_curve: u8 = if (fb & 0x80u8) == 0u8 { 1u8 } else { 0u8 }
+                let .Some(td) = decode_triplet_delta(fb & 0x7Fu8, glyph_stream, gl_pos) else { return .None }
+                gl_pos += td.bytes_consumed
+                cur_x += td.dx.to_i64()
+                cur_y += td.dy.to_i64()
+                if pi == 0u64 {
+                    calc_xmin = cur_x
+                    calc_xmax = cur_x
+                    calc_ymin = cur_y
+                    calc_ymax = cur_y
+                } else {
+                    if cur_x < calc_xmin { calc_xmin = cur_x }
+                    if cur_x > calc_xmax { calc_xmax = cur_x }
+                    if cur_y < calc_ymin { calc_ymin = cur_y }
+                    if cur_y > calc_ymax { calc_ymax = cur_y }
+                }
+                on_curves.push(on_curve)
+                dxs.push(td.dx)
+                dys.push(td.dy)
+            }
+
+            // Read instructionLength from glyphStream and instructions from instructionStream
+            let .Some((inst_len, next_gl)) = read_255_uint16(glyph_stream, gl_pos) else { return .None }
+            gl_pos = next_gl
+            let inst_len_u64 = inst_len.to_u64()
+            if in_pos + inst_len_u64 > inst_stream.len() { return .None }
+
+            let xmin: i16 = if has_bbox {
+                if bb_pos + 8u64 > bbox_stream.len() { return .None }
+                let v = gt_be_i16(bbox_stream, bb_pos)
+                v
+            } else {
+                clamp_i16(calc_xmin)
+            }
+            let ymin: i16 = if has_bbox { gt_be_i16(bbox_stream, bb_pos + 2u64) } else { clamp_i16(calc_ymin) }
+            let xmax: i16 = if has_bbox { gt_be_i16(bbox_stream, bb_pos + 4u64) } else { clamp_i16(calc_xmax) }
+            let ymax: i16 = if has_bbox {
+                let v = gt_be_i16(bbox_stream, bb_pos + 6u64)
+                bb_pos += 8u64
+                v
+            } else {
+                clamp_i16(calc_ymax)
+            }
+            glyph_xmins.push(xmin)
+
+            // Emit standard TrueType simple glyph
+            gt_push_be16_i(mut glyf_out, n_contours)
+            gt_push_be16_i(mut glyf_out, xmin)
+            gt_push_be16_i(mut glyf_out, ymin)
+            gt_push_be16_i(mut glyf_out, xmax)
+            gt_push_be16_i(mut glyf_out, ymax)
+
+            for ci in 0..nc {
+                gt_push_be16(mut glyf_out, end_pts[ci])
+            }
+            gt_push_be16(mut glyf_out, inst_len)
+            if inst_len_u64 > 0u64 {
+                glyf_out.push_bytes(inst_stream[in_pos..in_pos + inst_len_u64])
+                in_pos += inst_len_u64
+            }
+
+            // Build TrueType flags, X-delta bytes, and Y-delta bytes
+            let x_bytes: Vec<u8> = Vec.with_capacity<u8>(total_pts * 2u64)
+            let y_bytes: Vec<u8> = Vec.with_capacity<u8>(total_pts * 2u64)
+            for pi in 0..total_pts {
+                let fl: u8 = on_curves[pi]
+                let dx = dxs[pi]
+                if dx == 0 {
+                    fl = fl | 0x10u8
+                } else if dx > 0 && dx <= 255 {
+                    fl = fl | 0x02u8 | 0x10u8
+                    x_bytes.push(dx.to_u8())
+                } else if dx < 0 && dx >= -255 {
+                    fl = fl | 0x02u8
+                    x_bytes.push((-dx).to_u8())
+                } else {
+                    gt_push_be16_i(mut x_bytes, clamp_i16(dx.to_i64()))
+                }
+
+                let dy = dys[pi]
+                if dy == 0 {
+                    fl = fl | 0x20u8
+                } else if dy > 0 && dy <= 255 {
+                    fl = fl | 0x04u8 | 0x20u8
+                    y_bytes.push(dy.to_u8())
+                } else if dy < 0 && dy >= -255 {
+                    fl = fl | 0x04u8
+                    y_bytes.push((-dy).to_u8())
+                } else {
+                    gt_push_be16_i(mut y_bytes, clamp_i16(dy.to_i64()))
+                }
+                glyf_out.push(fl)
+            }
+            glyf_out.push_bytes(x_bytes.view_of())
+            glyf_out.push_bytes(y_bytes.view_of())
+            while (glyf_out.len() % 4u64) != 0u64 { glyf_out.push(0u8) }
+        } else {
+            return .None
+        }
+    }
+    loca_offsets.push(glyf_out.len())
+
+    // Build `loca` table matching `index_format` (promote to long if short overflows)
+    let final_fmt: u16 = if index_format == 0u16 && glyf_out.len() > 0x1FFFEu64 { 1u16 } else { index_format }
+    let loca_out: Vec<u8> = []
+    if final_fmt == 0u16 {
+        for off in loca_offsets {
+            gt_push_be16(mut loca_out, (off / 2u64).to_u16())
+        }
+    } else {
+        for off in loca_offsets {
+            gt_push_be32(mut loca_out, off.to_u32())
+        }
+    }
+
+    .Some(ReconstructedGlyfLoca {
+        glyf: move glyf_out
+        loca: move loca_out
+        index_format: final_fmt
+        glyph_xmins: move glyph_xmins
+    })
+}
+
+/// Extract per-glyph `xMin` values from standard SFNT `glyf` + `loca` tables (used when `hmtx`
+/// is transformed while `glyf` was untransformed).
+priv fn extract_xmins_from_glyf_loca(glyf: [u8], loca: [u8], num_glyphs: u64, index_format: u16) -> Vec<i16> {
+    let out: Vec<i16> = Vec.with_capacity<i16>(num_glyphs)
+    for g in 0..num_glyphs {
+        let o0: u64 = if index_format == 0u16 {
+            gt_be_u16(loca, g * 2u64).to_u64() * 2u64
+        } else {
+            gt_be_u32(loca, g * 4u64).to_u64()
+        }
+        let o1: u64 = if index_format == 0u16 {
+            gt_be_u16(loca, (g + 1u64) * 2u64).to_u64() * 2u64
+        } else {
+            gt_be_u32(loca, (g + 1u64) * 4u64).to_u64()
+        }
+        if o1 > o0 && o0 + 4u64 <= glyf.len() {
+            out.push(gt_be_i16(glyf, o0 + 2u64))
+        } else {
+            out.push(0i16)
+        }
+    }
+    out
+}
+
+/// Reconstruct standard SFNT `hmtx` table from WOFF 2.0 transformed `hmtx` (Section 5.4).
+priv fn reconstruct_hmtx(raw: [u8], num_glyphs: u64, num_hmetrics: u64, glyph_xmins: [i16]) -> Option<Vec<u8>> {
+    if raw.len() < 1u64 || num_hmetrics == 0u64 || num_hmetrics > num_glyphs { return .None }
+    let flags = raw[0u64]
+    // Reserved bits 2..7 must be 0, and at least one LSB array must be omitted
+    if (flags & 0xFCu8) != 0u8 || (flags & 0x03u8) == 0u8 { return .None }
+    let omit_prop_lsb = (flags & 0x01u8) != 0u8
+    let omit_mono_lsb = (flags & 0x02u8) != 0u8
+
+    let pos: u64 = 1u64
+    let adv_bytes = num_hmetrics * 2u64
+    if pos + adv_bytes > raw.len() { return .None }
+    let adv_off = pos
+    pos += adv_bytes
+
+    let prop_lsb_off = pos
+    if !omit_prop_lsb {
+        let need = num_hmetrics * 2u64
+        if pos + need > raw.len() { return .None }
+        pos += need
+    }
+
+    let mono_count = num_glyphs - num_hmetrics
+    let mono_lsb_off = pos
+    if !omit_mono_lsb {
+        let need = mono_count * 2u64
+        if pos + need > raw.len() { return .None }
+        pos += need
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(num_hmetrics * 4u64 + mono_count * 2u64)
+    for i in 0..num_hmetrics {
+        let adv = gt_be_u16(raw, adv_off + i * 2u64)
+        let lsb: i16 = if omit_prop_lsb {
+            if i < glyph_xmins.len() { glyph_xmins[i] } else { 0i16 }
+        } else {
+            gt_be_i16(raw, prop_lsb_off + i * 2u64)
+        }
+        gt_push_be16(mut out, adv)
+        gt_push_be16_i(mut out, lsb)
+    }
+    for j in 0..mono_count {
+        let gid = num_hmetrics + j
+        let lsb: i16 = if omit_mono_lsb {
+            if gid < glyph_xmins.len() { glyph_xmins[gid] } else { 0i16 }
+        } else {
+            gt_be_i16(raw, mono_lsb_off + j * 2u64)
+        }
+        gt_push_be16_i(mut out, lsb)
+    }
+    .Some(move out)
+}

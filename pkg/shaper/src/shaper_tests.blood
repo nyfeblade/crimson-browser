@@ -1,0 +1,443 @@
+/// Comprehensive unit tests for `crimson.shaper`: UAX #9 BiDi level assignment & visual
+/// reordering, UAX #14 line-breaking opportunities, OpenType GSUB Lookup Type 4 ligatures,
+/// and OpenType GPOS Format 1 & Format 2 pair kerning.
+namespace crimson.shaper
+
+priv fn s_push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn s_push_be16_i(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    s_push_be16(mut out, u)
+}
+
+priv fn s_push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn s_pad4(mut out: Vec<u8>) {
+    while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+}
+
+/// Build a synthetic `.ttf` with glyphs:
+/// - gid 0: .notdef (500)
+/// - gid 1: 'A' (700), gid 2: 'V' (680), gid 3: 'f' (350), gid 4: 'i' (280), gid 5: 'l' (280)
+/// - gid 6: 'fi' ligature (550), gid 7: 'fl' ligature (560), gid 8: 'ffi' ligature (820)
+/// - GSUB Lookup Type 4 mapping: (f, f, i) -> 8, (f, i) -> 6, (f, l) -> 7
+/// - GPOS PairPos Format 1: ('A', 'V') -> -110 FUnits, AND Format 2 class kerning: class1('f') + class2('A') -> -60 FUnits
+priv fn build_shaper_opentype_ttf() -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8 // unitsPerEm = 1000
+
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8       // ascent = 800
+    hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8  // descent = -200
+    hhea[34u64] = 0u8; hhea[35u64] = 9u8      // numHMetrics = 9
+
+    let maxp: Vec<u8> = []
+    s_push_be32(mut maxp, 0x00005000u32)
+    s_push_be16(mut maxp, 9u16)
+
+    let hmtx: Vec<u8> = []
+    s_push_be16(mut hmtx, 500u16); s_push_be16_i(mut hmtx, 0i16) // 0 .notdef
+    s_push_be16(mut hmtx, 700u16); s_push_be16_i(mut hmtx, 0i16) // 1 'A'
+    s_push_be16(mut hmtx, 680u16); s_push_be16_i(mut hmtx, 0i16) // 2 'V'
+    s_push_be16(mut hmtx, 350u16); s_push_be16_i(mut hmtx, 0i16) // 3 'f'
+    s_push_be16(mut hmtx, 280u16); s_push_be16_i(mut hmtx, 0i16) // 4 'i'
+    s_push_be16(mut hmtx, 280u16); s_push_be16_i(mut hmtx, 0i16) // 5 'l'
+    s_push_be16(mut hmtx, 550u16); s_push_be16_i(mut hmtx, 0i16) // 6 fi ligature
+    s_push_be16(mut hmtx, 560u16); s_push_be16_i(mut hmtx, 0i16) // 7 fl ligature
+    s_push_be16(mut hmtx, 820u16); s_push_be16_i(mut hmtx, 0i16) // 8 ffi ligature
+
+    // Empty glyf + short loca (10 u16 entries = 20 bytes)
+    let glyf: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let loca: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+
+    // cmap Format 12: A(65)->1, V(86)->2, f(102)->3, i(105)->4, l(108)->5
+    let cmap: Vec<u8> = []
+    s_push_be16(mut cmap, 0u16); s_push_be16(mut cmap, 1u16)
+    s_push_be16(mut cmap, 3u16); s_push_be16(mut cmap, 10u16); s_push_be32(mut cmap, 12u32)
+    s_push_be16(mut cmap, 12u16); s_push_be16(mut cmap, 0u16)
+    s_push_be32(mut cmap, 16u32 + 5u32 * 12u32); s_push_be32(mut cmap, 0u32); s_push_be32(mut cmap, 5u32)
+    s_push_be32(mut cmap, 65u32); s_push_be32(mut cmap, 65u32); s_push_be32(mut cmap, 1u32)
+    s_push_be32(mut cmap, 86u32); s_push_be32(mut cmap, 86u32); s_push_be32(mut cmap, 2u32)
+    s_push_be32(mut cmap, 102u32); s_push_be32(mut cmap, 102u32); s_push_be32(mut cmap, 3u32)
+    s_push_be32(mut cmap, 105u32); s_push_be32(mut cmap, 105u32); s_push_be32(mut cmap, 4u32)
+    s_push_be32(mut cmap, 108u32); s_push_be32(mut cmap, 108u32); s_push_be32(mut cmap, 5u32)
+
+    // GSUB table with Lookup Type 4 (Ligature):
+    // Header (10 bytes): major=1, minor=0, scriptList=10, featureList=10, lookupList=10
+    // LookupList at 10: count=1, lookupOff[0]=4 (=> lookup at 14)
+    // Lookup at 14: type=4, flag=0, subTableCount=1, subOff[0]=8 (=> subtable at 22)
+    // LigatureSubst Format 1 at 22: fmt=1, covOff=8 (=> cov at 30), ligSetCount=1, ligSetOff[0]=14 (=> ligSet at 36)
+    // Coverage Format 1 at 30 (6 bytes): fmt=1, glyphCount=1, glyph[0]=3 ('f')
+    // LigatureSet at 36: ligCount=3, off[0]=8 (=> 44), off[1]=16 (=> 52), off[2]=22 (=> 58)
+    // Ligature 0 at 44 (8 bytes): ligGlyph=8 ('ffi'), compCount=3, comp=[3('f'), 4('i')]
+    // Ligature 1 at 52 (6 bytes): ligGlyph=6 ('fi'), compCount=2, comp=[4('i')]
+    // Ligature 2 at 58 (6 bytes): ligGlyph=7 ('fl'), compCount=2, comp=[5('l')]
+    let gsub: Vec<u8> = []
+    s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 0u16)
+    s_push_be16(mut gsub, 10u16); s_push_be16(mut gsub, 10u16); s_push_be16(mut gsub, 10u16)
+    // LookupList (at 10)
+    s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 4u16)
+    // Lookup (at 14)
+    s_push_be16(mut gsub, 4u16); s_push_be16(mut gsub, 0u16); s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 8u16)
+    // Subtable (at 22)
+    s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 8u16); s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 14u16)
+    // Coverage (at 30)
+    s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 1u16); s_push_be16(mut gsub, 3u16)
+    // LigatureSet (at 36)
+    s_push_be16(mut gsub, 3u16); s_push_be16(mut gsub, 8u16); s_push_be16(mut gsub, 16u16); s_push_be16(mut gsub, 22u16)
+    // Ligature 0: f+f+i -> 8
+    s_push_be16(mut gsub, 8u16); s_push_be16(mut gsub, 3u16); s_push_be16(mut gsub, 3u16); s_push_be16(mut gsub, 4u16)
+    // Ligature 1: f+i -> 6
+    s_push_be16(mut gsub, 6u16); s_push_be16(mut gsub, 2u16); s_push_be16(mut gsub, 4u16)
+    // Ligature 2: f+l -> 7
+    s_push_be16(mut gsub, 7u16); s_push_be16(mut gsub, 2u16); s_push_be16(mut gsub, 5u16)
+
+    // GPOS table with Lookup Type 2 (2 subtables: Format 1 + Format 2):
+    // Header (10 bytes): major=1, minor=0, script=10, feature=10, lookupList=10
+    // LookupList at 10 (4 bytes): count=1, lookupOff[0]=4 (=> lookup at 14)
+    // Lookup at 14 (10 bytes): type=2, flag=0, subTableCount=2, subOff[0]=10 (=> 24), subOff[1]=36 (=> 50)
+    // Subtable 0 (Format 1) at 24 (26 bytes):
+    //   posFormat=1, covOff=12 (=>36), vf1=4 (XAdvance), vf2=0, pairSetCount=1, pairSetOff[0]=18 (=>42)
+    //   Coverage at 36 (6 bytes): fmt=1, count=1, gid=[1('A')]
+    //   PairSet at 42 (8 bytes): pairValueCount=1, secondGlyph=2('V'), xAdvance=-110
+    // Subtable 1 (Format 2) at 50:
+    //   posFormat=2, covOff=24 (=>74), vf1=4, vf2=0, classDef1=30 (=>80), classDef2=38 (=>88), c1Count=2, c2Count=2
+    //   Class matrix at 66 (8 bytes = 2*2*2): [c1=0,c2=0]=0, [0,1]=0, [1,0]=0, [1,1]=-60
+    //   Coverage at 74 (6 bytes): fmt=1, count=1, gid=[3('f')]
+    //   ClassDef1 at 80 (8 bytes): fmt=1, startGid=3, count=1, class=[1]
+    //   ClassDef2 at 88 (8 bytes): fmt=1, startGid=1, count=1, class=[1]
+    let gpos: Vec<u8> = []
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 0u16)
+    s_push_be16(mut gpos, 10u16); s_push_be16(mut gpos, 10u16); s_push_be16(mut gpos, 10u16)
+    // LookupList (at 10)
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 4u16)
+    // Lookup (at 14): subOff[0]=10 (=> 24), subOff[1]=34 (=> 48)
+    s_push_be16(mut gpos, 2u16); s_push_be16(mut gpos, 0u16); s_push_be16(mut gpos, 2u16)
+    s_push_be16(mut gpos, 10u16); s_push_be16(mut gpos, 34u16)
+    // Subtable 0 Format 1 (at 24)
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 12u16); s_push_be16(mut gpos, 4u16); s_push_be16(mut gpos, 0u16)
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 18u16)
+    // Coverage (at 36)
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16)
+    // PairSet (at 42)
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 2u16); s_push_be16_i(mut gpos, -110i16)
+    // Subtable 1 Format 2 (at 50)
+    s_push_be16(mut gpos, 2u16); s_push_be16(mut gpos, 24u16); s_push_be16(mut gpos, 4u16); s_push_be16(mut gpos, 0u16)
+    s_push_be16(mut gpos, 30u16); s_push_be16(mut gpos, 38u16); s_push_be16(mut gpos, 2u16); s_push_be16(mut gpos, 2u16)
+    // Class matrix (at 66)
+    s_push_be16_i(mut gpos, 0i16); s_push_be16_i(mut gpos, 0i16)
+    s_push_be16_i(mut gpos, 0i16); s_push_be16_i(mut gpos, -60i16)
+    // Coverage (at 74)
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 3u16)
+    // ClassDef1 (at 80): gid 3 ('f') -> class 1
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 3u16); s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16)
+    // ClassDef2 (at 88): gid 1 ('A') -> class 1
+    s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16); s_push_be16(mut gpos, 1u16)
+
+    let num_tables: u64 = 9u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+    let gpos_off = dir_end + body.len(); let gpos_len = gpos.len(); body.push_bytes(gpos.view_of()); s_pad4(mut body)
+    let gsub_off = dir_end + body.len(); let gsub_len = gsub.len(); body.push_bytes(gsub.view_of()); s_pad4(mut body)
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); s_pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); s_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); s_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); s_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); s_pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); s_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); s_pad4(mut body)
+
+    let out: Vec<u8> = []
+    s_push_be32(mut out, 0x00010000u32)
+    s_push_be16(mut out, num_tables.to_u16())
+    s_push_be16(mut out, 128u16); s_push_be16(mut out, 3u16); s_push_be16(mut out, 16u16)
+
+    s_push_be32(mut out, 0x47504F53u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, gpos_off.to_u32()); s_push_be32(mut out, gpos_len.to_u32())
+    s_push_be32(mut out, 0x47535542u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, gsub_off.to_u32()); s_push_be32(mut out, gsub_len.to_u32())
+    s_push_be32(mut out, 0x636D6170u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, cmap_off.to_u32()); s_push_be32(mut out, cmap_len.to_u32())
+    s_push_be32(mut out, 0x676C7966u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, glyf_off.to_u32()); s_push_be32(mut out, glyf_len.to_u32())
+    s_push_be32(mut out, 0x68656164u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, head_off.to_u32()); s_push_be32(mut out, head_len.to_u32())
+    s_push_be32(mut out, 0x68686561u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, hhea_off.to_u32()); s_push_be32(mut out, hhea_len.to_u32())
+    s_push_be32(mut out, 0x686D7478u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, hmtx_off.to_u32()); s_push_be32(mut out, hmtx_len.to_u32())
+    s_push_be32(mut out, 0x6C6F6361u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, loca_off.to_u32()); s_push_be32(mut out, loca_len.to_u32())
+    s_push_be32(mut out, 0x6D617870u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, maxp_off.to_u32()); s_push_be32(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "UAX #9 BiDi splits mixed LTR+RTL ('Hello مرحبا world') into 3 visual runs" {
+    let text = "Hello مرحبا world"
+    assert detect_direction(text) == .Ltr
+    let runs = bidi_visual_runs(text, .None)
+    assert runs.len() == 3u64
+    // Run 0: "Hello " (LTR, level 0)
+    assert runs[0u64].direction == .Ltr
+    assert runs[0u64].level == 0u8
+    assert runs[0u64].start_char == 0u64 && runs[0u64].end_char == 6u64
+    // Run 1: "مرحبا" (RTL, level 1)
+    assert runs[1u64].direction == .Rtl
+    assert runs[1u64].level == 1u8
+    assert runs[1u64].start_char == 6u64 && runs[1u64].end_char == 11u64
+    // Run 2: " world" (LTR, level 0)
+    assert runs[2u64].direction == .Ltr
+    assert runs[2u64].level == 0u8
+    assert runs[2u64].start_char == 11u64 && runs[2u64].end_char == 17u64
+}
+
+test "UAX #9 BiDi reorders RTL-base paragraph with embedded LTR ('مرحبا Hello عالم') visually" {
+    let text = "مرحبا Hello عالم"
+    assert detect_direction(text) == .Rtl
+    let runs = bidi_visual_runs(text, .None)
+    assert runs.len() == 3u64
+    // In visual left-to-right order:
+    // Leftmost run is logical end (" عالم", level 1, RTL)
+    assert runs[0u64].direction == .Rtl
+    assert runs[0u64].level == 1u8
+    assert runs[0u64].start_char == 11u64
+    // Middle run is embedded LTR ("Hello", level 2, LTR)
+    assert runs[1u64].direction == .Ltr
+    assert runs[1u64].level == 2u8
+    assert runs[1u64].start_char == 6u64 && runs[1u64].end_char == 11u64
+    // Rightmost run is logical start ("مرحبا ", level 1, RTL)
+    assert runs[2u64].direction == .Rtl
+    assert runs[2u64].level == 1u8
+    assert runs[2u64].start_char == 0u64 && runs[2u64].end_char == 6u64
+}
+
+test "UAX #9 BiDi preserves left-to-right digit order inside RTL text" {
+    let text = "مرحبا 123"
+    let runs = bidi_visual_runs(text, .None)
+    assert runs.len() == 2u64
+    // Visually: "123" (level 2, LTR) on the left, "مرحبا " (level 1, RTL) on the right
+    assert runs[0u64].direction == .Ltr
+    assert runs[0u64].level == 2u8
+    assert runs[0u64].start_char == 6u64 && runs[0u64].end_char == 9u64
+    assert runs[1u64].direction == .Rtl
+    assert runs[1u64].level == 1u8
+    assert runs[1u64].start_char == 0u64 && runs[1u64].end_char == 6u64
+}
+
+test "UAX #9 BiDi honors explicit RLO override and shape_bidi_runs reverses and mirrors brackets" {
+    // RLO (U+202E) forces ASCII "(ab)" to RTL level 1
+    let text = "\u{202E}(ab)\u{202C}"
+    let levels = resolve_bidi_levels(text, .Some(.Ltr))
+    assert levels.len() == 6u64
+    assert levels[1u64] == 1u8 // '(' forced RTL
+    assert levels[2u64] == 1u8 // 'a' forced RTL
+    assert levels[3u64] == 1u8 // 'b' forced RTL
+    assert levels[4u64] == 1u8 // ')' forced RTL
+
+    // Verify bracket mirroring and reversed glyph order in shape_bidi_runs
+    let fonts = crimson.font.FontSet.empty()
+    let spec = crimson.core.FontSpec.default()
+    let shaped = shape_bidi_runs("مرحبا", fonts, spec, .None)
+    assert shaped.len() == 1u64
+    assert shaped[0u64].direction == .Rtl
+    assert shaped[0u64].glyphs.len() == 5u64
+    // Visual order reverses logical "م ر ح ب ا" -> first visual glyph is 'ا' (U+0627), last is 'م' (U+0645)
+    assert shaped[0u64].glyphs[0u64].codepoint == 0x0627u32
+    assert shaped[0u64].glyphs[4u64].codepoint == 0x0645u32
+    assert bidi_mirror_codepoint(40u32) == 41u32
+    assert bidi_mirror_codepoint(91u32) == 93u32
+}
+
+test "UAX #14 find_break_opportunities handles spaces, multiple spaces, and hyphens" {
+    let b1 = find_break_opportunities("Hello world")
+    assert b1.len() == 2u64
+    assert b1[0u64] == 6u64
+    assert b1[1u64] == 11u64
+
+    // Multiple spaces only break after the run of spaces (LB7: × SP)
+    let b2 = find_break_opportunities("a  b")
+    assert b2.len() == 2u64
+    assert b2[0u64] == 3u64
+    assert b2[1u64] == 4u64
+
+    // Hyphen allows breaking right after '-'
+    let b3 = find_break_opportunities("well-known")
+    assert b3.len() == 2u64
+    assert b3[0u64] == 5u64
+    assert b3[1u64] == 10u64
+}
+
+test "UAX #14 find_break_opportunities forbids breaks around NBSP (U+00A0)" {
+    let text = "foo\u{00A0}bar"
+    let breaks = find_break_opportunities(text)
+    // Only end-of-text break (no interior break before or after NBSP)
+    assert breaks.len() == 1u64
+    assert breaks[0u64] == 8u64
+}
+
+test "UAX #14 find_line_breaks emits mandatory breaks after LF and CRLF without splitting CR-LF" {
+    let lf = find_line_breaks("line1\nline2")
+    assert lf.len() == 2u64
+    assert lf[0u64].byte_offset == 6u64 && lf[0u64].mandatory
+    assert lf[1u64].byte_offset == 11u64 && lf[1u64].mandatory
+
+    let crlf = find_line_breaks("a\r\nb")
+    assert crlf.len() == 2u64
+    assert crlf[0u64].byte_offset == 3u64 && crlf[0u64].mandatory
+    assert crlf[1u64].byte_offset == 4u64 && crlf[1u64].mandatory
+}
+
+test "UAX #14 breaks CJK ideographs while keeping CJK opening and closing punctuation attached" {
+    // 4 CJK ideographs = 12 bytes -> breaks at 3, 6, 9, 12
+    let cjk = find_break_opportunities("日本語字")
+    assert cjk.len() == 4u64
+    assert cjk[0u64] == 3u64
+    assert cjk[1u64] == 6u64
+    assert cjk[2u64] == 9u64
+    assert cjk[3u64] == 12u64
+
+    // "「日本語」。" (18 bytes): NO break after '「'(3), NO break before '」'(12) or '。'(15)
+    let punct = find_break_opportunities("「日本語」。")
+    assert punct.len() == 3u64
+    assert punct[0u64] == 6u64
+    assert punct[1u64] == 9u64
+    assert punct[2u64] == 18u64
+}
+
+test "UAX #14 keeps punctuation, negative numbers, decimals, and grouped numbers intact" {
+    let nums = find_break_opportunities("-42 3.14 1,000")
+    assert nums.len() == 3u64
+    assert nums[0u64] == 4u64
+    assert nums[1u64] == 9u64
+    assert nums[2u64] == 14u64
+
+    let punct = find_break_opportunities("Hello, world! (ok)")
+    assert punct.len() == 3u64
+    assert punct[0u64] == 7u64
+    assert punct[1u64] == 14u64
+    assert punct[2u64] == 18u64
+}
+
+test "shape_run applies OpenType GSUB Lookup Type 4 ligatures (fi, fl, ffi) and cluster offsets" {
+    let ttf = build_shaper_opentype_ttf()
+    let fonts = crimson.font.FontSet.empty()
+    assert fonts.load_regular(ttf.view_of())
+    let spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+
+    // "fi" -> single ligature glyph gid 6 (adv 550 * 0.02 = 11.0px)
+    let r_fi = shape_run("fi", fonts, spec)
+    assert r_fi.glyphs.len() == 1u64
+    assert r_fi.glyphs[0u64].glyph_id == 6u16
+    assert r_fi.glyphs[0u64].codepoint == 0xFB01u32
+    assert r_fi.glyphs[0u64].cluster_byte == 0u64
+    assert r_fi.total_advance > 10.99 && r_fi.total_advance < 11.01
+
+    // "fl" -> single ligature glyph gid 7 (adv 560 * 0.02 = 11.2px)
+    let r_fl = shape_run("fl", fonts, spec)
+    assert r_fl.glyphs.len() == 1u64
+    assert r_fl.glyphs[0u64].glyph_id == 7u16
+    assert r_fl.glyphs[0u64].codepoint == 0xFB02u32
+    assert r_fl.total_advance > 11.19 && r_fl.total_advance < 11.21
+
+    // "AffiV": 'A'(gid 1, byte 0) + 'ffi'(gid 8, byte 1) + 'V'(gid 2, byte 4)
+    let r_ffi = shape_run("AffiV", fonts, spec)
+    assert r_ffi.glyphs.len() == 3u64
+    assert r_ffi.glyphs[0u64].glyph_id == 1u16 && r_ffi.glyphs[0u64].cluster_byte == 0u64
+    assert r_ffi.glyphs[1u64].glyph_id == 8u16 && r_ffi.glyphs[1u64].cluster_byte == 1u64
+    assert r_ffi.glyphs[2u64].glyph_id == 2u16 && r_ffi.glyphs[2u64].cluster_byte == 4u64
+    // Total advance: (700 + 820 + 680) * 0.02 = 44.0px
+    assert r_ffi.total_advance > 43.99 && r_ffi.total_advance < 44.01
+}
+
+test "shape_run applies OpenType GPOS Format 1 and Format 2 pair kerning" {
+    let ttf = build_shaper_opentype_ttf()
+    let fonts = crimson.font.FontSet.empty()
+    assert fonts.load_regular(ttf.view_of())
+    let spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+
+    // Format 1: "AV" -> (700 + 680 - 110) * 0.02 = 25.4px
+    let r_av = shape_run("AV", fonts, spec)
+    assert r_av.glyphs.len() == 2u64
+    assert r_av.total_advance > 25.39 && r_av.total_advance < 25.41
+
+    // Format 2 class kerning: "fA" -> (350 + 700 - 60) * 0.02 = 19.8px
+    let r_fa = shape_run("fA", fonts, spec)
+    assert r_fa.glyphs.len() == 2u64
+    assert r_fa.total_advance > 19.79 && r_fa.total_advance < 19.81
+
+    // Direct helper check
+    if fonts.regular is .Some(face) {
+        let k1 = gpos_kern_px(face, 1u16, 2u16, 20.0)
+        let k2 = gpos_kern_px(face, 3u16, 1u16, 20.0)
+        assert k1 < -2.19 && k1 > -2.21
+        assert k2 < -1.19 && k2 > -1.21
+        let gids: Vec<u16> = [3u16, 3u16, 4u16]
+        let .Some((lg, cnt)) = gsub_ligature_match(face, gids.view_of()) else { assert false; return }
+        assert lg == 8u16 && cnt == 3u64
+    } else {
+        assert false
+    }
+}
+
+test "shape_run falls back to Unicode presentation ligatures (U+FB01, U+FB04) when GSUB is absent" {
+    // Minimal TTF with NO GSUB table, mapping 'f'->1, 'i'->2, 'l'->3, U+FB01('fi')->4, U+FB04('ffl')->5
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8; hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8; hhea[35u64] = 6u8
+    let maxp: Vec<u8> = [0u8, 0u8, 0x50u8, 0u8, 0u8, 6u8]
+    let hmtx: Vec<u8> = []
+    s_push_be16(mut hmtx, 500u16); s_push_be16_i(mut hmtx, 0i16) // 0
+    s_push_be16(mut hmtx, 340u16); s_push_be16_i(mut hmtx, 0i16) // 1 'f'
+    s_push_be16(mut hmtx, 260u16); s_push_be16_i(mut hmtx, 0i16) // 2 'i'
+    s_push_be16(mut hmtx, 260u16); s_push_be16_i(mut hmtx, 0i16) // 3 'l'
+    s_push_be16(mut hmtx, 540u16); s_push_be16_i(mut hmtx, 0i16) // 4 U+FB01 'fi'
+    s_push_be16(mut hmtx, 800u16); s_push_be16_i(mut hmtx, 0i16) // 5 U+FB04 'ffl'
+
+    let glyf: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let loca: Vec<u8> = Vec.filled<u8>(14u64, 0u8)
+    let cmap: Vec<u8> = []
+    s_push_be16(mut cmap, 0u16); s_push_be16(mut cmap, 1u16)
+    s_push_be16(mut cmap, 3u16); s_push_be16(mut cmap, 10u16); s_push_be32(mut cmap, 12u32)
+    s_push_be16(mut cmap, 12u16); s_push_be16(mut cmap, 0u16)
+    s_push_be32(mut cmap, 16u32 + 5u32 * 12u32); s_push_be32(mut cmap, 0u32); s_push_be32(mut cmap, 5u32)
+    s_push_be32(mut cmap, 102u32); s_push_be32(mut cmap, 102u32); s_push_be32(mut cmap, 1u32)
+    s_push_be32(mut cmap, 105u32); s_push_be32(mut cmap, 105u32); s_push_be32(mut cmap, 2u32)
+    s_push_be32(mut cmap, 108u32); s_push_be32(mut cmap, 108u32); s_push_be32(mut cmap, 3u32)
+    s_push_be32(mut cmap, 0xFB01u32); s_push_be32(mut cmap, 0xFB01u32); s_push_be32(mut cmap, 4u32)
+    s_push_be32(mut cmap, 0xFB04u32); s_push_be32(mut cmap, 0xFB04u32); s_push_be32(mut cmap, 5u32)
+
+    let num_tables: u64 = 7u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); s_pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); s_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); s_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); s_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); s_pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); s_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); s_pad4(mut body)
+
+    let out: Vec<u8> = []
+    s_push_be32(mut out, 0x00010000u32); s_push_be16(mut out, 7u16)
+    s_push_be16(mut out, 64u16); s_push_be16(mut out, 2u16); s_push_be16(mut out, 48u16)
+    s_push_be32(mut out, 0x636D6170u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, cmap_off.to_u32()); s_push_be32(mut out, cmap_len.to_u32())
+    s_push_be32(mut out, 0x676C7966u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, glyf_off.to_u32()); s_push_be32(mut out, glyf_len.to_u32())
+    s_push_be32(mut out, 0x68656164u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, head_off.to_u32()); s_push_be32(mut out, head_len.to_u32())
+    s_push_be32(mut out, 0x68686561u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, hhea_off.to_u32()); s_push_be32(mut out, hhea_len.to_u32())
+    s_push_be32(mut out, 0x686D7478u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, hmtx_off.to_u32()); s_push_be32(mut out, hmtx_len.to_u32())
+    s_push_be32(mut out, 0x6C6F6361u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, loca_off.to_u32()); s_push_be32(mut out, loca_len.to_u32())
+    s_push_be32(mut out, 0x6D617870u32); s_push_be32(mut out, 0u32); s_push_be32(mut out, maxp_off.to_u32()); s_push_be32(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+
+    let fonts = crimson.font.FontSet.empty()
+    assert fonts.load_regular(out.view_of())
+    let spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+    let r = shape_run("fiffl", fonts, spec)
+    assert r.glyphs.len() == 2u64
+    assert r.glyphs[0u64].codepoint == 0xFB01u32 && r.glyphs[0u64].glyph_id == 4u16 && r.glyphs[0u64].cluster_byte == 0u64
+    assert r.glyphs[1u64].codepoint == 0xFB04u32 && r.glyphs[1u64].glyph_id == 5u16 && r.glyphs[1u64].cluster_byte == 2u64
+    // (540 + 800) * 0.02 = 26.8px
+    assert r.total_advance > 26.79 && r.total_advance < 26.81
+}

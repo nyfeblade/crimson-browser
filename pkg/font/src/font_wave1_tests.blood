@@ -1,0 +1,604 @@
+/// Wave 1 unit tests for `crimson.font`: TrueType Collection (`.ttc`), `OS/2` & `post` metrics,
+/// fallback font face chain (with 0-alloc cache hits), OpenType CFF (`CFF `) cubic Bézier outlines
+/// & subroutines, and OpenType `GPOS`/`GSUB` zero-alloc lookups.
+namespace crimson.font
+
+priv fn w1_push_be16(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn w1_push_be16_i(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 { (v.to_i64() + 65536).to_u16() } else { v.to_u16() }
+    w1_push_be16(mut out, u)
+}
+
+priv fn w1_push_be32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn w1_pad4(mut out: Vec<u8>) {
+    while (out.len() % 4u64) != 0u64 { out.push(0u8) }
+}
+
+/// Encode a CFF DICT / Type 2 CharString integer operand.
+priv fn cff_push_int(mut out: Vec<u8>, v: i64) {
+    if v >= -107 && v <= 107 {
+        out.push((v + 139).to_u8())
+    } else if v >= 108 && v <= 1131 {
+        let a = v - 108
+        out.push(((a / 256) + 247).to_u8())
+        out.push((a % 256).to_u8())
+    } else if v >= -1131 && v <= -108 {
+        let a = -v - 108
+        out.push(((a / 256) + 251).to_u8())
+        out.push((a % 256).to_u8())
+    } else {
+        out.push(28u8)
+        w1_push_be16_i(mut out, v.to_i16())
+    }
+}
+
+/// Build a CFF INDEX with 2-byte offsets (`offSize = 2`) from a list of byte payloads.
+priv fn build_cff_index(items: Vec<Vec<u8>>) -> Vec<u8> {
+    let n = items.len()
+    let out: Vec<u8> = []
+    w1_push_be16(mut out, n.to_u16())
+    if n == 0u64 { return out }
+    out.push(2u8) // offSize = 2
+    let cur: u64 = 1u64
+    w1_push_be16(mut out, cur.to_u16())
+    for i in 0..n {
+        cur += items[i].len()
+        w1_push_be16(mut out, cur.to_u16())
+    }
+    for i in 0..n {
+        out.push_bytes(items[i].view_of())
+    }
+    out
+}
+
+/// Build a synthetic TTF with `OS/2` (`weight_class`, `typo_asc`, `typo_desc`, `typo_gap`),
+/// `post` (`underline_pos`, `underline_thick`), and customizable single codepoint -> gid 1 (`adv`).
+priv fn build_ttf_with_metrics(
+    cp: u32
+    adv: u16
+    weight_class: u16
+    typo_asc: i16
+    typo_desc: i16
+    typo_gap: i16
+    underline_pos: i16
+    underline_thick: i16
+) -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8 // unitsPerEm = 1000
+
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8       // hhea ascent = 800
+    hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8  // hhea descent = -200
+    hhea[34u64] = 0u8; hhea[35u64] = 2u8      // numHMetrics = 2
+
+    let maxp: Vec<u8> = []
+    w1_push_be32(mut maxp, 0x00005000u32)
+    w1_push_be16(mut maxp, 2u16)
+
+    let hmtx: Vec<u8> = []
+    w1_push_be16(mut hmtx, 500u16); w1_push_be16_i(mut hmtx, 0i16) // gid 0
+    w1_push_be16(mut hmtx, adv); w1_push_be16_i(mut hmtx, 50i16)   // gid 1
+
+    let rect = make_rect_glyph(80i16, 0i16, 580i16, 700i16)
+    let glyf: Vec<u8> = []
+    glyf.push_bytes(rect.view_of())
+    let loca: Vec<u8> = []
+    w1_push_be16(mut loca, 0u16) // gid 0 empty
+    w1_push_be16(mut loca, 0u16) // gid 1 starts at 0
+    w1_push_be16(mut loca, (glyf.len() / 2u64).to_u16())
+
+    let cmap: Vec<u8> = []
+    w1_push_be16(mut cmap, 0u16); w1_push_be16(mut cmap, 1u16)
+    w1_push_be16(mut cmap, 3u16); w1_push_be16(mut cmap, 10u16); w1_push_be32(mut cmap, 12u32)
+    w1_push_be16(mut cmap, 12u16); w1_push_be16(mut cmap, 0u16)
+    w1_push_be32(mut cmap, 28u32); w1_push_be32(mut cmap, 0u32); w1_push_be32(mut cmap, 1u32)
+    w1_push_be32(mut cmap, cp); w1_push_be32(mut cmap, cp); w1_push_be32(mut cmap, 1u32)
+
+    // OS/2 v1 (78 bytes)
+    let os2: Vec<u8> = Vec.filled<u8>(78u64, 0u8)
+    os2[4u64] = ((weight_class >> 8u16) & 0xFFu16).to_u8()
+    os2[5u64] = (weight_class & 0xFFu16).to_u8()
+    let ta_u = if typo_asc < 0i16 { (typo_asc.to_i64() + 65536).to_u16() } else { typo_asc.to_u16() }
+    let td_u = if typo_desc < 0i16 { (typo_desc.to_i64() + 65536).to_u16() } else { typo_desc.to_u16() }
+    let tg_u = if typo_gap < 0i16 { (typo_gap.to_i64() + 65536).to_u16() } else { typo_gap.to_u16() }
+    os2[68u64] = ((ta_u >> 8u16) & 0xFFu16).to_u8(); os2[69u64] = (ta_u & 0xFFu16).to_u8()
+    os2[70u64] = ((td_u >> 8u16) & 0xFFu16).to_u8(); os2[71u64] = (td_u & 0xFFu16).to_u8()
+    os2[72u64] = ((tg_u >> 8u16) & 0xFFu16).to_u8(); os2[73u64] = (tg_u & 0xFFu16).to_u8()
+
+    // post v2.0 header (32 bytes)
+    let post: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    post[0u64] = 0u8; post[1u64] = 2u8
+    let up_u = if underline_pos < 0i16 { (underline_pos.to_i64() + 65536).to_u16() } else { underline_pos.to_u16() }
+    let ut_u = if underline_thick < 0i16 { (underline_thick.to_i64() + 65536).to_u16() } else { underline_thick.to_u16() }
+    post[8u64] = ((up_u >> 8u16) & 0xFFu16).to_u8(); post[9u64] = (up_u & 0xFFu16).to_u8()
+    post[10u64] = ((ut_u >> 8u16) & 0xFFu16).to_u8(); post[11u64] = (ut_u & 0xFFu16).to_u8()
+
+    let num_tables: u64 = 9u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+    let os2_off = dir_end + body.len(); let os2_len = os2.len(); body.push_bytes(os2.view_of()); w1_pad4(mut body)
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); w1_pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); w1_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); w1_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); w1_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); w1_pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); w1_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); w1_pad4(mut body)
+    let post_off = dir_end + body.len(); let post_len = post.len(); body.push_bytes(post.view_of()); w1_pad4(mut body)
+
+    let out: Vec<u8> = []
+    w1_push_be32(mut out, 0x00010000u32)
+    w1_push_be16(mut out, num_tables.to_u16())
+    w1_push_be16(mut out, 128u16); w1_push_be16(mut out, 3u16); w1_push_be16(mut out, 16u16)
+
+    w1_push_be32(mut out, 0x4F532F32u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, os2_off.to_u32()); w1_push_be32(mut out, os2_len.to_u32())
+    w1_push_be32(mut out, 0x636D6170u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, cmap_off.to_u32()); w1_push_be32(mut out, cmap_len.to_u32())
+    w1_push_be32(mut out, 0x676C7966u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, glyf_off.to_u32()); w1_push_be32(mut out, glyf_len.to_u32())
+    w1_push_be32(mut out, 0x68656164u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, head_off.to_u32()); w1_push_be32(mut out, head_len.to_u32())
+    w1_push_be32(mut out, 0x68686561u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, hhea_off.to_u32()); w1_push_be32(mut out, hhea_len.to_u32())
+    w1_push_be32(mut out, 0x686D7478u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, hmtx_off.to_u32()); w1_push_be32(mut out, hmtx_len.to_u32())
+    w1_push_be32(mut out, 0x6C6F6361u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, loca_off.to_u32()); w1_push_be32(mut out, loca_len.to_u32())
+    w1_push_be32(mut out, 0x6D617870u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, maxp_off.to_u32()); w1_push_be32(mut out, maxp_len.to_u32())
+    w1_push_be32(mut out, 0x706F7374u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, post_off.to_u32()); w1_push_be32(mut out, post_len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// Build a 2-face TrueType Collection (`.ttc`) by relocating table offsets of two standalone TTFs.
+priv fn build_two_face_ttc(f0: [u8], f1: [u8]) -> Vec<u8> {
+    // TTC v1 header: 'ttcf' (4), version 0x00010000 (4), numFonts=2 (4), offset[0] (4), offset[1] (4) => 20 bytes
+    let off0: u64 = 20u64
+    let mut_f0: Vec<u8> = Vec.with_capacity<u8>(f0.len())
+    mut_f0.push_bytes(f0)
+    while (mut_f0.len() % 4u64) != 0u64 { mut_f0.push(0u8) }
+    let off1 = off0 + mut_f0.len()
+    let mut_f1: Vec<u8> = Vec.with_capacity<u8>(f1.len())
+    mut_f1.push_bytes(f1)
+
+    // Relocate table offsets inside each embedded SFNT directory to file-relative offsets
+    let n0 = be_u16(mut_f0.view_of(), 4u64).to_u64()
+    for i in 0..n0 {
+        let rec = 12u64 + i * 16u64
+        let rel = be_u32(mut_f0.view_of(), rec + 8u64).to_u64() + off0
+        mut_f0[rec + 8u64] = ((rel >> 24u64) & 0xFFu64).to_u8()
+        mut_f0[rec + 9u64] = ((rel >> 16u64) & 0xFFu64).to_u8()
+        mut_f0[rec + 10u64] = ((rel >> 8u64) & 0xFFu64).to_u8()
+        mut_f0[rec + 11u64] = (rel & 0xFFu64).to_u8()
+    }
+    let n1 = be_u16(mut_f1.view_of(), 4u64).to_u64()
+    for i in 0..n1 {
+        let rec = 12u64 + i * 16u64
+        let rel = be_u32(mut_f1.view_of(), rec + 8u64).to_u64() + off1
+        mut_f1[rec + 8u64] = ((rel >> 24u64) & 0xFFu64).to_u8()
+        mut_f1[rec + 9u64] = ((rel >> 16u64) & 0xFFu64).to_u8()
+        mut_f1[rec + 10u64] = ((rel >> 8u64) & 0xFFu64).to_u8()
+        mut_f1[rec + 11u64] = (rel & 0xFFu64).to_u8()
+    }
+
+    let out: Vec<u8> = []
+    w1_push_be32(mut out, 0x74746366u32) // "ttcf"
+    w1_push_be32(mut out, 0x00010000u32)
+    w1_push_be32(mut out, 2u32)
+    w1_push_be32(mut out, off0.to_u32())
+    w1_push_be32(mut out, off1.to_u32())
+    out.push_bytes(mut_f0.view_of())
+    out.push_bytes(mut_f1.view_of())
+    out
+}
+
+/// Build a synthetic OpenType CFF (`.otf`, `"OTTO"`) font with:
+/// - gid 0: `.notdef` (empty)
+/// - gid 1: `'A'` (U+0041, straight-line box via `rmoveto`/`hlineto`/`vlineto`/`rlineto`/`endchar`)
+/// - gid 2: `'O'` (U+004F, cubic Bézier diamond/oval via `rmoveto`/`rrcurveto`/`endchar`)
+/// - gid 3: `'S'` (U+0053, calls Local Subr 0 via `callsubr` -> draws box + `return` -> `endchar`)
+priv fn build_synthetic_cff_otf() -> Vec<u8> {
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8 // unitsPerEm = 1000
+
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8       // ascent = 800
+    hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8  // descent = -200
+    hhea[34u64] = 0u8; hhea[35u64] = 4u8      // numHMetrics = 4
+
+    // CFF uses maxp version 0.5 (6 bytes)
+    let maxp: Vec<u8> = []
+    w1_push_be32(mut maxp, 0x00005000u32)
+    w1_push_be16(mut maxp, 4u16)
+
+    let hmtx: Vec<u8> = []
+    w1_push_be16(mut hmtx, 500u16); w1_push_be16_i(mut hmtx, 0i16)  // gid 0
+    w1_push_be16(mut hmtx, 700u16); w1_push_be16_i(mut hmtx, 50i16) // gid 1 ('A')
+    w1_push_be16(mut hmtx, 740u16); w1_push_be16_i(mut hmtx, 40i16) // gid 2 ('O')
+    w1_push_be16(mut hmtx, 660u16); w1_push_be16_i(mut hmtx, 40i16) // gid 3 ('S')
+
+    // cmap Format 12: 'A'(65)->1, 'O'(79)->2, 'S'(83)->3
+    let cmap: Vec<u8> = []
+    w1_push_be16(mut cmap, 0u16); w1_push_be16(mut cmap, 1u16)
+    w1_push_be16(mut cmap, 3u16); w1_push_be16(mut cmap, 10u16); w1_push_be32(mut cmap, 12u32)
+    w1_push_be16(mut cmap, 12u16); w1_push_be16(mut cmap, 0u16)
+    w1_push_be32(mut cmap, 16u32 + 3u32 * 12u32); w1_push_be32(mut cmap, 0u32); w1_push_be32(mut cmap, 3u32)
+    w1_push_be32(mut cmap, 65u32); w1_push_be32(mut cmap, 65u32); w1_push_be32(mut cmap, 1u32)
+    w1_push_be32(mut cmap, 79u32); w1_push_be32(mut cmap, 79u32); w1_push_be32(mut cmap, 2u32)
+    w1_push_be32(mut cmap, 83u32); w1_push_be32(mut cmap, 83u32); w1_push_be32(mut cmap, 3u32)
+
+    // Construct Type 2 CharStrings
+    // gid 0: endchar
+    let cs0: Vec<u8> = [14u8]
+
+    // gid 1 ('A'): rmoveto(100, 0), hlineto(500, 680, -500), rlineto(0, -680), endchar
+    let cs1: Vec<u8> = []
+    cff_push_int(mut cs1, 100); cff_push_int(mut cs1, 0); cs1.push(21u8) // rmoveto
+    cff_push_int(mut cs1, 500); cff_push_int(mut cs1, 680); cff_push_int(mut cs1, -500); cs1.push(6u8) // hlineto (dx, dy, dx)
+    cff_push_int(mut cs1, 0); cff_push_int(mut cs1, -680); cs1.push(5u8) // rlineto
+    cs1.push(14u8) // endchar
+
+    // gid 2 ('O'): closed cubic Bézier circle/oval via 4 `rrcurveto` (op 8) arcs around center (370, 350), r=300
+    let cs2: Vec<u8> = []
+    cff_push_int(mut cs2, 370); cff_push_int(mut cs2, 50); cs2.push(21u8) // rmoveto (370, 50)
+    // Arc 1: bottom -> right: (370,50) -> (535,50), (670,185), (670,350)
+    cff_push_int(mut cs2, 165); cff_push_int(mut cs2, 0)
+    cff_push_int(mut cs2, 135); cff_push_int(mut cs2, 135)
+    cff_push_int(mut cs2, 0); cff_push_int(mut cs2, 165)
+    // Arc 2: right -> top: (670,350) -> (670,515), (535,650), (370,650)
+    cff_push_int(mut cs2, 0); cff_push_int(mut cs2, 165)
+    cff_push_int(mut cs2, -135); cff_push_int(mut cs2, 135)
+    cff_push_int(mut cs2, -165); cff_push_int(mut cs2, 0)
+    // Arc 3: top -> left: (370,650) -> (205,650), (70,515), (70,350)
+    cff_push_int(mut cs2, -165); cff_push_int(mut cs2, 0)
+    cff_push_int(mut cs2, -135); cff_push_int(mut cs2, -135)
+    cff_push_int(mut cs2, 0); cff_push_int(mut cs2, -165)
+    // Arc 4: left -> bottom: (70,350) -> (70,185), (205,50), (370,50)
+    cff_push_int(mut cs2, 0); cff_push_int(mut cs2, -165)
+    cff_push_int(mut cs2, 135); cff_push_int(mut cs2, -135)
+    cff_push_int(mut cs2, 165); cff_push_int(mut cs2, 0)
+    cs2.push(8u8) // rrcurveto
+    cs2.push(14u8) // endchar
+
+    // Local Subr 0 (count=1 => bias=107 => biased index = -107): draws 400x600 rect from current point
+    let lsub0: Vec<u8> = []
+    cff_push_int(mut lsub0, 400); cff_push_int(mut lsub0, 600); cff_push_int(mut lsub0, -400); lsub0.push(6u8) // hlineto
+    cff_push_int(mut lsub0, -600); lsub0.push(7u8) // vlineto
+    lsub0.push(11u8) // return
+
+    // gid 3 ('S'): rmoveto(100, 50), push -107, callsubr (10), endchar
+    let cs3: Vec<u8> = []
+    cff_push_int(mut cs3, 100); cff_push_int(mut cs3, 50); cs3.push(21u8)
+    cff_push_int(mut cs3, -107); cs3.push(10u8)
+    cs3.push(14u8)
+
+    let cs_items: Vec<Vec<u8>> = []
+    cs_items.push(move cs0)
+    cs_items.push(move cs1)
+    cs_items.push(move cs2)
+    cs_items.push(move cs3)
+    let charstrings_idx = build_cff_index(cs_items)
+
+    let lsub_items: Vec<Vec<u8>> = []
+    lsub_items.push(move lsub0)
+    let local_subrs_idx = build_cff_index(lsub_items)
+
+    // Private DICT: op 19 (Subrs) offset = size of Private DICT (placed right before local_subrs_idx)
+    // Encode Subrs offset with fixed 3-byte `28 <i16>` so Private DICT size is constant (4 bytes: 28, 0, 4, 19)
+    let priv_dict: Vec<u8> = [28u8, 0u8, 4u8, 19u8]
+
+    // CFF layout:
+    // - Header (4 bytes): 1, 0, 4, 2
+    // - Name INDEX: 1 entry "Test" (4 bytes) -> 2 + 1 + 4 + 4 = 11 bytes
+    // - Top DICT INDEX: 1 entry (fixed 11 bytes: `28 <cs_off> 17`, `28 <priv_sz> 28 <priv_off> 18`) -> 2 + 1 + 4 + 11 = 18 bytes
+    // - String INDEX (empty): 2 bytes
+    // - Global Subr INDEX (empty): 2 bytes
+    // Total prefix before CharStrings INDEX = 4 + 11 + 18 + 2 + 2 = 37 bytes!
+    let name_bytes: Vec<u8> = [84u8, 101u8, 115u8, 116u8]
+    let name_items: Vec<Vec<u8>> = []
+    name_items.push(move name_bytes)
+    let name_idx = build_cff_index(name_items)
+
+    let cs_off: u64 = 37u64
+    let priv_off = cs_off + charstrings_idx.len()
+
+    let top_dict: Vec<u8> = []
+    top_dict.push(28u8); w1_push_be16_i(mut top_dict, cs_off.to_i16()); top_dict.push(17u8) // CharStrings
+    top_dict.push(28u8); w1_push_be16_i(mut top_dict, priv_dict.len().to_i16())
+    top_dict.push(28u8); w1_push_be16_i(mut top_dict, priv_off.to_i16()); top_dict.push(18u8) // Private
+    assert top_dict.len() == 11u64
+
+    let top_items: Vec<Vec<u8>> = []
+    top_items.push(move top_dict)
+    let top_idx = build_cff_index(top_items)
+
+    let cff: Vec<u8> = [1u8, 0u8, 4u8, 2u8]
+    cff.push_bytes(name_idx.view_of())
+    cff.push_bytes(top_idx.view_of())
+    w1_push_be16(mut cff, 0u16) // empty String INDEX
+    w1_push_be16(mut cff, 0u16) // empty Global Subr INDEX
+    assert cff.len() == cs_off
+    cff.push_bytes(charstrings_idx.view_of())
+    assert cff.len() == priv_off
+    cff.push_bytes(priv_dict.view_of())
+    cff.push_bytes(local_subrs_idx.view_of())
+
+    // Assemble OTF ("OTTO") with 6 tables: CFF , cmap, head, hhea, hmtx, maxp
+    let num_tables: u64 = 6u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+    let cff_off = dir_end + body.len(); let cff_len = cff.len(); body.push_bytes(cff.view_of()); w1_pad4(mut body)
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); w1_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); w1_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); w1_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); w1_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); w1_pad4(mut body)
+
+    let out: Vec<u8> = []
+    w1_push_be32(mut out, 0x4F54544Fu32) // "OTTO"
+    w1_push_be16(mut out, num_tables.to_u16())
+    w1_push_be16(mut out, 64u16); w1_push_be16(mut out, 2u16); w1_push_be16(mut out, 32u16)
+
+    w1_push_be32(mut out, 0x43464620u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, cff_off.to_u32()); w1_push_be32(mut out, cff_len.to_u32())
+    w1_push_be32(mut out, 0x636D6170u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, cmap_off.to_u32()); w1_push_be32(mut out, cmap_len.to_u32())
+    w1_push_be32(mut out, 0x68656164u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, head_off.to_u32()); w1_push_be32(mut out, head_len.to_u32())
+    w1_push_be32(mut out, 0x68686561u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, hhea_off.to_u32()); w1_push_be32(mut out, hhea_len.to_u32())
+    w1_push_be32(mut out, 0x686D7478u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, hmtx_off.to_u32()); w1_push_be32(mut out, hmtx_len.to_u32())
+    w1_push_be32(mut out, 0x6D617870u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, maxp_off.to_u32()); w1_push_be32(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+    out
+}
+
+test "TrueType Collection (.ttc) parses multiple faces by index and rejects out-of-range" {
+    let f0 = build_ttf_with_metrics(65u32, 680u16, 400u16, 850i16, -220i16, 40i16, -110i16, 55i16)
+    let f1 = build_ttf_with_metrics(65u32, 760u16, 700u16, 900i16, -250i16, 50i16, -130i16, 80i16)
+    let ttc = build_two_face_ttc(f0.view_of(), f1.view_of())
+
+    assert FontFace.ttc_face_count(ttc.view_of()) == 2u64
+    let .Some(face0) = FontFace.parse_ttc(ttc.view_of(), 0u64) else { assert false; return }
+    let .Some(face1) = FontFace.parse_ttc(ttc.view_of(), 1u64) else { assert false; return }
+    assert FontFace.parse_ttc(ttc.view_of(), 2u64).is_none()
+
+    assert face0.weight_class == 400u16
+    assert face1.weight_class == 700u16
+    assert face0.advance_px(65u32, 20.0) > 13.59 && face0.advance_px(65u32, 20.0) < 13.61
+    assert face1.advance_px(65u32, 20.0) > 15.19 && face1.advance_px(65u32, 20.0) < 15.21
+
+    // Load Regular (face 0) and Bold (face 1) from the same TTC into FontSet
+    let fs = FontSet.empty()
+    assert fs.load_regular_ttc(ttc.view_of(), 0u64)
+    assert fs.load_bold_ttc(ttc.view_of(), 1u64)
+    let reg_spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+    let bold_spec = crimson.core.FontSpec { size_px: 20.0, bold: true, italic: false, monospace: false }
+    assert fs.glyph_advance_px(65u32, bold_spec) > fs.glyph_advance_px(65u32, reg_spec)
+}
+
+test "OS/2 and post tables expose typo metrics, weight class, and underline metrics with hhea fallback" {
+    let ttf_os2 = build_ttf_with_metrics(65u32, 700u16, 600u16, 920i16, -240i16, 60i16, -125i16, 60i16)
+    let .Some(f) = FontFace.parse(ttf_os2.view_of()) else { assert false; return }
+    assert f.has_os2_typo
+    assert f.weight_class == 600u16
+    assert f.typo_ascent == 920i16
+    assert f.typo_descent == -240i16
+    assert f.typo_line_gap == 60i16
+    assert f.effective_ascent() == 920i16
+    assert f.effective_descent() == -240i16
+    assert f.effective_line_gap() == 60i16
+    assert f.has_post_metrics
+    assert f.underline_position == -125i16
+    assert f.underline_thickness == 60i16
+
+    // At 20px (scale 0.02): ascent = 920 * 0.02 = 18.4px, underline pos = -2.5px, thickness = 1.2px
+    let asc = f.ascent_px(20.0)
+    let up = f.underline_position_px(20.0)
+    let ut = f.underline_thickness_px(20.0)
+    assert asc > 18.39 && asc < 18.41
+    assert up < -2.49 && up > -2.51
+    assert ut > 1.19 && ut < 1.21
+
+    // Without OS/2 or post (build_synthetic_ttf), falls back cleanly to hhea (800/-200/0)
+    let plain = build_synthetic_ttf(false)
+    let .Some(fp) = FontFace.parse(plain.view_of()) else { assert false; return }
+    assert !fp.has_os2_typo
+    assert !fp.has_post_metrics
+    assert fp.weight_class == 400u16
+    assert fp.effective_ascent() == 800i16
+    assert fp.effective_descent() == -200i16
+}
+
+test "FontSet fallback face chain renders missing Unicode symbols without tofu and keeps 0-alloc cache hits" {
+    // Primary face only has 'A' (U+0041, adv 700); fallback face has right arrow '→' (U+2192, adv 900)
+    let primary = build_ttf_with_metrics(65u32, 700u16, 400u16, 800i16, -200i16, 0i16, -100i16, 50i16)
+    let fallback = build_ttf_with_metrics(0x2192u32, 900u16, 400u16, 800i16, -200i16, 0i16, -100i16, 50i16)
+
+    let fs = FontSet.empty()
+    assert fs.load_regular(primary.view_of())
+    let spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+
+    // Before loading fallback: '→' maps to gid 0 (empty outline, .notdef adv 500 -> 10.0px)
+    let adv_before = fs.glyph_advance_px(0x2192u32, spec)
+    assert adv_before > 9.99 && adv_before < 10.01
+    let .Some(miss_slot) = fs.get_or_rasterize(0x2192u32, spec, 24.0) else { assert false; return }
+    assert fs.cache_vals[miss_slot].w == 0u32
+
+    // After loading fallback: '→' seamlessly uses fallback face (adv 900 -> 18.0px, non-zero bitmap!)
+    assert fs.load_fallback(fallback.view_of())
+    assert fs.fallback.is_some()
+    let adv_after = fs.glyph_advance_px(0x2192u32, spec)
+    assert adv_after > 17.99 && adv_after < 18.01
+
+    // measure_text("A→") = (700 + 900) * 0.02 = 32.0px
+    let m = fs.measure_text("A→", spec)
+    assert m.width > 31.99 && m.width < 32.01
+
+    let .Some(fb_slot) = fs.get_or_rasterize(0x2192u32, spec, 24.0) else { assert false; return }
+    assert fs.cache_vals[fb_slot].w > 0u32 && fs.cache_vals[fb_slot].h > 0u32
+    let ink: u64 = 0u64
+    for a in fs.cache_vals[fb_slot].alpha { if a > 0u8 { ink += 1u64 } }
+    assert ink > 20u64
+
+    // Warmed glyph cache hit for fallback glyph incurs ZERO heap allocations!
+    let allocs_before = std.perf.heap_allocs()
+    for _ in 0..100u64 {
+        let .Some(hit) = fs.get_or_rasterize(0x2192u32, spec, 24.0) else { assert false; return }
+        assert hit == fb_slot
+    }
+    assert std.perf.heap_allocs() == allocs_before
+}
+
+test "OpenType CFF (CFF ) parser extracts line, cubic Bezier, and subroutine outlines and rasterizes cleanly" {
+    let otf = build_synthetic_cff_otf()
+    let .Some(face) = FontFace.parse(otf.view_of()) else { assert false; return }
+    assert face.is_cff
+    assert face.units_per_em == 1000u16
+    assert face.num_glyphs == 4u16
+    assert face.glyph_id(65u32) == 1u16 // 'A'
+    assert face.glyph_id(79u32) == 2u16 // 'O'
+    assert face.glyph_id(83u32) == 3u16 // 'S'
+
+    // 1. Straight-line CFF glyph 'A' (rmoveto/hlineto/rlineto)
+    let bmp_a = face.rasterize_glyph(65u32, 32.0, RasterStyle {})
+    assert bmp_a.w > 0u32 && bmp_a.h > 0u32
+    let ink_a: u64 = 0u64
+    for a in bmp_a.alpha { if a > 0u8 { ink_a += 1u64 } }
+    assert ink_a > 80u64
+
+    // 2. Cubic Bézier CFF glyph 'O' (4 rrcurveto arcs flattened into 33 on-curve points)
+    let .Some(out_o) = face.glyph_outline(2u16) else { assert false; return }
+    assert out_o.contours.len() == 1u64
+    assert out_o.contours[0u64].points.len() == 33u64
+    let bmp_o = face.rasterize_glyph(79u32, 32.0, RasterStyle {})
+    assert bmp_o.w > 0u32 && bmp_o.h > 0u32
+    let ink_o: u64 = 0u64
+    for a in bmp_o.alpha { if a > 0u8 { ink_o += 1u64 } }
+    assert ink_o > 80u64
+
+    // 3. Subroutine CFF glyph 'S' (callsubr -> local subr 0 -> return)
+    let bmp_s = face.rasterize_gid(3u16, 32.0, RasterStyle {})
+    assert bmp_s.w > 0u32 && bmp_s.h > 0u32
+    let ink_s: u64 = 0u64
+    for a in bmp_s.alpha { if a > 0u8 { ink_s += 1u64 } }
+    assert ink_s > 60u64
+}
+
+test "FontFace.rasterize_gid renders glyph outlines directly by glyph index" {
+    let ttf = build_synthetic_ttf(false)
+    let .Some(face) = FontFace.parse(ttf.view_of()) else { assert false; return }
+    let b_by_cp = face.rasterize_glyph(65u32, 24.0, RasterStyle {})
+    let b_by_gid = face.rasterize_gid(2u16, 24.0, RasterStyle {})
+    assert b_by_gid.w == b_by_cp.w
+    assert b_by_gid.h == b_by_cp.h
+    assert b_by_gid.alpha.len() == b_by_cp.alpha.len()
+}
+
+test "FontSet loads CFF OTF face and preserves 0-alloc glyph cache hits" {
+    let otf = build_synthetic_cff_otf()
+    let fs = FontSet.empty()
+    assert fs.load_regular(otf.view_of())
+    let spec = crimson.core.FontSpec { size_px: 20.0, bold: false, italic: false, monospace: false }
+    let .Some(slot_o) = fs.get_or_rasterize(79u32, spec, 28.0) else { assert false; return }
+    assert fs.cache_vals[slot_o].w > 0u32 && fs.cache_vals[slot_o].h > 0u32
+
+    let before = std.perf.heap_allocs()
+    for _ in 0..100u64 {
+        let .Some(hit) = fs.get_or_rasterize(79u32, spec, 28.0) else { assert false; return }
+        assert hit == slot_o
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "OpenType GPOS PairPos Format 1 and Format 2 lookups incur zero heap allocations" {
+    // Build minimal TTF with GPOS table containing Format 1 (1,2 -> -95) and Format 2 class kerning (2,1 -> -45)
+    let head: Vec<u8> = Vec.filled<u8>(54u64, 0u8)
+    head[18u64] = 3u8; head[19u64] = 232u8
+    let hhea: Vec<u8> = Vec.filled<u8>(36u64, 0u8)
+    hhea[4u64] = 3u8; hhea[5u64] = 32u8; hhea[6u64] = 0xFFu8; hhea[7u64] = 0x38u8; hhea[35u64] = 3u8
+    let maxp: Vec<u8> = [0u8, 0u8, 0x50u8, 0u8, 0u8, 3u8]
+    let hmtx: Vec<u8> = []
+    w1_push_be16(mut hmtx, 500u16); w1_push_be16_i(mut hmtx, 0i16)
+    w1_push_be16(mut hmtx, 700u16); w1_push_be16_i(mut hmtx, 0i16)
+    w1_push_be16(mut hmtx, 680u16); w1_push_be16_i(mut hmtx, 0i16)
+    let glyf: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let loca: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    let cmap: Vec<u8> = []
+    w1_push_be16(mut cmap, 0u16); w1_push_be16(mut cmap, 1u16)
+    w1_push_be16(mut cmap, 3u16); w1_push_be16(mut cmap, 10u16); w1_push_be32(mut cmap, 12u32)
+    w1_push_be16(mut cmap, 12u16); w1_push_be16(mut cmap, 0u16)
+    w1_push_be32(mut cmap, 40u32); w1_push_be32(mut cmap, 0u32); w1_push_be32(mut cmap, 2u32)
+    w1_push_be32(mut cmap, 65u32); w1_push_be32(mut cmap, 65u32); w1_push_be32(mut cmap, 1u32)
+    w1_push_be32(mut cmap, 86u32); w1_push_be32(mut cmap, 86u32); w1_push_be32(mut cmap, 2u32)
+
+    // GPOS with Extension Positioning Type 9 wrapping Format 1 + direct Type 2 Format 2 with Coverage Format 2
+    let gpos: Vec<u8> = []
+    w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 0u16)
+    w1_push_be16(mut gpos, 10u16); w1_push_be16(mut gpos, 10u16); w1_push_be16(mut gpos, 10u16)
+    // LookupList at 10 (6 bytes): count=2, off[0]=6 (=>16), off[1]=58 (=>68)
+    w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 6u16); w1_push_be16(mut gpos, 58u16)
+    // Lookup 0 (Type 9 Extension -> Type 2) at 16 (8 bytes): type=9, flag=0, count=1, subOff=8 (=>24)
+    w1_push_be16(mut gpos, 9u16); w1_push_be16(mut gpos, 0u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 8u16)
+    // Ext subtable at 24 (8 bytes): fmt=1, extType=2, extOff=8 (=>32)
+    w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 2u16); w1_push_be32(mut gpos, 8u32)
+    // PairPos Format 1 at 32 (36 bytes): fmt=1, cov=12(=>44), vf1=4, vf2=0, psCount=1, psOff=22(=>54)
+    w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 12u16); w1_push_be16(mut gpos, 4u16); w1_push_be16(mut gpos, 0u16)
+    w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 22u16)
+    // Coverage Format 2 at 44 (10 bytes): fmt=2, rangeCount=1, start=1, end=1, startCovIdx=0
+    w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 0u16)
+    // PairSet at 54 (14 bytes padded): count=1, secondGid=2, xAdv=-95 + 8 bytes pad
+    w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 2u16); w1_push_be16_i(mut gpos, -95i16)
+    w1_push_be32(mut gpos, 0u32); w1_push_be32(mut gpos, 0u32)
+    // Lookup 1 (Type 2 Format 2) at 68 (8 bytes): type=2, flag=0, count=1, subOff=8 (=>76)
+    w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 0u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 8u16)
+    // PairPos Format 2 at 76: fmt=2, cov=24(=>100), vf1=4, vf2=0, cd1=30(=>106), cd2=40(=>116), c1=2, c2=2
+    w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 24u16); w1_push_be16(mut gpos, 4u16); w1_push_be16(mut gpos, 0u16)
+    w1_push_be16(mut gpos, 30u16); w1_push_be16(mut gpos, 40u16); w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 2u16)
+    // Matrix at 92 (8 bytes): [1,1] = -45
+    w1_push_be16_i(mut gpos, 0i16); w1_push_be16_i(mut gpos, 0i16); w1_push_be16_i(mut gpos, 0i16); w1_push_be16_i(mut gpos, -45i16)
+    // Coverage Format 1 at 100 (6 bytes): gid 2
+    w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 2u16)
+    // ClassDef2 Format 2 at 106 (10 bytes): gid 2..2 -> class 1
+    w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 1u16)
+    // ClassDef2 Format 2 at 116 (10 bytes): gid 1..1 -> class 1
+    w1_push_be16(mut gpos, 2u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 1u16); w1_push_be16(mut gpos, 1u16)
+
+    let num_tables: u64 = 8u64
+    let dir_end = 12u64 + num_tables * 16u64
+    let body: Vec<u8> = []
+    let gpos_off = dir_end + body.len(); let gpos_len = gpos.len(); body.push_bytes(gpos.view_of()); w1_pad4(mut body)
+    let cmap_off = dir_end + body.len(); let cmap_len = cmap.len(); body.push_bytes(cmap.view_of()); w1_pad4(mut body)
+    let glyf_off = dir_end + body.len(); let glyf_len = glyf.len(); body.push_bytes(glyf.view_of()); w1_pad4(mut body)
+    let head_off = dir_end + body.len(); let head_len = head.len(); body.push_bytes(head.view_of()); w1_pad4(mut body)
+    let hhea_off = dir_end + body.len(); let hhea_len = hhea.len(); body.push_bytes(hhea.view_of()); w1_pad4(mut body)
+    let hmtx_off = dir_end + body.len(); let hmtx_len = hmtx.len(); body.push_bytes(hmtx.view_of()); w1_pad4(mut body)
+    let loca_off = dir_end + body.len(); let loca_len = loca.len(); body.push_bytes(loca.view_of()); w1_pad4(mut body)
+    let maxp_off = dir_end + body.len(); let maxp_len = maxp.len(); body.push_bytes(maxp.view_of()); w1_pad4(mut body)
+
+    let out: Vec<u8> = []
+    w1_push_be32(mut out, 0x00010000u32); w1_push_be16(mut out, 8u16)
+    w1_push_be16(mut out, 128u16); w1_push_be16(mut out, 3u16); w1_push_be16(mut out, 0u16)
+    w1_push_be32(mut out, 0x47504F53u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, gpos_off.to_u32()); w1_push_be32(mut out, gpos_len.to_u32())
+    w1_push_be32(mut out, 0x636D6170u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, cmap_off.to_u32()); w1_push_be32(mut out, cmap_len.to_u32())
+    w1_push_be32(mut out, 0x676C7966u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, glyf_off.to_u32()); w1_push_be32(mut out, glyf_len.to_u32())
+    w1_push_be32(mut out, 0x68656164u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, head_off.to_u32()); w1_push_be32(mut out, head_len.to_u32())
+    w1_push_be32(mut out, 0x68686561u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, hhea_off.to_u32()); w1_push_be32(mut out, hhea_len.to_u32())
+    w1_push_be32(mut out, 0x686D7478u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, hmtx_off.to_u32()); w1_push_be32(mut out, hmtx_len.to_u32())
+    w1_push_be32(mut out, 0x6C6F6361u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, loca_off.to_u32()); w1_push_be32(mut out, loca_len.to_u32())
+    w1_push_be32(mut out, 0x6D617870u32); w1_push_be32(mut out, 0u32); w1_push_be32(mut out, maxp_off.to_u32()); w1_push_be32(mut out, maxp_len.to_u32())
+    out.push_bytes(body.view_of())
+
+    let .Some(face) = FontFace.parse(out.view_of()) else { assert false; return }
+    assert face.gpos_kern_units(1u16, 2u16) == -95i16
+    assert face.gpos_kern_units(2u16, 1u16) == -45i16
+    assert face.gpos_kern_units(1u16, 1u16) == 0i16
+
+    // Verify 0 heap allocations during repeated GPOS Format 1 & Format 2 lookups
+    let before = std.perf.heap_allocs()
+    for _ in 0..100u64 {
+        let _ = face.kern_units(1u16, 2u16)
+        let _ = face.kern_units(2u16, 1u16)
+    }
+    assert std.perf.heap_allocs() == before
+}
