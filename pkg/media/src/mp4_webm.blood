@@ -1,0 +1,1175 @@
+/// Pure-Blood MP4 (ISO-BMFF), WebM (EBML/Matroska), WAV (RIFF PCM), and Ogg page demuxers
+/// (`crimson.media`). Zero capabilities (`caps: []`), zero unsafe.
+namespace crimson.media
+
+priv const MAX_BOX_DEPTH: u32 = 16u32
+
+/// Parsed ISO-BMFF / MP4 box header summary.
+@derive(Eq, Show)
+pub struct Mp4BoxInfo {
+    pub box_type: str
+    pub offset: u64
+    pub size: u64
+    pub payload_offset: u64
+    pub payload_size: u64
+}
+
+/// Parsed Ogg page (RFC 3533) with CRC-32 verification and granule position.
+@derive(Copy, Eq, Show)
+pub struct OggPage {
+    pub offset: u64
+    pub page_size: u64
+    pub body_offset: u64
+    pub body_size: u32
+    pub version: u8
+    pub header_type: u8
+    pub is_continuation: bool
+    pub is_bos: bool
+    pub is_eos: bool
+    pub granule_position: u64
+    pub bitstream_serial: u32
+    pub page_sequence: u32
+    pub checksum: u32
+    pub checksum_valid: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct SttsEntry {
+    sample_count: u32
+    sample_delta: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct StscEntry {
+    first_chunk: u32
+    samples_per_chunk: u32
+}
+
+priv struct Mp4TrackState {
+    track_index: u32 = 0u32
+    handler: str = ""
+    codec: str = ""
+    width: u32 = 0u32
+    height: u32 = 0u32
+    sample_rate: u32 = 0u32
+    channels: u16 = 0u16
+    bits_per_sample: u16 = 0u16
+    timescale: u32 = 0u32
+    duration: u64 = 0u64
+    uniform_sample_size: u32 = 0u32
+    sample_count: u32 = 0u32
+    sample_sizes: Vec<u32> = []
+    chunk_offsets: Vec<u64> = []
+    stts: Vec<SttsEntry> = []
+    stsc: Vec<StscEntry> = []
+    sync_samples: Vec<u32> = []
+    has_stss: bool = false
+}
+
+priv struct Mp4ParseState {
+    saw_ftyp: bool = false
+    saw_moov: bool = false
+    movie_timescale: u32 = 0u32
+    movie_duration: u64 = 0u64
+    metadata: MediaMetadata
+    samples: Vec<MediaSample>
+}
+
+@derive(Copy, Eq, Show)
+priv struct EbmlVint {
+    value: u64
+    length: u64
+    is_unknown: bool
+}
+
+priv struct WebmParseState {
+    timecode_scale: u64 = 1000000u64
+    duration_ticks: f64 = 0.0
+    metadata: MediaMetadata
+    samples: Vec<MediaSample>
+}
+
+// ============================================================================
+// 1. MP4 / ISO-BMFF Demuxer
+// ============================================================================
+
+/// List top-level ISO-BMFF boxes in `bytes`.
+pub fn list_mp4_boxes(bytes: [u8]) -> Vec<Mp4BoxInfo> {
+    let out: Vec<Mp4BoxInfo> = []
+    let pos: u64 = 0u64
+    let end = bytes.len()
+    while pos + 8u64 <= end {
+        let .Some(b) = read_mp4_box(bytes, pos, end) else { break }
+        let next_pos = b.offset + b.size
+        out.push(move b)
+        if next_pos <= pos { break }
+        pos = next_pos
+    }
+    out
+}
+
+/// Demux an MP4 / ISO-BMFF container extracting metadata and per-sample index.
+pub fn demux_mp4(bytes: [u8]) -> Option<DemuxResult> {
+    if bytes.len() < 8u64 { return .None }
+    let state = Mp4ParseState {
+        metadata: MediaMetadata.empty(.Mp4)
+        samples: []
+    }
+    walk_mp4_boxes(bytes, 0u64, bytes.len(), 0u32, mut state)
+    if !state.saw_ftyp && !state.saw_moov {
+        return .None
+    }
+    if state.movie_timescale > 0u32 && state.movie_duration > 0u64 {
+        state.metadata.duration_ms = mul_div_u64(state.movie_duration, 1000u64, state.movie_timescale.to_u64())
+    }
+    .Some(DemuxResult {
+        metadata: state.metadata
+        samples: move state.samples
+    })
+}
+
+priv fn read_mp4_box(bytes: [u8], pos: u64, parent_end: u64) -> Option<Mp4BoxInfo> {
+    if pos + 8u64 > parent_end || parent_end > bytes.len() { return .None }
+    let .Some(size32) = read_u32_be(bytes, pos) else { return .None }
+    let box_type = read_fourcc(bytes, pos + 4u64)
+    let hdr_size: u64 = 8u64
+    let box_size: u64 = if size32 == 1u32 {
+        if pos + 16u64 > parent_end { return .None }
+        let .Some(size64) = read_u64_be(bytes, pos + 8u64) else { return .None }
+        hdr_size = 16u64
+        size64
+    } else if size32 == 0u32 {
+        parent_end - pos
+    } else {
+        size32.to_u64()
+    }
+    if box_size < hdr_size || box_size > parent_end - pos {
+        return .None
+    }
+    .Some(Mp4BoxInfo {
+        box_type
+        offset: pos
+        size: box_size
+        payload_offset: pos + hdr_size
+        payload_size: box_size - hdr_size
+    })
+}
+
+priv fn walk_mp4_boxes(bytes: [u8], start: u64, end: u64, depth: u32, mut state: Mp4ParseState) {
+    if depth > MAX_BOX_DEPTH { return }
+    let pos = start
+    while pos + 8u64 <= end {
+        let .Some(b) = read_mp4_box(bytes, pos, end) else { break }
+        let p_off = b.payload_offset
+        let p_end = b.payload_offset + b.payload_size
+        if b.box_type == "ftyp" {
+            state.saw_ftyp = true
+        } else if b.box_type == "moov" {
+            state.saw_moov = true
+            walk_mp4_boxes(bytes, p_off, p_end, depth + 1u32, mut state)
+        } else if b.box_type == "mvhd" {
+            parse_mp4_mvhd(bytes, p_off, p_end, mut state)
+        } else if b.box_type == "trak" {
+            let track_idx = state.metadata.track_count
+            state.metadata.track_count += 1u32
+            let trk = Mp4TrackState { track_index: track_idx }
+            walk_mp4_track(bytes, p_off, p_end, depth + 1u32, mut trk)
+            finalize_mp4_track(trk, mut state)
+        }
+        let next_pos = b.offset + b.size
+        if next_pos <= pos { break }
+        pos = next_pos
+    }
+}
+
+priv fn parse_mp4_mvhd(bytes: [u8], start: u64, end: u64, mut state: Mp4ParseState) {
+    let len = end - start
+    if len < 20u64 { return }
+    let ver = bytes[start]
+    if ver == 0u8 {
+        state.movie_timescale = read_u32_be(bytes, start + 12u64) ?? 0u32
+        state.movie_duration = (read_u32_be(bytes, start + 16u64) ?? 0u32).to_u64()
+    } else if ver == 1u8 && len >= 32u64 {
+        state.movie_timescale = read_u32_be(bytes, start + 20u64) ?? 0u32
+        state.movie_duration = read_u64_be(bytes, start + 24u64) ?? 0u64
+    }
+}
+
+priv fn walk_mp4_track(bytes: [u8], start: u64, end: u64, depth: u32, mut trk: Mp4TrackState) {
+    if depth > MAX_BOX_DEPTH { return }
+    let pos = start
+    while pos + 8u64 <= end {
+        let .Some(b) = read_mp4_box(bytes, pos, end) else { break }
+        let p_off = b.payload_offset
+        let p_end = b.payload_offset + b.payload_size
+        if b.box_type == "tkhd" {
+            parse_mp4_tkhd(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "mdia" || b.box_type == "minf" || b.box_type == "stbl" {
+            walk_mp4_track(bytes, p_off, p_end, depth + 1u32, mut trk)
+        } else if b.box_type == "mdhd" {
+            parse_mp4_mdhd(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "hdlr" {
+            if p_end - p_off >= 12u64 {
+                trk.handler = read_fourcc(bytes, p_off + 8u64)
+            }
+        } else if b.box_type == "stsd" {
+            parse_mp4_stsd(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "stts" {
+            parse_mp4_stts(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "stsz" {
+            parse_mp4_stsz(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "stsc" {
+            parse_mp4_stsc(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "stco" {
+            parse_mp4_stco(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "co64" {
+            parse_mp4_co64(bytes, p_off, p_end, mut trk)
+        } else if b.box_type == "stss" {
+            parse_mp4_stss(bytes, p_off, p_end, mut trk)
+        }
+        let next_pos = b.offset + b.size
+        if next_pos <= pos { break }
+        pos = next_pos
+    }
+}
+
+priv fn parse_mp4_tkhd(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    let len = end - start
+    if len < 84u64 { return }
+    let ver = bytes[start]
+    if ver == 0u8 {
+        let w_fp = read_u32_be(bytes, start + 76u64) ?? 0u32
+        let h_fp = read_u32_be(bytes, start + 80u64) ?? 0u32
+        trk.width = w_fp >> 16u32
+        trk.height = h_fp >> 16u32
+    } else if ver == 1u8 && len >= 96u64 {
+        let w_fp = read_u32_be(bytes, start + 88u64) ?? 0u32
+        let h_fp = read_u32_be(bytes, start + 92u64) ?? 0u32
+        trk.width = w_fp >> 16u32
+        trk.height = h_fp >> 16u32
+    }
+}
+
+priv fn parse_mp4_mdhd(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    let len = end - start
+    if len < 20u64 { return }
+    let ver = bytes[start]
+    if ver == 0u8 {
+        trk.timescale = read_u32_be(bytes, start + 12u64) ?? 0u32
+        trk.duration = (read_u32_be(bytes, start + 16u64) ?? 0u32).to_u64()
+    } else if ver == 1u8 && len >= 32u64 {
+        trk.timescale = read_u32_be(bytes, start + 20u64) ?? 0u32
+        trk.duration = read_u64_be(bytes, start + 24u64) ?? 0u64
+    }
+}
+
+priv fn parse_mp4_stsd(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    let len = end - start
+    if len < 16u64 { return }
+    let entry_count = read_u32_be(bytes, start + 4u64) ?? 0u32
+    if entry_count == 0u32 { return }
+    let entry_off = start + 8u64
+    let entry_size = (read_u32_be(bytes, entry_off) ?? 0u32).to_u64()
+    if entry_size < 8u64 || entry_size > end - entry_off { return }
+    let codec = read_fourcc(bytes, entry_off + 4u64)
+    trk.codec = codec.clone()
+
+    let is_video = trk.handler == "vide" || is_mp4_video_fourcc(codec)
+    let is_audio = trk.handler == "soun" || is_mp4_audio_fourcc(codec)
+
+    if is_video && entry_size >= 36u64 {
+        let w = (read_u16_be(bytes, entry_off + 32u64) ?? 0u16).to_u32()
+        let h = (read_u16_be(bytes, entry_off + 34u64) ?? 0u16).to_u32()
+        if trk.width == 0u32 && w > 0u32 { trk.width = w }
+        if trk.height == 0u32 && h > 0u32 { trk.height = h }
+    } else if is_audio && entry_size >= 36u64 {
+        trk.channels = read_u16_be(bytes, entry_off + 24u64) ?? 0u16
+        trk.bits_per_sample = read_u16_be(bytes, entry_off + 26u64) ?? 0u16
+        let sr_fp = read_u32_be(bytes, entry_off + 32u64) ?? 0u32
+        trk.sample_rate = sr_fp >> 16u32
+    }
+}
+
+priv fn is_mp4_video_fourcc(code: str) -> bool {
+    code == "avc1" || code == "avc3" || code == "hev1" || code == "hvc1"
+        || code == "av01" || code == "vp09" || code == "vp08" || code == "mp4v"
+}
+
+priv fn is_mp4_audio_fourcc(code: str) -> bool {
+    code == "mp4a" || code == "Opus" || code == "fLaC" || code == "ac-3" || code == "ec-3" || code == "lpcm"
+}
+
+priv fn parse_mp4_stts(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    if end - start < 8u64 { return }
+    let count = (read_u32_be(bytes, start + 4u64) ?? 0u32).to_u64()
+    let max_avail = (end - start - 8u64) / 8u64
+    let n = clamp_sample_count(if count > max_avail { max_avail } else { count })
+    for i in 0..n {
+        let off = start + 8u64 + i * 8u64
+        let sc = read_u32_be(bytes, off) ?? 0u32
+        let sd = read_u32_be(bytes, off + 4u64) ?? 0u32
+        trk.stts.push(SttsEntry { sample_count: sc, sample_delta: sd })
+    }
+}
+
+priv fn parse_mp4_stsz(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    if end - start < 12u64 { return }
+    let uniform = read_u32_be(bytes, start + 4u64) ?? 0u32
+    let count = read_u32_be(bytes, start + 8u64) ?? 0u32
+    trk.uniform_sample_size = uniform
+    trk.sample_count = count
+    if uniform == 0u32 {
+        let max_avail = (end - start - 12u64) / 4u64
+        let n = clamp_sample_count(if count.to_u64() > max_avail { max_avail } else { count.to_u64() })
+        for i in 0..n {
+            let sz = read_u32_be(bytes, start + 12u64 + i * 4u64) ?? 0u32
+            trk.sample_sizes.push(sz)
+        }
+    }
+}
+
+priv fn parse_mp4_stsc(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    if end - start < 8u64 { return }
+    let count = (read_u32_be(bytes, start + 4u64) ?? 0u32).to_u64()
+    let max_avail = (end - start - 8u64) / 12u64
+    let n = clamp_sample_count(if count > max_avail { max_avail } else { count })
+    for i in 0..n {
+        let off = start + 8u64 + i * 12u64
+        let fc = read_u32_be(bytes, off) ?? 1u32
+        let spc = read_u32_be(bytes, off + 4u64) ?? 1u32
+        trk.stsc.push(StscEntry { first_chunk: fc, samples_per_chunk: spc })
+    }
+}
+
+priv fn parse_mp4_stco(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    if end - start < 8u64 { return }
+    let count = (read_u32_be(bytes, start + 4u64) ?? 0u32).to_u64()
+    let max_avail = (end - start - 8u64) / 4u64
+    let n = clamp_sample_count(if count > max_avail { max_avail } else { count })
+    for i in 0..n {
+        let off = (read_u32_be(bytes, start + 8u64 + i * 4u64) ?? 0u32).to_u64()
+        trk.chunk_offsets.push(off)
+    }
+}
+
+priv fn parse_mp4_co64(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    if end - start < 8u64 { return }
+    let count = (read_u32_be(bytes, start + 4u64) ?? 0u32).to_u64()
+    let max_avail = (end - start - 8u64) / 8u64
+    let n = clamp_sample_count(if count > max_avail { max_avail } else { count })
+    for i in 0..n {
+        let off = read_u64_be(bytes, start + 8u64 + i * 8u64) ?? 0u64
+        trk.chunk_offsets.push(off)
+    }
+}
+
+priv fn parse_mp4_stss(bytes: [u8], start: u64, end: u64, mut trk: Mp4TrackState) {
+    if end - start < 8u64 { return }
+    trk.has_stss = true
+    let count = (read_u32_be(bytes, start + 4u64) ?? 0u32).to_u64()
+    let max_avail = (end - start - 8u64) / 4u64
+    let n = clamp_sample_count(if count > max_avail { max_avail } else { count })
+    for i in 0..n {
+        let sample_num = read_u32_be(bytes, start + 8u64 + i * 4u64) ?? 0u32
+        trk.sync_samples.push(sample_num)
+    }
+}
+
+priv fn finalize_mp4_track(trk: Mp4TrackState, mut state: Mp4ParseState) {
+    let is_video = trk.handler == "vide" || is_mp4_video_fourcc(trk.codec)
+    let is_audio = trk.handler == "soun" || is_mp4_audio_fourcc(trk.codec)
+
+    if is_video {
+        if state.metadata.video_codec.is_empty() && !trk.codec.is_empty() {
+            state.metadata.video_codec = trk.codec.clone()
+        }
+        if state.metadata.width == 0u32 && trk.width > 0u32 {
+            state.metadata.width = trk.width
+        }
+        if state.metadata.height == 0u32 && trk.height > 0u32 {
+            state.metadata.height = trk.height
+        }
+    } else if is_audio {
+        if state.metadata.audio_codec.is_empty() && !trk.codec.is_empty() {
+            state.metadata.audio_codec = trk.codec.clone()
+        }
+        if state.metadata.sample_rate == 0u32 && trk.sample_rate > 0u32 {
+            state.metadata.sample_rate = trk.sample_rate
+        }
+        if state.metadata.channels == 0u16 && trk.channels > 0u16 {
+            state.metadata.channels = trk.channels
+        }
+        if state.metadata.bits_per_sample == 0u16 && trk.bits_per_sample > 0u16 {
+            state.metadata.bits_per_sample = trk.bits_per_sample
+        }
+    }
+
+    if trk.timescale > 0u32 && trk.duration > 0u64 {
+        let trk_ms = mul_div_u64(trk.duration, 1000u64, trk.timescale.to_u64())
+        if trk_ms > state.metadata.duration_ms {
+            state.metadata.duration_ms = trk_ms
+        }
+    }
+
+    let total_samples = clamp_sample_count(trk.sample_count.to_u64())
+    if total_samples == 0u64 || trk.chunk_offsets.is_empty() { return }
+
+    let timescale = if trk.timescale > 0u32 { trk.timescale.to_u64() } else { 1000u64 }
+    let stts_idx: u64 = 0u64
+    let stts_rem: u32 = if !trk.stts.is_empty() { trk.stts[0u64].sample_count } else { 0u32 }
+    let cur_pts_ticks: u64 = 0u64
+
+    let chunk_count = trk.chunk_offsets.len()
+    let cur_chunk: u64 = 0u64
+    let in_chunk_idx: u32 = 0u32
+    let cur_offset: u64 = trk.chunk_offsets[0u64]
+
+    for s in 0..total_samples {
+        if state.samples.len() >= MAX_DEMUX_SAMPLES { break }
+        let sample_sz: u32 = if trk.uniform_sample_size > 0u32 {
+            trk.uniform_sample_size
+        } else if s < trk.sample_sizes.len() {
+            trk.sample_sizes[s]
+        } else {
+            break
+        }
+
+        // Advance stts run if needed.
+        while stts_idx < trk.stts.len() && stts_rem == 0u32 {
+            stts_idx += 1u64
+            if stts_idx < trk.stts.len() {
+                stts_rem = trk.stts[stts_idx].sample_count
+            }
+        }
+        let delta_ticks: u64 = if stts_idx < trk.stts.len() {
+            stts_rem -= 1u32
+            trk.stts[stts_idx].sample_delta.to_u64()
+        } else {
+            0u64
+        }
+
+        let pts_ms = mul_div_u64(cur_pts_ticks, 1000u64, timescale)
+        let dur_ms = mul_div_u64(delta_ticks, 1000u64, timescale).to_u32()
+        let keyframe = if !trk.has_stss {
+            true
+        } else {
+            contains_sync_sample(trk.sync_samples.view_of(), (s + 1u64).to_u32())
+        }
+
+        state.samples.push(MediaSample {
+            track_index: trk.track_index
+            offset: cur_offset
+            size: sample_sz
+            pts_ms
+            duration_ms: dur_ms
+            is_keyframe: keyframe
+        })
+
+        cur_pts_ticks += delta_ticks
+        in_chunk_idx += 1u32
+        cur_offset += sample_sz.to_u64()
+
+        let spc = samples_in_chunk(trk.stsc.view_of(), (cur_chunk + 1u64).to_u32(), chunk_count, total_samples)
+        if in_chunk_idx >= spc && cur_chunk + 1u64 < chunk_count {
+            cur_chunk += 1u64
+            in_chunk_idx = 0u32
+            cur_offset = trk.chunk_offsets[cur_chunk]
+        }
+    }
+}
+
+priv fn samples_in_chunk(stsc: [StscEntry], chunk_1based: u32, chunk_count: u64, total_samples: u64) -> u32 {
+    if stsc.is_empty() {
+        if chunk_count >= total_samples { return 1u32 }
+        return total_samples.to_u32()
+    }
+    let spc: u32 = stsc[0u64].samples_per_chunk
+    for i in 0..stsc.len() {
+        if stsc[i].first_chunk <= chunk_1based {
+            spc = stsc[i].samples_per_chunk
+        } else {
+            break
+        }
+    }
+    if spc == 0u32 { 1u32 } else { spc }
+}
+
+priv fn contains_sync_sample(syncs: [u32], sample_1based: u32) -> bool {
+    for i in 0..syncs.len() {
+        if syncs[i] == sample_1based { return true }
+    }
+    false
+}
+
+priv fn clamp_sample_count(c: u64) -> u64 {
+    if c > MAX_DEMUX_SAMPLES { MAX_DEMUX_SAMPLES } else { c }
+}
+
+// ============================================================================
+// 2. WebM / EBML / Matroska Demuxer
+// ============================================================================
+
+/// Demux a WebM / Matroska EBML container extracting Info, Tracks, and Cluster SimpleBlock samples.
+pub fn demux_webm(bytes: [u8]) -> Option<DemuxResult> {
+    let n = bytes.len()
+    if n < 8u64 { return .None }
+    let .Some(hdr_id) = read_ebml_id(bytes, 0u64) else { return .None }
+    if hdr_id.value != 0x1A45DFA3u64 { return .None }
+
+    let state = WebmParseState {
+        metadata: MediaMetadata.empty(.WebM)
+        samples: []
+    }
+
+    let pos: u64 = 0u64
+    let saw_segment = false
+    while pos < n {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > n { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > n - data_off {
+            n
+        } else {
+            data_off + el_sz.value
+        }
+
+        if el_id.value == 0x18538067u64 {
+            // Segment
+            saw_segment = true
+            parse_webm_segment(bytes, data_off, data_end, mut state)
+        }
+
+        if el_sz.is_unknown || data_end <= pos { break }
+        pos = data_end
+    }
+
+    if !saw_segment {
+        // Valid EBML header alone still yields a valid WebM probe result.
+        return .Some(DemuxResult {
+            metadata: state.metadata
+            samples: move state.samples
+        })
+    }
+
+    if state.duration_ticks > 0.0 {
+        let ms_f = (state.duration_ticks * state.timecode_scale.to_f64()) / 1000000.0
+        if ms_f > 0.0 && !std.f64.is_nan(ms_f) {
+            state.metadata.duration_ms = std.f64.round(ms_f).to_u64()
+        }
+    } else if !state.samples.is_empty() {
+        let max_pts: u64 = 0u64
+        for i in 0..state.samples.len() {
+            if state.samples[i].pts_ms > max_pts {
+                max_pts = state.samples[i].pts_ms
+            }
+        }
+        state.metadata.duration_ms = max_pts
+    }
+
+    .Some(DemuxResult {
+        metadata: state.metadata
+        samples: move state.samples
+    })
+}
+
+priv fn parse_webm_segment(bytes: [u8], start: u64, end: u64, mut state: WebmParseState) {
+    let pos = start
+    while pos < end {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > end { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > end - data_off {
+            end
+        } else {
+            data_off + el_sz.value
+        }
+
+        if el_id.value == 0x1549A966u64 {
+            // Info
+            parse_webm_info(bytes, data_off, data_end, mut state)
+        } else if el_id.value == 0x1654AE6Bu64 {
+            // Tracks
+            parse_webm_tracks(bytes, data_off, data_end, mut state)
+        } else if el_id.value == 0x1F43B675u64 {
+            // Cluster
+            parse_webm_cluster(bytes, data_off, data_end, mut state)
+        }
+
+        if data_end <= pos { break }
+        pos = data_end
+    }
+}
+
+priv fn parse_webm_info(bytes: [u8], start: u64, end: u64, mut state: WebmParseState) {
+    let pos = start
+    while pos < end {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > end { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > end - data_off { end } else { data_off + el_sz.value }
+        let data_len = data_end - data_off
+
+        if el_id.value == 0x2AD7B1u64 {
+            // TimecodeScale
+            let scale = read_ebml_uint(bytes, data_off, data_len)
+            if scale > 0u64 { state.timecode_scale = scale }
+        } else if el_id.value == 0x4489u64 {
+            // Duration (float: 4 or 8 bytes)
+            state.duration_ticks = read_ebml_float(bytes, data_off, data_len)
+        }
+
+        if data_end <= pos { break }
+        pos = data_end
+    }
+}
+
+priv fn parse_webm_tracks(bytes: [u8], start: u64, end: u64, mut state: WebmParseState) {
+    let pos = start
+    while pos < end {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > end { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > end - data_off { end } else { data_off + el_sz.value }
+
+        if el_id.value == 0xAEu64 {
+            // TrackEntry
+            state.metadata.track_count += 1u32
+            parse_webm_track_entry(bytes, data_off, data_end, mut state)
+        }
+
+        if data_end <= pos { break }
+        pos = data_end
+    }
+}
+
+priv fn parse_webm_track_entry(bytes: [u8], start: u64, end: u64, mut state: WebmParseState) {
+    let track_type: u64 = 0u64
+    let codec_id: str = ""
+    let pix_w: u32 = 0u32
+    let pix_h: u32 = 0u32
+    let sample_rate: u32 = 0u32
+    let channels: u16 = 0u16
+    let bit_depth: u16 = 0u16
+
+    let pos = start
+    while pos < end {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > end { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > end - data_off { end } else { data_off + el_sz.value }
+        let data_len = data_end - data_off
+
+        if el_id.value == 0x83u64 {
+            track_type = read_ebml_uint(bytes, data_off, data_len)
+        } else if el_id.value == 0x86u64 {
+            codec_id = read_ascii(bytes, data_off, data_len)
+        } else if el_id.value == 0xE0u64 {
+            // Video settings
+            let vpos = data_off
+            while vpos < data_end {
+                let .Some(vid) = read_ebml_id(bytes, vpos) else { break }
+                let vsz_pos = vpos + vid.length
+                let .Some(vsz) = read_ebml_size(bytes, vsz_pos) else { break }
+                let vdoff = vsz_pos + vsz.length
+                if vdoff > data_end { break }
+                let vdend = if vsz.is_unknown || vsz.value > data_end - vdoff { data_end } else { vdoff + vsz.value }
+                let vdlen = vdend - vdoff
+                if vid.value == 0xB0u64 {
+                    pix_w = read_ebml_uint(bytes, vdoff, vdlen).to_u32()
+                } else if vid.value == 0xBAu64 {
+                    pix_h = read_ebml_uint(bytes, vdoff, vdlen).to_u32()
+                }
+                if vdend <= vpos { break }
+                vpos = vdend
+            }
+        } else if el_id.value == 0xE1u64 {
+            // Audio settings
+            let apos = data_off
+            while apos < data_end {
+                let .Some(aid) = read_ebml_id(bytes, apos) else { break }
+                let asz_pos = apos + aid.length
+                let .Some(asz) = read_ebml_size(bytes, asz_pos) else { break }
+                let adoff = asz_pos + asz.length
+                if adoff > data_end { break }
+                let adend = if asz.is_unknown || asz.value > data_end - adoff { data_end } else { adoff + asz.value }
+                let adlen = adend - adoff
+                if aid.value == 0xB5u64 {
+                    let freq = read_ebml_float(bytes, adoff, adlen)
+                    if freq > 0.0 && !std.f64.is_nan(freq) {
+                        sample_rate = std.f64.round(freq).to_u32()
+                    }
+                } else if aid.value == 0x9Fu64 {
+                    channels = read_ebml_uint(bytes, adoff, adlen).to_u16()
+                } else if aid.value == 0x6264u64 {
+                    bit_depth = read_ebml_uint(bytes, adoff, adlen).to_u16()
+                }
+                if adend <= apos { break }
+                apos = adend
+            }
+        }
+
+        if data_end <= pos { break }
+        pos = data_end
+    }
+
+    if track_type == 1u64 {
+        if state.metadata.video_codec.is_empty() && !codec_id.is_empty() {
+            state.metadata.video_codec = codec_id
+        }
+        if state.metadata.width == 0u32 && pix_w > 0u32 { state.metadata.width = pix_w }
+        if state.metadata.height == 0u32 && pix_h > 0u32 { state.metadata.height = pix_h }
+    } else if track_type == 2u64 {
+        if state.metadata.audio_codec.is_empty() && !codec_id.is_empty() {
+            state.metadata.audio_codec = codec_id
+        }
+        if state.metadata.sample_rate == 0u32 && sample_rate > 0u32 { state.metadata.sample_rate = sample_rate }
+        if state.metadata.channels == 0u16 && channels > 0u16 { state.metadata.channels = channels }
+        if state.metadata.bits_per_sample == 0u16 && bit_depth > 0u16 { state.metadata.bits_per_sample = bit_depth }
+    }
+}
+
+priv fn parse_webm_cluster(bytes: [u8], start: u64, end: u64, mut state: WebmParseState) {
+    let cluster_ts: u64 = 0u64
+    let pos = start
+    while pos < end {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > end { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > end - data_off { end } else { data_off + el_sz.value }
+        let data_len = data_end - data_off
+
+        if el_id.value == 0xE7u64 {
+            // Cluster Timestamp
+            cluster_ts = read_ebml_uint(bytes, data_off, data_len)
+        } else if el_id.value == 0xA3u64 {
+            // SimpleBlock
+            parse_webm_simple_block(bytes, data_off, data_len, cluster_ts, mut state)
+        } else if el_id.value == 0xA0u64 {
+            // BlockGroup
+            parse_webm_block_group(bytes, data_off, data_end, cluster_ts, mut state)
+        }
+
+        if data_end <= pos { break }
+        pos = data_end
+    }
+}
+
+priv fn parse_webm_simple_block(bytes: [u8], data_off: u64, data_len: u64, cluster_ts: u64, mut state: WebmParseState) {
+    if state.samples.len() >= MAX_DEMUX_SAMPLES { return }
+    if data_len < 4u64 { return }
+    let .Some(track_vint) = read_ebml_size(bytes, data_off) else { return }
+    let hdr_len = track_vint.length + 3u64
+    if hdr_len > data_len { return }
+    let rel_ts = (read_i16_be(bytes, data_off + track_vint.length) ?? 0i16).to_i64()
+    let flags = bytes[data_off + track_vint.length + 2u64]
+    let abs_ts_i64 = cluster_ts.to_i64() + rel_ts
+    let abs_ts: u64 = if abs_ts_i64 < 0i64 { 0u64 } else { abs_ts_i64.to_u64() }
+    let pts_ms = mul_div_u64(abs_ts, state.timecode_scale, 1000000u64)
+    let track_idx: u32 = if track_vint.value > 0u64 { (track_vint.value - 1u64).to_u32() } else { 0u32 }
+    state.samples.push(MediaSample {
+        track_index: track_idx
+        offset: data_off + hdr_len
+        size: (data_len - hdr_len).to_u32()
+        pts_ms
+        duration_ms: 0u32
+        is_keyframe: (flags & 0x80u8) != 0u8
+    })
+}
+
+priv fn parse_webm_block_group(bytes: [u8], start: u64, end: u64, cluster_ts: u64, mut state: WebmParseState) {
+    if state.samples.len() >= MAX_DEMUX_SAMPLES { return }
+    let has_ref = false
+    let block_off: u64 = 0u64
+    let block_len: u64 = 0u64
+    let pos = start
+    while pos < end {
+        let .Some(el_id) = read_ebml_id(bytes, pos) else { break }
+        let sz_pos = pos + el_id.length
+        let .Some(el_sz) = read_ebml_size(bytes, sz_pos) else { break }
+        let data_off = sz_pos + el_sz.length
+        if data_off > end { break }
+        let data_end = if el_sz.is_unknown || el_sz.value > end - data_off { end } else { data_off + el_sz.value }
+        if el_id.value == 0xA1u64 {
+            block_off = data_off
+            block_len = data_end - data_off
+        } else if el_id.value == 0xFBu64 {
+            has_ref = true
+        }
+        if data_end <= pos { break }
+        pos = data_end
+    }
+    if block_len < 4u64 { return }
+    let .Some(track_vint) = read_ebml_size(bytes, block_off) else { return }
+    let hdr_len = track_vint.length + 3u64
+    if hdr_len > block_len { return }
+    let rel_ts = (read_i16_be(bytes, block_off + track_vint.length) ?? 0i16).to_i64()
+    let abs_ts_i64 = cluster_ts.to_i64() + rel_ts
+    let abs_ts: u64 = if abs_ts_i64 < 0i64 { 0u64 } else { abs_ts_i64.to_u64() }
+    let pts_ms = mul_div_u64(abs_ts, state.timecode_scale, 1000000u64)
+    let track_idx: u32 = if track_vint.value > 0u64 { (track_vint.value - 1u64).to_u32() } else { 0u32 }
+    state.samples.push(MediaSample {
+        track_index: track_idx
+        offset: block_off + hdr_len
+        size: (block_len - hdr_len).to_u32()
+        pts_ms
+        duration_ms: 0u32
+        is_keyframe: !has_ref
+    })
+}
+
+/// Decode an EBML Element ID VINT (1..=4 bytes, retaining marker bit per Matroska spec).
+priv fn read_ebml_id(bytes: [u8], pos: u64) -> Option<EbmlVint> {
+    if pos >= bytes.len() { return .None }
+    let first = bytes[pos]
+    if first == 0u8 { return .None }
+    let len = ebml_vint_len(first)
+    if len == 0u64 || len > 4u64 || pos + len > bytes.len() { return .None }
+    let val = first.to_u64()
+    for i in 1..len {
+        val = (val << 8u64) | bytes[pos + i].to_u64()
+    }
+    .Some(EbmlVint { value: val, length: len, is_unknown: false })
+}
+
+/// Decode an EBML Data Size VINT (1..=8 bytes, stripping marker bit and detecting unknown size).
+priv fn read_ebml_size(bytes: [u8], pos: u64) -> Option<EbmlVint> {
+    if pos >= bytes.len() { return .None }
+    let first = bytes[pos]
+    if first == 0u8 { return .None }
+    let len = ebml_vint_len(first)
+    if len == 0u64 || len > 8u64 || pos + len > bytes.len() { return .None }
+    let shift_bits = (8u64 - len).to_u8()
+    let mask = ((1u16 << shift_bits.to_u16()) - 1u16).to_u8()
+    let val = (first & mask).to_u64()
+    let all_ones: u64 = mask.to_u64()
+    for i in 1..len {
+        val = (val << 8u64) | bytes[pos + i].to_u64()
+        all_ones = (all_ones << 8u64) | 0xFFu64
+    }
+    .Some(EbmlVint { value: val, length: len, is_unknown: val == all_ones })
+}
+
+priv fn ebml_vint_len(first: u8) -> u64 {
+    if (first & 0x80u8) != 0u8 { return 1u64 }
+    if (first & 0x40u8) != 0u8 { return 2u64 }
+    if (first & 0x20u8) != 0u8 { return 3u64 }
+    if (first & 0x10u8) != 0u8 { return 4u64 }
+    if (first & 0x08u8) != 0u8 { return 5u64 }
+    if (first & 0x04u8) != 0u8 { return 6u64 }
+    if (first & 0x02u8) != 0u8 { return 7u64 }
+    if (first & 0x01u8) != 0u8 { return 8u64 }
+    0u64
+}
+
+priv fn read_ebml_uint(bytes: [u8], pos: u64, len: u64) -> u64 {
+    if len == 0u64 || len > 8u64 || pos + len > bytes.len() { return 0u64 }
+    let val: u64 = 0u64
+    for i in 0..len {
+        val = (val << 8u64) | bytes[pos + i].to_u64()
+    }
+    val
+}
+
+priv fn read_ebml_float(bytes: [u8], pos: u64, len: u64) -> f64 {
+    if len == 4u64 {
+        let .Some(bits32) = read_u32_be(bytes, pos) else { return 0.0 }
+        return std.f32.from_bits(bits32).to_f64()
+    }
+    if len == 8u64 {
+        let .Some(bits64) = read_u64_be(bytes, pos) else { return 0.0 }
+        return std.f64.from_bits(bits64)
+    }
+    0.0
+}
+
+// ============================================================================
+// 3. WAV / RIFF PCM Demuxer
+// ============================================================================
+
+/// Demux a WAV / RIFF audio container validating headers and extracting PCM metadata & data range.
+pub fn demux_wav(bytes: [u8]) -> Option<DemuxResult> {
+    let n = bytes.len()
+    if n < 36u64 { return .None }
+    if bytes[0u64] != 0x52u8 || bytes[1u64] != 0x49u8 || bytes[2u64] != 0x46u8 || bytes[3u64] != 0x46u8 {
+        return .None
+    }
+    if bytes[8u64] != 0x57u8 || bytes[9u64] != 0x41u8 || bytes[10u64] != 0x56u8 || bytes[11u64] != 0x45u8 {
+        return .None
+    }
+
+    let saw_fmt = false
+    let codec = ""
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let byte_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let bits_per_sample: u16 = 0u16
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+    let saw_data = false
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= n {
+        let chunk_id = read_fourcc(bytes, pos)
+        let .Some(chunk_size32) = read_u32_le(bytes, pos + 4u64) else { break }
+        let chunk_size = chunk_size32.to_u64()
+        let payload_off = pos + 8u64
+        let avail = n - payload_off
+        let clamped_size = if chunk_size > avail { avail } else { chunk_size }
+
+        if chunk_id == "fmt " && clamped_size >= 16u64 {
+            let fmt_tag = read_u16_le(bytes, payload_off) ?? 0u16
+            channels = read_u16_le(bytes, payload_off + 2u64) ?? 0u16
+            sample_rate = read_u32_le(bytes, payload_off + 4u64) ?? 0u32
+            byte_rate = read_u32_le(bytes, payload_off + 8u64) ?? 0u32
+            block_align = read_u16_le(bytes, payload_off + 12u64) ?? 0u16
+            bits_per_sample = read_u16_le(bytes, payload_off + 14u64) ?? 0u16
+            codec = wav_codec_name(fmt_tag, bytes, payload_off, clamped_size)
+            saw_fmt = channels > 0u16 && sample_rate > 0u32
+        } else if chunk_id == "data" && !saw_data {
+            data_offset = payload_off
+            data_size = clamped_size
+            saw_data = true
+        }
+
+        let step = chunk_size + (chunk_size & 1u64)
+        if step > n - payload_off { break }
+        pos = payload_off + step
+    }
+
+    if !saw_fmt { return .None }
+
+    let bytes_per_sample: u64 = (bits_per_sample / 8u16).to_u64()
+    let frame_bytes: u64 = if block_align > 0u16 {
+        block_align.to_u64()
+    } else {
+        channels.to_u64() * bytes_per_sample
+    }
+    let duration_ms: u64 = if saw_data && frame_bytes > 0u64 && sample_rate > 0u32 {
+        let total_frames = data_size / frame_bytes
+        mul_div_u64(total_frames, 1000u64, sample_rate.to_u64())
+    } else if saw_data && byte_rate > 0u32 {
+        mul_div_u64(data_size, 1000u64, byte_rate.to_u64())
+    } else {
+        0u64
+    }
+
+    let samples: Vec<MediaSample> = []
+    if saw_data {
+        samples.push(MediaSample {
+            track_index: 0u32
+            offset: data_offset
+            size: data_size.to_u32()
+            pts_ms: 0u64
+            duration_ms: duration_ms.to_u32()
+            is_keyframe: true
+        })
+    }
+
+    .Some(DemuxResult {
+        metadata: MediaMetadata {
+            kind: .Wav
+            duration_ms
+            audio_codec: codec
+            sample_rate
+            channels
+            bits_per_sample
+            track_count: 1u32
+        }
+        samples: move samples
+    })
+}
+
+priv fn wav_codec_name(fmt_tag: u16, bytes: [u8], payload_off: u64, size: u64) -> str {
+    if fmt_tag == 1u16 { return "pcm" }
+    if fmt_tag == 3u16 { return "pcm_float" }
+    if fmt_tag == 6u16 { return "alaw" }
+    if fmt_tag == 7u16 { return "mulaw" }
+    if fmt_tag == 0xFFFEu16 && size >= 26u64 {
+        let sub_tag = read_u16_le(bytes, payload_off + 24u64) ?? 0u16
+        if sub_tag == 1u16 { return "pcm" }
+        if sub_tag == 3u16 { return "pcm_float" }
+        return "pcm_ext"
+    }
+    "wav_unknown"
+}
+
+// ============================================================================
+// 4. Ogg Page Reader & Demuxer
+// ============================================================================
+
+/// Compute RFC 3533 direct CRC-32 (poly `0x04C11DB7`, init 0, bytes 22..26 zeroed) over an Ogg page.
+pub fn compute_ogg_crc32(page_bytes: [u8]) -> u32 {
+    let crc: u32 = 0u32
+    let n = page_bytes.len()
+    for i in 0..n {
+        let b: u8 = if i >= 22u64 && i < 26u64 { 0u8 } else { page_bytes[i] }
+        crc = crc ^ (b.to_u32() << 24u32)
+        for _ in 0..8u64 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04C11DB7u32
+            } else {
+                crc = crc << 1u32
+            }
+        }
+    }
+    crc
+}
+
+/// Parse all valid Ogg pages from `bytes`, verifying each page's CRC-32 checksum.
+pub fn parse_ogg_pages(bytes: [u8]) -> Vec<OggPage> {
+    let out: Vec<OggPage> = []
+    let n = bytes.len()
+    let pos: u64 = 0u64
+
+    while pos + 27u64 <= n {
+        if bytes[pos] != 0x4Fu8 || bytes[pos + 1u64] != 0x67u8 || bytes[pos + 2u64] != 0x67u8 || bytes[pos + 3u64] != 0x53u8 {
+            break
+        }
+        let version = bytes[pos + 4u64]
+        let header_type = bytes[pos + 5u64]
+        let .Some(granule) = read_u64_le(bytes, pos + 6u64) else { break }
+        let .Some(serial) = read_u32_le(bytes, pos + 14u64) else { break }
+        let .Some(seq) = read_u32_le(bytes, pos + 18u64) else { break }
+        let .Some(checksum) = read_u32_le(bytes, pos + 22u64) else { break }
+        let num_segs = bytes[pos + 26u64].to_u64()
+        let seg_table_end = pos + 27u64 + num_segs
+        if seg_table_end > n { break }
+
+        let body_size: u64 = 0u64
+        for s in 0..num_segs {
+            body_size += bytes[pos + 27u64 + s].to_u64()
+        }
+        let page_size = 27u64 + num_segs + body_size
+        if pos + page_size > n { break }
+
+        let page_slice = copy_byte_range(bytes, pos, page_size)
+        let calc_crc = compute_ogg_crc32(page_slice.view_of())
+
+        out.push(OggPage {
+            offset: pos
+            page_size
+            body_offset: seg_table_end
+            body_size: body_size.to_u32()
+            version
+            header_type
+            is_continuation: (header_type & 0x01u8) != 0u8
+            is_bos: (header_type & 0x02u8) != 0u8
+            is_eos: (header_type & 0x04u8) != 0u8
+            granule_position: granule
+            bitstream_serial: serial
+            page_sequence: seq
+            checksum
+            checksum_valid: calc_crc == checksum
+        })
+
+        pos += page_size
+    }
+    out
+}
+
+/// Demux an Ogg container (Opus, Vorbis, Theora, FLAC) extracting pages, codec metadata, and duration.
+pub fn demux_ogg(bytes: [u8]) -> Option<DemuxResult> {
+    let pages = parse_ogg_pages(bytes)
+    if pages.is_empty() { return .None }
+
+    let meta = MediaMetadata.empty(.Ogg)
+    let serials: Vec<u32> = []
+    let granule_rate: u32 = 0u32
+    let pre_skip: u64 = 0u64
+    let max_granule: u64 = 0u64
+
+    for i in 0..pages.len() {
+        let pg = pages[i]
+        if !contains_u32(serials.view_of(), pg.bitstream_serial) {
+            serials.push(pg.bitstream_serial)
+        }
+        if pg.is_bos {
+            let boff = pg.body_offset
+            let bsz = pg.body_size.to_u64()
+            if bsz >= 19u64 && read_ascii(bytes, boff, 8u64) == "OpusHead" {
+                meta.audio_codec = "Opus"
+                meta.channels = bytes[boff + 9u64].to_u16()
+                pre_skip = (read_u16_le(bytes, boff + 10u64) ?? 0u16).to_u64()
+                let in_rate = read_u32_le(bytes, boff + 12u64) ?? 48000u32
+                meta.sample_rate = if in_rate > 0u32 { in_rate } else { 48000u32 }
+                granule_rate = 48000u32
+            } else if bsz >= 30u64 && bytes[boff] == 0x01u8 && read_ascii(bytes, boff + 1u64, 6u64) == "vorbis" {
+                meta.audio_codec = "Vorbis"
+                meta.channels = bytes[boff + 11u64].to_u16()
+                let sr = read_u32_le(bytes, boff + 12u64) ?? 0u32
+                meta.sample_rate = sr
+                if sr > 0u32 { granule_rate = sr }
+            } else if bsz >= 42u64 && bytes[boff] == 0x80u8 && read_ascii(bytes, boff + 1u64, 6u64) == "theora" {
+                meta.video_codec = "Theora"
+                let w = (bytes[boff + 14u64].to_u32() << 16u32)
+                    | (bytes[boff + 15u64].to_u32() << 8u32)
+                    | bytes[boff + 16u64].to_u32()
+                let h = (bytes[boff + 17u64].to_u32() << 16u32)
+                    | (bytes[boff + 18u64].to_u32() << 8u32)
+                    | bytes[boff + 19u64].to_u32()
+                meta.width = w
+                meta.height = h
+            } else if bsz >= 9u64 && bytes[boff] == 0x7Fu8 && read_ascii(bytes, boff + 1u64, 4u64) == "FLAC" {
+                meta.audio_codec = "FLAC"
+            }
+        }
+        if pg.granule_position != 0xFFFFFFFFFFFFFFFFu64 && pg.granule_position > max_granule {
+            max_granule = pg.granule_position
+        }
+    }
+
+    meta.track_count = serials.len().to_u32()
+    if granule_rate > 0u32 && max_granule > pre_skip {
+        meta.duration_ms = mul_div_u64(max_granule - pre_skip, 1000u64, granule_rate.to_u64())
+    }
+
+    let samples: Vec<MediaSample> = Vec.with_capacity<MediaSample>(pages.len())
+    for i in 0..pages.len() {
+        let pg = pages[i]
+        let pts_ms: u64 = if granule_rate > 0u32 && pg.granule_position != 0xFFFFFFFFFFFFFFFFu64 && pg.granule_position > pre_skip {
+            mul_div_u64(pg.granule_position - pre_skip, 1000u64, granule_rate.to_u64())
+        } else {
+            0u64
+        }
+        samples.push(MediaSample {
+            track_index: serial_index(serials.view_of(), pg.bitstream_serial)
+            offset: pg.body_offset
+            size: pg.body_size
+            pts_ms
+            duration_ms: 0u32
+            is_keyframe: pg.is_bos || pg.page_sequence == 0u32
+        })
+    }
+
+    .Some(DemuxResult {
+        metadata: meta
+        samples: move samples
+    })
+}
+
+priv fn contains_u32(xs: [u32], val: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val { return true }
+    }
+    false
+}
+
+priv fn serial_index(serials: [u32], serial: u32) -> u32 {
+    for i in 0..serials.len() {
+        if serials[i] == serial { return i.to_u32() }
+    }
+    0u32
+}

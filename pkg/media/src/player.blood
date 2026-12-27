@@ -1,0 +1,302 @@
+/// Deterministic playback controller (`MediaPlayerState`) for `<video>`, `<audio>`,
+/// and animated `<img>` timelines (`crimson.media`). Zero wall-clock syscalls (`caps: []`).
+namespace crimson.media
+
+@derive(Copy, Eq, Show)
+pub struct TimeRange {
+    pub start_ms: u64 = 0u64
+    pub end_ms: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlaybackStatus {
+    Paused
+    Playing
+    Ended
+}
+
+@derive(Copy, Eq, Show)
+pub enum LoopMode {
+    Once
+    Loop
+}
+
+@derive(Copy, Eq, Show)
+pub enum MuteMode {
+    Unmuted
+    Muted
+}
+
+/// Deterministic timeline state machine driven purely by `tick(delta_ms)` and `seek(ms)`.
+pub struct MediaPlayerState {
+    pub duration_ms: u64 = 0u64
+    pub current_time_ms: u64 = 0u64
+    pub paused: bool = true
+    pub ended: bool = false
+    pub muted: bool = false
+    pub volume: f32 = 1.0
+    pub loop_enabled: bool = false
+    pub playback_rate: f32 = 1.0
+    pub buffered: Vec<TimeRange> = []
+    pub current_frame_index: u64 = 0u64
+    pub frame_durations_ms: Vec<u32> = []
+    pub loop_count: u32 = 0u32
+    pub completed_loops: u32 = 0u32
+    priv frac_ms: f64 = 0.0
+}
+
+/// Create a new paused player state (HTML `<video>` / `<audio>` default) for `duration_ms`.
+pub fn MediaPlayerState.new(duration_ms: u64) -> MediaPlayerState {
+    MediaPlayerState {
+        duration_ms
+    }
+}
+
+/// Create a paused player state seeded from probed `MediaMetadata`.
+pub fn MediaPlayerState.from_metadata(meta: MediaMetadata) -> MediaPlayerState {
+    MediaPlayerState {
+        duration_ms: meta.duration_ms
+    }
+}
+
+/// Create an auto-playing timeline controller seeded from an `AnimatedMedia` frame sequence.
+pub fn MediaPlayerState.from_animated(media: AnimatedMedia) -> MediaPlayerState {
+    let delays: Vec<u32> = Vec.with_capacity<u32>(media.frames.len())
+    let total: u64 = 0u64
+    for i in 0..media.frames.len() {
+        let d = normalized_frame_delay(media.frames[i].delay_ms)
+        delays.push(d)
+        total += d.to_u64()
+    }
+    let buffered: Vec<TimeRange> = if total > 0u64 {
+        [TimeRange { start_ms: 0u64, end_ms: total }]
+    } else {
+        []
+    }
+    let should_loop = media.loop_count == 0u32 || media.loop_count > 1u32
+    MediaPlayerState {
+        duration_ms: total
+        paused: media.frames.len() <= 1u64
+        loop_enabled: should_loop
+        buffered: move buffered
+        frame_durations_ms: move delays
+        loop_count: media.loop_count
+    }
+}
+
+pub fn MediaPlayerState.play(mut state: MediaPlayerState) {
+    if state.ended && state.duration_ms > 0u64 && state.current_time_ms >= state.duration_ms {
+        state.current_time_ms = 0u64
+        state.completed_loops = 0u32
+        state.frac_ms = 0.0
+        state.current_frame_index = 0u64
+    }
+    state.paused = false
+    state.ended = false
+}
+
+pub fn MediaPlayerState.pause(mut state: MediaPlayerState) {
+    state.paused = true
+}
+
+pub fn MediaPlayerState.mute(mut state: MediaPlayerState) {
+    state.muted = true
+}
+
+pub fn MediaPlayerState.unmute(mut state: MediaPlayerState) {
+    state.muted = false
+}
+
+pub fn MediaPlayerState.set_mute(mut state: MediaPlayerState, mode: MuteMode) {
+    state.muted = mode == .Muted
+}
+
+pub fn MediaPlayerState.set_loop(mut state: MediaPlayerState, mode: LoopMode) {
+    state.loop_enabled = mode == .Loop
+    if state.loop_enabled {
+        state.loop_count = 0u32
+    }
+}
+
+pub fn MediaPlayerState.set_volume(mut state: MediaPlayerState, vol: f32) {
+    if std.f32.is_nan(vol) || vol < 0.0 {
+        state.volume = 0.0
+    } else if vol > 1.0 {
+        state.volume = 1.0
+    } else {
+        state.volume = vol
+    }
+}
+
+pub fn MediaPlayerState.effective_volume(state: MediaPlayerState) -> f32 {
+    if state.muted { 0.0 } else { state.volume }
+}
+
+pub fn MediaPlayerState.set_playback_rate(mut state: MediaPlayerState, rate: f32) {
+    if std.f32.is_nan(rate) {
+        state.playback_rate = 1.0
+    } else if rate < 0.0 {
+        state.playback_rate = 0.0
+    } else if rate > 16.0 {
+        state.playback_rate = 16.0
+    } else {
+        state.playback_rate = rate
+    }
+}
+
+pub fn MediaPlayerState.status(state: MediaPlayerState) -> PlaybackStatus {
+    if state.ended { return .Ended }
+    if state.paused { return .Paused }
+    .Playing
+}
+
+/// Record a buffered time interval `[start_ms, end_ms]` and merge overlapping/adjacent ranges.
+pub fn MediaPlayerState.add_buffered_range(mut state: MediaPlayerState, start_ms: u64, end_ms: u64) {
+    if end_ms <= start_ms { return }
+    let clamped_end = if state.duration_ms > 0u64 && end_ms > state.duration_ms {
+        state.duration_ms
+    } else {
+        end_ms
+    }
+    if clamped_end <= start_ms { return }
+
+    let merged: Vec<TimeRange> = []
+    let cur_start = start_ms
+    let cur_end = clamped_end
+    let inserted = false
+    for i in 0..state.buffered.len() {
+        let r = state.buffered[i]
+        if r.end_ms < cur_start {
+            merged.push(r)
+        } else if r.start_ms > cur_end {
+            if !inserted {
+                merged.push(TimeRange { start_ms: cur_start, end_ms: cur_end })
+                inserted = true
+            }
+            merged.push(r)
+        } else {
+            if r.start_ms < cur_start { cur_start = r.start_ms }
+            if r.end_ms > cur_end { cur_end = r.end_ms }
+        }
+    }
+    if !inserted {
+        merged.push(TimeRange { start_ms: cur_start, end_ms: cur_end })
+    }
+    state.buffered = move merged
+}
+
+/// Return `true` if `time_ms` falls within any recorded buffered range.
+pub fn MediaPlayerState.is_buffered_at(state: MediaPlayerState, time_ms: u64) -> bool {
+    for i in 0..state.buffered.len() {
+        let r = state.buffered[i]
+        if time_ms >= r.start_ms && time_ms <= r.end_ms {
+            return true
+        }
+    }
+    false
+}
+
+/// Seek deterministically to `target_ms` (clamped to `[0, duration_ms]` when duration is known).
+pub fn MediaPlayerState.seek(mut state: MediaPlayerState, target_ms: u64) {
+    let clamped = if state.duration_ms > 0u64 && target_ms > state.duration_ms {
+        state.duration_ms
+    } else {
+        target_ms
+    }
+    state.current_time_ms = clamped
+    state.frac_ms = 0.0
+    if state.duration_ms > 0u64 && clamped < state.duration_ms {
+        state.ended = false
+    } else if state.duration_ms > 0u64 && clamped >= state.duration_ms && !state.loop_enabled {
+        state.ended = true
+    }
+    state.current_frame_index = compute_frame_index(state.frame_durations_ms.view_of(), state.current_time_ms)
+}
+
+/// Advance playback deterministically by `delta_ms` scaled by `playback_rate`.
+/// Returns the updated `current_frame_index`.
+pub fn MediaPlayerState.tick(mut state: MediaPlayerState, delta_ms: u64) -> u64 {
+    if state.paused || state.ended || delta_ms == 0u64 || state.playback_rate <= 0.0 {
+        state.current_frame_index = compute_frame_index(state.frame_durations_ms.view_of(), state.current_time_ms)
+        return state.current_frame_index
+    }
+
+    let scaled = delta_ms.to_f64() * state.playback_rate.to_f64() + state.frac_ms
+    let whole_f = std.f64.floor(scaled)
+    let advance: u64 = if whole_f <= 0.0 || std.f64.is_nan(whole_f) {
+        0u64
+    } else if whole_f >= 9007199254740992.0 {
+        9007199254740992u64
+    } else {
+        whole_f.to_u64()
+    }
+    state.frac_ms = if whole_f >= 9007199254740992.0 { 0.0 } else { scaled - whole_f }
+
+    let next_time = if advance > 0xFFFFFFFFFFFFFFFFu64 - state.current_time_ms {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        state.current_time_ms + advance
+    }
+    if state.duration_ms > 0u64 && next_time >= state.duration_ms {
+        if state.loop_enabled {
+            let wraps = next_time / state.duration_ms
+            if state.loop_count == 0u32 {
+                state.completed_loops += wraps.to_u32()
+                state.current_time_ms = next_time % state.duration_ms
+            } else {
+                let total_loops = state.completed_loops.to_u64() + wraps
+                if total_loops >= state.loop_count.to_u64() {
+                    state.completed_loops = state.loop_count
+                    state.current_time_ms = state.duration_ms
+                    state.ended = true
+                    state.paused = true
+                    state.frac_ms = 0.0
+                } else {
+                    state.completed_loops = total_loops.to_u32()
+                    state.current_time_ms = next_time % state.duration_ms
+                }
+            }
+        } else {
+            state.current_time_ms = state.duration_ms
+            state.ended = true
+            state.paused = true
+            state.frac_ms = 0.0
+        }
+    } else {
+        state.current_time_ms = next_time
+    }
+
+    state.current_frame_index = compute_frame_index(state.frame_durations_ms.view_of(), state.current_time_ms)
+    state.current_frame_index
+}
+
+/// Select the active `AnimationFrame` index for `media` at the player's current timestamp.
+pub fn MediaPlayerState.select_frame_for(state: MediaPlayerState, media: AnimatedMedia) -> Option<u64> {
+    let n = media.frames.len()
+    if n == 0u64 { return .None }
+    if state.ended {
+        return .Some(n - 1u64)
+    }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        acc += normalized_frame_delay(media.frames[i].delay_ms).to_u64()
+        if state.current_time_ms < acc {
+            return .Some(i)
+        }
+    }
+    .Some(n - 1u64)
+}
+
+priv fn compute_frame_index(delays: [u32], time_ms: u64) -> u64 {
+    let n = delays.len()
+    if n == 0u64 { return 0u64 }
+    let acc: u64 = 0u64
+    for i in 0..n {
+        let d = normalized_frame_delay(delays[i]).to_u64()
+        acc += d
+        if time_ms < acc {
+            return i
+        }
+    }
+    n - 1u64
+}
