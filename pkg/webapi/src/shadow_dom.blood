@@ -1,0 +1,1078 @@
+/// WHATWG Shadow DOM (`ShadowMode`, `ShadowRoot`, `<slot>` distribution, composed tree & event path)
+/// and HTML Custom Elements Registry (`CustomElementRegistry`, name validation, upgrade lifecycle queue).
+/// Strictly `caps: []` with zero `unsafe`.
+namespace crimson.webapi
+
+// =========================================================================
+// Shadow DOM Core Types
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ShadowMode {
+    Open
+    Closed
+}
+
+pub fn ShadowMode.to_dom(mode: ShadowMode) -> crimson.dom.ShadowMode {
+    match mode {
+        .Open => .Open
+        .Closed => .Closed
+    }
+}
+
+pub fn ShadowMode.from_dom(mode: crimson.dom.ShadowMode) -> ShadowMode {
+    match mode {
+        .Open => .Open
+        .Closed => .Closed
+    }
+}
+
+/// Identifies whether a node lives in the light DOM document or in a specific `ShadowRoot` subtree.
+@derive(Copy, Eq, Hash, Show)
+pub enum TreeScope {
+    Light
+    Shadow { shadow_id: u64 }
+}
+
+/// Scope-qualified handle to a node in either the light document or a `ShadowRoot` tree.
+@derive(Copy, Eq, Hash, Show)
+pub struct ComposedNodeRef {
+    pub scope: TreeScope
+    pub node_id: crimson.core.NodeId
+}
+
+pub fn ComposedNodeRef.light(node_id: crimson.core.NodeId) -> ComposedNodeRef {
+    ComposedNodeRef { scope: .Light, node_id }
+}
+
+pub fn ComposedNodeRef.shadow(shadow_id: u64, node_id: crimson.core.NodeId) -> ComposedNodeRef {
+    ComposedNodeRef { scope: .Shadow { shadow_id }, node_id }
+}
+
+/// Distribution record for a `<slot>` element inside a `ShadowRoot`.
+@derive(Eq, Show)
+pub struct SlotAssignment {
+    pub slot_node: crimson.core.NodeId
+    pub slot_name: str
+    pub assigned_light_nodes: Vec<crimson.core.NodeId>
+    pub fallback_nodes: Vec<crimson.core.NodeId>
+    pub using_fallback: bool
+}
+
+/// Flattened render-tree entry produced by Shadow DOM composition.
+@derive(Eq, Show)
+pub struct ComposedTreeNode {
+    pub node_ref: ComposedNodeRef
+    pub depth: u64
+    pub tag: str
+    pub text: str
+    pub is_text: bool
+}
+
+/// Configuration for `composed_path` evaluation, honoring `composed` crossing and `ShadowMode.Closed` encapsulation.
+@derive(Copy, Eq, Show)
+pub struct ComposedPathOptions {
+    pub composed: bool = false
+    pub listener_scope: TreeScope = .Light
+}
+
+pub fn ComposedPathOptions.non_composed(listener_scope: TreeScope) -> ComposedPathOptions {
+    ComposedPathOptions { composed: false, listener_scope }
+}
+
+pub fn ComposedPathOptions.composed_from(listener_scope: TreeScope) -> ComposedPathOptions {
+    ComposedPathOptions { composed: true, listener_scope }
+}
+
+/// ShadowRoot attached to a host `NodeId` with its own scoped `crimson.dom.Document` subtree
+/// and ordered `adopted_stylesheets` list.
+pub struct ShadowRoot {
+    pub host: crimson.core.NodeId
+    pub host_scope: TreeScope = .Light
+    pub mode: ShadowMode = .Open
+    pub delegates_focus: bool = false
+    pub tree: crimson.dom.Document
+    pub adopted_stylesheets: Vec<str> = []
+}
+
+pub fn ShadowRoot.new(host: crimson.core.NodeId, mode: ShadowMode) -> ShadowRoot {
+    ShadowRoot {
+        host
+        host_scope: .Light
+        mode
+        delegates_focus: false
+        tree: crimson.dom.Document.new()
+        adopted_stylesheets: []
+    }
+}
+
+pub fn ShadowRoot.attach(host: crimson.core.NodeId, mode: ShadowMode) -> ShadowRoot {
+    ShadowRoot.new(host, mode)
+}
+
+pub fn ShadowRoot.attach_nested(
+    host_scope: TreeScope
+    host: crimson.core.NodeId
+    mode: ShadowMode
+) -> ShadowRoot {
+    ShadowRoot {
+        host
+        host_scope
+        mode
+        delegates_focus: false
+        tree: crimson.dom.Document.new()
+        adopted_stylesheets: []
+    }
+}
+
+pub fn ShadowRoot.is_open(sr: ShadowRoot) -> bool {
+    sr.mode is .Open
+}
+
+pub fn ShadowRoot.adopt_stylesheet(mut sr: ShadowRoot, css: str) {
+    sr.adopted_stylesheets.push(css.clone())
+}
+
+pub fn ShadowRoot.clear_adopted_stylesheets(mut sr: ShadowRoot) {
+    sr.adopted_stylesheets = []
+}
+
+pub fn ShadowRoot.adopted_stylesheet_count(sr: ShadowRoot) -> u64 {
+    sr.adopted_stylesheets.len()
+}
+
+pub fn ShadowRoot.query_selector(sr: ShadowRoot, selector: str) -> Option<crimson.core.NodeId> {
+    sr.tree.query_selector(selector)
+}
+
+pub fn ShadowRoot.query_selector_all(sr: ShadowRoot, selector: str) -> Vec<crimson.core.NodeId> {
+    sr.tree.query_selector_all(selector)
+}
+
+pub fn ShadowRoot.get_element_by_id(sr: ShadowRoot, id: str) -> Option<crimson.core.NodeId> {
+    sr.tree.find_by_id(id)
+}
+
+// =========================================================================
+// <slot> Distribution Engine & Composed Flat Tree
+// =========================================================================
+
+priv fn sd_is_slot(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    doc.is_valid(id) && doc.nodes[id.index()].kind is .Element && doc.nodes[id.index()].tag == "slot"
+}
+
+priv fn sd_slot_name(doc: crimson.dom.Document, slot_id: crimson.core.NodeId) -> str {
+    doc.get_attr(slot_id, "name") ?? ""
+}
+
+priv fn sd_collect_slots_dfs(
+    doc: crimson.dom.Document
+    id: crimson.core.NodeId
+    mut slots: Vec<crimson.core.NodeId>
+    depth: u64
+) {
+    if !doc.is_valid(id) || depth > 256u64 { return }
+    if sd_is_slot(doc, id) {
+        slots.push(id)
+    }
+    let cur = doc.nodes[id.index()].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        sd_collect_slots_dfs(doc, cur, mut slots, depth + 1u64)
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+}
+
+priv fn sd_find_first_slot_by_name(
+    doc: crimson.dom.Document
+    target_name: str
+) -> Option<crimson.core.NodeId> {
+    let slots: Vec<crimson.core.NodeId> = []
+    sd_collect_slots_dfs(doc, doc.root, mut slots, 0u64)
+    for sid in slots {
+        if sd_slot_name(doc, sid) == target_name {
+            return .Some(sid)
+        }
+    }
+    .None
+}
+
+/// Compute WHATWG `<slot>` distribution for `sr` against its `host_doc`:
+/// - Light-DOM element children with `slot="foo"` map to the first `<slot name="foo">`.
+/// - Light-DOM element children without `slot` (or `slot=""`) and text nodes map to the first unnamed `<slot>`.
+/// - Duplicate `<slot>` elements with an already-claimed name receive no light-DOM nodes and fall back to their own children.
+/// - Any `<slot>` with zero assigned light-DOM nodes uses its own shadow-DOM children as fallback content.
+pub fn assign_slots(sr: ShadowRoot, host_doc: crimson.dom.Document) -> Vec<SlotAssignment> {
+    let slot_ids: Vec<crimson.core.NodeId> = []
+    sd_collect_slots_dfs(sr.tree, sr.tree.root, mut slot_ids, 0u64)
+    let results: Vec<SlotAssignment> = []
+    let claimed_names: Vec<str> = []
+
+    for slot_id in slot_ids {
+        let sname = sd_slot_name(sr.tree, slot_id)
+        let already_claimed = for nm in claimed_names {
+            if nm == sname { break true }
+        } else {
+            false
+        }
+
+        let assigned: Vec<crimson.core.NodeId> = []
+        if !already_claimed {
+            claimed_names.push(sname.clone())
+            if host_doc.is_valid(sr.host) {
+                let cur = host_doc.nodes[sr.host.index()].first_child
+                while cur.is_some() && host_doc.is_valid(cur) {
+                    let k = host_doc.nodes[cur.index()].kind
+                    if k is .Element {
+                        let want = host_doc.get_attr(cur, "slot") ?? ""
+                        if want == sname {
+                            assigned.push(cur)
+                        }
+                    } else if k is .Text {
+                        if sname.is_empty() {
+                            assigned.push(cur)
+                        }
+                    }
+                    cur = host_doc.nodes[cur.index()].next_sibling
+                }
+            }
+        }
+
+        let fallback = sr.tree.children(slot_id)
+        let using_fb = assigned.is_empty()
+        results.push(SlotAssignment {
+            slot_node: slot_id
+            slot_name: sname
+            assigned_light_nodes: move assigned
+            fallback_nodes: move fallback
+            using_fallback: using_fb
+        })
+    }
+    results
+}
+
+pub fn ShadowRoot.assign_slots(sr: ShadowRoot, host_doc: crimson.dom.Document) -> Vec<SlotAssignment> {
+    assign_slots(sr, host_doc)
+}
+
+/// Return the light-DOM nodes assigned to the first `<slot>` matching `slot_name` (empty string for default slot).
+pub fn ShadowRoot.assigned_nodes_for_slot(
+    sr: ShadowRoot
+    host_doc: crimson.dom.Document
+    slot_name: str
+) -> Vec<crimson.core.NodeId> {
+    let assignments = assign_slots(sr, host_doc)
+    for a in assignments {
+        if a.slot_name == slot_name {
+            let out: Vec<crimson.core.NodeId> = []
+            for nid in a.assigned_light_nodes { out.push(nid) }
+            return out
+        }
+    }
+    []
+}
+
+priv fn sd_find_shadow_for_host(
+    shadows: Vec<ShadowRoot>
+    host_scope: TreeScope
+    host_id: crimson.core.NodeId
+) -> Option<u64> {
+    for i in 0..shadows.len() {
+        if shadows[i].host_scope == host_scope && shadows[i].host == host_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sd_slot_assigned_light_for_node(
+    sr: ShadowRoot
+    host_doc: crimson.dom.Document
+    slot_id: crimson.core.NodeId
+) -> (Vec<crimson.core.NodeId>, bool) {
+    let assignments = assign_slots(sr, host_doc)
+    for a in assignments {
+        if a.slot_node == slot_id {
+            let nodes: Vec<crimson.core.NodeId> = []
+            for nid in a.assigned_light_nodes { nodes.push(nid) }
+            return (nodes, a.using_fallback)
+        }
+    }
+    ([], true)
+}
+
+priv fn sd_flatten_children_of_scope(
+    light_doc: crimson.dom.Document
+    shadows: Vec<ShadowRoot>
+    scope: TreeScope
+    parent_id: crimson.core.NodeId
+    depth: u64
+    mut out: Vec<ComposedTreeNode>
+) {
+    if depth > 128u64 { return }
+    let kids = match scope {
+        .Light => if light_doc.is_valid(parent_id) { light_doc.children(parent_id) } else { [] }
+        .Shadow { shadow_id } => {
+            if shadow_id < shadows.len() && shadows[shadow_id].tree.is_valid(parent_id) {
+                shadows[shadow_id].tree.children(parent_id)
+            } else {
+                []
+            }
+        }
+    }
+    for kid in kids {
+        sd_flatten_node(light_doc, shadows, scope, kid, depth, mut out)
+    }
+}
+
+priv fn sd_flatten_node(
+    light_doc: crimson.dom.Document
+    shadows: Vec<ShadowRoot>
+    scope: TreeScope
+    node_id: crimson.core.NodeId
+    depth: u64
+    mut out: Vec<ComposedTreeNode>
+) {
+    if depth > 128u64 { return }
+    // Handle <slot> expansion inside a ShadowRoot
+    if scope is .Shadow { shadow_id } {
+        if shadow_id >= shadows.len() { return }
+        let sr = shadows[shadow_id]
+        if !sr.tree.is_valid(node_id) { return }
+        if sd_is_slot(sr.tree, node_id) {
+            let (assigned, using_fb) = match sr.host_scope {
+                .Light => sd_slot_assigned_light_for_node(sr, light_doc, node_id)
+                .Shadow { shadow_id: parent_sid } => {
+                    if parent_sid < shadows.len() {
+                        sd_slot_assigned_light_for_node(sr, shadows[parent_sid].tree, node_id)
+                    } else {
+                        let empty_ids: Vec<crimson.core.NodeId> = []
+                        (empty_ids, true)
+                    }
+                }
+            }
+            if !using_fb {
+                for slotted in assigned {
+                    sd_flatten_node(light_doc, shadows, sr.host_scope, slotted, depth, mut out)
+                }
+            } else {
+                let fb_kids = sr.tree.children(node_id)
+                for fb in fb_kids {
+                    sd_flatten_node(light_doc, shadows, scope, fb, depth, mut out)
+                }
+            }
+            return
+        }
+        let kind = sr.tree.nodes[node_id.index()].kind
+        if kind is .Comment || kind is .Doctype { return }
+        let is_txt = kind is .Text
+        out.push(ComposedTreeNode {
+            node_ref: ComposedNodeRef { scope, node_id }
+            depth
+            tag: sr.tree.nodes[node_id.index()].tag.clone()
+            text: sr.tree.nodes[node_id.index()].text.clone()
+            is_text: is_txt
+        })
+        if sd_find_shadow_for_host(shadows, scope, node_id) is .Some(nested_sid) {
+            let nested_root = shadows[nested_sid].tree.root
+            sd_flatten_children_of_scope(
+                light_doc
+                shadows
+                .Shadow { shadow_id: nested_sid }
+                nested_root
+                depth + 1u64
+                mut out
+            )
+        } else {
+            sd_flatten_children_of_scope(light_doc, shadows, scope, node_id, depth + 1u64, mut out)
+        }
+        return
+    }
+
+    // Light DOM node
+    if !light_doc.is_valid(node_id) { return }
+    let kind = light_doc.nodes[node_id.index()].kind
+    if kind is .Comment || kind is .Doctype { return }
+    let is_txt = kind is .Text
+    out.push(ComposedTreeNode {
+        node_ref: ComposedNodeRef { scope: .Light, node_id }
+        depth
+        tag: light_doc.nodes[node_id.index()].tag.clone()
+        text: light_doc.nodes[node_id.index()].text.clone()
+        is_text: is_txt
+    })
+    if sd_find_shadow_for_host(shadows, .Light, node_id) is .Some(sid) {
+        let sr_root = shadows[sid].tree.root
+        sd_flatten_children_of_scope(
+            light_doc
+            shadows
+            .Shadow { shadow_id: sid }
+            sr_root
+            depth + 1u64
+            mut out
+        )
+    } else {
+        sd_flatten_children_of_scope(light_doc, shadows, .Light, node_id, depth + 1u64, mut out)
+    }
+}
+
+/// Compute the flattened composed render tree for `light_doc` with all attached `shadows`
+/// (supports named slots, default slots, fallback content, and nested shadow hosts).
+pub fn flatten_composed_tree(
+    light_doc: crimson.dom.Document
+    shadows: Vec<ShadowRoot>
+) -> Vec<ComposedTreeNode> {
+    let out: Vec<ComposedTreeNode> = []
+    sd_flatten_children_of_scope(light_doc, shadows, .Light, light_doc.root, 0u64, mut out)
+    out
+}
+
+/// Compute the composed render tree rooted at a single `ShadowRoot`'s host element.
+pub fn ShadowRoot.composed_tree(
+    sr: ShadowRoot
+    light_doc: crimson.dom.Document
+) -> Vec<ComposedTreeNode> {
+    let out: Vec<ComposedTreeNode> = []
+    let sr_copy = ShadowRoot {
+        host: sr.host
+        host_scope: sr.host_scope
+        mode: sr.mode
+        delegates_focus: sr.delegates_focus
+        tree: sd_clone_document(sr.tree)
+        adopted_stylesheets: []
+    }
+    let shadows: Vec<ShadowRoot> = []
+    shadows.push(move sr_copy)
+    if light_doc.is_valid(sr.host) {
+        sd_flatten_node(light_doc, shadows, .Light, sr.host, 0u64, mut out)
+    }
+    out
+}
+
+/// Concatenate all text nodes in a flattened composed tree in render order.
+pub fn composed_tree_text(nodes: Vec<ComposedTreeNode>) -> str {
+    let buf = std.bytes.Bytes.new()
+    for n in nodes {
+        if n.is_text {
+            buf.push_str(n.text)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn ShadowRoot.composed_text(sr: ShadowRoot, light_doc: crimson.dom.Document) -> str {
+    composed_tree_text(sr.composed_tree(light_doc))
+}
+
+priv fn sd_clone_document(doc: crimson.dom.Document) -> crimson.dom.Document {
+    let nodes: Vec<crimson.dom.Node> = []
+    for n in doc.nodes {
+        let attrs: Vec<crimson.dom.Attr> = []
+        for a in n.attrs {
+            attrs.push(crimson.dom.Attr { name: a.name.clone(), value: a.value.clone() })
+        }
+        nodes.push(crimson.dom.Node {
+            id: n.id
+            kind: n.kind
+            tag: n.tag.clone()
+            text: n.text.clone()
+            attrs: move attrs
+            parent: n.parent
+            first_child: n.first_child
+            last_child: n.last_child
+            prev_sibling: n.prev_sibling
+            next_sibling: n.next_sibling
+            live_value: match n.live_value { .Some(v) => .Some(v.clone()), .None => .None }
+            live_checked: n.live_checked
+            shadow_root: n.shadow_root
+            shadow_host: n.shadow_host
+            shadow_mode: n.shadow_mode
+        })
+    }
+    crimson.dom.Document {
+        nodes: move nodes
+        root: doc.root
+        base_url: doc.base_url.clone()
+        revision: doc.revision
+        focused_node: doc.focused_node
+        hovered_node: doc.hovered_node
+        event_listeners: []
+        mutation_observers: []
+        next_observer_id: 1u64
+        id_index: Map.new<str, crimson.core.NodeId>()
+        has_duplicate_ids: false
+    }
+}
+
+// =========================================================================
+// Composed Event Path & Retargeting (WHATWG DOM §2.9)
+// =========================================================================
+
+priv fn sd_scope_is_inside_shadow(
+    scope: TreeScope
+    ancestor_shadow_id: u64
+    shadows: Vec<ShadowRoot>
+) -> bool {
+    let cur = scope
+    let steps: u64 = 0u64
+    while steps < 128u64 {
+        if cur is .Shadow { shadow_id } {
+            if shadow_id == ancestor_shadow_id { return true }
+            if shadow_id < shadows.len() {
+                cur = shadows[shadow_id].host_scope
+            } else {
+                return false
+            }
+        } else {
+            return false
+        }
+        steps += 1u64
+    }
+    false
+}
+
+priv fn sd_is_scope_hidden(
+    entry_scope: TreeScope
+    listener_scope: TreeScope
+    shadows: Vec<ShadowRoot>
+) -> bool {
+    let cur = entry_scope
+    let steps: u64 = 0u64
+    while steps < 128u64 {
+        if cur == listener_scope { return false }
+        if cur is .Shadow { shadow_id } {
+            if sd_scope_is_inside_shadow(listener_scope, shadow_id, shadows) {
+                return false
+            }
+            if shadow_id >= shadows.len() { return true }
+            if shadows[shadow_id].mode is .Closed {
+                return true
+            }
+            cur = shadows[shadow_id].host_scope
+        } else {
+            return false
+        }
+        steps += 1u64
+    }
+    false
+}
+
+priv fn sd_assigned_slot_for_child(
+    light_doc: crimson.dom.Document
+    shadows: Vec<ShadowRoot>
+    child_scope: TreeScope
+    child_id: crimson.core.NodeId
+    shadow_id: u64
+) -> Option<crimson.core.NodeId> {
+    if shadow_id >= shadows.len() { return .None }
+    let (is_elem, is_text, want_name) = match child_scope {
+        .Light => {
+            if !light_doc.is_valid(child_id) { return .None }
+            let k = light_doc.nodes[child_id.index()].kind
+            let nm = if k is .Element { light_doc.get_attr(child_id, "slot") ?? "" } else { "" }
+            (k is .Element, k is .Text, nm)
+        }
+        .Shadow { shadow_id: csid } => {
+            if csid >= shadows.len() || !shadows[csid].tree.is_valid(child_id) { return .None }
+            let k = shadows[csid].tree.nodes[child_id.index()].kind
+            let nm = if k is .Element { shadows[csid].tree.get_attr(child_id, "slot") ?? "" } else { "" }
+            (k is .Element, k is .Text, nm)
+        }
+    }
+    if !is_elem && !is_text { return .None }
+    sd_find_first_slot_by_name(shadows[shadow_id].tree, want_name)
+}
+
+/// Compute the WHATWG DOM `Event.composedPath()` for an event dispatched at `target`,
+/// observed from `options.listener_scope`, honoring `options.composed` boundary crossing and
+/// `ShadowMode.Closed` encapsulation.
+pub fn composed_path(
+    light_doc: crimson.dom.Document
+    shadows: Vec<ShadowRoot>
+    target: ComposedNodeRef
+    options: ComposedPathOptions
+) -> Vec<ComposedNodeRef> {
+    // Validate initial target exists
+    let target_valid = match target.scope {
+        .Light => light_doc.is_valid(target.node_id)
+        .Shadow { shadow_id } => shadow_id < shadows.len() && shadows[shadow_id].tree.is_valid(target.node_id)
+    }
+    if !target_valid { return [] }
+
+    // 1. Build full raw composed propagation path
+    let raw: Vec<ComposedNodeRef> = []
+    let cur = target
+    let steps: u64 = 0u64
+    while steps < 512u64 {
+        raw.push(cur)
+        steps += 1u64
+
+        let (at_root, parent_id) = match cur.scope {
+            .Light => {
+                if !light_doc.is_valid(cur.node_id) { break }
+                (cur.node_id == light_doc.root, light_doc.nodes[cur.node_id.index()].parent)
+            }
+            .Shadow { shadow_id } => {
+                if shadow_id >= shadows.len() || !shadows[shadow_id].tree.is_valid(cur.node_id) { break }
+                let doc = shadows[shadow_id].tree
+                (cur.node_id == doc.root, doc.nodes[cur.node_id.index()].parent)
+            }
+        }
+
+        if at_root {
+            if cur.scope is .Shadow { shadow_id } {
+                if shadow_id >= shadows.len() { break }
+                // Non-composed events stop at any shadow root that is a shadow-including ancestor of target
+                if !options.composed && sd_scope_is_inside_shadow(target.scope, shadow_id, shadows) {
+                    break
+                }
+                let sr = shadows[shadow_id]
+                cur = ComposedNodeRef { scope: sr.host_scope, node_id: sr.host }
+            } else {
+                break
+            }
+        } else {
+            if parent_id.is_none() { break }
+            // If parent is a shadow host and cur is assigned to a <slot> inside that shadow tree, route through <slot>
+            if sd_find_shadow_for_host(shadows, cur.scope, parent_id) is .Some(host_sid) {
+                if sd_assigned_slot_for_child(light_doc, shadows, cur.scope, cur.node_id, host_sid) is .Some(slot_id) {
+                    cur = ComposedNodeRef { scope: .Shadow { shadow_id: host_sid }, node_id: slot_id }
+                    continue
+                }
+            }
+            cur = ComposedNodeRef { scope: cur.scope, node_id: parent_id }
+        }
+    }
+
+    // 2. If non-composed event never reached listener_scope (and listener isn't inside the stopped shadow), path is empty
+    let listener_reached = for entry in raw {
+        if entry.scope == options.listener_scope { break true }
+    } else {
+        false
+    }
+    if !listener_reached {
+        return []
+    }
+
+    // 3. Apply ShadowMode.Closed encapsulation relative to options.listener_scope
+    let filtered: Vec<ComposedNodeRef> = []
+    for entry in raw {
+        if !sd_is_scope_hidden(entry.scope, options.listener_scope, shadows) {
+            filtered.push(entry)
+        }
+    }
+    filtered
+}
+
+/// WHATWG DOM retargeting algorithm: returns the visible event target as observed from `listener_scope`
+/// (replaces shadow-internal targets with their enclosing shadow host whenever crossing out of a shadow tree).
+pub fn retarget_node(
+    shadows: Vec<ShadowRoot>
+    target: ComposedNodeRef
+    listener_scope: TreeScope
+) -> ComposedNodeRef {
+    let cur = target
+    let steps: u64 = 0u64
+    while steps < 128u64 {
+        if cur.scope == listener_scope { return cur }
+        if cur.scope is .Shadow { shadow_id } {
+            if sd_scope_is_inside_shadow(listener_scope, shadow_id, shadows) {
+                return cur
+            }
+            if shadow_id >= shadows.len() { return cur }
+            let sr = shadows[shadow_id]
+            cur = ComposedNodeRef { scope: sr.host_scope, node_id: sr.host }
+        } else {
+            return cur
+        }
+        steps += 1u64
+    }
+    cur
+}
+
+// =========================================================================
+// HTML Custom Elements Registry (HTML §4.13)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CustomElementError {
+    InvalidName
+    DuplicateName
+    DuplicateConstructor
+    InvalidConstructor
+}
+
+@derive(Eq, Show)
+pub struct CustomElementDefinition {
+    pub name: str
+    pub ctor_id: u64
+    pub observed_attrs: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum CustomElementCallback {
+    Connected { node_id: crimson.core.NodeId, tag: str, ctor_id: u64 }
+    Disconnected { node_id: crimson.core.NodeId, tag: str, ctor_id: u64 }
+    AttributeChanged {
+        node_id: crimson.core.NodeId
+        tag: str
+        ctor_id: u64
+        attr_name: str
+        old_value: Option<str>
+        new_value: Option<str>
+    }
+    Adopted {
+        node_id: crimson.core.NodeId
+        tag: str
+        ctor_id: u64
+        old_doc_id: u64
+        new_doc_id: u64
+    }
+}
+
+priv fn sd_is_pcen_char(cp: u32) -> bool {
+    if cp == 0x2Du32 || cp == 0x2Eu32 || cp == 0x5Fu32 { return true }
+    if cp >= 0x30u32 && cp <= 0x39u32 { return true }
+    if cp >= 0x61u32 && cp <= 0x7Au32 { return true }
+    if cp == 0xB7u32 { return true }
+    if cp >= 0xC0u32 && cp <= 0xD6u32 { return true }
+    if cp >= 0xD8u32 && cp <= 0xF6u32 { return true }
+    if cp >= 0xF8u32 && cp <= 0x37Du32 { return true }
+    if cp >= 0x37Fu32 && cp <= 0x1FFFu32 { return true }
+    if cp == 0x200Cu32 || cp == 0x200Du32 { return true }
+    if cp == 0x203Fu32 || cp == 0x2040u32 { return true }
+    if cp >= 0x2070u32 && cp <= 0x218Fu32 { return true }
+    if cp >= 0x2C00u32 && cp <= 0x2FEFu32 { return true }
+    if cp >= 0x3001u32 && cp <= 0xD7FFu32 { return true }
+    if cp >= 0xF900u32 && cp <= 0xFDCFu32 { return true }
+    if cp >= 0xFDF0u32 && cp <= 0xFFFDu32 { return true }
+    cp >= 0x10000u32 && cp <= 0xEFFFFu32
+}
+
+priv fn sd_is_reserved_custom_element_name(name: str) -> bool {
+    name == "annotation-xml"
+        || name == "color-profile"
+        || name == "font-face"
+        || name == "font-face-src"
+        || name == "font-face-uri"
+        || name == "font-face-format"
+        || name == "font-face-name"
+        || name == "missing-glyph"
+}
+
+/// Validate a custom element name per HTML Standard §4.13.2:
+/// - Must start with ASCII lowercase `[a-z]`
+/// - Must contain at least one `-`
+/// - Every subsequent scalar must be a valid PCENChar (no ASCII uppercase `[A-Z]`, spaces, etc.)
+/// - Must not be one of the 8 reserved SVG/MathML hyphenated names (`annotation-xml`, `font-face`, etc.).
+pub fn is_valid_custom_element_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    if sd_is_reserved_custom_element_name(name) { return false }
+    let first = true
+    let has_hyphen = false
+    for cp in name.chars() {
+        if first {
+            if !(cp >= 0x61u32 && cp <= 0x7Au32) {
+                return false
+            }
+            first = false
+        } else {
+            if cp == 0x2Du32 {
+                has_hyphen = true
+            }
+            if !sd_is_pcen_char(cp) {
+                return false
+            }
+        }
+    }
+    has_hyphen
+}
+
+pub struct CustomElementRegistry {
+    pub definitions: Map<str, CustomElementDefinition>
+    pub ctor_to_name: Map<u64, str>
+    pub upgraded_nodes: Set<u64>
+    pub reaction_queue: Vec<CustomElementCallback>
+}
+
+pub fn CustomElementRegistry.new() -> CustomElementRegistry {
+    CustomElementRegistry {
+        definitions: Map.new<str, CustomElementDefinition>()
+        ctor_to_name: Map.new<u64, str>()
+        upgraded_nodes: Set.new<u64>()
+        reaction_queue: []
+    }
+}
+
+priv fn sd_clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in src { out.push(s.clone()) }
+    out
+}
+
+priv fn sd_clone_callback(cb: CustomElementCallback) -> CustomElementCallback {
+    match cb {
+        .Connected { node_id, tag, ctor_id } => .Connected { node_id, tag: tag.clone(), ctor_id }
+        .Disconnected { node_id, tag, ctor_id } => .Disconnected { node_id, tag: tag.clone(), ctor_id }
+        .AttributeChanged { node_id, tag, ctor_id, attr_name, old_value, new_value } => .AttributeChanged {
+            node_id
+            tag: tag.clone()
+            ctor_id
+            attr_name: attr_name.clone()
+            old_value: match old_value { .Some(v) => .Some(v.clone()), .None => .None }
+            new_value: match new_value { .Some(v) => .Some(v.clone()), .None => .None }
+        }
+        .Adopted { node_id, tag, ctor_id, old_doc_id, new_doc_id } => .Adopted {
+            node_id
+            tag: tag.clone()
+            ctor_id
+            old_doc_id
+            new_doc_id
+        }
+    }
+}
+
+/// Register a custom element `(name, ctor_id, observed_attrs)` per HTML `customElements.define()`.
+pub fn CustomElementRegistry.define(
+    mut reg: CustomElementRegistry
+    name: str
+    ctor_id: u64
+    observed_attrs: Vec<str>
+) -> Result<(), CustomElementError> {
+    if !is_valid_custom_element_name(name) {
+        return .Err(.InvalidName)
+    }
+    if ctor_id == 0u64 {
+        return .Err(.InvalidConstructor)
+    }
+    if reg.definitions.contains(name) {
+        return .Err(.DuplicateName)
+    }
+    if reg.ctor_to_name.contains(ctor_id) {
+        return .Err(.DuplicateConstructor)
+    }
+    let lowered_attrs: Vec<str> = []
+    for a in observed_attrs {
+        let la = crimson.core.ascii_lower(a)
+        let dup = for existing in lowered_attrs {
+            if existing == la { break true }
+        } else {
+            false
+        }
+        if !dup {
+            lowered_attrs.push(la)
+        }
+    }
+    reg.definitions.insert(name.clone(), CustomElementDefinition {
+        name: name.clone()
+        ctor_id
+        observed_attrs: move lowered_attrs
+    })
+    reg.ctor_to_name.insert(ctor_id, name.clone())
+    .Ok(())
+}
+
+/// Retrieve a custom element definition by tag name (`customElements.get(name)`).
+pub fn CustomElementRegistry.get(
+    reg: CustomElementRegistry
+    name: str
+) -> Option<CustomElementDefinition> {
+    let .Some(def) = reg.definitions.get_view(name) else { return .None }
+    .Some(CustomElementDefinition {
+        name: def.name.clone()
+        ctor_id: def.ctor_id
+        observed_attrs: sd_clone_str_vec(def.observed_attrs)
+    })
+}
+
+/// Reverse-lookup a registered custom element name from its constructor ID (`customElements.getName(ctor)`).
+pub fn CustomElementRegistry.get_name(reg: CustomElementRegistry, ctor_id: u64) -> Option<str> {
+    reg.ctor_to_name.lookup(ctor_id)
+}
+
+pub fn CustomElementRegistry.is_defined(reg: CustomElementRegistry, name: str) -> bool {
+    reg.definitions.contains(name)
+}
+
+pub fn CustomElementRegistry.is_upgraded(
+    reg: CustomElementRegistry
+    node_id: crimson.core.NodeId
+) -> bool {
+    reg.upgraded_nodes.contains(node_id.raw.to_u64())
+}
+
+priv fn sd_is_connected_to_doc_root(doc: crimson.dom.Document, id: crimson.core.NodeId) -> bool {
+    let cur = id
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 512u64 {
+        if cur == doc.root { return true }
+        cur = doc.nodes[cur.index()].parent
+        steps += 1u64
+    }
+    false
+}
+
+priv fn sd_upgrade_dfs(
+    mut reg: CustomElementRegistry
+    doc: crimson.dom.Document
+    node_id: crimson.core.NodeId
+    depth: u64
+    mut emitted: Vec<CustomElementCallback>
+) {
+    if !doc.is_valid(node_id) || depth > 256u64 { return }
+    let idx = node_id.index()
+    if doc.nodes[idx].kind is .Element {
+        let tag = doc.nodes[idx].tag.clone()
+        let key = node_id.raw.to_u64()
+        if !reg.upgraded_nodes.contains(key) {
+            if reg.get(tag) is .Some(def) {
+                let _ = reg.upgraded_nodes.insert(key)
+                // HTML §4.13.3: enqueue attributeChangedCallback for each present observed attribute
+                for attr in doc.nodes[idx].attrs {
+                    let obs = for oa in def.observed_attrs {
+                        if oa == attr.name { break true }
+                    } else {
+                        false
+                    }
+                    if obs {
+                        let cb = CustomElementCallback.AttributeChanged {
+                            node_id
+                            tag: def.name.clone()
+                            ctor_id: def.ctor_id
+                            attr_name: attr.name.clone()
+                            old_value: .None
+                            new_value: .Some(attr.value.clone())
+                        }
+                        reg.reaction_queue.push(sd_clone_callback(cb))
+                        emitted.push(move cb)
+                    }
+                }
+                // HTML §4.13.3: if connected, enqueue connectedCallback
+                if sd_is_connected_to_doc_root(doc, node_id) {
+                    let cb = CustomElementCallback.Connected {
+                        node_id
+                        tag: def.name.clone()
+                        ctor_id: def.ctor_id
+                    }
+                    reg.reaction_queue.push(sd_clone_callback(cb))
+                    emitted.push(move cb)
+                }
+            }
+        }
+    }
+    let cur = doc.nodes[idx].first_child
+    while cur.is_some() && doc.is_valid(cur) {
+        sd_upgrade_dfs(mut reg, doc, cur, depth + 1u64, mut emitted)
+        cur = doc.nodes[cur.index()].next_sibling
+    }
+}
+
+/// Walk `doc` in tree order and upgrade every un-upgraded custom element whose tag is defined,
+/// enqueuing `AttributeChanged` (for existing observed attributes) and `Connected` callbacks onto
+/// `reg.reaction_queue` and returning the newly emitted reactions.
+pub fn CustomElementRegistry.upgrade_tree(
+    mut reg: CustomElementRegistry
+    doc: crimson.dom.Document
+) -> Vec<CustomElementCallback> {
+    let emitted: Vec<CustomElementCallback> = []
+    sd_upgrade_dfs(mut reg, doc, doc.root, 0u64, mut emitted)
+    emitted
+}
+
+/// Enqueue `Connected` lifecycle callback when a defined custom element is inserted into a document.
+pub fn CustomElementRegistry.notify_connected(
+    mut reg: CustomElementRegistry
+    doc: crimson.dom.Document
+    node_id: crimson.core.NodeId
+) -> bool {
+    if !doc.is_valid(node_id) || !(doc.nodes[node_id.index()].kind is .Element) { return false }
+    let tag = doc.nodes[node_id.index()].tag.clone()
+    let .Some(def) = reg.get(tag) else { return false }
+    let _ = reg.upgraded_nodes.insert(node_id.raw.to_u64())
+    reg.reaction_queue.push(.Connected {
+        node_id
+        tag: def.name
+        ctor_id: def.ctor_id
+    })
+    true
+}
+
+/// Enqueue `Disconnected` lifecycle callback when an upgraded custom element is removed from a document.
+pub fn CustomElementRegistry.notify_disconnected(
+    mut reg: CustomElementRegistry
+    doc: crimson.dom.Document
+    node_id: crimson.core.NodeId
+) -> bool {
+    if !doc.is_valid(node_id) || !(doc.nodes[node_id.index()].kind is .Element) { return false }
+    if !reg.is_upgraded(node_id) { return false }
+    let tag = doc.nodes[node_id.index()].tag.clone()
+    let .Some(def) = reg.get(tag) else { return false }
+    reg.reaction_queue.push(.Disconnected {
+        node_id
+        tag: def.name
+        ctor_id: def.ctor_id
+    })
+    true
+}
+
+/// Enqueue `AttributeChanged` lifecycle callback if `attr_name` is in the custom element's `observed_attrs`.
+pub fn CustomElementRegistry.notify_attribute_changed(
+    mut reg: CustomElementRegistry
+    doc: crimson.dom.Document
+    node_id: crimson.core.NodeId
+    attr_name: str
+    old_value: Option<str>
+    new_value: Option<str>
+) -> bool {
+    if !doc.is_valid(node_id) || !(doc.nodes[node_id.index()].kind is .Element) { return false }
+    if !reg.is_upgraded(node_id) { return false }
+    let tag = doc.nodes[node_id.index()].tag.clone()
+    let .Some(def) = reg.get(tag) else { return false }
+    let lower_attr = crimson.core.ascii_lower(attr_name)
+    let observed = for oa in def.observed_attrs {
+        if oa == lower_attr { break true }
+    } else {
+        false
+    }
+    if !observed { return false }
+    reg.reaction_queue.push(.AttributeChanged {
+        node_id
+        tag: def.name
+        ctor_id: def.ctor_id
+        attr_name: lower_attr
+        old_value: match old_value { .Some(v) => .Some(v.clone()), .None => .None }
+        new_value: match new_value { .Some(v) => .Some(v.clone()), .None => .None }
+    })
+    true
+}
+
+/// Enqueue `Adopted` lifecycle callback when an upgraded custom element moves to a new document.
+pub fn CustomElementRegistry.notify_adopted(
+    mut reg: CustomElementRegistry
+    doc: crimson.dom.Document
+    node_id: crimson.core.NodeId
+    old_doc_id: u64
+    new_doc_id: u64
+) -> bool {
+    if !doc.is_valid(node_id) || !(doc.nodes[node_id.index()].kind is .Element) { return false }
+    if !reg.is_upgraded(node_id) { return false }
+    let tag = doc.nodes[node_id.index()].tag.clone()
+    let .Some(def) = reg.get(tag) else { return false }
+    reg.reaction_queue.push(.Adopted {
+        node_id
+        tag: def.name
+        ctor_id: def.ctor_id
+        old_doc_id
+        new_doc_id
+    })
+    true
+}
+
+/// Drain and return all queued lifecycle callbacks in FIFO order.
+pub fn CustomElementRegistry.take_reactions(mut reg: CustomElementRegistry) -> Vec<CustomElementCallback> {
+    let out = std.mem.take(mut reg.reaction_queue)
+    out
+}
+
+pub fn CustomElementRegistry.pending_reaction_count(reg: CustomElementRegistry) -> u64 {
+    reg.reaction_queue.len()
+}

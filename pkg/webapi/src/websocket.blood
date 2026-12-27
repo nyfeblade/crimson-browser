@@ -1,0 +1,1063 @@
+/// RFC 6455 WebSocket Protocol Codec & State Machine:
+/// - Pure-Blood FIPS 180-4 SHA-1 + RFC 4648 Base64 `Sec-WebSocket-Accept` handshake key generator & validator
+/// - Complete RFC 6455 binary frame encoder & streaming incremental decoder (7/16/64-bit lengths, 4-byte XOR masking)
+/// - Fragmented message reassembly, interleaved control frames, strict UTF-8 text validation, max message size cap
+/// - Full WebSocket state machine (`Connecting`, `Open`, `Closing`, `Closed`) with automatic `Ping`->`Pong` & `Close` codes.
+/// Strictly `caps: []` with zero `unsafe`.
+namespace crimson.webapi
+
+// =========================================================================
+// Pure-Blood SHA-1 (FIPS 180-4) & Base64 (RFC 4648) + Handshake Key Codec
+// =========================================================================
+
+priv fn ws_add32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+priv fn ws_rotl32(x: u32, bits: u32) -> u32 {
+    (x << bits) | (x >> (32u32 - bits))
+}
+
+priv fn ws_hex_lower_digit(n: u8) -> u8 {
+    let d = n & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+/// Compute the 20-byte FIPS 180-4 SHA-1 message digest in Pure Blood (`caps: []`, zero `unsafe`).
+pub fn sha1_digest(data: [u8]) -> Vec<u8> {
+    let orig_len = data.len()
+    let orig_bit_len = orig_len * 8u64
+
+    let msg: Vec<u8> = Vec.with_capacity<u8>(orig_len + 72u64)
+    for i in 0..orig_len {
+        msg.push(data[i])
+    }
+    msg.push(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push(0x00u8)
+    }
+    // 64-bit big-endian bit length
+    msg.push(((orig_bit_len >> 56u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bit_len >> 48u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bit_len >> 40u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bit_len >> 32u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bit_len >> 24u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bit_len >> 16u64) & 0xFFu64).to_u8())
+    msg.push(((orig_bit_len >> 8u64) & 0xFFu64).to_u8())
+    msg.push((orig_bit_len & 0xFFu64).to_u8())
+
+    let h0: u32 = 0x67452301u32
+    let h1: u32 = 0xEFCDAB89u32
+    let h2: u32 = 0x98BADCFEu32
+    let h3: u32 = 0x10325476u32
+    let h4: u32 = 0xC3D2E1F0u32
+
+    let num_blocks = msg.len() / 64u64
+    let w: Vec<u32> = Vec.filled<u32>(80u64, 0u32)
+
+    for blk in 0..num_blocks {
+        let base = blk * 64u64
+        for i in 0..16u64 {
+            let off = base + (i * 4u64)
+            w[i] = (msg[off].to_u32() << 24u32)
+                | (msg[off + 1u64].to_u32() << 16u32)
+                | (msg[off + 2u64].to_u32() << 8u32)
+                | msg[off + 3u64].to_u32()
+        }
+        for i in 16..80u64 {
+            let v = w[i - 3u64] ^ w[i - 8u64] ^ w[i - 14u64] ^ w[i - 16u64]
+            w[i] = ws_rotl32(v, 1u32)
+        }
+
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+
+        for i in 0..80u64 {
+            let (f, k) = if i < 20u64 {
+                ((b & c) | ((b ^ 0xFFFFFFFFu32) & d), 0x5A827999u32)
+            } else if i < 40u64 {
+                (b ^ c ^ d, 0x6ED9EBA1u32)
+            } else if i < 60u64 {
+                ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32)
+            } else {
+                (b ^ c ^ d, 0xCA62C1D6u32)
+            }
+            let temp = ws_add32(ws_add32(ws_rotl32(a, 5u32), f), ws_add32(ws_add32(e, k), w[i]))
+            e = d
+            d = c
+            c = ws_rotl32(b, 30u32)
+            b = a
+            a = temp
+        }
+
+        h0 = ws_add32(h0, a)
+        h1 = ws_add32(h1, b)
+        h2 = ws_add32(h2, c)
+        h3 = ws_add32(h3, d)
+        h4 = ws_add32(h4, e)
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    let words: Vec<u32> = [h0, h1, h2, h3, h4]
+    for word in words {
+        out.push(((word >> 24u32) & 0xFFu32).to_u8())
+        out.push(((word >> 16u32) & 0xFFu32).to_u8())
+        out.push(((word >> 8u32) & 0xFFu32).to_u8())
+        out.push((word & 0xFFu32).to_u8())
+    }
+    out
+}
+
+/// Lowercase hexadecimal SHA-1 digest of `data`.
+pub fn sha1_hex(data: [u8]) -> str {
+    let digest = sha1_digest(data)
+    let buf = std.bytes.Bytes.with_capacity(40u64)
+    for b in digest {
+        buf.push_byte(ws_hex_lower_digit(b >> 4u8))
+        buf.push_byte(ws_hex_lower_digit(b & 0x0Fu8))
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn ws_b64_encode_char(idx: u8) -> u8 {
+    if idx < 26u8 { 65u8 + idx }
+    else if idx < 52u8 { 97u8 + (idx - 26u8) }
+    else if idx < 62u8 { 48u8 + (idx - 52u8) }
+    else if idx == 62u8 { 43u8 }
+    else { 47u8 }
+}
+
+priv fn ws_b64_decode_char(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { (b - 65u8).to_i32() }
+    else if b >= 97u8 && b <= 122u8 { (b - 97u8 + 26u8).to_i32() }
+    else if b >= 48u8 && b <= 57u8 { (b - 48u8 + 52u8).to_i32() }
+    else if b == 43u8 { 62 }
+    else if b == 47u8 { 63 }
+    else { -1 }
+}
+
+/// Encode raw bytes using RFC 4648 standard Base64 with `=` padding.
+pub fn base64_encode(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1: u32 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(ws_b64_encode_char(((triple >> 18u32) & 0x3Fu32).to_u8()))
+        out.push_byte(ws_b64_encode_char(((triple >> 12u32) & 0x3Fu32).to_u8()))
+        if has1 {
+            out.push_byte(ws_b64_encode_char(((triple >> 6u32) & 0x3Fu32).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(ws_b64_encode_char((triple & 0x3Fu32).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Decode RFC 4648 standard Base64 string into bytes; returns `.None` on invalid alphabet or padding.
+pub fn base64_decode(raw: str) -> Option<Vec<u8>> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0u64 { return .Some([]) }
+    if (n % 4u64) != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>((n / 4u64) * 3u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c0 = s.byte(i)
+        let c1 = s.byte(i + 1u64)
+        let c2 = s.byte(i + 2u64)
+        let c3 = s.byte(i + 3u64)
+        let v0 = ws_b64_decode_char(c0)
+        let v1 = ws_b64_decode_char(c1)
+        if v0 < 0 || v1 < 0 { return .None }
+        let pad2 = c2 == 61u8
+        let pad3 = c3 == 61u8
+        if pad2 && !pad3 { return .None }
+        if (pad2 || pad3) && (i + 4u64 != n) { return .None }
+        let v2 = if pad2 { 0 } else { ws_b64_decode_char(c2) }
+        let v3 = if pad3 { 0 } else { ws_b64_decode_char(c3) }
+        if v2 < 0 || v3 < 0 { return .None }
+        let triple = (v0.to_u32() << 18u32) | (v1.to_u32() << 12u32) | (v2.to_u32() << 6u32) | v3.to_u32()
+        out.push(((triple >> 16u32) & 0xFFu32).to_u8())
+        if !pad2 {
+            out.push(((triple >> 8u32) & 0xFFu32).to_u8())
+        }
+        if !pad3 {
+            out.push((triple & 0xFFu32).to_u8())
+        }
+        i += 4u64
+    }
+    .Some(out)
+}
+
+/// Compute the RFC 6455 §1.3 `Sec-WebSocket-Accept` value from a client `Sec-WebSocket-Key`:
+/// `Base64(SHA-1(client_key.trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
+pub fn compute_ws_accept_key(client_key: str) -> str {
+    let combined = "${client_key.trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let enc = TextEncoder.new()
+    let raw = enc.encode(combined)
+    let digest = sha1_digest(raw.view_of())
+    base64_encode(digest.view_of())
+}
+
+/// Validate a server `Sec-WebSocket-Accept` header against the client's `Sec-WebSocket-Key`.
+pub fn validate_ws_accept_key(client_key: str, server_accept: str) -> bool {
+    let expected = compute_ws_accept_key(client_key)
+    let actual = server_accept.trim()
+    if expected.len() != actual.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0..expected.len() {
+        diff = diff | (expected.byte(i) ^ actual.byte(i))
+    }
+    diff == 0u8
+}
+
+/// Verify that `client_key` is a valid RFC 6455 §4.1 Base64-encoded 16-byte nonce.
+pub fn validate_ws_client_key(client_key: str) -> bool {
+    let .Some(decoded) = base64_decode(client_key) else { return false }
+    decoded.len() == 16u64
+}
+
+/// Construct standard RFC 6455 HTTP/1.1 client opening handshake headers.
+pub fn build_ws_handshake_headers(client_key: str, protocols: Vec<str>) -> Headers {
+    let h = Headers.new()
+    let _ = h.set("Upgrade", "websocket")
+    let _ = h.set("Connection", "Upgrade")
+    let _ = h.set("Sec-WebSocket-Version", "13")
+    let _ = h.set("Sec-WebSocket-Key", client_key.trim())
+    if !protocols.is_empty() {
+        let joined = std.bytes.Bytes.new()
+        for i in 0..protocols.len() {
+            if i > 0u64 { joined.push_str(", ") }
+            joined.push_str(protocols[i].trim())
+        }
+        let _ = h.set("Sec-WebSocket-Protocol", joined.to_str() ?? "")
+    }
+    h
+}
+
+// =========================================================================
+// RFC 6455 Binary Frame Codec & Streaming Incremental Decoder
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WsError {
+    ProtocolError
+    InvalidOpcode
+    ReservedBitsSet
+    ControlFrameFragmented
+    ControlFrameTooLarge
+    InvalidMaskKey
+    UnexpectedMasking
+    InvalidUtf8
+    InvalidCloseCode
+    InvalidClosePayload
+    MessageTooBig
+    InvalidState
+    HandshakeFailed
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsOpcode {
+    Continuation
+    Text
+    Binary
+    Close
+    Ping
+    Pong
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameFin {
+    More
+    Final
+}
+
+pub fn WsOpcode.to_byte(op: WsOpcode) -> u8 {
+    match op {
+        .Continuation => 0x0u8
+        .Text => 0x1u8
+        .Binary => 0x2u8
+        .Close => 0x8u8
+        .Ping => 0x9u8
+        .Pong => 0xAu8
+    }
+}
+
+pub fn WsOpcode.from_byte(b: u8) -> Option<WsOpcode> {
+    if b == 0x0u8 { .Some(.Continuation) }
+    else if b == 0x1u8 { .Some(.Text) }
+    else if b == 0x2u8 { .Some(.Binary) }
+    else if b == 0x8u8 { .Some(.Close) }
+    else if b == 0x9u8 { .Some(.Ping) }
+    else if b == 0xAu8 { .Some(.Pong) }
+    else { .None }
+}
+
+pub fn WsOpcode.is_control(op: WsOpcode) -> bool {
+    op is .Close || op is .Ping || op is .Pong
+}
+
+/// Validate a close status code received over the wire per RFC 6455 §7.4.1.
+pub fn is_valid_wire_close_code(code: u16) -> bool {
+    if code == 1000u16 || code == 1001u16 || code == 1002u16 || code == 1003u16 {
+        return true
+    }
+    if code == 1007u16 || code == 1008u16 || code == 1009u16 || code == 1010u16 || code == 1011u16 {
+        return true
+    }
+    code >= 3000u16 && code <= 4999u16
+}
+
+/// Validate an application-supplied close status code per WHATWG WebSocket API (`1000` or `3000..=4999`).
+pub fn is_valid_app_close_code(code: u16) -> bool {
+    code == 1000u16 || (code >= 3000u16 && code <= 4999u16)
+}
+
+priv fn ws_validate_utf8_strict(bytes: [u8]) -> Option<str> {
+    let dec = TextDecoder {
+        encoding: .Utf8
+        options: TextDecoderOptions { fatal: true, ignore_bom: true }
+    }
+    dec.decode(bytes)
+}
+
+priv fn ws_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    for i in 0..src.len() { out.push(src[i]) }
+    out
+}
+
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool = true
+    pub rsv1: bool = false
+    pub rsv2: bool = false
+    pub rsv3: bool = false
+    pub opcode: WsOpcode
+    pub masked: bool = false
+    pub mask_key: Vec<u8> = []
+    pub payload: Vec<u8> = []
+}
+
+pub fn WsFrame.text(text: str) -> WsFrame {
+    let enc = TextEncoder.new()
+    WsFrame {
+        fin: true
+        opcode: .Text
+        payload: enc.encode(text)
+    }
+}
+
+pub fn WsFrame.text_fragment(text: str) -> WsFrame {
+    let enc = TextEncoder.new()
+    WsFrame {
+        fin: false
+        opcode: .Text
+        payload: enc.encode(text)
+    }
+}
+
+pub fn WsFrame.binary(data: [u8]) -> WsFrame {
+    WsFrame {
+        fin: true
+        opcode: .Binary
+        payload: ws_copy_bytes(data)
+    }
+}
+
+pub fn WsFrame.binary_fragment(data: [u8]) -> WsFrame {
+    WsFrame {
+        fin: false
+        opcode: .Binary
+        payload: ws_copy_bytes(data)
+    }
+}
+
+pub fn WsFrame.continuation(data: [u8], fin: FrameFin) -> WsFrame {
+    WsFrame {
+        fin: fin is .Final
+        opcode: .Continuation
+        payload: ws_copy_bytes(data)
+    }
+}
+
+pub fn WsFrame.ping(payload: [u8]) -> Result<WsFrame, WsError> {
+    if payload.len() > 125u64 { return .Err(.ControlFrameTooLarge) }
+    .Ok(WsFrame {
+        fin: true
+        opcode: .Ping
+        payload: ws_copy_bytes(payload)
+    })
+}
+
+pub fn WsFrame.pong(payload: [u8]) -> Result<WsFrame, WsError> {
+    if payload.len() > 125u64 { return .Err(.ControlFrameTooLarge) }
+    .Ok(WsFrame {
+        fin: true
+        opcode: .Pong
+        payload: ws_copy_bytes(payload)
+    })
+}
+
+pub fn WsFrame.close_empty() -> WsFrame {
+    WsFrame {
+        fin: true
+        opcode: .Close
+        payload: []
+    }
+}
+
+pub fn WsFrame.close(code: u16, reason: str) -> Result<WsFrame, WsError> {
+    if !is_valid_wire_close_code(code) {
+        return .Err(.InvalidCloseCode)
+    }
+    let enc = TextEncoder.new()
+    let reason_bytes = enc.encode(reason)
+    if reason_bytes.len() > 123u64 {
+        return .Err(.ControlFrameTooLarge)
+    }
+    let payload: Vec<u8> = Vec.with_capacity<u8>(2u64 + reason_bytes.len())
+    payload.push(((code >> 8u16) & 0xFFu16).to_u8())
+    payload.push((code & 0xFFu16).to_u8())
+    for b in reason_bytes { payload.push(b) }
+    .Ok(WsFrame {
+        fin: true
+        opcode: .Close
+        payload: move payload
+    })
+}
+
+/// Apply a 4-byte RFC 6455 XOR masking key to `frame` in place.
+pub fn WsFrame.set_mask(mut frame: WsFrame, mask: [u8]) -> Result<(), WsError> {
+    if mask.len() != 4u64 { return .Err(.InvalidMaskKey) }
+    frame.masked = true
+    frame.mask_key = ws_copy_bytes(mask)
+    .Ok(())
+}
+
+/// Return `frame` configured with a 4-byte RFC 6455 XOR masking key.
+pub fn WsFrame.with_mask(move frame: WsFrame, mask: [u8]) -> Result<WsFrame, WsError> {
+    if mask.len() != 4u64 { return .Err(.InvalidMaskKey) }
+    frame.masked = true
+    frame.mask_key = ws_copy_bytes(mask)
+    .Ok(frame)
+}
+
+/// Parse a `Close` frame payload into `(status_code, utf8_reason)`.
+/// Empty payload yields `(1005, "")` (RFC 6455 §7.4.1 No Status Rcvd).
+pub fn parse_ws_close_payload(payload: [u8]) -> Result<(u16, str), WsError> {
+    let n = payload.len()
+    if n == 0u64 {
+        return .Ok((1005u16, ""))
+    }
+    if n == 1u64 || n > 125u64 {
+        return .Err(.InvalidClosePayload)
+    }
+    let code = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+    if !is_valid_wire_close_code(code) {
+        return .Err(.InvalidCloseCode)
+    }
+    let reason_bytes: Vec<u8> = []
+    for i in 2..n {
+        reason_bytes.push(payload[i])
+    }
+    let .Some(reason) = ws_validate_utf8_strict(reason_bytes.view_of()) else {
+        return .Err(.InvalidUtf8)
+    }
+    .Ok((code, reason))
+}
+
+/// Encode `frame` into RFC 6455 wire bytes (handles 7-bit, 16-bit, and 64-bit lengths + 4-byte XOR masking).
+pub fn WsFrame.encode(frame: WsFrame) -> Result<Vec<u8>, WsError> {
+    if frame.opcode.is_control() {
+        if !frame.fin { return .Err(.ControlFrameFragmented) }
+        if frame.payload.len() > 125u64 { return .Err(.ControlFrameTooLarge) }
+    }
+    if frame.masked && frame.mask_key.len() != 4u64 {
+        return .Err(.InvalidMaskKey)
+    }
+
+    let plen = frame.payload.len()
+    let b0: u8 = frame.opcode.to_byte()
+    if frame.fin { b0 = b0 | 0x80u8 }
+    if frame.rsv1 { b0 = b0 | 0x40u8 }
+    if frame.rsv2 { b0 = b0 | 0x20u8 }
+    if frame.rsv3 { b0 = b0 | 0x10u8 }
+
+    let out = std.bytes.Bytes.with_capacity(plen + 14u64)
+    out.push_byte(b0)
+
+    let mask_bit: u8 = if frame.masked { 0x80u8 } else { 0x00u8 }
+    if plen <= 125u64 {
+        out.push_byte(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(plen)
+    }
+
+    if frame.masked {
+        let m0 = frame.mask_key[0u64]
+        let m1 = frame.mask_key[1u64]
+        let m2 = frame.mask_key[2u64]
+        let m3 = frame.mask_key[3u64]
+        out.push_byte(m0)
+        out.push_byte(m1)
+        out.push_byte(m2)
+        out.push_byte(m3)
+        for i in 0..plen {
+            let k = frame.mask_key[i & 3u64]
+            out.push_byte(frame.payload[i] ^ k)
+        }
+    } else {
+        out.push_bytes(frame.payload.view_of())
+    }
+
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Streaming incremental RFC 6455 binary frame decoder.
+pub struct WsFrameDecoder {
+    pub buffer: Vec<u8> = []
+    pub offset: u64 = 0u64
+    pub max_frame_size: u64 = 16777216u64
+    pub allow_rsv: bool = false
+}
+
+pub fn WsFrameDecoder.new() -> WsFrameDecoder {
+    WsFrameDecoder {}
+}
+
+pub fn WsFrameDecoder.with_max_frame_size(max_frame_size: u64) -> WsFrameDecoder {
+    WsFrameDecoder { max_frame_size }
+}
+
+pub fn WsFrameDecoder.buffered_len(dec: WsFrameDecoder) -> u64 {
+    if dec.offset >= dec.buffer.len() { 0u64 } else { dec.buffer.len() - dec.offset }
+}
+
+pub fn WsFrameDecoder.feed(mut dec: WsFrameDecoder, chunk: [u8]) {
+    for i in 0..chunk.len() {
+        dec.buffer.push(chunk[i])
+    }
+}
+
+priv fn ws_decoder_compact(mut dec: WsFrameDecoder) {
+    if dec.offset == 0u64 { return }
+    if dec.offset >= dec.buffer.len() {
+        dec.buffer = []
+        dec.offset = 0u64
+        return
+    }
+    if dec.offset >= 4096u64 {
+        let rem: Vec<u8> = Vec.with_capacity<u8>(dec.buffer.len() - dec.offset)
+        let i = dec.offset
+        while i < dec.buffer.len() {
+            rem.push(dec.buffer[i])
+            i += 1u64
+        }
+        dec.buffer = move rem
+        dec.offset = 0u64
+    }
+}
+
+/// Attempt to decode the next complete `WsFrame` from buffered wire bytes.
+/// Returns `.Ok(.None)` when more bytes are needed without consuming partial input.
+pub fn WsFrameDecoder.next_frame(mut dec: WsFrameDecoder) -> Result<Option<WsFrame>, WsError> {
+    let avail = dec.buffered_len()
+    if avail < 2u64 {
+        return .Ok(.None)
+    }
+
+    let base = dec.offset
+    let b0 = dec.buffer[base]
+    let b1 = dec.buffer[base + 1u64]
+
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv1 = (b0 & 0x40u8) != 0u8
+    let rsv2 = (b0 & 0x20u8) != 0u8
+    let rsv3 = (b0 & 0x10u8) != 0u8
+    if !dec.allow_rsv && (rsv1 || rsv2 || rsv3) {
+        return .Err(.ReservedBitsSet)
+    }
+
+    let .Some(opcode) = WsOpcode.from_byte(b0 & 0x0Fu8) else {
+        return .Err(.InvalidOpcode)
+    }
+
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = b1 & 0x7Fu8
+
+    if opcode.is_control() {
+        if !fin { return .Err(.ControlFrameFragmented) }
+        if len7 > 125u8 { return .Err(.ControlFrameTooLarge) }
+    }
+
+    let header_len: u64 = 2u64
+    let payload_len: u64 = 0u64
+    if len7 <= 125u8 {
+        payload_len = len7.to_u64()
+    } else if len7 == 126u8 {
+        if avail < 4u64 { return .Ok(.None) }
+        payload_len = (dec.buffer[base + 2u64].to_u64() << 8u64) | dec.buffer[base + 3u64].to_u64()
+        header_len = 4u64
+    } else {
+        if avail < 10u64 { return .Ok(.None) }
+        // RFC 6455 §5.2: most significant bit of 64-bit length MUST be 0
+        if (dec.buffer[base + 2u64] & 0x80u8) != 0u8 {
+            return .Err(.ProtocolError)
+        }
+        payload_len = (dec.buffer[base + 2u64].to_u64() << 56u64)
+            | (dec.buffer[base + 3u64].to_u64() << 48u64)
+            | (dec.buffer[base + 4u64].to_u64() << 40u64)
+            | (dec.buffer[base + 5u64].to_u64() << 32u64)
+            | (dec.buffer[base + 6u64].to_u64() << 24u64)
+            | (dec.buffer[base + 7u64].to_u64() << 16u64)
+            | (dec.buffer[base + 8u64].to_u64() << 8u64)
+            | dec.buffer[base + 9u64].to_u64()
+        header_len = 10u64
+    }
+
+    if payload_len > dec.max_frame_size {
+        return .Err(.MessageTooBig)
+    }
+
+    let mask_offset = header_len
+    if masked {
+        header_len += 4u64
+    }
+
+    let total_needed = header_len + payload_len
+    if avail < total_needed {
+        return .Ok(.None)
+    }
+
+    let mask_key: Vec<u8> = []
+    if masked {
+        mask_key.push(dec.buffer[base + mask_offset])
+        mask_key.push(dec.buffer[base + mask_offset + 1u64])
+        mask_key.push(dec.buffer[base + mask_offset + 2u64])
+        mask_key.push(dec.buffer[base + mask_offset + 3u64])
+    }
+
+    let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+    let data_start = base + header_len
+    if masked {
+        for i in 0..payload_len {
+            payload.push(dec.buffer[data_start + i] ^ mask_key[i & 3u64])
+        }
+    } else {
+        for i in 0..payload_len {
+            payload.push(dec.buffer[data_start + i])
+        }
+    }
+
+    dec.offset += total_needed
+    ws_decoder_compact(mut dec)
+
+    .Ok(.Some(WsFrame {
+        fin
+        rsv1
+        rsv2
+        rsv3
+        opcode
+        masked
+        mask_key: move mask_key
+        payload: move payload
+    }))
+}
+
+// =========================================================================
+// Full WebSocket State Machine (Connecting, Open, Closing, Closed)
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum WsReadyState {
+    Connecting
+    Open
+    Closing
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum WsRole {
+    Client
+    Server
+}
+
+@derive(Eq, Show)
+pub enum WsEvent {
+    Opened
+    TextMessage { text: str }
+    BinaryMessage { data: Vec<u8> }
+    Ping { payload: Vec<u8> }
+    Pong { payload: Vec<u8> }
+    Closed { code: u16, reason: str }
+}
+
+/// Validate a server HTTP 101 Switching Protocols WebSocket upgrade response against `client_key`.
+pub fn validate_ws_handshake_response(
+    status: u16
+    headers: Headers
+    client_key: str
+) -> Result<(), WsError> {
+    if status != 101u16 {
+        return .Err(.HandshakeFailed)
+    }
+    let .Some(upgrade) = headers.get("upgrade") else { return .Err(.HandshakeFailed) }
+    if crimson.core.ascii_lower(upgrade.trim()) != "websocket" {
+        return .Err(.HandshakeFailed)
+    }
+    let .Some(conn) = headers.get("connection") else { return .Err(.HandshakeFailed) }
+    let has_upgrade_tok = for part in conn.split(",") {
+        if crimson.core.ascii_lower(part.trim()) == "upgrade" { break true }
+    } else {
+        false
+    }
+    if !has_upgrade_tok {
+        return .Err(.HandshakeFailed)
+    }
+    let .Some(accept) = headers.get("sec-websocket-accept") else { return .Err(.HandshakeFailed) }
+    if !validate_ws_accept_key(client_key, accept) {
+        return .Err(.HandshakeFailed)
+    }
+    .Ok(())
+}
+
+pub struct WebSocket {
+    pub url: str
+    pub role: WsRole
+    pub state: WsReadyState = .Connecting
+    pub client_key: str = ""
+    pub protocol: str = ""
+    pub max_message_size: u64 = 16777216u64
+    pub mask_key: Vec<u8> = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    pub decoder: WsFrameDecoder
+    pub frag_active: bool = false
+    pub frag_opcode: WsOpcode = .Text
+    pub frag_buffer: Vec<u8> = []
+    pub outbound_frames: Vec<Vec<u8>> = []
+    pub close_code: Option<u16> = .None
+    pub close_reason: str = ""
+}
+
+pub fn WebSocket.new(url: str, role: WsRole, client_key: str) -> WebSocket {
+    WebSocket {
+        url: url.clone()
+        role
+        state: .Connecting
+        client_key: client_key.clone()
+        decoder: WsFrameDecoder.new()
+    }
+}
+
+pub fn WebSocket.client(url: str, client_key: str) -> WebSocket {
+    WebSocket.new(url, .Client, client_key)
+}
+
+pub fn WebSocket.server(url: str) -> WebSocket {
+    WebSocket.new(url, .Server, "")
+}
+
+pub fn WebSocket.set_max_message_size(mut ws: WebSocket, max_bytes: u64) {
+    ws.max_message_size = max_bytes
+    ws.decoder.max_frame_size = max_bytes
+}
+
+pub fn WebSocket.set_mask_key(mut ws: WebSocket, mask: [u8]) -> Result<(), WsError> {
+    if mask.len() != 4u64 { return .Err(.InvalidMaskKey) }
+    ws.mask_key = ws_copy_bytes(mask)
+    .Ok(())
+}
+
+/// Complete client opening handshake with HTTP 101 response headers; transitions `Connecting -> Open`.
+pub fn WebSocket.complete_handshake(
+    mut ws: WebSocket
+    status: u16
+    headers: Headers
+) -> Result<(), WsError> {
+    if !(ws.state is .Connecting) {
+        return .Err(.InvalidState)
+    }
+    let _ = match validate_ws_handshake_response(status, headers, ws.client_key) {
+        .Ok(_) => ()
+        .Err(e) => {
+            ws.state = .Closed
+            return .Err(e)
+        }
+    }
+    if headers.get("sec-websocket-protocol") is .Some(proto) {
+        ws.protocol = proto.trim()
+    }
+    ws.state = .Open
+    .Ok(())
+}
+
+/// Transition directly from `Connecting` to `Open` (used after external/server handshake acceptance).
+pub fn WebSocket.open_direct(mut ws: WebSocket) -> Result<(), WsError> {
+    if !(ws.state is .Connecting) { return .Err(.InvalidState) }
+    ws.state = .Open
+    .Ok(())
+}
+
+priv fn ws_encode_for_role(ws: WebSocket, move frame: WsFrame) -> Result<Vec<u8>, WsError> {
+    match ws.role {
+        .Client => {
+            let _ = match frame.set_mask(ws.mask_key.view_of()) {
+                .Ok(_) => ()
+                .Err(e) => return .Err(e)
+            }
+            frame.encode()
+        }
+        .Server => {
+            frame.masked = false
+            frame.mask_key = []
+            frame.encode()
+        }
+    }
+}
+
+pub fn WebSocket.send_text(ws: WebSocket, text: str) -> Result<Vec<u8>, WsError> {
+    if !(ws.state is .Open) { return .Err(.InvalidState) }
+    let frame = WsFrame.text(text)
+    if frame.payload.len() > ws.max_message_size { return .Err(.MessageTooBig) }
+    ws_encode_for_role(ws, move frame)
+}
+
+pub fn WebSocket.send_binary(ws: WebSocket, data: [u8]) -> Result<Vec<u8>, WsError> {
+    if !(ws.state is .Open) { return .Err(.InvalidState) }
+    if data.len() > ws.max_message_size { return .Err(.MessageTooBig) }
+    let frame = WsFrame.binary(data)
+    ws_encode_for_role(ws, move frame)
+}
+
+pub fn WebSocket.send_ping(ws: WebSocket, payload: [u8]) -> Result<Vec<u8>, WsError> {
+    if !(ws.state is .Open) { return .Err(.InvalidState) }
+    let frame = match WsFrame.ping(payload) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    ws_encode_for_role(ws, move frame)
+}
+
+pub fn WebSocket.send_pong(ws: WebSocket, payload: [u8]) -> Result<Vec<u8>, WsError> {
+    if !(ws.state is .Open) && !(ws.state is .Closing) { return .Err(.InvalidState) }
+    let frame = match WsFrame.pong(payload) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    ws_encode_for_role(ws, move frame)
+}
+
+/// Initiate (or complete) a WebSocket Close handshake with RFC 6455 close `code` (`1000` or `3000..=4999`)
+/// and UTF-8 `reason`. Transitions `Open -> Closing`.
+pub fn WebSocket.send_close(mut ws: WebSocket, code: u16, reason: str) -> Result<Vec<u8>, WsError> {
+    if !(ws.state is .Open) { return .Err(.InvalidState) }
+    if !is_valid_app_close_code(code) { return .Err(.InvalidCloseCode) }
+    let frame = match WsFrame.close(code, reason) {
+        .Ok(f) => f
+        .Err(e) => return .Err(e)
+    }
+    let wire = match ws_encode_for_role(ws, move frame) {
+        .Ok(b) => b
+        .Err(e) => return .Err(e)
+    }
+    ws.state = .Closing
+    ws.close_code = .Some(code)
+    ws.close_reason = reason.clone()
+    .Ok(wire)
+}
+
+/// Drain automatically generated outbound wire frames (e.g. automatic `Pong` replies to `Ping`,
+/// or automatic `Close` echoes when peer initiates closure).
+pub fn WebSocket.take_outbound(mut ws: WebSocket) -> Vec<Vec<u8>> {
+    std.mem.take(mut ws.outbound_frames)
+}
+
+priv fn ws_fail_connection(mut ws: WebSocket, close_code: u16) {
+    if ws.state is .Open || ws.state is .Closing {
+        if WsFrame.close(close_code, "") is .Ok(cf) {
+            if ws_encode_for_role(ws, move cf) is .Ok(wire) {
+                ws.outbound_frames.push(move wire)
+            }
+        }
+    }
+    ws.state = .Closed
+    ws.close_code = .Some(close_code)
+    ws.frag_active = false
+    ws.frag_buffer = []
+}
+
+/// Feed incoming wire bytes into the WebSocket state machine, decoding all complete frames,
+/// reassembling fragmented messages, validating UTF-8 text, automatically replying `Ping -> Pong`,
+/// and driving `Close` transitions.
+pub fn WebSocket.receive_bytes(
+    mut ws: WebSocket
+    chunk: [u8]
+) -> Result<Vec<WsEvent>, WsError> {
+    if ws.state is .Connecting || ws.state is .Closed {
+        return .Err(.InvalidState)
+    }
+    ws.decoder.feed(chunk)
+    let events: Vec<WsEvent> = []
+
+    while true {
+        let frame_opt = match ws.decoder.next_frame() {
+            .Ok(opt) => opt
+            .Err(e) => {
+                let code = if e is .MessageTooBig { 1009u16 } else { 1002u16 }
+                ws_fail_connection(mut ws, code)
+                return .Err(e)
+            }
+        }
+        let .Some(frame) = frame_opt else { break }
+
+        // Enforce RFC 6455 §5.1 masking rules per role
+        match ws.role {
+            .Client => {
+                if frame.masked {
+                    ws_fail_connection(mut ws, 1002u16)
+                    return .Err(.UnexpectedMasking)
+                }
+            }
+            .Server => {
+                if !frame.masked {
+                    ws_fail_connection(mut ws, 1002u16)
+                    return .Err(.UnexpectedMasking)
+                }
+            }
+        }
+
+        match frame.opcode {
+            .Ping => {
+                // RFC 6455 §5.5.2: automatic Pong reply echoing exact Ping payload
+                if ws.state is .Open {
+                    if WsFrame.pong(frame.payload.view_of()) is .Ok(pf) {
+                        if ws_encode_for_role(ws, move pf) is .Ok(wire) {
+                            ws.outbound_frames.push(move wire)
+                        }
+                    }
+                }
+                events.push(.Ping { payload: frame.payload })
+            }
+            .Pong => {
+                events.push(.Pong { payload: frame.payload })
+            }
+            .Close => {
+                let (code, reason) = match parse_ws_close_payload(frame.payload.view_of()) {
+                    .Ok(parsed) => parsed
+                    .Err(e) => {
+                        let fail_code = if e is .InvalidUtf8 { 1007u16 } else { 1002u16 }
+                        ws_fail_connection(mut ws, fail_code)
+                        return .Err(e)
+                    }
+                }
+                if ws.state is .Open {
+                    // Echo close frame back to peer
+                    let echo_frame = if code == 1005u16 {
+                        WsFrame.close_empty()
+                    } else {
+                        match WsFrame.close(code, reason) {
+                            .Ok(f) => f
+                            .Err(_) => WsFrame.close_empty()
+                        }
+                    }
+                    if ws_encode_for_role(ws, move echo_frame) is .Ok(wire) {
+                        ws.outbound_frames.push(move wire)
+                    }
+                }
+                ws.state = .Closed
+                ws.close_code = .Some(code)
+                ws.close_reason = reason.clone()
+                ws.frag_active = false
+                ws.frag_buffer = []
+                events.push(.Closed { code, reason })
+                break
+            }
+            .Text => {
+                if ws.frag_active {
+                    ws_fail_connection(mut ws, 1002u16)
+                    return .Err(.ProtocolError)
+                }
+                if frame.payload.len() > ws.max_message_size {
+                    ws_fail_connection(mut ws, 1009u16)
+                    return .Err(.MessageTooBig)
+                }
+                if frame.fin {
+                    let .Some(txt) = ws_validate_utf8_strict(frame.payload.view_of()) else {
+                        ws_fail_connection(mut ws, 1007u16)
+                        return .Err(.InvalidUtf8)
+                    }
+                    events.push(.TextMessage { text: txt })
+                } else {
+                    ws.frag_active = true
+                    ws.frag_opcode = .Text
+                    ws.frag_buffer = frame.payload
+                }
+            }
+            .Binary => {
+                if ws.frag_active {
+                    ws_fail_connection(mut ws, 1002u16)
+                    return .Err(.ProtocolError)
+                }
+                if frame.payload.len() > ws.max_message_size {
+                    ws_fail_connection(mut ws, 1009u16)
+                    return .Err(.MessageTooBig)
+                }
+                if frame.fin {
+                    events.push(.BinaryMessage { data: frame.payload })
+                } else {
+                    ws.frag_active = true
+                    ws.frag_opcode = .Binary
+                    ws.frag_buffer = frame.payload
+                }
+            }
+            .Continuation => {
+                if !ws.frag_active {
+                    ws_fail_connection(mut ws, 1002u16)
+                    return .Err(.ProtocolError)
+                }
+                if ws.frag_buffer.len() + frame.payload.len() > ws.max_message_size {
+                    ws_fail_connection(mut ws, 1009u16)
+                    return .Err(.MessageTooBig)
+                }
+                for b in frame.payload {
+                    ws.frag_buffer.push(b)
+                }
+                if frame.fin {
+                    let assembled = std.mem.take(mut ws.frag_buffer)
+                    let kind = ws.frag_opcode
+                    ws.frag_active = false
+                    if kind is .Text {
+                        let .Some(txt) = ws_validate_utf8_strict(assembled.view_of()) else {
+                            ws_fail_connection(mut ws, 1007u16)
+                            return .Err(.InvalidUtf8)
+                        }
+                        events.push(.TextMessage { text: txt })
+                    } else {
+                        events.push(.BinaryMessage { data: move assembled })
+                    }
+                }
+            }
+        }
+    }
+
+    .Ok(events)
+}

@@ -1,0 +1,838 @@
+/// WHATWG Streams API Core:
+/// - `ReadableStream` (bounded high-water-mark queue, `enqueue`, `close`, `error`, reader locking `get_reader`/`release_lock`, `read`, `cancel`, `tee()`)
+/// - `WritableStream` (bounded high-water-mark backpressure queue, `get_writer`/`release_lock`, `write`, `flush`, `close`, `abort`, `desired_size`)
+/// - `TransformStream` + `pipe_to` / `pipe_through` with backpressure `desired_size`.
+/// Strictly `caps: []` with zero `unsafe`.
+namespace crimson.webapi
+
+// =========================================================================
+// Shared Stream Types, Queuing Strategies, & Chunks
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub enum StreamState {
+    Readable
+    Closed
+    Errored
+}
+
+@derive(Copy, Eq, Show)
+pub enum WritableState {
+    Writable
+    Closing
+    Closed
+    Errored
+}
+
+@derive(Copy, Eq, Show)
+pub enum StreamError {
+    Locked
+    NotLockedByReader
+    NotLockedByWriter
+    InvalidState
+    Closed
+    Errored
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueuingStrategy {
+    Count { high_water_mark: u64 }
+    ByteLength { high_water_mark: u64 }
+}
+
+pub fn QueuingStrategy.count(high_water_mark: u64) -> QueuingStrategy {
+    .Count { high_water_mark }
+}
+
+pub fn QueuingStrategy.byte_length(high_water_mark: u64) -> QueuingStrategy {
+    .ByteLength { high_water_mark }
+}
+
+priv fn strm_high_water_mark(strategy: QueuingStrategy) -> u64 {
+    match strategy {
+        .Count { high_water_mark } => high_water_mark
+        .ByteLength { high_water_mark } => high_water_mark
+    }
+}
+
+priv fn strm_chunk_size(strategy: QueuingStrategy, chunk: StreamChunk) -> u64 {
+    match strategy {
+        .Count { .. } => 1u64
+        .ByteLength { .. } => chunk.bytes.len()
+    }
+}
+
+@derive(Eq, Show)
+pub struct StreamChunk {
+    pub bytes: Vec<u8> = []
+}
+
+pub fn StreamChunk.from_str(text: str) -> StreamChunk {
+    let enc = TextEncoder.new()
+    StreamChunk { bytes: enc.encode(text) }
+}
+
+pub fn StreamChunk.from_bytes(data: [u8]) -> StreamChunk {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for i in 0..data.len() { out.push(data[i]) }
+    StreamChunk { bytes: move out }
+}
+
+pub fn StreamChunk.clone_chunk(c: StreamChunk) -> StreamChunk {
+    StreamChunk.from_bytes(c.bytes.view_of())
+}
+
+pub fn StreamChunk.len(c: StreamChunk) -> u64 {
+    c.bytes.len()
+}
+
+pub fn StreamChunk.to_text(c: StreamChunk) -> str {
+    let dec = TextDecoder.utf8()
+    dec.decode(c.bytes.view_of()) ?? ""
+}
+
+// =========================================================================
+// ReadableStream & Reader Locking & tee()
+// =========================================================================
+
+@derive(Eq, Show)
+pub enum ReadResult {
+    Value { chunk: StreamChunk }
+    Done
+    Pending
+}
+
+@derive(Copy, Eq, Show)
+pub struct ReadableStreamReader {
+    pub reader_id: u64
+    pub active: bool = true
+}
+
+pub struct ReadableStream {
+    pub state: StreamState = .Readable
+    pub strategy: QueuingStrategy = .Count { high_water_mark: 1u64 }
+    pub queue: Vec<StreamChunk> = []
+    pub queue_head: u64 = 0u64
+    pub queue_total_size: u64 = 0u64
+    pub close_requested: bool = false
+    pub locked_reader_id: Option<u64> = .None
+    pub next_reader_id: u64 = 1u64
+    pub error_reason: Option<str> = .None
+    pub cancel_reason: Option<str> = .None
+}
+
+pub fn ReadableStream.new(high_water_mark: u64) -> ReadableStream {
+    ReadableStream {
+        strategy: .Count { high_water_mark }
+    }
+}
+
+pub fn ReadableStream.with_strategy(strategy: QueuingStrategy) -> ReadableStream {
+    ReadableStream { strategy }
+}
+
+pub fn ReadableStream.is_locked(s: ReadableStream) -> bool {
+    s.locked_reader_id.is_some()
+}
+
+pub fn ReadableStream.queued_len(s: ReadableStream) -> u64 {
+    if s.queue_head >= s.queue.len() { 0u64 } else { s.queue.len() - s.queue_head }
+}
+
+/// WHATWG Streams `ReadableStreamDefaultController.desiredSize`:
+/// `.None` when errored, `.Some(0)` when closed, otherwise `high_water_mark - queue_total_size` (may be `<= 0`).
+pub fn ReadableStream.desired_size(s: ReadableStream) -> Option<i64> {
+    match s.state {
+        .Errored => .None
+        .Closed => .Some(0)
+        .Readable => {
+            let hwm = strm_high_water_mark(s.strategy).to_i64()
+            .Some(hwm - s.queue_total_size.to_i64())
+        }
+    }
+}
+
+pub fn ReadableStream.is_backpressured(s: ReadableStream) -> bool {
+    if s.desired_size() is .Some(ds) {
+        ds <= 0
+    } else {
+        true
+    }
+}
+
+/// Enqueue a chunk onto the readable stream, returning updated `desired_size`.
+pub fn ReadableStream.enqueue(
+    mut s: ReadableStream
+    chunk: StreamChunk
+) -> Result<i64, StreamError> {
+    if s.state is .Errored { return .Err(.Errored) }
+    if s.state is .Closed || s.close_requested { return .Err(.Closed) }
+    let sz = strm_chunk_size(s.strategy, chunk)
+    s.queue.push(chunk.clone_chunk())
+    s.queue_total_size += sz
+    let ds = s.desired_size() ?? 0
+    .Ok(ds)
+}
+
+pub fn ReadableStream.enqueue_str(mut s: ReadableStream, text: str) -> Result<i64, StreamError> {
+    s.enqueue(StreamChunk.from_str(text))
+}
+
+pub fn ReadableStream.enqueue_bytes(mut s: ReadableStream, data: [u8]) -> Result<i64, StreamError> {
+    s.enqueue(StreamChunk.from_bytes(data))
+}
+
+/// Close the producer side of the stream. Queued chunks remain readable until drained, then state transitions to `.Closed`.
+pub fn ReadableStream.close(mut s: ReadableStream) -> Result<(), StreamError> {
+    if s.state is .Errored { return .Err(.Errored) }
+    if s.state is .Closed || s.close_requested { return .Err(.InvalidState) }
+    s.close_requested = true
+    if s.queued_len() == 0u64 {
+        s.state = .Closed
+    }
+    .Ok(())
+}
+
+/// Put the stream into `.Errored` state, discarding queued chunks.
+pub fn ReadableStream.error(mut s: ReadableStream, reason: str) {
+    if !(s.state is .Readable) { return }
+    s.state = .Errored
+    s.error_reason = .Some(reason.clone())
+    s.queue = []
+    s.queue_head = 0u64
+    s.queue_total_size = 0u64
+}
+
+/// Acquire an exclusive reader lock on `s`. Fails with `.Locked` if already locked.
+pub fn ReadableStream.get_reader(mut s: ReadableStream) -> Result<ReadableStreamReader, StreamError> {
+    if s.is_locked() {
+        return .Err(.Locked)
+    }
+    let rid = s.next_reader_id
+    s.next_reader_id += 1u64
+    s.locked_reader_id = .Some(rid)
+    .Ok(ReadableStreamReader { reader_id: rid, active: true })
+}
+
+/// Release the exclusive reader lock held by `reader`.
+pub fn ReadableStream.release_lock(
+    mut s: ReadableStream
+    mut reader: ReadableStreamReader
+) -> Result<(), StreamError> {
+    if !reader.active { return .Err(.NotLockedByReader) }
+    let .Some(cur_id) = s.locked_reader_id else { return .Err(.NotLockedByReader) }
+    if cur_id != reader.reader_id { return .Err(.NotLockedByReader) }
+    s.locked_reader_id = .None
+    reader.active = false
+    .Ok(())
+}
+
+priv fn strm_compact_readable(mut s: ReadableStream) {
+    if s.queue_head == 0u64 { return }
+    if s.queue_head >= s.queue.len() {
+        s.queue = []
+        s.queue_head = 0u64
+        return
+    }
+    if s.queue_head >= 64u64 {
+        let rem: Vec<StreamChunk> = Vec.with_capacity<StreamChunk>(s.queue.len() - s.queue_head)
+        let i = s.queue_head
+        while i < s.queue.len() {
+            rem.push(s.queue[i].clone_chunk())
+            i += 1u64
+        }
+        s.queue = move rem
+        s.queue_head = 0u64
+    }
+}
+
+/// Read the next chunk using an active exclusive `reader`.
+pub fn ReadableStream.read(
+    mut s: ReadableStream
+    reader: ReadableStreamReader
+) -> Result<ReadResult, StreamError> {
+    if !reader.active { return .Err(.NotLockedByReader) }
+    let .Some(cur_id) = s.locked_reader_id else { return .Err(.NotLockedByReader) }
+    if cur_id != reader.reader_id { return .Err(.NotLockedByReader) }
+
+    if s.state is .Errored {
+        return .Err(.Errored)
+    }
+    if s.queued_len() > 0u64 {
+        let chunk = s.queue[s.queue_head].clone_chunk()
+        let sz = strm_chunk_size(s.strategy, chunk)
+        s.queue_head += 1u64
+        s.queue_total_size = if s.queue_total_size >= sz { s.queue_total_size - sz } else { 0u64 }
+        strm_compact_readable(mut s)
+        if s.queued_len() == 0u64 && s.close_requested {
+            s.state = .Closed
+        }
+        return .Ok(.Value { chunk: move chunk })
+    }
+    if s.state is .Closed || s.close_requested {
+        s.state = .Closed
+        return .Ok(.Done)
+    }
+    .Ok(.Pending)
+}
+
+/// Cancel an unlocked `ReadableStream`, draining its queue and transitioning to `.Closed`.
+pub fn ReadableStream.cancel(mut s: ReadableStream, reason: str) -> Result<(), StreamError> {
+    if s.is_locked() { return .Err(.Locked) }
+    if s.state is .Errored { return .Err(.Errored) }
+    s.state = .Closed
+    s.close_requested = true
+    s.cancel_reason = .Some(reason.clone())
+    s.queue = []
+    s.queue_head = 0u64
+    s.queue_total_size = 0u64
+    .Ok(())
+}
+
+/// Cancel a locked `ReadableStream` via its active `reader`.
+pub fn ReadableStream.cancel_with_reader(
+    mut s: ReadableStream
+    reader: ReadableStreamReader
+    reason: str
+) -> Result<(), StreamError> {
+    if !reader.active { return .Err(.NotLockedByReader) }
+    let .Some(cur_id) = s.locked_reader_id else { return .Err(.NotLockedByReader) }
+    if cur_id != reader.reader_id { return .Err(.NotLockedByReader) }
+    if s.state is .Errored { return .Err(.Errored) }
+    s.state = .Closed
+    s.close_requested = true
+    s.cancel_reason = .Some(reason.clone())
+    s.queue = []
+    s.queue_head = 0u64
+    s.queue_total_size = 0u64
+    .Ok(())
+}
+
+priv fn strm_clone_readable_branch(s: ReadableStream) -> ReadableStream {
+    let q: Vec<StreamChunk> = []
+    let i = s.queue_head
+    while i < s.queue.len() {
+        q.push(s.queue[i].clone_chunk())
+        i += 1u64
+    }
+    ReadableStream {
+        state: s.state
+        strategy: s.strategy
+        queue: move q
+        queue_head: 0u64
+        queue_total_size: s.queue_total_size
+        close_requested: s.close_requested
+        locked_reader_id: .None
+        next_reader_id: 1u64
+        error_reason: match s.error_reason { .Some(r) => .Some(r.clone()), .None => .None }
+        cancel_reason: match s.cancel_reason { .Some(r) => .Some(r.clone()), .None => .None }
+    }
+}
+
+/// WHATWG Streams `ReadableStream.tee()`: locks the source stream and splits it into two
+/// completely independent `ReadableStream` branches containing identical cloned chunk queues.
+pub fn ReadableStream.tee(mut s: ReadableStream) -> Result<(ReadableStream, ReadableStream), StreamError> {
+    if s.is_locked() {
+        return .Err(.Locked)
+    }
+    // Acquire internal lock on source per WHATWG Streams §4.2.5
+    let rid = s.next_reader_id
+    s.next_reader_id += 1u64
+    s.locked_reader_id = .Some(rid)
+
+    let branch1 = strm_clone_readable_branch(s)
+    let branch2 = strm_clone_readable_branch(s)
+    .Ok((branch1, branch2))
+}
+
+// =========================================================================
+// WritableStream & Backpressure
+// =========================================================================
+
+@derive(Copy, Eq, Show)
+pub struct WritableStreamWriter {
+    pub writer_id: u64
+    pub active: bool = true
+}
+
+pub struct WritableStream {
+    pub state: WritableState = .Writable
+    pub strategy: QueuingStrategy = .Count { high_water_mark: 1u64 }
+    pub pending_queue: Vec<StreamChunk> = []
+    pub pending_head: u64 = 0u64
+    pub pending_total_size: u64 = 0u64
+    pub written_chunks: Vec<StreamChunk> = []
+    pub locked_writer_id: Option<u64> = .None
+    pub next_writer_id: u64 = 1u64
+    pub abort_reason: Option<str> = .None
+    pub error_reason: Option<str> = .None
+}
+
+pub fn WritableStream.new(high_water_mark: u64) -> WritableStream {
+    WritableStream {
+        strategy: .Count { high_water_mark }
+    }
+}
+
+pub fn WritableStream.with_strategy(strategy: QueuingStrategy) -> WritableStream {
+    WritableStream { strategy }
+}
+
+pub fn WritableStream.is_locked(w: WritableStream) -> bool {
+    w.locked_writer_id.is_some()
+}
+
+pub fn WritableStream.pending_len(w: WritableStream) -> u64 {
+    if w.pending_head >= w.pending_queue.len() { 0u64 } else { w.pending_queue.len() - w.pending_head }
+}
+
+/// WHATWG Streams `WritableStreamDefaultWriter.desiredSize`:
+/// `.None` when errored, `.Some(0)` when closed/closing, otherwise `high_water_mark - pending_total_size`.
+pub fn WritableStream.desired_size(w: WritableStream) -> Option<i64> {
+    match w.state {
+        .Errored => .None
+        .Closed => .Some(0)
+        .Closing => .Some(0)
+        .Writable => {
+            let hwm = strm_high_water_mark(w.strategy).to_i64()
+            .Some(hwm - w.pending_total_size.to_i64())
+        }
+    }
+}
+
+pub fn WritableStream.is_backpressured(w: WritableStream) -> bool {
+    if w.desired_size() is .Some(ds) {
+        ds <= 0
+    } else {
+        true
+    }
+}
+
+pub fn WritableStream.get_writer(mut w: WritableStream) -> Result<WritableStreamWriter, StreamError> {
+    if w.is_locked() {
+        return .Err(.Locked)
+    }
+    let wid = w.next_writer_id
+    w.next_writer_id += 1u64
+    w.locked_writer_id = .Some(wid)
+    .Ok(WritableStreamWriter { writer_id: wid, active: true })
+}
+
+pub fn WritableStream.release_lock(
+    mut w: WritableStream
+    mut writer: WritableStreamWriter
+) -> Result<(), StreamError> {
+    if !writer.active { return .Err(.NotLockedByWriter) }
+    let .Some(cur_id) = w.locked_writer_id else { return .Err(.NotLockedByWriter) }
+    if cur_id != writer.writer_id { return .Err(.NotLockedByWriter) }
+    w.locked_writer_id = .None
+    writer.active = false
+    .Ok(())
+}
+
+/// Enqueue a chunk into the writable sink queue via `writer`, returning updated `desired_size`.
+pub fn WritableStream.write(
+    mut w: WritableStream
+    writer: WritableStreamWriter
+    chunk: StreamChunk
+) -> Result<i64, StreamError> {
+    if !writer.active { return .Err(.NotLockedByWriter) }
+    let .Some(cur_id) = w.locked_writer_id else { return .Err(.NotLockedByWriter) }
+    if cur_id != writer.writer_id { return .Err(.NotLockedByWriter) }
+    if w.state is .Errored { return .Err(.Errored) }
+    if !(w.state is .Writable) { return .Err(.Closed) }
+
+    let sz = strm_chunk_size(w.strategy, chunk)
+    w.pending_queue.push(chunk.clone_chunk())
+    w.pending_total_size += sz
+    let ds = w.desired_size() ?? 0
+    .Ok(ds)
+}
+
+pub fn WritableStream.write_str(
+    mut w: WritableStream
+    writer: WritableStreamWriter
+    text: str
+) -> Result<i64, StreamError> {
+    w.write(writer, StreamChunk.from_str(text))
+}
+
+priv fn strm_compact_writable(mut w: WritableStream) {
+    if w.pending_head == 0u64 { return }
+    if w.pending_head >= w.pending_queue.len() {
+        w.pending_queue = []
+        w.pending_head = 0u64
+        return
+    }
+    if w.pending_head >= 64u64 {
+        let rem: Vec<StreamChunk> = Vec.with_capacity<StreamChunk>(w.pending_queue.len() - w.pending_head)
+        let i = w.pending_head
+        while i < w.pending_queue.len() {
+            rem.push(w.pending_queue[i].clone_chunk())
+            i += 1u64
+        }
+        w.pending_queue = move rem
+        w.pending_head = 0u64
+    }
+}
+
+/// Drain one pending chunk into the underlying sink (`written_chunks`), relieving backpressure.
+pub fn WritableStream.flush_one(mut w: WritableStream) -> Option<StreamChunk> {
+    if w.pending_len() == 0u64 { return .None }
+    let chunk = w.pending_queue[w.pending_head].clone_chunk()
+    let sz = strm_chunk_size(w.strategy, chunk)
+    w.pending_head += 1u64
+    w.pending_total_size = if w.pending_total_size >= sz { w.pending_total_size - sz } else { 0u64 }
+    strm_compact_writable(mut w)
+    w.written_chunks.push(chunk.clone_chunk())
+    .Some(chunk)
+}
+
+/// Drain all pending chunks into `written_chunks`, returning the number of chunks flushed.
+pub fn WritableStream.flush_all(mut w: WritableStream) -> u64 {
+    let count: u64 = 0u64
+    while w.flush_one().is_some() {
+        count += 1u64
+    }
+    count
+}
+
+/// Close the writable stream via `writer`, flushing any remaining pending chunks to the sink.
+pub fn WritableStream.close(
+    mut w: WritableStream
+    writer: WritableStreamWriter
+) -> Result<(), StreamError> {
+    if !writer.active { return .Err(.NotLockedByWriter) }
+    let .Some(cur_id) = w.locked_writer_id else { return .Err(.NotLockedByWriter) }
+    if cur_id != writer.writer_id { return .Err(.NotLockedByWriter) }
+    if w.state is .Errored { return .Err(.Errored) }
+    if !(w.state is .Writable) { return .Err(.InvalidState) }
+    let _ = w.flush_all()
+    w.state = .Closed
+    .Ok(())
+}
+
+/// Abort an unlocked `WritableStream`, discarding pending writes and entering `.Errored` state.
+pub fn WritableStream.abort(mut w: WritableStream, reason: str) -> Result<(), StreamError> {
+    if w.is_locked() { return .Err(.Locked) }
+    if w.state is .Closed { return .Err(.Closed) }
+    w.state = .Errored
+    w.abort_reason = .Some(reason.clone())
+    w.error_reason = .Some(reason.clone())
+    w.pending_queue = []
+    w.pending_head = 0u64
+    w.pending_total_size = 0u64
+    .Ok(())
+}
+
+/// Abort a locked `WritableStream` via its active `writer`.
+pub fn WritableStream.abort_with_writer(
+    mut w: WritableStream
+    writer: WritableStreamWriter
+    reason: str
+) -> Result<(), StreamError> {
+    if !writer.active { return .Err(.NotLockedByWriter) }
+    let .Some(cur_id) = w.locked_writer_id else { return .Err(.NotLockedByWriter) }
+    if cur_id != writer.writer_id { return .Err(.NotLockedByWriter) }
+    if w.state is .Closed { return .Err(.Closed) }
+    w.state = .Errored
+    w.abort_reason = .Some(reason.clone())
+    w.error_reason = .Some(reason.clone())
+    w.pending_queue = []
+    w.pending_head = 0u64
+    w.pending_total_size = 0u64
+    .Ok(())
+}
+
+pub fn WritableStream.collect_bytes(w: WritableStream) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in w.written_chunks {
+        for b in c.bytes { out.push(b) }
+    }
+    out
+}
+
+pub fn WritableStream.collect_text(w: WritableStream) -> str {
+    let raw = w.collect_bytes()
+    let dec = TextDecoder.utf8()
+    dec.decode(raw.view_of()) ?? ""
+}
+
+// =========================================================================
+// TransformStream, pipe_to, and pipe_through with Backpressure
+// =========================================================================
+
+pub struct TransformStream {
+    pub readable: ReadableStream
+    pub writable: WritableStream
+    pub flushed_cursor: u64 = 0u64
+}
+
+pub fn TransformStream.new(writable_hwm: u64, readable_hwm: u64) -> TransformStream {
+    TransformStream {
+        readable: ReadableStream.new(readable_hwm)
+        writable: WritableStream.new(writable_hwm)
+        flushed_cursor: 0u64
+    }
+}
+
+pub fn TransformStream.with_strategies(
+    writable_strategy: QueuingStrategy
+    readable_strategy: QueuingStrategy
+) -> TransformStream {
+    TransformStream {
+        readable: ReadableStream.with_strategy(readable_strategy)
+        writable: WritableStream.with_strategy(writable_strategy)
+        flushed_cursor: 0u64
+    }
+}
+
+/// Pump pending chunks from `ts.writable` through `transform` into `ts.readable`,
+/// pausing whenever `ts.readable.desired_size()` reaches `<= 0` (backpressure).
+/// Automatically closes `ts.readable` once `ts.writable` is `.Closed` and all chunks are transformed.
+pub fn TransformStream.pump_with(
+    mut ts: TransformStream
+    transform: (StreamChunk) -> Vec<StreamChunk>
+) -> Result<u64, StreamError> {
+    if ts.writable.state is .Errored {
+        let reason = match ts.writable.error_reason { .Some(r) => r.clone(), .None => "TransformWritableError" }
+        ts.readable.error(reason)
+        return .Err(.Errored)
+    }
+    let pumped: u64 = 0u64
+
+    // First drain any already-flushed untransformed chunks (e.g. flushed when writable closed)
+    while ts.flushed_cursor < ts.writable.written_chunks.len() {
+        if ts.readable.is_backpressured() {
+            break
+        }
+        let in_chunk = ts.writable.written_chunks[ts.flushed_cursor].clone_chunk()
+        ts.flushed_cursor += 1u64
+        let out_chunks = transform(in_chunk)
+        for oc in out_chunks {
+            let _ = match ts.readable.enqueue(oc) {
+                .Ok(_) => ()
+                .Err(e) => return .Err(e)
+            }
+        }
+        pumped += 1u64
+    }
+
+    // Next drain pending writable queue chunks one by one
+    while ts.writable.pending_len() > 0u64 {
+        if ts.readable.is_backpressured() {
+            break
+        }
+        let .Some(in_chunk) = ts.writable.flush_one() else { break }
+        ts.flushed_cursor = ts.writable.written_chunks.len()
+        let out_chunks = transform(in_chunk)
+        for oc in out_chunks {
+            let _ = match ts.readable.enqueue(oc) {
+                .Ok(_) => ()
+                .Err(e) => return .Err(e)
+            }
+        }
+        pumped += 1u64
+    }
+
+    // Close readable side only once writable is closed AND every chunk has been transformed
+    if ts.writable.state is .Closed
+        && ts.writable.pending_len() == 0u64
+        && ts.flushed_cursor >= ts.writable.written_chunks.len()
+    {
+        if !ts.readable.close_requested && ts.readable.state is .Readable {
+            let _ = ts.readable.close()
+        }
+    }
+    .Ok(pumped)
+}
+
+/// Identity pass-through pump from `ts.writable` into `ts.readable` honoring backpressure.
+pub fn TransformStream.pump_identity(mut ts: TransformStream) -> Result<u64, StreamError> {
+    ts.pump_with(|c| {
+        let out: Vec<StreamChunk> = []
+        out.push(c.clone_chunk())
+        out
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub struct PipeOptions {
+    pub prevent_close: bool = false
+    pub prevent_abort: bool = false
+    pub prevent_cancel: bool = false
+    pub respect_backpressure: bool = true
+}
+
+pub fn PipeOptions.default() -> PipeOptions {
+    PipeOptions {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct PipeReport {
+    pub chunks_piped: u64 = 0u64
+    pub bytes_piped: u64 = 0u64
+    pub paused_by_backpressure: bool = false
+    pub completed: bool = false
+}
+
+/// WHATWG Streams `ReadableStream.pipeTo(dest, options)` with `desired_size` backpressure.
+/// Stops cleanly (`report.paused_by_backpressure == true`) when `dest.desired_size() <= 0` so the
+/// caller can flush `dest` and resume piping. Always releases locks before returning.
+pub fn ReadableStream.pipe_to(
+    mut src: ReadableStream
+    mut dest: WritableStream
+    options: PipeOptions
+) -> Result<PipeReport, StreamError> {
+    if src.is_locked() || dest.is_locked() {
+        return .Err(.Locked)
+    }
+
+    let reader = match src.get_reader() {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let writer = match dest.get_writer() {
+        .Ok(w) => w
+        .Err(e) => {
+            let _ = src.release_lock(mut reader)
+            return .Err(e)
+        }
+    }
+
+    // Handle pre-errored destination
+    if dest.state is .Errored {
+        if !options.prevent_cancel {
+            let reason = match dest.error_reason { .Some(r) => r.clone(), .None => "DestinationErrored" }
+            let _ = src.cancel_with_reader(reader, reason)
+        }
+        let _ = src.release_lock(mut reader)
+        let _ = dest.release_lock(mut writer)
+        return .Err(.Errored)
+    }
+
+    let report = PipeReport {}
+
+    while true {
+        if options.respect_backpressure && dest.is_backpressured() {
+            report.paused_by_backpressure = true
+            break
+        }
+        let read_res = match src.read(reader) {
+            .Ok(rr) => rr
+            .Err(e) => {
+                if !options.prevent_abort {
+                    let reason = match src.error_reason { .Some(r) => r.clone(), .None => "SourceErrored" }
+                    let _ = dest.abort_with_writer(writer, reason)
+                }
+                let _ = src.release_lock(mut reader)
+                let _ = dest.release_lock(mut writer)
+                return .Err(e)
+            }
+        }
+        match read_res {
+            .Value { chunk } => {
+                let blen = chunk.len()
+                let _ = match dest.write(writer, chunk) {
+                    .Ok(_) => ()
+                    .Err(e) => {
+                        if !options.prevent_cancel {
+                            let _ = src.cancel_with_reader(reader, "WriteFailed")
+                        }
+                        let _ = src.release_lock(mut reader)
+                        let _ = dest.release_lock(mut writer)
+                        return .Err(e)
+                    }
+                }
+                report.chunks_piped += 1u64
+                report.bytes_piped += blen
+            }
+            .Done => {
+                if !options.prevent_close && dest.state is .Writable {
+                    let _ = dest.close(writer)
+                }
+                report.completed = true
+                break
+            }
+            .Pending => {
+                break
+            }
+        }
+    }
+
+    let _ = src.release_lock(mut reader)
+    let _ = dest.release_lock(mut writer)
+    .Ok(report)
+}
+
+/// WHATWG Streams `ReadableStream.pipeThrough(transform_stream, options)`:
+/// pipes `src` into `transform_stream.writable` and pumps transformed chunks into `transform_stream.readable`,
+/// honoring backpressure on both the writable and readable sides.
+pub fn ReadableStream.pipe_through(
+    mut src: ReadableStream
+    mut transform_stream: TransformStream
+    options: PipeOptions
+    transform: (StreamChunk) -> Vec<StreamChunk>
+) -> Result<PipeReport, StreamError> {
+    let report = PipeReport {}
+    while true {
+        let step_opts = PipeOptions {
+            prevent_close: true
+            prevent_abort: options.prevent_abort
+            prevent_cancel: options.prevent_cancel
+            respect_backpressure: options.respect_backpressure
+        }
+        let step = match src.pipe_to(mut transform_stream.writable, step_opts) {
+            .Ok(r) => r
+            .Err(e) => {
+                if !options.prevent_abort {
+                    let reason = match src.error_reason { .Some(r) => r.clone(), .None => "PipeThroughError" }
+                    transform_stream.readable.error(reason)
+                }
+                return .Err(e)
+            }
+        }
+        report.chunks_piped += step.chunks_piped
+        report.bytes_piped += step.bytes_piped
+
+        let pumped = match transform_stream.pump_with(transform) {
+            .Ok(n) => n
+            .Err(e) => return .Err(e)
+        }
+
+        if step.completed {
+            if !options.prevent_close && transform_stream.writable.state is .Writable {
+                if transform_stream.writable.get_writer() is .Ok(w) {
+                    let writer = w
+                    let _ = transform_stream.writable.close(writer)
+                    let _ = transform_stream.writable.release_lock(mut writer)
+                }
+                let _ = transform_stream.pump_with(transform)
+            }
+            report.completed = true
+            break
+        }
+
+        if step.paused_by_backpressure && pumped == 0u64 {
+            report.paused_by_backpressure = true
+            break
+        }
+        if step.chunks_piped == 0u64 && pumped == 0u64 {
+            break
+        }
+    }
+    .Ok(report)
+}
+
+/// Identity pass-through `pipe_through` convenience wrapper.
+pub fn ReadableStream.pipe_through_identity(
+    mut src: ReadableStream
+    mut transform_stream: TransformStream
+    options: PipeOptions
+) -> Result<PipeReport, StreamError> {
+    src.pipe_through(mut transform_stream, options, |c| {
+        let out: Vec<StreamChunk> = []
+        out.push(c.clone_chunk())
+        out
+    })
+}
