@@ -37,16 +37,30 @@ priv fn apply_js_mutations(mut doc: crimson.dom.Document, move title: str, muts:
     cur_title
 }
 
-/// Build a full laid-out `Page` from HTML source and optional external CSS stylesheets.
-pub fn Page.load_html(url: str, html_src: str, external_css: Vec<str>, viewport_w: f32, viewport_h: f32) -> Page {
+/// Build a full laid-out `Page` from HTML, external CSS, external scripts, and TrueType `fonts`.
+pub fn Page.load_full(
+    url: str
+    html_src: str
+    external_css: Vec<str>
+    external_js: Vec<str>
+    fonts: crimson.font.FontSet
+    viewport_w: f32
+    viewport_h: f32
+) -> Page {
     let doc = crimson.html.parse(html_src)
     doc.base_url = url.clone()
     let title = doc.title()
     if title.is_empty() { title = url.clone() }
 
-    // Execute inline <script> elements and apply resulting DOM mutations
+    // Execute external + inline <script> elements and apply resulting DOM mutations
     let console_logs: Vec<str> = []
     let js_errors: Vec<str> = []
+    for sc in external_js {
+        let res = crimson.js.eval(sc)
+        for line in res.logs { console_logs.push(line.clone()) }
+        if res.error is .Some(err) { js_errors.push(err.clone()) }
+        title = apply_js_mutations(mut doc, move title, res.mutations)
+    }
     let scripts = doc.extract_inline_scripts()
     for sc in scripts {
         let res = crimson.js.eval(sc)
@@ -69,8 +83,8 @@ pub fn Page.load_html(url: str, html_src: str, external_css: Vec<str>, viewport_
         sheets.push(crimson.css.parse_stylesheet(css_txt))
     }
 
-    let styles = crimson.css.compute_styles(doc, sheets)
-    let layout = crimson.layout.layout_document(doc, styles, viewport_w, viewport_h)
+    let styles = crimson.css.compute_styles_vp(doc, sheets, viewport_w, viewport_h)
+    let layout = crimson.layout.layout_document_with_fonts(doc, styles, fonts, viewport_w, viewport_h)
     Page {
         url: url.clone()
         title
@@ -86,8 +100,14 @@ pub fn Page.load_html(url: str, html_src: str, external_css: Vec<str>, viewport_
     }
 }
 
-/// Load a built-in `about:*` page (`about:crimson`, `about:test`, or fallback `about:blank`).
-pub fn Page.load_about(url: str, viewport_w: f32, viewport_h: f32) -> Page {
+/// Build a full laid-out `Page` from HTML source and optional external CSS stylesheets.
+pub fn Page.load_html(url: str, html_src: str, external_css: Vec<str>, viewport_w: f32, viewport_h: f32) -> Page {
+    let empty_fonts = crimson.font.FontSet.empty()
+    Page.load_full(url, html_src, external_css, [], empty_fonts, viewport_w, viewport_h)
+}
+
+/// Load a built-in `about:*` page with TrueType `fonts`.
+pub fn Page.load_about_with_fonts(url: str, fonts: crimson.font.FontSet, viewport_w: f32, viewport_h: f32) -> Page {
     let html_src = if url == "about:test" {
         about_test_html()
     } else if url == "about:blank" {
@@ -95,7 +115,32 @@ pub fn Page.load_about(url: str, viewport_w: f32, viewport_h: f32) -> Page {
     } else {
         about_crimson_html()
     }
-    Page.load_html(url, html_src, [], viewport_w, viewport_h)
+    Page.load_full(url, html_src, [], [], fonts, viewport_w, viewport_h)
+}
+
+/// Load a built-in `about:*` page (`about:crimson`, `about:test`, or fallback `about:blank`).
+pub fn Page.load_about(url: str, viewport_w: f32, viewport_h: f32) -> Page {
+    let empty_fonts = crimson.font.FontSet.empty()
+    Page.load_about_with_fonts(url, empty_fonts, viewport_w, viewport_h)
+}
+
+/// Extract relative/absolute script URLs referenced by `<script src="...">`.
+pub fn Page.script_urls(page: Page) -> Vec<str> {
+    let out: Vec<str> = []
+    let base_opt = crimson.core.Url.parse(page.url)
+    let scripts = page.doc.find_all_tag("script")
+    for sid in scripts {
+        if page.doc.get_attr(sid, "src") is .Some(src_val) {
+            if base_opt is .Some(base) {
+                if crimson.core.Url.resolve(base, src_val) is .Some(resolved) {
+                    out.push(crimson.core.Url.to_string(resolved))
+                }
+            } else {
+                out.push(src_val)
+            }
+        }
+    }
+    out
 }
 
 /// Extract relative/absolute stylesheet URLs referenced by `<link rel="stylesheet" href="...">`.
@@ -120,13 +165,19 @@ pub fn Page.stylesheet_urls(page: Page) -> Vec<str> {
     out
 }
 
-pub fn Page.resize(mut page: Page, w: f32, h: f32) {
+pub fn Page.resize_with_fonts(mut page: Page, w: f32, h: f32, fonts: crimson.font.FontSet) {
     if w < 32.0 || h < 32.0 { return }
     page.viewport_w = w
     page.viewport_h = h
-    page.layout = crimson.layout.layout_document(page.doc, page.styles, w, h)
+    page.styles = crimson.css.compute_styles_vp(page.doc, page.sheets, w, h)
+    page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, w, h)
     let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
     page.scroll_y = crimson.core.clamp_f32(page.scroll_y, 0.0, max_scroll)
+}
+
+pub fn Page.resize(mut page: Page, w: f32, h: f32) {
+    let empty_fonts = crimson.font.FontSet.empty()
+    page.resize_with_fonts(w, h, empty_fonts)
 }
 
 pub fn Page.scroll_by(mut page: Page, dy: f32) {
@@ -134,18 +185,31 @@ pub fn Page.scroll_by(mut page: Page, dy: f32) {
     page.scroll_y = crimson.core.clamp_f32(page.scroll_y + dy, 0.0, max_scroll)
 }
 
-/// Render the current viewport into a portable RGBA8 `Framebuffer`.
-pub fn Page.render(page: Page) -> crimson.paint.Framebuffer {
+priv fn page_canvas_bg(page: Page) -> crimson.core.Color {
+    if page.doc.find_first_tag("body") is .Some(bid) {
+        let bst = page.styles.get(bid)
+        if !bst.bg_color.is_transparent() { return bst.bg_color }
+    }
+    if page.doc.find_first_tag("html") is .Some(hid) {
+        let hst = page.styles.get(hid)
+        if !hst.bg_color.is_transparent() { return hst.bg_color }
+    }
+    crimson.core.Color.white()
+}
+
+/// Render the current viewport at HiDPI `scale` using anti-aliased TrueType `fonts`.
+pub fn Page.render_scaled(page: Page, scale: f32, mut fonts: crimson.font.FontSet) -> crimson.paint.Framebuffer {
     let w = crimson.core.max_f32(1.0, page.viewport_w).to_u32()
     let h = crimson.core.max_f32(1.0, page.viewport_h).to_u32()
-    let bg = if page.doc.find_first_tag("body") is .Some(bid) {
-        let bst = page.styles.get(bid)
-        if bst.bg_color.is_transparent() { crimson.core.Color.white() } else { bst.bg_color }
-    } else {
-        crimson.core.Color.white()
-    }
+    let bg = page_canvas_bg(page)
     let dl = crimson.paint.build_display_list(page.layout, page.scroll_y)
-    crimson.paint.rasterize(dl, w, h, bg)
+    crimson.paint.rasterize_scaled(dl, w, h, scale, bg, mut fonts)
+}
+
+/// Render the current viewport at 1x scale into a portable RGBA8 `Framebuffer`.
+pub fn Page.render(page: Page) -> crimson.paint.Framebuffer {
+    let empty_fonts = crimson.font.FontSet.empty()
+    page.render_scaled(1.0, mut empty_fonts)
 }
 
 /// Hit-test viewport coordinates `(vx, vy)` and resolve any enclosing `<a href>` against `page.url`.

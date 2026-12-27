@@ -1,0 +1,409 @@
+/// Analytical anti-aliased quadratic Bézier scanline rasterizer and glyph bitmap cache (`crimson.font`).
+namespace crimson.font
+
+pub struct GlyphBitmap {
+    pub w: u32
+    pub h: u32
+    pub offset_x: i32
+    pub offset_y: i32
+    pub advance_px: f32
+    pub alpha: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv struct Edge {
+    x0: f32
+    y0: f32
+    x1: f32
+    y1: f32
+    dir: i32
+}
+
+priv fn push_edge(mut edges: Vec<Edge>, ax: f32, ay: f32, bx: f32, by: f32) {
+    let dy = by - ay
+    if dy > -0.0001 && dy < 0.0001 { return }
+    if ay < by {
+        edges.push(Edge { x0: ax, y0: ay, x1: bx, y1: by, dir: 1 })
+    } else {
+        edges.push(Edge { x0: bx, y0: by, x1: ax, y1: ay, dir: -1 })
+    }
+}
+
+priv fn flatten_quad(mut edges: Vec<Edge>, x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32) {
+    // 6-segment uniform subdivision of quadratic Bézier — sub-0.05px accuracy at web font sizes
+    let steps: u64 = 6u64
+    let px = x0
+    let py = y0
+    for i in 1..=steps {
+        let t = i.to_f32() / steps.to_f32()
+        let mt = 1.0 - t
+        let nx = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1
+        let ny = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1
+        push_edge(mut edges, px, py, nx, ny)
+        px = nx
+        py = ny
+    }
+}
+
+priv fn contour_to_edges(c: Contour, scale: f32, shift_x: f32, shift_y: f32, italic_shear: f32, mut edges: Vec<Edge>) {
+    let n = c.points.len()
+    if n < 2u64 { return }
+
+    // Map font coordinates (Y-up) into pixel coordinates (Y-down)
+    let pts: Vec<CurvePoint> = Vec.with_capacity<CurvePoint>(n)
+    for p in c.points {
+        let sx = p.x * scale + p.y * scale * italic_shear - shift_x
+        let sy = shift_y - p.y * scale
+        pts.push(CurvePoint { x: sx, y: sy, on_curve: p.on_curve })
+    }
+
+    // Find starting on-curve point (or synthetic midpoint between pts[n-1] and pts[0])
+    let start_idx: u64 = 0u64
+    let cur_x: f32 = 0.0
+    let cur_y: f32 = 0.0
+    if pts[0u64].on_curve {
+        cur_x = pts[0u64].x
+        cur_y = pts[0u64].y
+        start_idx = 1u64
+    } else if pts[n - 1u64].on_curve {
+        cur_x = pts[n - 1u64].x
+        cur_y = pts[n - 1u64].y
+        start_idx = 0u64
+    } else {
+        cur_x = (pts[n - 1u64].x + pts[0u64].x) * 0.5
+        cur_y = (pts[n - 1u64].y + pts[0u64].y) * 0.5
+        start_idx = 0u64
+    }
+    let first_x = cur_x
+    let first_y = cur_y
+
+    let i = start_idx
+    let count: u64 = 0u64
+    let limit = if pts[0u64].on_curve { n - 1u64 } else { n }
+    while count < limit {
+        let p = pts[i % n]
+        if p.on_curve {
+            push_edge(mut edges, cur_x, cur_y, p.x, p.y)
+            cur_x = p.x
+            cur_y = p.y
+            i += 1u64
+            count += 1u64
+        } else {
+            let next_p = pts[(i + 1u64) % n]
+            if next_p.on_curve {
+                flatten_quad(mut edges, cur_x, cur_y, p.x, p.y, next_p.x, next_p.y)
+                cur_x = next_p.x
+                cur_y = next_p.y
+                i += 2u64
+                count += 2u64
+            } else {
+                let mx = (p.x + next_p.x) * 0.5
+                let my = (p.y + next_p.y) * 0.5
+                flatten_quad(mut edges, cur_x, cur_y, p.x, p.y, mx, my)
+                cur_x = mx
+                cur_y = my
+                i += 1u64
+                count += 1u64
+            }
+        }
+    }
+    push_edge(mut edges, cur_x, cur_y, first_x, first_y)
+}
+
+@derive(Copy, Eq, Show)
+priv struct Cross {
+    x: f32
+    dir: i32
+}
+
+priv fn sort_crossings(mut xs: Vec<Cross>) {
+    // Insertion sort (typical scanline has 2..8 crossings)
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64].x > key.x {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RasterStyle {
+    pub fake_bold: bool = false
+    pub fake_italic: bool = false
+}
+
+/// Rasterize Unicode code point `cp` at physical pixel height `size_px` with 4x vertical supersampling
+/// and exact horizontal fractional coverage anti-aliasing (non-zero winding rule).
+pub fn FontFace.rasterize_glyph(face: FontFace, cp: u32, size_px: f32, style: RasterStyle) -> GlyphBitmap {
+    let fake_bold = style.fake_bold
+    let fake_italic = style.fake_italic
+    let gid = face.glyph_id(cp)
+    let adv = face.advance_px_for_gid(gid, size_px)
+    let .Some(outline) = face.glyph_outline(gid) else {
+        return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
+    }
+    let scale = face.scale_for_px(size_px)
+    let shear: f32 = if fake_italic { 0.2 } else { 0.0 }
+
+    let raw_x0 = outline.x_min.to_f32() * scale
+    let raw_x1 = outline.x_max.to_f32() * scale + (if fake_italic { outline.y_max.to_f32() * scale * shear } else { 0.0 })
+    let raw_y0 = -outline.y_max.to_f32() * scale
+    let raw_y1 = -outline.y_min.to_f32() * scale
+
+    let ix0 = (raw_x0 - 1.5).to_i64()
+    let iy0 = (raw_y0 - 1.5).to_i64()
+    let ix1 = (raw_x1 + 2.5).to_i64()
+    let iy1 = (raw_y1 + 2.5).to_i64()
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
+    }
+    let w = (ix1 - ix0).to_u64()
+    let h = (iy1 - iy0).to_u64()
+    if w > 512u64 || h > 512u64 {
+        return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
+    }
+
+    let shift_x = ix0.to_f32()
+    let shift_y = -iy0.to_f32()
+
+    let edges: Vec<Edge> = []
+    for c in outline.contours {
+        contour_to_edges(c, scale, shift_x, shift_y, shear, mut edges)
+    }
+
+    let alpha: Vec<u8> = Vec.filled<u8>(w * h, 0u8)
+    let cov: Vec<f32> = Vec.filled<f32>(w, 0.0)
+    let crossings: Vec<Cross> = []
+
+    for py in 0..h {
+        for x in 0..w { cov[x] = 0.0 }
+        // 4 vertical sub-rows per pixel row
+        for sub in 0..4u64 {
+            let sy = py.to_f32() + (sub.to_f32() + 0.5) * 0.25
+            crossings.clear()
+            for e in edges {
+                if sy >= e.y0 && sy < e.y1 {
+                    let t = (sy - e.y0) / (e.y1 - e.y0)
+                    let cx = e.x0 + t * (e.x1 - e.x0)
+                    crossings.push(Cross { x: cx, dir: e.dir })
+                }
+            }
+            if crossings.len() < 2u64 { continue }
+            sort_crossings(mut crossings)
+            let winding: i32 = 0
+            let cn = crossings.len()
+            for ci in 0..cn {
+                let prev_w = winding
+                winding += crossings[ci].dir
+                if prev_w != 0 && ci > 0u64 {
+                    let span_l = crossings[ci - 1u64].x
+                    let span_r = crossings[ci].x
+                    if span_r > span_l {
+                        let px_start = if span_l < 0.0 { 0u64 } else { span_l.to_u64() }
+                        let px_end = if span_r < 0.0 { 0u64 } else { span_r.to_u64() + 1u64 }
+                        let capped_end = if px_end > w { w } else { px_end }
+                        let px = px_start
+                        while px < capped_end {
+                            let pl = px.to_f32()
+                            let pr = pl + 1.0
+                            let ol = if span_l > pl { span_l } else { pl }
+                            let or_x = if span_r < pr { span_r } else { pr }
+                            if or_x > ol {
+                                cov[px] += (or_x - ol) * 0.25
+                            }
+                            px += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        let row_off = py * w
+        for x in 0..w {
+            let cval = crimson.core.clamp_f32(cov[x], 0.0, 1.0)
+            let a = (cval * 255.0 + 0.5).to_u8()
+            alpha[row_off + x] = a
+        }
+    }
+
+    // Optional synthetic bold (1px horizontal dilation when no native bold face is loaded)
+    if fake_bold && w > 1u64 {
+        for py in 0..h {
+            let row_off = py * w
+            let x = w - 1u64
+            while x > 0u64 {
+                let prev = alpha[row_off + x - 1u64]
+                if prev > alpha[row_off + x] { alpha[row_off + x] = prev }
+                x -= 1u64
+            }
+        }
+    }
+
+    GlyphBitmap {
+        w: w.to_u32()
+        h: h.to_u32()
+        offset_x: ix0.to_i32()
+        offset_y: iy0.to_i32()
+        advance_px: adv + (if fake_bold { 0.8 } else { 0.0 })
+        alpha: move alpha
+    }
+}
+
+/// Collection of parsed TrueType faces (Regular, Bold, Italic, Monospace) plus a fast glyph bitmap cache.
+pub struct FontSet {
+    pub regular: Option<FontFace>
+    pub bold: Option<FontFace>
+    pub italic: Option<FontFace>
+    pub mono: Option<FontFace>
+    pub cache_keys: Vec<u64>
+    pub cache_vals: Vec<GlyphBitmap>
+}
+
+pub fn FontSet.empty() -> FontSet {
+    FontSet {
+        regular: .None
+        bold: .None
+        italic: .None
+        mono: .None
+        cache_keys: []
+        cache_vals: []
+    }
+}
+
+pub fn FontSet.has_fonts(fs: FontSet) -> bool {
+    fs.regular.is_some()
+}
+
+pub fn FontSet.load_regular(mut fs: FontSet, bytes: [u8]) -> bool {
+    if FontFace.parse(bytes) is .Some(face) {
+        fs.regular = .Some(move face)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn FontSet.load_bold(mut fs: FontSet, bytes: [u8]) -> bool {
+    if FontFace.parse(bytes) is .Some(face) {
+        fs.bold = .Some(move face)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn FontSet.load_italic(mut fs: FontSet, bytes: [u8]) -> bool {
+    if FontFace.parse(bytes) is .Some(face) {
+        fs.italic = .Some(move face)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn FontSet.load_mono(mut fs: FontSet, bytes: [u8]) -> bool {
+    if FontFace.parse(bytes) is .Some(face) {
+        fs.mono = .Some(move face)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn FontSet.glyph_advance_px(fs: FontSet, cp: u32, spec: crimson.core.FontSpec) -> f32 {
+    if spec.monospace {
+        if fs.mono is .Some(f) { return f.advance_px(cp, spec.size_px) }
+    }
+    if spec.bold {
+        if fs.bold is .Some(f) { return f.advance_px(cp, spec.size_px) }
+        if fs.regular is .Some(f) { return f.advance_px(cp, spec.size_px) + 0.5 }
+    }
+    if spec.italic {
+        if fs.italic is .Some(f) { return f.advance_px(cp, spec.size_px) }
+    }
+    if fs.regular is .Some(f) {
+        return f.advance_px(cp, spec.size_px)
+    }
+    crimson.core.glyph_advance_px(cp, spec)
+}
+
+pub fn FontSet.line_height_px(fs: FontSet, spec: crimson.core.FontSpec) -> f32 {
+    if spec.monospace {
+        if fs.mono is .Some(f) { return f.line_height_px(spec.size_px) }
+    }
+    if fs.regular is .Some(f) {
+        return f.line_height_px(spec.size_px)
+    }
+    crimson.core.line_height_px(spec)
+}
+
+pub fn FontSet.ascent_px(fs: FontSet, spec: crimson.core.FontSpec) -> f32 {
+    if spec.monospace {
+        if fs.mono is .Some(f) { return f.ascent_px(spec.size_px) }
+    }
+    if fs.regular is .Some(f) {
+        return f.ascent_px(spec.size_px)
+    }
+    spec.size_px * 0.82
+}
+
+pub fn FontSet.measure_text(fs: FontSet, text: str, spec: crimson.core.FontSpec) -> crimson.core.TextMetrics {
+    if !fs.has_fonts() {
+        return crimson.core.measure_text(text, spec)
+    }
+    let w: f32 = 0.0
+    for cp in text.chars() {
+        w += fs.glyph_advance_px(cp, spec)
+    }
+    let lh = fs.line_height_px(spec)
+    let asc = fs.ascent_px(spec)
+    crimson.core.TextMetrics {
+        width: w
+        height: lh
+        ascent: asc
+        descent: crimson.core.max_f32(2.0, lh - asc)
+    }
+}
+
+/// Look up or rasterize a cached anti-aliased glyph bitmap at `phys_size_px` (CSS size * dpi_scale).
+/// Returns the cache slot index inside `fs.cache_vals`.
+pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32) -> Option<u64> {
+    if !fs.has_fonts() { return .None }
+    let style_bits: u64 = (if spec.monospace { 4u64 } else { 0u64 })
+        | (if spec.bold { 2u64 } else { 0u64 })
+        | (if spec.italic { 1u64 } else { 0u64 })
+    let sz_q = (phys_size_px * 2.0 + 0.5).to_u64()
+    let key = (style_bits << 56u64) | ((sz_q & 0xFFFFu64) << 32u64) | cp.to_u64()
+
+    let cn = fs.cache_keys.len()
+    for i in 0..cn {
+        if fs.cache_keys[i] == key {
+            return .Some(i)
+        }
+    }
+
+    let bmp = if spec.monospace && fs.mono is .Some(f) {
+        f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: spec.italic })
+    } else if spec.bold && fs.bold is .Some(f) {
+        f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: false, fake_italic: spec.italic })
+    } else if spec.italic && fs.italic is .Some(f) {
+        f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: false })
+    } else if fs.regular is .Some(f) {
+        f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: spec.italic })
+    } else {
+        return .None
+    }
+
+    // Cap cache size to 4096 glyphs to bound memory
+    if fs.cache_keys.len() >= 4096u64 {
+        fs.cache_keys.clear()
+        fs.cache_vals.clear()
+    }
+    let idx = fs.cache_vals.len()
+    fs.cache_keys.push(key)
+    fs.cache_vals.push(move bmp)
+    .Some(idx)
+}
