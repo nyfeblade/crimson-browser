@@ -1,0 +1,883 @@
+/// Persistent live `JsSession` runtime for browser pages: persistent heap & global scope,
+/// live DOM state snapshots & reads (`textContent`, `value`, `classList`, `getAttribute`),
+/// DOM event listeners (`addEventListener`/`dispatch_event`), timers (`setTimeout`,
+/// `clearTimeout`, `setInterval`, `requestAnimationFrame`, `tick_timers`), and persistent
+/// `localStorage` — zero unsafe, `caps: []`.
+namespace crimson.js
+
+priv struct EventListenerEntry {
+    target_id: str
+    event_type: str
+    callback: JsVal
+    once: bool
+}
+
+priv struct TimerEntry {
+    id: u64
+    callback: JsVal
+    args: Vec<JsVal>
+    due_ms: u64
+    interval_ms: u64
+    is_raf: bool
+    cancelled: bool
+}
+
+/// Persistent JavaScript execution session for a live browser document.
+/// Retains heap objects, global bindings, closures, DOM state snapshots, registered
+/// event listeners, queued timers, and `localStorage` across `eval`, `dispatch_event`,
+/// and `tick_timers` calls.
+pub struct JsSession {
+    vm: Vm
+}
+
+// ============================================================================
+// Live DOM State Helpers
+// ============================================================================
+
+priv fn parse_class_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && crimson.core.is_ascii_whitespace(raw.byte(i)) { i += 1u64 }
+        let start = i
+        while i < n && !crimson.core.is_ascii_whitespace(raw.byte(i)) { i += 1u64 }
+        if i > start {
+            let tok = raw[start..i].clone()
+            let exists = for existing in out {
+                if existing == tok { break true }
+            } else {
+                false
+            }
+            if !exists { out.push(tok) }
+        }
+    }
+    out
+}
+
+priv fn join_class_tokens(tokens: Vec<str>) -> str {
+    let out = ""
+    for i in 0..tokens.len() {
+        if i > 0u64 { out.push(" ") }
+        out.push(tokens[i])
+    }
+    out
+}
+
+priv fn vm_dom_get_classes(vm: Vm, element_id: str) -> Vec<str> {
+    if vm.dom_classes.get_view_str(element_id) is .Some(list) {
+        let out: Vec<str> = []
+        for c in list { out.push(c.clone()) }
+        return out
+    }
+    []
+}
+
+priv fn vm_dom_has_class(vm: Vm, element_id: str, cls: str) -> bool {
+    if cls.is_empty() { return false }
+    if vm.dom_classes.get_view_str(element_id) is .Some(list) {
+        return for c in list {
+            if c == cls { break true }
+        } else {
+            false
+        }
+    }
+    false
+}
+
+priv fn vm_dom_add_class(mut vm: Vm, element_id: str, cls: str) -> bool {
+    if element_id.is_empty() || cls.is_empty() { return false }
+    let list = vm_dom_get_classes(vm, element_id)
+    let exists = for c in list {
+        if c == cls { break true }
+    } else {
+        false
+    }
+    if exists { return false }
+    list.push(cls.clone())
+    vm.dom_classes.insert(element_id.clone(), move list)
+    true
+}
+
+priv fn vm_dom_remove_class(mut vm: Vm, element_id: str, cls: str) -> bool {
+    if element_id.is_empty() || cls.is_empty() { return false }
+    let list = vm_dom_get_classes(vm, element_id)
+    let next: Vec<str> = []
+    let removed = false
+    for c in list {
+        if c == cls {
+            removed = true
+        } else {
+            next.push(c.clone())
+        }
+    }
+    vm.dom_classes.insert(element_id.clone(), move next)
+    removed
+}
+
+priv fn vm_dom_set_attr(mut vm: Vm, element_id: str, name: str, val: str) {
+    if element_id.is_empty() { return }
+    let pairs: Vec<(str, str)> = []
+    let updated = false
+    if vm.dom_attrs.get_view_str(element_id) is .Some(existing) {
+        for p in existing {
+            let (k, v) = p
+            if k == name {
+                pairs.push((name.clone(), val.clone()))
+                updated = true
+            } else {
+                pairs.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    if !updated {
+        pairs.push((name.clone(), val.clone()))
+    }
+    vm.dom_attrs.insert(element_id.clone(), move pairs)
+}
+
+priv fn vm_dom_get_attr(vm: Vm, element_id: str, name: str) -> Option<str> {
+    if element_id.is_empty() { return .None }
+    if name == "id" {
+        return .Some(element_id.clone())
+    }
+    if name == "class" {
+        if vm.dom_classes.get_view_str(element_id) is .Some(list) {
+            let out: Vec<str> = []
+            for c in list { out.push(c.clone()) }
+            return .Some(join_class_tokens(out))
+        }
+    }
+    if vm.dom_attrs.get_view_str(element_id) is .Some(existing) {
+        for p in existing {
+            let (k, v) = p
+            if k == name { return .Some(v.clone()) }
+        }
+    }
+    if name == "value" {
+        if vm.dom_values.get_view_str(element_id) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn vm_dom_remove_attr(mut vm: Vm, element_id: str, name: str) {
+    if element_id.is_empty() { return }
+    if vm.dom_attrs.get_view_str(element_id) is .Some(existing) {
+        let next: Vec<(str, str)> = []
+        for p in existing {
+            let (k, v) = p
+            if k != name { next.push((k.clone(), v.clone())) }
+        }
+        vm.dom_attrs.insert(element_id.clone(), move next)
+    }
+    if name == "class" {
+        vm.dom_classes.insert(element_id.clone(), [])
+    } else if name == "value" {
+        let _ = vm.dom_values.remove(element_id)
+    }
+}
+
+priv fn vm_dom_set_style(mut vm: Vm, element_id: str, css_prop: str, val: str) {
+    if element_id.is_empty() { return }
+    let pairs: Vec<(str, str)> = []
+    let updated = false
+    if vm.dom_styles.get_view_str(element_id) is .Some(existing) {
+        for p in existing {
+            let (k, v) = p
+            if k == css_prop {
+                pairs.push((css_prop.clone(), val.clone()))
+                updated = true
+            } else {
+                pairs.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    if !updated {
+        pairs.push((css_prop.clone(), val.clone()))
+    }
+    vm.dom_styles.insert(element_id.clone(), move pairs)
+}
+
+priv fn vm_dom_get_style(vm: Vm, element_id: str, css_prop: str) -> Option<str> {
+    if element_id.is_empty() { return .None }
+    if vm.dom_styles.get_view_str(element_id) is .Some(existing) {
+        for p in existing {
+            let (k, v) = p
+            if k == css_prop { return .Some(v.clone()) }
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Persistent `localStorage` Helpers
+// ============================================================================
+
+priv fn call_local_storage_method(mut vm: Vm, method: str, args: Vec<JsVal>) -> JsVal {
+    if method == "getItem" {
+        if args.is_empty() { return .Null }
+        let k = vm.heap.val_to_string(args[0u64])
+        if vm.local_storage.get_view_str(k) is .Some(v) {
+            return vm.heap.intern_str(v.to_owned())
+        }
+        return .Null
+    }
+    if method == "setItem" {
+        if args.len() < 2u64 { return .Undefined }
+        let k = vm.heap.val_to_string(args[0u64])
+        let v = vm.heap.val_to_string(args[1u64])
+        let existed = vm.local_storage.get_view_str(k).is_some()
+        vm.local_storage.insert(k.clone(), v)
+        if !existed {
+            vm.local_storage_keys.push(k)
+        }
+        return .Undefined
+    }
+    if method == "removeItem" {
+        if args.is_empty() { return .Undefined }
+        let k = vm.heap.val_to_string(args[0u64])
+        let _ = vm.local_storage.remove(k)
+        let next_keys: Vec<str> = []
+        for ek in vm.local_storage_keys {
+            if ek != k { next_keys.push(ek.clone()) }
+        }
+        vm.local_storage_keys = move next_keys
+        return .Undefined
+    }
+    if method == "clear" {
+        vm.local_storage = Map.new<str, str>()
+        vm.local_storage_keys.clear()
+        return .Undefined
+    }
+    if method == "key" {
+        if args.is_empty() { return .Null }
+        let idx_f = vm.heap.val_to_num(args[0u64])
+        if std.f64.is_nan(idx_f) || idx_f < 0.0 { return .Null }
+        let idx = std.f64.trunc(idx_f).to_u64()
+        if idx < vm.local_storage_keys.len() {
+            return vm.heap.intern_str(vm.local_storage_keys[idx].clone())
+        }
+        return .Null
+    }
+    .Undefined
+}
+
+// ============================================================================
+// Event Listener & Timer Helpers
+// ============================================================================
+
+priv fn vm_add_event_listener(mut vm: Vm, target_id: str, args: Vec<JsVal>) {
+    if args.len() < 2u64 { return }
+    let cb = args[1u64]
+    if !vm.heap.is_callable(cb) { return }
+    let ev_type = vm.heap.val_to_string(args[0u64])
+    let once = false
+    if args.len() >= 3u64 {
+        if args[2u64] is .Obj { id: opts_oid } && opts_oid.is_some() && opts_oid.index() < vm.heap.objects.len() {
+            once = vm.heap.is_truthy(vm.heap.get_prop(opts_oid, "once"))
+        }
+    }
+    // Deduplicate identical (target, type, callback) registrations per DOM spec
+    let dup = for e in vm.event_listeners {
+        if e.target_id == target_id && e.event_type == ev_type && JsHeap.strict_eq(e.callback, cb) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !dup {
+        vm.event_listeners.push(EventListenerEntry {
+            target_id: target_id.clone()
+            event_type: ev_type
+            callback: cb
+            once
+        })
+    }
+}
+
+priv fn vm_remove_event_listener(mut vm: Vm, target_id: str, args: Vec<JsVal>) {
+    if args.len() < 2u64 { return }
+    let ev_type = vm.heap.val_to_string(args[0u64])
+    let cb = args[1u64]
+    let next: Vec<EventListenerEntry> = []
+    for e in vm.event_listeners {
+        if !(e.target_id == target_id && e.event_type == ev_type && JsHeap.strict_eq(e.callback, cb)) {
+            next.push(EventListenerEntry {
+                target_id: e.target_id.clone()
+                event_type: e.event_type.clone()
+                callback: e.callback
+                once: e.once
+            })
+        }
+    }
+    vm.event_listeners = move next
+}
+
+priv fn call_set_timeout_impl(mut vm: Vm, args: Vec<JsVal>, is_interval: bool) -> JsVal {
+    if args.is_empty() || !vm.heap.is_callable(args[0u64]) {
+        return .Num { v: 0.0 }
+    }
+    let cb = args[0u64]
+    let delay_ms: u64 = 0u64
+    if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        let df = vm.heap.val_to_num(args[1u64])
+        if !std.f64.is_nan(df) && df > 0.0 {
+            if std.f64.is_infinite(df) {
+                delay_ms = 0u64
+            } else {
+                delay_ms = std.f64.trunc(df).to_u64()
+            }
+        }
+    }
+    let extra: Vec<JsVal> = []
+    for i in 2..args.len() { extra.push(args[i]) }
+    let tid = vm.next_timer_id
+    vm.next_timer_id += 1u64
+    let interval_ms: u64 = if is_interval {
+        if delay_ms == 0u64 { 1u64 } else { delay_ms }
+    } else {
+        0u64
+    }
+    vm.timers.push(TimerEntry {
+        id: tid
+        callback: cb
+        args: move extra
+        due_ms: vm.current_time_ms + delay_ms
+        interval_ms
+        is_raf: false
+        cancelled: false
+    })
+    .Num { v: tid.to_f64() }
+}
+
+priv fn call_request_anim_frame_impl(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() || !vm.heap.is_callable(args[0u64]) {
+        return .Num { v: 0.0 }
+    }
+    let tid = vm.next_timer_id
+    vm.next_timer_id += 1u64
+    vm.timers.push(TimerEntry {
+        id: tid
+        callback: args[0u64]
+        args: []
+        due_ms: vm.current_time_ms
+        interval_ms: 0u64
+        is_raf: true
+        cancelled: false
+    })
+    .Num { v: tid.to_f64() }
+}
+
+priv fn call_clear_timer_impl(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() { return .Undefined }
+    let id_f = vm.heap.val_to_num(args[0u64])
+    if std.f64.is_nan(id_f) || id_f < 1.0 || std.f64.is_infinite(id_f) {
+        return .Undefined
+    }
+    let tid = std.f64.trunc(id_f).to_u64()
+    for i in 0..vm.timers.len() {
+        if vm.timers[i].id == tid {
+            vm.timers[i].cancelled = true
+        }
+    }
+    vm.cancelled_in_tick.push(tid)
+    .Undefined
+}
+
+// ============================================================================
+// Incremental Script Compilation & Bytecode Remapping into Persistent VM
+// ============================================================================
+
+priv fn remap_str_id(id: u32, str_map: [u32]) -> u32 {
+    let idx = id.to_u64()
+    if idx < str_map.len() { str_map[idx] } else { id }
+}
+
+priv fn remap_js_val(v: JsVal, str_map: [u32], bi_map: [u32], chunk_base: u32) -> JsVal {
+    match v {
+        .Str { id } => .Str { id: remap_str_id(id, str_map) }
+        .BigInt { id } => {
+            let idx = id.to_u64()
+            .BigInt { id: if idx < bi_map.len() { bi_map[idx] } else { id } }
+        }
+        .Func { id } => .Func { id: id + chunk_base }
+        _ => v
+    }
+}
+
+priv fn remap_op(op: Op, str_map: [u32], chunk_base: u32) -> Op {
+    match op {
+        .LoadVar { name_id } => .LoadVar { name_id: remap_str_id(name_id, str_map) }
+        .StoreVar { name_id } => .StoreVar { name_id: remap_str_id(name_id, str_map) }
+        .DefineVar { name_id } => .DefineVar { name_id: remap_str_id(name_id, str_map) }
+        .GetProp { name_id } => .GetProp { name_id: remap_str_id(name_id, str_map) }
+        .SetProp { name_id } => .SetProp { name_id: remap_str_id(name_id, str_map) }
+        .CallMethod { name_id, argc } => .CallMethod { name_id: remap_str_id(name_id, str_map), argc }
+        .DefineVarHoist { name_id } => .DefineVarHoist { name_id: remap_str_id(name_id, str_map) }
+        .TypeOfVar { name_id } => .TypeOfVar { name_id: remap_str_id(name_id, str_map) }
+        .MakeClosure { fn_id } => .MakeClosure { fn_id: fn_id + chunk_base }
+        .DeleteProp { name_id } => .DeleteProp { name_id: remap_str_id(name_id, str_map) }
+        .CallMethodSpread { name_id } => .CallMethodSpread { name_id: remap_str_id(name_id, str_map) }
+        .SetPropNonEnum { name_id } => .SetPropNonEnum { name_id: remap_str_id(name_id, str_map) }
+        .NewRegExp { pat_id, flags_id } => .NewRegExp {
+            pat_id: remap_str_id(pat_id, str_map)
+            flags_id: remap_str_id(flags_id, str_map)
+        }
+        .DefineAccessor { name_id, is_setter, enumerable } => .DefineAccessor {
+            name_id: remap_str_id(name_id, str_map)
+            is_setter
+            enumerable
+        }
+        .DefinePrivateField { brand_id, name_id, is_method } => .DefinePrivateField {
+            brand_id
+            name_id: remap_str_id(name_id, str_map)
+            is_method
+        }
+        .DefinePrivateAccessor { brand_id, name_id, is_setter } => .DefinePrivateAccessor {
+            brand_id
+            name_id: remap_str_id(name_id, str_map)
+            is_setter
+        }
+        .GetPrivate { brand_id, name_id } => .GetPrivate { brand_id, name_id: remap_str_id(name_id, str_map) }
+        .SetPrivate { brand_id, name_id } => .SetPrivate { brand_id, name_id: remap_str_id(name_id, str_map) }
+        .HasPrivate { brand_id, name_id } => .HasPrivate { brand_id, name_id: remap_str_id(name_id, str_map) }
+        .CallPrivate { brand_id, name_id, argc } => .CallPrivate { brand_id, name_id: remap_str_id(name_id, str_map), argc }
+        .CallPrivateSpread { brand_id, name_id } => .CallPrivateSpread { brand_id, name_id: remap_str_id(name_id, str_map) }
+        .ThrowPrivateError { name_id } => .ThrowPrivateError { name_id: remap_str_id(name_id, str_map) }
+        _ => op
+    }
+}
+
+priv fn compile_and_append_script(mut vm: Vm, source: str) -> Result<u64, str> {
+    let tokens = tokenize(source)
+    let root_chunk = FnChunk { name: "<main>", params: [], code: [], consts: [], is_script: true }
+    let chunks: Vec<FnChunk> = []
+    chunks.push(move root_chunk)
+    let c = Compiler {
+        tokens: move tokens
+        pos: 0u64
+        heap: JsHeap.new()
+        chunks: move chunks
+        cur_chunk: 0u64
+        loops: []
+        loop_base: 0u64
+        scope_depth: 0u64
+        try_depth: 0u64
+        tmp_counter: vm.tmp_counter
+        next_brand_id: vm.next_brand_id
+        error: .None
+    }
+    compile_program(mut c)
+    if c.error is .Some(err_msg) {
+        return .Err(err_msg)
+    }
+    vm.next_brand_id = c.next_brand_id
+    vm.tmp_counter = c.tmp_counter
+
+    let str_map: Vec<u32> = []
+    for s in c.heap.strings {
+        let mapped = match vm.heap.intern_str(s) {
+            .Str { id } => id
+            _ => 0u32
+        }
+        str_map.push(mapped)
+    }
+    let bi_map: Vec<u32> = []
+    for bi in c.heap.bigints {
+        let mapped = match vm.heap.intern_bigint(bi) {
+            .BigInt { id } => id
+            _ => 0u32
+        }
+        bi_map.push(mapped)
+    }
+
+    let chunk_base = vm.chunks.len().to_u32()
+    for ch in c.chunks {
+        let new_code: Vec<Op> = []
+        for op in ch.code {
+            new_code.push(remap_op(op, str_map.view_of(), chunk_base))
+        }
+        let new_consts: Vec<JsVal> = []
+        for cv in ch.consts {
+            new_consts.push(remap_js_val(cv, str_map.view_of(), bi_map.view_of(), chunk_base))
+        }
+        let new_params: Vec<str> = []
+        for p in ch.params { new_params.push(p.clone()) }
+        let new_rest: Option<str> = if ch.rest_param is .Some(rp) { .Some(rp.clone()) } else { .None }
+        vm.chunks.push(FnChunk {
+            name: ch.name.clone()
+            params: move new_params
+            rest_param: move new_rest
+            code: move new_code
+            consts: move new_consts
+            is_arrow: ch.is_arrow
+            is_named_expr: ch.is_named_expr
+            is_async: ch.is_async
+            is_generator: ch.is_generator
+            is_script: ch.is_script
+        })
+    }
+    .Ok(chunk_base.to_u64())
+}
+
+priv fn clone_dom_mutation(m: DomMutation) -> DomMutation {
+    match m {
+        .SetTitle { title } => .SetTitle { title: title.clone() }
+        .SetTextById { element_id, text } => .SetTextById { element_id: element_id.clone(), text: text.clone() }
+        .SetAttrById { element_id, name, value } => .SetAttrById { element_id: element_id.clone(), name: name.clone(), value: value.clone() }
+        .SetHtmlById { element_id, html } => .SetHtmlById { element_id: element_id.clone(), html: html.clone() }
+        .AddClassById { element_id, class_name } => .AddClassById { element_id: element_id.clone(), class_name: class_name.clone() }
+        .RemoveClassById { element_id, class_name } => .RemoveClassById { element_id: element_id.clone(), class_name: class_name.clone() }
+        .SetStyleById { element_id, property, value } => .SetStyleById { element_id: element_id.clone(), property: property.clone(), value: value.clone() }
+        .AppendTextElement { parent_id, tag, id, text } => .AppendTextElement { parent_id: parent_id.clone(), tag: tag.clone(), id: id.clone(), text: text.clone() }
+    }
+}
+
+priv fn finish_turn_result(
+    mut vm: Vm
+    result_val: JsVal
+    move compile_err: Option<str>
+    gc_runs_before: u64
+    gc_reclaimed_before: u64
+) -> EvalResult {
+    let err = compile_err
+    if err.is_none() && vm.has_exception {
+        err = .Some("Uncaught ${vm_format_exception(vm, vm.exception_val)}")
+    }
+    vm.total_steps += vm.steps
+    let val_str = vm.heap.val_to_string(result_val)
+    let out_logs: Vec<str> = []
+    for l in vm.logs { out_logs.push(l.clone()) }
+    vm.logs.clear()
+    let out_muts: Vec<DomMutation> = []
+    for m in vm.mutations { out_muts.push(clone_dom_mutation(m)) }
+    vm.mutations.clear()
+    vm.has_exception = false
+    vm.exception_val = .Undefined
+    let live = vm.heap.live_object_count()
+    let gc_runs = vm.heap.gc_runs - gc_runs_before
+    let gc_reclaimed = vm.heap.gc_reclaimed - gc_reclaimed_before
+    EvalResult {
+        value: val_str
+        logs: move out_logs
+        mutations: move out_muts
+        error: move err
+        gc_runs
+        gc_reclaimed
+        live_objects: live
+    }
+}
+
+// ============================================================================
+// Public `JsSession` API
+// ============================================================================
+
+/// Create a fresh persistent JavaScript session with initialized ES2025 built-ins,
+/// DOM bridge, event listener registry, timer queue, and `localStorage`.
+pub fn JsSession.new() -> JsSession {
+    JsSession { vm: vm_new() }
+}
+
+/// Compile and evaluate `src` inside this persistent VM's heap and global scope,
+/// draining microtasks before returning the turn's `EvalResult`.
+pub fn JsSession.eval(mut sess: JsSession, src: str) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    let gc_runs_before = sess.vm.heap.gc_runs
+    let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
+
+    let script_chunk_id = match compile_and_append_script(mut sess.vm, src) {
+        .Ok(cid) => cid
+        .Err(err_msg) => {
+            return finish_turn_result(mut sess.vm, .Undefined, .Some(err_msg), gc_runs_before, gc_reclaimed_before)
+        }
+    }
+
+    let result_val = vm_exec_chunk_entry(mut sess.vm, script_chunk_id, 0u32, .Undefined, [], 0u64)
+    if !sess.vm.has_exception {
+        vm_drain_microtasks(mut sess.vm)
+    }
+    finish_turn_result(mut sess.vm, result_val, .None, gc_runs_before, gc_reclaimed_before)
+}
+
+/// Update a single live DOM property/attribute for `element_id` so subsequent JS reads
+/// (`textContent`, `value`, `classList`, `getAttribute`, `innerHTML`) observe fresh DOM state.
+pub fn JsSession.set_dom_value(mut sess: JsSession, element_id: str, prop: str, val: str) {
+    if element_id == "document" && prop == "title" {
+        sess.vm.doc_title = val.clone()
+        return
+    }
+    if prop == "textContent" || prop == "innerText" || prop == "text" {
+        sess.vm.dom_texts.insert(element_id.clone(), val.clone())
+    } else if prop == "innerHTML" || prop == "html" {
+        sess.vm.dom_htmls.insert(element_id.clone(), val.clone())
+    } else if prop == "value" {
+        sess.vm.dom_values.insert(element_id.clone(), val.clone())
+    } else if prop == "class" || prop == "className" {
+        let tokens = parse_class_tokens(val)
+        sess.vm.dom_classes.insert(element_id.clone(), move tokens)
+    } else {
+        vm_dom_set_attr(mut sess.vm, element_id, prop, val)
+    }
+}
+
+/// Seed the live DOM state snapshot from the host document's element texts, input values,
+/// and space-separated class strings.
+pub fn JsSession.seed_dom_snapshot(
+    mut sess: JsSession
+    id_texts: Vec<(str, str)>
+    id_values: Vec<(str, str)>
+    id_classes: Vec<(str, str)>
+) {
+    for pair in id_texts {
+        let (eid, txt) = pair
+        sess.vm.dom_texts.insert(eid.clone(), txt.clone())
+    }
+    for pair in id_values {
+        let (eid, v) = pair
+        sess.vm.dom_values.insert(eid.clone(), v.clone())
+    }
+    for pair in id_classes {
+        let (eid, cls) = pair
+        let tokens = parse_class_tokens(cls)
+        sess.vm.dom_classes.insert(eid.clone(), move tokens)
+    }
+}
+
+/// Dispatch a DOM event of `event_type` on `target_id` (or `"document"` / `""` for
+/// document-level events), invoking registered JS listener closures in persistent VM state
+/// (with bubbling to `document` unless `event.stopPropagation()` is called).
+pub fn JsSession.dispatch_event(mut sess: JsSession, target_id: str, event_type: str) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    let gc_runs_before = sess.vm.heap.gc_runs
+    let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
+
+    let is_doc_target = target_id.is_empty() || target_id == "document"
+    let target_obj: JsVal = if is_doc_target {
+        .Obj { id: sess.vm.doc_oid }
+    } else {
+        .Obj { id: sess.vm.heap.alloc_dom_object(target_id, 1u8, "", true) }
+    }
+
+    // Build DOM Event object with preventDefault() / stopPropagation()
+    let ev_oid = sess.vm.heap.alloc_object_with_proto(false, sess.vm.object_proto_oid)
+    let ev_type_v = sess.vm.heap.intern_str(event_type)
+    let pd_fn = sess.vm.heap.alloc_bound_fn_object(.NativeFn { id: NAT_EVENT_PREVENT_DEFAULT }, .Obj { id: ev_oid }, [], sess.vm.func_proto_oid)
+    let sp_fn = sess.vm.heap.alloc_bound_fn_object(.NativeFn { id: NAT_EVENT_STOP_PROPAGATION }, .Obj { id: ev_oid }, [], sess.vm.func_proto_oid)
+    sess.vm.heap.set_prop(ev_oid, "type", ev_type_v)
+    sess.vm.heap.set_prop(ev_oid, "target", target_obj)
+    sess.vm.heap.set_prop(ev_oid, "currentTarget", target_obj)
+    sess.vm.heap.set_prop(ev_oid, "bubbles", .Bool { v: true })
+    sess.vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool { v: false })
+    sess.vm.heap.set_prop_non_enum(ev_oid, "__stopped", .Bool { v: false })
+    sess.vm.heap.set_prop(ev_oid, "preventDefault", .Obj { id: pd_fn })
+    sess.vm.heap.set_prop(ev_oid, "stopPropagation", .Obj { id: sp_fn })
+
+    let saved_roots = sess.vm.temp_roots.len()
+    sess.vm.temp_roots.push(target_obj)
+    sess.vm.temp_roots.push(.Obj { id: ev_oid })
+
+    // Snapshot matching target listeners first
+    let target_cbs: Vec<(JsVal, bool)> = []
+    for e in sess.vm.event_listeners {
+        let hit = if is_doc_target {
+            (e.target_id == "document" || e.target_id.is_empty()) && e.event_type == event_type
+        } else {
+            e.target_id == target_id && e.event_type == event_type
+        }
+        if hit {
+            target_cbs.push((e.callback, e.once))
+            sess.vm.temp_roots.push(e.callback)
+        }
+    }
+
+    let match_tid = if is_doc_target { "document" } else { target_id.clone() }
+    let last_val: JsVal = .Undefined
+    for item in target_cbs {
+        let (cb, once) = item
+        if once {
+            vm_remove_event_listener(mut sess.vm, match_tid, [ev_type_v, cb])
+        }
+        last_val = vm_invoke_val(mut sess.vm, cb, target_obj, [.Obj { id: ev_oid }], 0u64)
+        if sess.vm.has_exception { break }
+    }
+
+    // Bubble to document listeners if target was an element and stopPropagation() was not called
+    if !is_doc_target && !sess.vm.has_exception && !sess.vm.heap.is_truthy(sess.vm.heap.get_prop(ev_oid, "__stopped")) {
+        let doc_cbs: Vec<(JsVal, bool)> = []
+        for e in sess.vm.event_listeners {
+            if (e.target_id == "document" || e.target_id.is_empty()) && e.event_type == event_type {
+                doc_cbs.push((e.callback, e.once))
+                sess.vm.temp_roots.push(e.callback)
+            }
+        }
+        if !doc_cbs.is_empty() {
+            sess.vm.heap.set_prop(ev_oid, "currentTarget", .Obj { id: sess.vm.doc_oid })
+            for item in doc_cbs {
+                let (cb, once) = item
+                if once {
+                    vm_remove_event_listener(mut sess.vm, "document", [ev_type_v, cb])
+                }
+                last_val = vm_invoke_val(mut sess.vm, cb, .Obj { id: sess.vm.doc_oid }, [.Obj { id: ev_oid }], 0u64)
+                if sess.vm.has_exception { break }
+            }
+        }
+    }
+
+    vm_truncate_temp_roots(mut sess.vm, saved_roots)
+    if !sess.vm.has_exception {
+        vm_drain_microtasks(mut sess.vm)
+    }
+    finish_turn_result(mut sess.vm, last_val, .None, gc_runs_before, gc_reclaimed_before)
+}
+
+/// Advance the session clock to `now_ms` and execute all due `setTimeout`, `setInterval`,
+/// and `requestAnimationFrame` callbacks queued prior to this tick (draining microtasks).
+pub fn JsSession.tick_timers(mut sess: JsSession, now_ms: u64) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    sess.vm.cancelled_in_tick.clear()
+    sess.vm.current_time_ms = now_ms
+    let gc_runs_before = sess.vm.heap.gc_runs
+    let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
+
+    let due: Vec<TimerEntry> = []
+    let keep: Vec<TimerEntry> = []
+    for t in sess.vm.timers {
+        if t.cancelled { continue }
+        let is_due = t.is_raf || t.due_ms <= now_ms
+        let args_copy: Vec<JsVal> = []
+        for a in t.args { args_copy.push(a) }
+        let entry = TimerEntry {
+            id: t.id
+            callback: t.callback
+            args: move args_copy
+            due_ms: t.due_ms
+            interval_ms: t.interval_ms
+            is_raf: t.is_raf
+            cancelled: false
+        }
+        if is_due {
+            due.push(move entry)
+        } else {
+            keep.push(move entry)
+        }
+    }
+    sess.vm.timers = move keep
+
+    // Sort `due` chronologically by (due_ms, id)
+    let dn = due.len()
+    for i in 1..dn {
+        let j = i
+        while j > 0u64 {
+            let prev_due = due[j - 1u64].due_ms
+            let cur_due = due[j].due_ms
+            let prev_id = due[j - 1u64].id
+            let cur_id = due[j].id
+            let swap_needed = prev_due > cur_due || (prev_due == cur_due && prev_id > cur_id)
+            if !swap_needed { break }
+            let a_args: Vec<JsVal> = []
+            for a in due[j - 1u64].args { a_args.push(a) }
+            let b_args: Vec<JsVal> = []
+            for a in due[j].args { b_args.push(a) }
+            let tmp = TimerEntry {
+                id: due[j - 1u64].id
+                callback: due[j - 1u64].callback
+                args: move a_args
+                due_ms: due[j - 1u64].due_ms
+                interval_ms: due[j - 1u64].interval_ms
+                is_raf: due[j - 1u64].is_raf
+                cancelled: due[j - 1u64].cancelled
+            }
+            due[j - 1u64] = TimerEntry {
+                id: due[j].id
+                callback: due[j].callback
+                args: move b_args
+                due_ms: due[j].due_ms
+                interval_ms: due[j].interval_ms
+                is_raf: due[j].is_raf
+                cancelled: due[j].cancelled
+            }
+            due[j] = move tmp
+            j -= 1u64
+        }
+    }
+
+    let saved_roots = sess.vm.temp_roots.len()
+    for t in due {
+        sess.vm.temp_roots.push(t.callback)
+        for a in t.args { sess.vm.temp_roots.push(a) }
+    }
+
+    let last_val: JsVal = .Undefined
+    for t in due {
+        let was_cancelled = for cid in sess.vm.cancelled_in_tick {
+            if cid == t.id { break true }
+        } else {
+            false
+        }
+        if was_cancelled { continue }
+
+        let call_args: Vec<JsVal> = if t.is_raf {
+            [.Num { v: now_ms.to_f64() }]
+        } else {
+            let ac: Vec<JsVal> = []
+            for a in t.args { ac.push(a) }
+            ac
+        }
+        last_val = vm_invoke_val(mut sess.vm, t.callback, .Undefined, call_args, 0u64)
+        if sess.vm.has_exception { break }
+
+        if t.interval_ms > 0u64 {
+            let cancelled_during = for cid in sess.vm.cancelled_in_tick {
+                if cid == t.id { break true }
+            } else {
+                false
+            }
+            if !cancelled_during {
+                let next_args: Vec<JsVal> = []
+                for a in t.args { next_args.push(a) }
+                sess.vm.timers.push(TimerEntry {
+                    id: t.id
+                    callback: t.callback
+                    args: move next_args
+                    due_ms: now_ms + t.interval_ms
+                    interval_ms: t.interval_ms
+                    is_raf: false
+                    cancelled: false
+                })
+            }
+        }
+        vm_drain_microtasks(mut sess.vm)
+        if sess.vm.has_exception { break }
+    }
+
+    sess.vm.cancelled_in_tick.clear()
+    vm_truncate_temp_roots(mut sess.vm, saved_roots)
+    if !sess.vm.has_exception {
+        vm_drain_microtasks(mut sess.vm)
+    }
+    finish_turn_result(mut sess.vm, last_val, .None, gc_runs_before, gc_reclaimed_before)
+}
+
+/// Return the number of active (non-cancelled) timers and animation frame callbacks
+/// currently pending in this session.
+pub fn JsSession.pending_timer_count(sess: JsSession) -> u64 {
+    let count: u64 = 0u64
+    for t in sess.vm.timers {
+        if !t.cancelled { count += 1u64 }
+    }
+    count
+}

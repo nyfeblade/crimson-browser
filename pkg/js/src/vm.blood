@@ -92,10 +92,30 @@ priv struct Vm {
     uint32_proto_oid: crimson.core.ObjId
     float32_proto_oid: crimson.core.ObjId
     float64_proto_oid: crimson.core.ObjId
+    url_proto_oid: crimson.core.ObjId
+    url_search_params_proto_oid: crimson.core.ObjId
+    local_storage_oid: crimson.core.ObjId
     has_exception: bool
     exception_val: JsVal
     steps: u64
+    total_steps: u64
     perf_calls: u64
+    next_brand_id: u32
+    tmp_counter: u64
+    dom_texts: Map<str, str>
+    dom_htmls: Map<str, str>
+    dom_values: Map<str, str>
+    dom_classes: Map<str, Vec<str>>
+    dom_attrs: Map<str, Vec<(str, str)>>
+    dom_styles: Map<str, Vec<(str, str)>>
+    doc_title: str
+    event_listeners: Vec<EventListenerEntry>
+    timers: Vec<TimerEntry>
+    next_timer_id: u64
+    current_time_ms: u64
+    cancelled_in_tick: Vec<u64>
+    local_storage: Map<str, str>
+    local_storage_keys: Vec<str>
 }
 
 priv fn f64_to_u32(x: f64) -> u32 {
@@ -118,6 +138,29 @@ priv fn Vm.truncate_stack(mut vm: Vm, len: u64) {
 
 priv fn vm_truncate_temp_roots(mut vm: Vm, len: u64) {
     vm.truncate_temp_roots(len)
+}
+
+priv fn vm_new() -> Vm {
+    Vm.new()
+}
+
+priv fn vm_format_exception(vm: Vm, val: JsVal) -> str {
+    vm.format_exception(val)
+}
+
+priv fn vm_exec_chunk_entry(
+    mut vm: Vm
+    chunk_id: u64
+    parent_env: u32
+    this_val: JsVal
+    args: Vec<JsVal>
+    depth: u64
+) -> JsVal {
+    vm.exec_chunk_entry(chunk_id, parent_env, this_val, args, depth)
+}
+
+priv fn vm_drain_microtasks(mut vm: Vm) {
+    vm.drain_microtasks()
 }
 
 priv fn vm_throw_error(mut vm: Vm, name: str, msg: str) {
@@ -329,6 +372,18 @@ priv fn Vm.maybe_gc(mut vm: Vm) {
     roots.push(.Obj { id: vm.uint32_proto_oid })
     roots.push(.Obj { id: vm.float32_proto_oid })
     roots.push(.Obj { id: vm.float64_proto_oid })
+    roots.push(.Obj { id: vm.url_proto_oid })
+    roots.push(.Obj { id: vm.url_search_params_proto_oid })
+    roots.push(.Obj { id: vm.local_storage_oid })
+    for el in vm.event_listeners {
+        roots.push(el.callback)
+    }
+    for tm in vm.timers {
+        if !tm.cancelled {
+            roots.push(tm.callback)
+            for ta in tm.args { roots.push(ta) }
+        }
+    }
 
     let root_envs: Vec<u32> = []
     root_envs.push(vm.global_env_id)
@@ -457,16 +512,26 @@ priv fn Vm.drain_microtasks(mut vm: Vm) {
                     let settled = vm.heap.is_truthy(vm.heap.get_prop(st, "settled"))
                     if !settled {
                         let out_p_v = vm.heap.get_prop(st, "out")
+                        let mode_v = vm.heap.val_to_num(vm.heap.get_prop(st, "mode"))
+                        let mode_i = if std.f64.is_nan(mode_v) { 0 } else { std.f64.trunc(mode_v).to_i64() }
                         if out_p_v is .Obj { id: out_p } {
-                            if is_reject {
-                                vm.heap.set_prop(st, "settled", .Bool { v: true })
-                                vm.reject_promise(out_p, value)
-                            } else {
+                            if mode_i == 1 {
+                                // Promise.allSettled
+                                let entry = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+                                if is_reject {
+                                    let st_s = vm.heap.intern_str("rejected")
+                                    vm.heap.set_prop(entry, "status", st_s)
+                                    vm.heap.set_prop(entry, "reason", value)
+                                } else {
+                                    let st_s = vm.heap.intern_str("fulfilled")
+                                    vm.heap.set_prop(entry, "status", st_s)
+                                    vm.heap.set_prop(entry, "value", value)
+                                }
                                 let res_v = vm.heap.get_prop(st, "results")
                                 if res_v is .Obj { id: res_oid } && res_oid.is_some() && res_oid.index() < vm.heap.objects.len() {
                                     let ri = reaction.all_index.to_u64()
                                     if ri < vm.heap.objects[res_oid.index()].elements.len() {
-                                        vm.heap.objects[res_oid.index()].elements[ri] = value
+                                        vm.heap.objects[res_oid.index()].elements[ri] = .Obj { id: entry }
                                     }
                                 }
                                 let rem = vm.heap.val_to_num(vm.heap.get_prop(st, "remaining")) - 1.0
@@ -474,6 +539,53 @@ priv fn Vm.drain_microtasks(mut vm: Vm) {
                                 if rem <= 0.0 {
                                     vm.heap.set_prop(st, "settled", .Bool { v: true })
                                     vm.resolve_promise(out_p, res_v)
+                                }
+                            } else if mode_i == 2 {
+                                // Promise.any
+                                if !is_reject {
+                                    vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                    vm.resolve_promise(out_p, value)
+                                } else {
+                                    let errs_v = vm.heap.get_prop(st, "results")
+                                    if errs_v is .Obj { id: errs_oid } && errs_oid.is_some() && errs_oid.index() < vm.heap.objects.len() {
+                                        let ri = reaction.all_index.to_u64()
+                                        if ri < vm.heap.objects[errs_oid.index()].elements.len() {
+                                            vm.heap.objects[errs_oid.index()].elements[ri] = value
+                                        }
+                                    }
+                                    let rem = vm.heap.val_to_num(vm.heap.get_prop(st, "remaining")) - 1.0
+                                    vm.heap.set_prop(st, "remaining", .Num { v: rem })
+                                    if rem <= 0.0 {
+                                        vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                        let agg = vm.heap.alloc_object_with_proto(false, vm.error_proto_oid)
+                                        vm.heap.objects[agg.index()].obj_kind = OBJ_ERROR
+                                        let nm = vm.heap.intern_str("AggregateError")
+                                        let msg = vm.heap.intern_str("All promises were rejected")
+                                        vm.heap.set_prop_non_enum(agg, "name", nm)
+                                        vm.heap.set_prop_non_enum(agg, "message", msg)
+                                        vm.heap.set_prop_non_enum(agg, "errors", errs_v)
+                                        vm.reject_promise(out_p, .Obj { id: agg })
+                                    }
+                                }
+                            } else {
+                                // Promise.all (mode 0)
+                                if is_reject {
+                                    vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                    vm.reject_promise(out_p, value)
+                                } else {
+                                    let res_v = vm.heap.get_prop(st, "results")
+                                    if res_v is .Obj { id: res_oid } && res_oid.is_some() && res_oid.index() < vm.heap.objects.len() {
+                                        let ri = reaction.all_index.to_u64()
+                                        if ri < vm.heap.objects[res_oid.index()].elements.len() {
+                                            vm.heap.objects[res_oid.index()].elements[ri] = value
+                                        }
+                                    }
+                                    let rem = vm.heap.val_to_num(vm.heap.get_prop(st, "remaining")) - 1.0
+                                    vm.heap.set_prop(st, "remaining", .Num { v: rem })
+                                    if rem <= 0.0 {
+                                        vm.heap.set_prop(st, "settled", .Bool { v: true })
+                                        vm.resolve_promise(out_p, res_v)
+                                    }
                                 }
                             }
                         }
@@ -557,13 +669,79 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 return proxy_get(mut vm, id, k, receiver, depth + 1u64)
             }
             if !k.is_sym {
-                let dkind = vm.heap.objects[oi].dom_kind
-                let has_dom = dkind == 1u8 || !vm.heap.objects[oi].dom_id.is_empty()
-                if has_dom && dkind != 2u8 && dkind != 3u8 && k.name == "classList" {
-                    return vm.get_dom_proxy(id, "__classList", 2u8)
+                if id == vm.doc_oid && k.name == "title" {
+                    return vm.heap.intern_str(vm.doc_title.clone())
                 }
-                if has_dom && dkind != 2u8 && dkind != 3u8 && k.name == "style" {
-                    return vm.get_dom_proxy(id, "__style", 3u8)
+                if id == vm.local_storage_oid && k.name == "length" {
+                    return .Num { v: vm.local_storage_keys.len().to_f64() }
+                }
+                let dkind = vm.heap.objects[oi].dom_kind
+                let dom_id = vm.heap.objects[oi].dom_id.clone()
+                if dkind == 2u8 && !dom_id.is_empty() {
+                    if k.name == "length" {
+                        return .Num { v: vm_dom_get_classes(vm, dom_id).len().to_f64() }
+                    }
+                    if k.name == "value" {
+                        return vm.heap.intern_str(join_class_tokens(vm_dom_get_classes(vm, dom_id)))
+                    }
+                }
+                if dkind == 3u8 && !dom_id.is_empty() {
+                    let css_p = camel_to_kebab(k.name)
+                    if vm_dom_get_style(vm, dom_id, css_p) is .Some(sv) {
+                        return vm.heap.intern_str(sv)
+                    }
+                }
+                let has_dom = dkind == 1u8 || !dom_id.is_empty()
+                if has_dom && dkind != 2u8 && dkind != 3u8 {
+                    if k.name == "classList" {
+                        return vm.get_dom_proxy(id, "__classList", 2u8)
+                    }
+                    if k.name == "style" {
+                        return vm.get_dom_proxy(id, "__style", 3u8)
+                    }
+                    if k.name == "id" && !dom_id.is_empty() {
+                        return vm.heap.intern_str(dom_id)
+                    }
+                    if k.name == "tagName" && !vm.heap.objects[oi].dom_tag.is_empty() {
+                        return vm.heap.intern_str(ascii_upper_str(vm.heap.objects[oi].dom_tag.clone()))
+                    }
+                    if !dom_id.is_empty() {
+                        if k.name == "textContent" || k.name == "innerText" {
+                            if vm.dom_texts.get_view_str(dom_id) is .Some(t) {
+                                return vm.heap.intern_str(t.to_owned())
+                            }
+                            if vm.heap.get_own_prop(id, k.name) is .Some(ov) { return ov }
+                            return vm.heap.intern_str("")
+                        }
+                        if k.name == "innerHTML" {
+                            if vm.dom_htmls.get_view_str(dom_id) is .Some(h) {
+                                return vm.heap.intern_str(h.to_owned())
+                            }
+                            if vm.heap.get_own_prop(id, "innerHTML") is .Some(ov) { return ov }
+                            if vm.dom_texts.get_view_str(dom_id) is .Some(t) {
+                                return vm.heap.intern_str(t.to_owned())
+                            }
+                            return vm.heap.intern_str("")
+                        }
+                        if k.name == "value" {
+                            if vm.dom_values.get_view_str(dom_id) is .Some(v) {
+                                return vm.heap.intern_str(v.to_owned())
+                            }
+                            if vm.heap.get_own_prop(id, "value") is .Some(ov) { return ov }
+                            if vm_dom_get_attr(vm, dom_id, "value") is .Some(av) {
+                                return vm.heap.intern_str(av)
+                            }
+                            return vm.heap.intern_str("")
+                        }
+                        if k.name == "className" {
+                            let cls_list = vm_dom_get_classes(vm, dom_id)
+                            if !cls_list.is_empty() || vm.dom_classes.get_view_str(dom_id).is_some() {
+                                return vm.heap.intern_str(join_class_tokens(cls_list))
+                            }
+                            if vm.heap.get_own_prop(id, "className") is .Some(ov) { return ov }
+                            return vm.heap.intern_str("")
+                        }
+                    }
                 }
                 if k.name == "prototype" && vm.heap.objects[oi].obj_kind == OBJ_FN
                     && !vm.chunks[vm.heap.objects[oi].fn_id.to_u64()].is_arrow {
@@ -630,7 +808,7 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 }
                 if !k.is_sym {
                     let kind = vm.heap.objects[ci].obj_kind
-                    if (kind == OBJ_MAP || kind == OBJ_SET) && k.name == "size" {
+                    if (kind == OBJ_MAP || kind == OBJ_SET || kind == OBJ_URL_SEARCH_PARAMS) && k.name == "size" {
                         return .Num { v: vm.heap.objects[ci].map_keys.len().to_f64() }
                     }
                     if kind == OBJ_ARRAY_BUFFER && k.name == "byteLength" {
@@ -684,6 +862,7 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 if k.name == "isNaN" { return .NativeFn { id: NAT_NUMBER_IS_NAN } }
                 if k.name == "isFinite" { return .NativeFn { id: NAT_NUMBER_IS_FINITE } }
                 if k.name == "isInteger" { return .NativeFn { id: NAT_NUMBER_IS_INTEGER } }
+                if k.name == "isSafeInteger" { return .NativeFn { id: NAT_NUMBER_IS_SAFE_INTEGER } }
                 if k.name == "NaN" { return .Num { v: std.f64.NAN } }
             }
             .Undefined
@@ -832,7 +1011,7 @@ priv fn vm_has_property(mut vm: Vm, id: crimson.core.ObjId, k: PropKey, depth: u
         if vm.heap.has_own_prop_key(cur, k) { return true }
         if !k.is_sym {
             let kind = vm.heap.objects[ci].obj_kind
-            if (kind == OBJ_MAP || kind == OBJ_SET) && k.name == "size" { return true }
+            if (kind == OBJ_MAP || kind == OBJ_SET || kind == OBJ_URL_SEARCH_PARAMS) && k.name == "size" { return true }
             if kind == OBJ_ARRAY_BUFFER && k.name == "byteLength" { return true }
             if kind == OBJ_TYPED_ARRAY && (k.name == "length" || k.name == "byteLength" || k.name == "byteOffset" || k.name == "buffer" || k.name == "BYTES_PER_ELEMENT") { return true }
             if kind == OBJ_DATA_VIEW && (k.name == "byteLength" || k.name == "byteOffset" || k.name == "buffer") { return true }
@@ -1077,6 +1256,7 @@ priv fn Vm.set_obj_prop_dom_hook(mut vm: Vm, id: crimson.core.ObjId, key: str, v
         vm.heap.set_prop(id, key, val)
         let dom_id = vm.heap.objects[idx].dom_id.clone()
         if !dom_id.is_empty() {
+            vm_dom_set_style(mut vm, dom_id, css_prop, val_s)
             vm.mutations.push(.SetStyleById {
                 element_id: dom_id
                 property: css_prop
@@ -1086,8 +1266,14 @@ priv fn Vm.set_obj_prop_dom_hook(mut vm: Vm, id: crimson.core.ObjId, key: str, v
         return
     }
     vm.heap.set_prop(id, key, val)
+    if vm.heap.objects[idx].obj_kind == OBJ_URL {
+        url_sync_after_prop_set(mut vm.heap, id, key, vm.heap.val_to_string(val))
+        return
+    }
     if id == vm.doc_oid && key == "title" {
-        vm.mutations.push(.SetTitle { title: vm.heap.val_to_string(val) })
+        let title_s = vm.heap.val_to_string(val)
+        vm.doc_title = title_s.clone()
+        vm.mutations.push(.SetTitle { title: title_s })
         return
     }
     if dkind == 1u8 && key == "id" {
@@ -1097,9 +1283,22 @@ priv fn Vm.set_obj_prop_dom_hook(mut vm: Vm, id: crimson.core.ObjId, key: str, v
     let attached = vm.heap.objects[idx].dom_attached
     if !dom_id.is_empty() && (attached || dkind == 0u8) {
         if key == "textContent" || key == "innerText" {
-            vm.mutations.push(.SetTextById { element_id: dom_id, text: vm.heap.val_to_string(val) })
+            let txt = vm.heap.val_to_string(val)
+            vm.dom_texts.insert(dom_id.clone(), txt.clone())
+            vm.mutations.push(.SetTextById { element_id: dom_id, text: txt })
         } else if key == "innerHTML" {
-            vm.mutations.push(.SetHtmlById { element_id: dom_id, html: vm.heap.val_to_string(val) })
+            let html = vm.heap.val_to_string(val)
+            vm.dom_htmls.insert(dom_id.clone(), html.clone())
+            vm.mutations.push(.SetHtmlById { element_id: dom_id, html })
+        } else if key == "value" {
+            let v_s = vm.heap.val_to_string(val)
+            vm.dom_values.insert(dom_id.clone(), v_s.clone())
+            vm.mutations.push(.SetAttrById { element_id: dom_id, name: "value", value: v_s })
+        } else if key == "className" {
+            let cls_s = vm.heap.val_to_string(val)
+            let tokens = parse_class_tokens(cls_s)
+            vm.dom_classes.insert(dom_id.clone(), move tokens)
+            vm.mutations.push(.SetAttrById { element_id: dom_id, name: "class", value: cls_s })
         }
     }
 }
@@ -1250,7 +1449,27 @@ priv fn Vm.call_method_on(
         }
         .Num { v } => {
             if method == "toString" {
+                if !call_args.is_empty() && !(call_args[0u64] is .Undefined) {
+                    let rf = vm.heap.val_to_num(call_args[0u64])
+                    if std.f64.is_nan(rf) || rf < 2.0 || rf > 36.0 {
+                        vm.throw_error("RangeError", "toString() radix argument must be between 2 and 36")
+                        return .Undefined
+                    }
+                    let rad = std.f64.trunc(rf).to_u32()
+                    if rad != 10u32 {
+                        return vm.heap.intern_str(js_num_to_radix_str(v, rad))
+                    }
+                }
                 return vm.heap.intern_str(vm.heap.val_to_string(.Num { v }))
+            }
+            if method == "toFixed" {
+                let d_f = if call_args.is_empty() || (call_args[0u64] is .Undefined) { 0.0 } else { vm.heap.val_to_num(call_args[0u64]) }
+                let d_i: i64 = if std.f64.is_nan(d_f) { 0 } else if std.f64.is_infinite(d_f) { -1 } else { std.f64.trunc(d_f).to_i64() }
+                if d_i < 0 || d_i > 100 {
+                    vm.throw_error("RangeError", "toFixed() digits argument must be between 0 and 100")
+                    return .Undefined
+                }
+                return vm.heap.intern_str(js_f64_to_fixed(v, d_i.to_u64()))
             }
             return .Undefined
         }
@@ -1314,6 +1533,9 @@ priv fn Vm.call_method_on(
                 vm.logs.push(line)
                 return .Undefined
             }
+            if id == vm.local_storage_oid {
+                return call_local_storage_method(mut vm, method, call_args)
+            }
             if id == vm.doc_oid {
                 if method == "getElementById" && !call_args.is_empty() {
                     let elem_id_str = vm.heap.val_to_string(call_args[0u64])
@@ -1332,6 +1554,14 @@ priv fn Vm.call_method_on(
                     let tag = vm.heap.val_to_string(call_args[0u64])
                     let handle = vm.heap.alloc_dom_object("", 1u8, tag, false)
                     return .Obj { id: handle }
+                }
+                if method == "addEventListener" {
+                    vm_add_event_listener(mut vm, "document", call_args)
+                    return .Undefined
+                }
+                if method == "removeEventListener" {
+                    vm_remove_event_listener(mut vm, "document", call_args)
+                    return .Undefined
                 }
                 return .Undefined
             }
@@ -1355,16 +1585,72 @@ priv fn Vm.call_method_on(
                         for av in call_args {
                             let cname = vm.heap.val_to_string(av)
                             if !cname.is_empty() {
+                                let _ = vm_dom_add_class(mut vm, dom_id, cname)
                                 vm.mutations.push(.AddClassById { element_id: dom_id.clone(), class_name: cname })
                             }
                         }
-                    } else if method == "remove" && !dom_id.is_empty() {
+                        return .Undefined
+                    }
+                    if method == "remove" && !dom_id.is_empty() {
                         for av in call_args {
                             let cname = vm.heap.val_to_string(av)
                             if !cname.is_empty() {
+                                let _ = vm_dom_remove_class(mut vm, dom_id, cname)
                                 vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: cname })
                             }
                         }
+                        return .Undefined
+                    }
+                    if method == "contains" {
+                        if call_args.is_empty() || dom_id.is_empty() { return .Bool { v: false } }
+                        let cname = vm.heap.val_to_string(call_args[0u64])
+                        return .Bool { v: vm_dom_has_class(vm, dom_id, cname) }
+                    }
+                    if method == "toggle" {
+                        if call_args.is_empty() || dom_id.is_empty() { return .Bool { v: false } }
+                        let cname = vm.heap.val_to_string(call_args[0u64])
+                        if cname.is_empty() { return .Bool { v: false } }
+                        let has_cls = vm_dom_has_class(vm, dom_id, cname)
+                        if call_args.len() >= 2u64 && !(call_args[1u64] is .Undefined) {
+                            let force = vm.heap.is_truthy(call_args[1u64])
+                            if force {
+                                if !has_cls {
+                                    let _ = vm_dom_add_class(mut vm, dom_id, cname)
+                                    vm.mutations.push(.AddClassById { element_id: dom_id, class_name: cname })
+                                }
+                                return .Bool { v: true }
+                            } else {
+                                if has_cls {
+                                    let _ = vm_dom_remove_class(mut vm, dom_id, cname)
+                                    vm.mutations.push(.RemoveClassById { element_id: dom_id, class_name: cname })
+                                }
+                                return .Bool { v: false }
+                            }
+                        }
+                        if has_cls {
+                            let _ = vm_dom_remove_class(mut vm, dom_id, cname)
+                            vm.mutations.push(.RemoveClassById { element_id: dom_id, class_name: cname })
+                            return .Bool { v: false }
+                        } else {
+                            let _ = vm_dom_add_class(mut vm, dom_id, cname)
+                            vm.mutations.push(.AddClassById { element_id: dom_id, class_name: cname })
+                            return .Bool { v: true }
+                        }
+                    }
+                    if method == "replace" && call_args.len() >= 2u64 && !dom_id.is_empty() {
+                        let old_c = vm.heap.val_to_string(call_args[0u64])
+                        let new_c = vm.heap.val_to_string(call_args[1u64])
+                        if vm_dom_has_class(vm, dom_id, old_c) {
+                            let _ = vm_dom_remove_class(mut vm, dom_id, old_c)
+                            let _ = vm_dom_add_class(mut vm, dom_id, new_c)
+                            vm.mutations.push(.RemoveClassById { element_id: dom_id.clone(), class_name: old_c })
+                            vm.mutations.push(.AddClassById { element_id: dom_id, class_name: new_c })
+                            return .Bool { v: true }
+                        }
+                        return .Bool { v: false }
+                    }
+                    if method == "toString" {
+                        return vm.heap.intern_str(join_class_tokens(vm_dom_get_classes(vm, dom_id)))
                     }
                     return .Undefined
                 }
@@ -1372,7 +1658,14 @@ priv fn Vm.call_method_on(
                     if method == "setProperty" && call_args.len() >= 2u64 && !dom_id.is_empty() {
                         let prop = vm.heap.val_to_string(call_args[0u64])
                         let val_s = vm.heap.val_to_string(call_args[1u64])
+                        vm_dom_set_style(mut vm, dom_id, prop, val_s)
                         vm.mutations.push(.SetStyleById { element_id: dom_id, property: prop, value: val_s })
+                    } else if method == "getPropertyValue" && !call_args.is_empty() && !dom_id.is_empty() {
+                        let prop = vm.heap.val_to_string(call_args[0u64])
+                        if vm_dom_get_style(vm, dom_id, prop) is .Some(sv) {
+                            return vm.heap.intern_str(sv)
+                        }
+                        return vm.heap.intern_str("")
                     }
                     return .Undefined
                 }
@@ -1381,8 +1674,45 @@ priv fn Vm.call_method_on(
                     let aval = vm.heap.val_to_string(call_args[1u64])
                     if aname == "id" { vm.heap.objects[oi].dom_id = aval.clone() }
                     let cur_dom_id = vm.heap.objects[oi].dom_id.clone()
+                    if !cur_dom_id.is_empty() {
+                        vm_dom_set_attr(mut vm, cur_dom_id, aname, aval)
+                        if aname == "class" {
+                            let tokens = parse_class_tokens(aval)
+                            vm.dom_classes.insert(cur_dom_id.clone(), move tokens)
+                        } else if aname == "value" {
+                            vm.dom_values.insert(cur_dom_id.clone(), aval.clone())
+                        }
+                    }
                     if !cur_dom_id.is_empty() && (vm.heap.objects[oi].dom_attached || dkind == 0u8) {
                         vm.mutations.push(.SetAttrById { element_id: cur_dom_id, name: aname, value: aval })
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "getAttribute" && !call_args.is_empty() {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    if vm_dom_get_attr(vm, dom_id, aname) is .Some(av) {
+                        return vm.heap.intern_str(av)
+                    }
+                    return .Null
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "hasAttribute" && !call_args.is_empty() {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    return .Bool { v: vm_dom_get_attr(vm, dom_id, aname).is_some() }
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeAttribute" && !call_args.is_empty() {
+                    let aname = vm.heap.val_to_string(call_args[0u64])
+                    vm_dom_remove_attr(mut vm, dom_id, aname)
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "addEventListener" {
+                    if !dom_id.is_empty() {
+                        vm_add_event_listener(mut vm, dom_id, call_args)
+                    }
+                    return .Undefined
+                }
+                if (dkind == 1u8 || !dom_id.is_empty()) && method == "removeEventListener" {
+                    if !dom_id.is_empty() {
+                        vm_remove_event_listener(mut vm, dom_id, call_args)
                     }
                     return .Undefined
                 }
@@ -1398,6 +1728,9 @@ priv fn Vm.call_method_on(
                         } else {
                             let it = vm.heap.get_prop(cid, "innerText")
                             if !(it is .Undefined) { vm.heap.val_to_string(it) } else { "" }
+                        }
+                        if !child_id.is_empty() && !text.is_empty() {
+                            vm.dom_texts.insert(child_id.clone(), text.clone())
                         }
                         vm.heap.objects[ci].dom_attached = true
                         vm.mutations.push(.AppendTextElement { parent_id: dom_id, tag, id: child_id, text })
@@ -1503,6 +1836,18 @@ priv fn Vm.call_method_on(
                         return call_promise_method(mut vm, id, method, call_args)
                     }
                 }
+                if okind == OBJ_URL {
+                    if method == "toString" || method == "toJSON" {
+                        return call_url_method(mut vm, id, method)
+                    }
+                }
+                if okind == OBJ_URL_SEARCH_PARAMS {
+                    if method == "get" || method == "getAll" || method == "has" || method == "append"
+                        || method == "set" || method == "delete" || method == "sort" || method == "toString"
+                        || method == "entries" || method == "keys" || method == "values" || method == "forEach" {
+                        return call_url_search_params_method(mut vm, id, method, call_args, depth)
+                    }
+                }
                 if vm.heap.objects[oi].is_array {
                     // Check own override first, then built-in array method, then prototype chain
                     let own_m = vm.heap.get_own_prop(id, method)
@@ -1514,7 +1859,7 @@ priv fn Vm.call_method_on(
                     }
                     let ar = call_array_method(mut vm, id, method, call_args, depth)
                     if !(ar is .Undefined) || method == "pop" || method == "shift" || method == "forEach"
-                        || method == "find" || method == "at" || method == "reduce" {
+                        || method == "find" || method == "findLast" || method == "at" || method == "reduce" {
                         return ar
                     }
                     let proto_m = vm.heap.get_prop(id, method)
@@ -1604,12 +1949,13 @@ priv fn Vm.exec_chunk_entry(
     depth: u64
 ) -> JsVal {
     if depth > 64u64 || chunk_id >= vm.chunks.len() { return .Undefined }
-    let fn_env = if chunk_id == 0u64 {
+    let is_top_script = vm.chunks[chunk_id].is_script
+    let fn_env = if is_top_script {
         vm.global_env_id
     } else {
         vm.heap.alloc_env(parent_env)
     }
-    if chunk_id > 0u64 {
+    if !is_top_script {
         if !vm.chunks[chunk_id].is_arrow {
             vm.heap.env_define(fn_env, "this", this_val)
         }
@@ -3558,87 +3904,75 @@ priv fn Vm.exec_chunk_loop_inner(
     final_val
 }
 
-/// Compile and execute JavaScript source inside a fresh Crimson VM, automatically draining
-/// the Promise/microtask queue before returning the result, console output, DOM mutations,
-/// error diagnostics, and GC telemetry.
-pub fn eval(source: str) -> EvalResult {
-    let tokens = tokenize(source)
-    let root_chunk = FnChunk { name: "<main>", params: [], code: [], consts: [] }
-    let chunks: Vec<FnChunk> = []
-    chunks.push(move root_chunk)
-    let c = Compiler {
-        tokens: move tokens
-        pos: 0u64
-        heap: JsHeap.new()
-        chunks: move chunks
-        cur_chunk: 0u64
-        loops: []
-        loop_base: 0u64
-        scope_depth: 0u64
-        try_depth: 0u64
-        tmp_counter: 0u64
-        error: .None
-    }
-    compile_program(mut c)
-
-    let global_env_id = c.heap.alloc_env(0u32)
+/// Initialize a fresh `Vm` with full ES2025 standard library prototypes, constructors,
+/// Web globals (`URL`, `URLSearchParams`, `structuredClone`, `localStorage`, timers), and DOM bridge.
+priv fn Vm.new() -> Vm {
+    let heap = JsHeap.new()
+    let global_env_id = heap.alloc_env(0u32)
 
     // Core prototype chain hierarchy
-    let object_proto_oid = c.heap.alloc_object(false)
-    let func_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let array_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let error_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let type_error_proto_oid = c.heap.alloc_object_with_proto(false, error_proto_oid)
-    let ref_error_proto_oid = c.heap.alloc_object_with_proto(false, error_proto_oid)
-    let range_error_proto_oid = c.heap.alloc_object_with_proto(false, error_proto_oid)
-    let syntax_error_proto_oid = c.heap.alloc_object_with_proto(false, error_proto_oid)
-    let map_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let set_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let weakmap_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let weakset_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let regexp_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let promise_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let iterator_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let generator_proto_oid = c.heap.alloc_object_with_proto(false, iterator_proto_oid)
-    let array_buffer_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let data_view_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let int8_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let uint8_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let uint8_clamped_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let int16_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let uint16_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let int32_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let uint32_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let float32_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let float64_proto_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
+    let object_proto_oid = heap.alloc_object(false)
+    let func_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let array_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let error_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let type_error_proto_oid = heap.alloc_object_with_proto(false, error_proto_oid)
+    let ref_error_proto_oid = heap.alloc_object_with_proto(false, error_proto_oid)
+    let range_error_proto_oid = heap.alloc_object_with_proto(false, error_proto_oid)
+    let syntax_error_proto_oid = heap.alloc_object_with_proto(false, error_proto_oid)
+    let map_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let set_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let weakmap_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let weakset_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let regexp_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let promise_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let iterator_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let generator_proto_oid = heap.alloc_object_with_proto(false, iterator_proto_oid)
+    let array_buffer_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let data_view_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let int8_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let uint8_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let uint8_clamped_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let int16_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let uint16_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let int32_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let uint32_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let float32_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let float64_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let url_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let url_search_params_proto_oid = heap.alloc_object_with_proto(false, object_proto_oid)
 
-    c.heap.set_prop_non_enum(object_proto_oid, "hasOwnProperty", .NativeFn { id: NAT_OBJ_HAS_OWN })
-    c.heap.set_prop_non_enum(object_proto_oid, "toString", .NativeFn { id: NAT_OBJ_TO_STRING })
-    c.heap.set_sym_prop_non_enum(array_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_ARRAY_ITER })
-    c.heap.set_sym_prop_non_enum(map_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_MAP_ITER })
-    c.heap.set_sym_prop_non_enum(set_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_SET_ITER })
-    c.heap.set_sym_prop_non_enum(iterator_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_ITER_SELF })
-    c.heap.set_prop_non_enum(iterator_proto_oid, "next", .NativeFn { id: NAT_ITER_NEXT })
-    c.heap.set_prop_non_enum(generator_proto_oid, "next", .NativeFn { id: NAT_GEN_NEXT })
-    c.heap.set_prop_non_enum(generator_proto_oid, "return", .NativeFn { id: NAT_GEN_RETURN })
-    c.heap.set_prop_non_enum(generator_proto_oid, "throw", .NativeFn { id: NAT_GEN_THROW })
+    heap.set_prop_non_enum(object_proto_oid, "hasOwnProperty", .NativeFn { id: NAT_OBJ_HAS_OWN })
+    heap.set_prop_non_enum(object_proto_oid, "toString", .NativeFn { id: NAT_OBJ_TO_STRING })
+    heap.set_sym_prop_non_enum(array_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_ARRAY_ITER })
+    heap.set_sym_prop_non_enum(map_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_MAP_ITER })
+    heap.set_sym_prop_non_enum(set_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_SET_ITER })
+    heap.set_sym_prop_non_enum(url_search_params_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_URL_SEARCH_PARAMS_ITER })
+    heap.set_sym_prop_non_enum(iterator_proto_oid, SYM_ITERATOR, .NativeFn { id: NAT_ITER_SELF })
+    heap.set_prop_non_enum(iterator_proto_oid, "next", .NativeFn { id: NAT_ITER_NEXT })
+    heap.set_prop_non_enum(generator_proto_oid, "next", .NativeFn { id: NAT_GEN_NEXT })
+    heap.set_prop_non_enum(generator_proto_oid, "return", .NativeFn { id: NAT_GEN_RETURN })
+    heap.set_prop_non_enum(generator_proto_oid, "throw", .NativeFn { id: NAT_GEN_THROW })
 
-    let map_tag = c.heap.intern_str("Map")
-    let set_tag = c.heap.intern_str("Set")
-    let wm_tag = c.heap.intern_str("WeakMap")
-    let ws_tag = c.heap.intern_str("WeakSet")
-    let prom_tag = c.heap.intern_str("Promise")
-    let gen_tag = c.heap.intern_str("Generator")
-    let ab_tag = c.heap.intern_str("ArrayBuffer")
-    let dv_tag = c.heap.intern_str("DataView")
-    c.heap.set_sym_prop_non_enum(map_proto_oid, SYM_TO_STRING_TAG, map_tag)
-    c.heap.set_sym_prop_non_enum(set_proto_oid, SYM_TO_STRING_TAG, set_tag)
-    c.heap.set_sym_prop_non_enum(weakmap_proto_oid, SYM_TO_STRING_TAG, wm_tag)
-    c.heap.set_sym_prop_non_enum(weakset_proto_oid, SYM_TO_STRING_TAG, ws_tag)
-    c.heap.set_sym_prop_non_enum(promise_proto_oid, SYM_TO_STRING_TAG, prom_tag)
-    c.heap.set_sym_prop_non_enum(generator_proto_oid, SYM_TO_STRING_TAG, gen_tag)
-    c.heap.set_sym_prop_non_enum(array_buffer_proto_oid, SYM_TO_STRING_TAG, ab_tag)
-    c.heap.set_sym_prop_non_enum(data_view_proto_oid, SYM_TO_STRING_TAG, dv_tag)
+    let map_tag = heap.intern_str("Map")
+    let set_tag = heap.intern_str("Set")
+    let wm_tag = heap.intern_str("WeakMap")
+    let ws_tag = heap.intern_str("WeakSet")
+    let prom_tag = heap.intern_str("Promise")
+    let gen_tag = heap.intern_str("Generator")
+    let ab_tag = heap.intern_str("ArrayBuffer")
+    let dv_tag = heap.intern_str("DataView")
+    let url_tag = heap.intern_str("URL")
+    let usp_tag = heap.intern_str("URLSearchParams")
+    heap.set_sym_prop_non_enum(map_proto_oid, SYM_TO_STRING_TAG, map_tag)
+    heap.set_sym_prop_non_enum(set_proto_oid, SYM_TO_STRING_TAG, set_tag)
+    heap.set_sym_prop_non_enum(weakmap_proto_oid, SYM_TO_STRING_TAG, wm_tag)
+    heap.set_sym_prop_non_enum(weakset_proto_oid, SYM_TO_STRING_TAG, ws_tag)
+    heap.set_sym_prop_non_enum(promise_proto_oid, SYM_TO_STRING_TAG, prom_tag)
+    heap.set_sym_prop_non_enum(generator_proto_oid, SYM_TO_STRING_TAG, gen_tag)
+    heap.set_sym_prop_non_enum(array_buffer_proto_oid, SYM_TO_STRING_TAG, ab_tag)
+    heap.set_sym_prop_non_enum(data_view_proto_oid, SYM_TO_STRING_TAG, dv_tag)
+    heap.set_sym_prop_non_enum(url_proto_oid, SYM_TO_STRING_TAG, url_tag)
+    heap.set_sym_prop_non_enum(url_search_params_proto_oid, SYM_TO_STRING_TAG, usp_tag)
 
     let ta_protos: Vec<(crimson.core.ObjId, f64, str)> = [
         (int8_proto_oid, 1.0, "Int8Array")
@@ -3653,97 +3987,108 @@ pub fn eval(source: str) -> EvalResult {
     ]
     for tp in ta_protos {
         let (poid, bpe, tname) = tp
-        c.heap.set_prop_non_enum(poid, "BYTES_PER_ELEMENT", .Num { v: bpe })
-        c.heap.set_sym_prop_non_enum(poid, SYM_ITERATOR, .NativeFn { id: NAT_TA_ITER })
-        let tag_s = c.heap.intern_str(tname)
-        c.heap.set_sym_prop_non_enum(poid, SYM_TO_STRING_TAG, tag_s)
+        heap.set_prop_non_enum(poid, "BYTES_PER_ELEMENT", .Num { v: bpe })
+        heap.set_sym_prop_non_enum(poid, SYM_ITERATOR, .NativeFn { id: NAT_TA_ITER })
+        let tag_s = heap.intern_str(tname)
+        heap.set_sym_prop_non_enum(poid, SYM_TO_STRING_TAG, tag_s)
     }
 
-    let err_s = c.heap.intern_str("Error")
-    let empty_s = c.heap.intern_str("")
-    c.heap.set_prop_non_enum(error_proto_oid, "name", err_s)
-    c.heap.set_prop_non_enum(error_proto_oid, "message", empty_s)
-    c.heap.set_prop_non_enum(error_proto_oid, "toString", .NativeFn { id: NAT_ERR_TO_STRING })
-    let te_s = c.heap.intern_str("TypeError")
-    let re_s = c.heap.intern_str("ReferenceError")
-    let rge_s = c.heap.intern_str("RangeError")
-    let se_s = c.heap.intern_str("SyntaxError")
-    c.heap.set_prop_non_enum(type_error_proto_oid, "name", te_s)
-    c.heap.set_prop_non_enum(ref_error_proto_oid, "name", re_s)
-    c.heap.set_prop_non_enum(range_error_proto_oid, "name", rge_s)
-    c.heap.set_prop_non_enum(syntax_error_proto_oid, "name", se_s)
+    let err_s = heap.intern_str("Error")
+    let empty_s = heap.intern_str("")
+    heap.set_prop_non_enum(error_proto_oid, "name", err_s)
+    heap.set_prop_non_enum(error_proto_oid, "message", empty_s)
+    heap.set_prop_non_enum(error_proto_oid, "toString", .NativeFn { id: NAT_ERR_TO_STRING })
+    let te_s = heap.intern_str("TypeError")
+    let re_s = heap.intern_str("ReferenceError")
+    let rge_s = heap.intern_str("RangeError")
+    let se_s = heap.intern_str("SyntaxError")
+    heap.set_prop_non_enum(type_error_proto_oid, "name", te_s)
+    heap.set_prop_non_enum(ref_error_proto_oid, "name", re_s)
+    heap.set_prop_non_enum(range_error_proto_oid, "name", rge_s)
+    heap.set_prop_non_enum(syntax_error_proto_oid, "name", se_s)
 
     // Singleton objects & first-class constructor objects
-    let doc_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let console_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let math_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let json_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let perf_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
-    let reflect_oid = c.heap.alloc_object_with_proto(false, object_proto_oid)
+    let doc_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let console_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let math_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let json_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let perf_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let reflect_oid = heap.alloc_object_with_proto(false, object_proto_oid)
+    let local_storage_oid = heap.alloc_object_with_proto(false, object_proto_oid)
 
-    let object_oid = c.heap.alloc_native_fn_object(NAT_OBJECT, func_proto_oid)
-    let array_oid = c.heap.alloc_native_fn_object(NAT_ARRAY, func_proto_oid)
-    let number_oid = c.heap.alloc_native_fn_object(NAT_NUMBER, func_proto_oid)
-    let string_oid = c.heap.alloc_native_fn_object(NAT_STRING, func_proto_oid)
-    let boolean_oid = c.heap.alloc_native_fn_object(NAT_BOOLEAN, func_proto_oid)
-    let error_oid = c.heap.alloc_native_fn_object(NAT_ERROR, func_proto_oid)
-    let type_error_oid = c.heap.alloc_native_fn_object(NAT_TYPE_ERROR, func_proto_oid)
-    let ref_error_oid = c.heap.alloc_native_fn_object(NAT_REF_ERROR, func_proto_oid)
-    let range_error_oid = c.heap.alloc_native_fn_object(NAT_RANGE_ERROR, func_proto_oid)
-    let syntax_error_oid = c.heap.alloc_native_fn_object(NAT_SYNTAX_ERROR, func_proto_oid)
-    let map_oid = c.heap.alloc_native_fn_object(NAT_MAP, func_proto_oid)
-    let set_oid = c.heap.alloc_native_fn_object(NAT_SET, func_proto_oid)
-    let weakmap_oid = c.heap.alloc_native_fn_object(NAT_WEAKMAP, func_proto_oid)
-    let weakset_oid = c.heap.alloc_native_fn_object(NAT_WEAKSET, func_proto_oid)
-    let regexp_oid = c.heap.alloc_native_fn_object(NAT_REGEXP, func_proto_oid)
-    let promise_oid = c.heap.alloc_native_fn_object(NAT_PROMISE, func_proto_oid)
-    let symbol_oid = c.heap.alloc_native_fn_object(NAT_SYMBOL, func_proto_oid)
-    let bigint_oid = c.heap.alloc_native_fn_object(NAT_BIGINT, func_proto_oid)
-    let proxy_oid = c.heap.alloc_native_fn_object(NAT_PROXY, func_proto_oid)
-    let array_buffer_oid = c.heap.alloc_native_fn_object(NAT_ARRAY_BUFFER, func_proto_oid)
-    let data_view_oid = c.heap.alloc_native_fn_object(NAT_DATA_VIEW, func_proto_oid)
-    let int8_oid = c.heap.alloc_native_fn_object(NAT_INT8_ARRAY, func_proto_oid)
-    let uint8_oid = c.heap.alloc_native_fn_object(NAT_UINT8_ARRAY, func_proto_oid)
-    let uint8_clamped_oid = c.heap.alloc_native_fn_object(NAT_UINT8_CLAMPED_ARRAY, func_proto_oid)
-    let int16_oid = c.heap.alloc_native_fn_object(NAT_INT16_ARRAY, func_proto_oid)
-    let uint16_oid = c.heap.alloc_native_fn_object(NAT_UINT16_ARRAY, func_proto_oid)
-    let int32_oid = c.heap.alloc_native_fn_object(NAT_INT32_ARRAY, func_proto_oid)
-    let uint32_oid = c.heap.alloc_native_fn_object(NAT_UINT32_ARRAY, func_proto_oid)
-    let float32_oid = c.heap.alloc_native_fn_object(NAT_FLOAT32_ARRAY, func_proto_oid)
-    let float64_oid = c.heap.alloc_native_fn_object(NAT_FLOAT64_ARRAY, func_proto_oid)
+    let object_oid = heap.alloc_native_fn_object(NAT_OBJECT, func_proto_oid)
+    let array_oid = heap.alloc_native_fn_object(NAT_ARRAY, func_proto_oid)
+    let number_oid = heap.alloc_native_fn_object(NAT_NUMBER, func_proto_oid)
+    let string_oid = heap.alloc_native_fn_object(NAT_STRING, func_proto_oid)
+    let boolean_oid = heap.alloc_native_fn_object(NAT_BOOLEAN, func_proto_oid)
+    let error_oid = heap.alloc_native_fn_object(NAT_ERROR, func_proto_oid)
+    let type_error_oid = heap.alloc_native_fn_object(NAT_TYPE_ERROR, func_proto_oid)
+    let ref_error_oid = heap.alloc_native_fn_object(NAT_REF_ERROR, func_proto_oid)
+    let range_error_oid = heap.alloc_native_fn_object(NAT_RANGE_ERROR, func_proto_oid)
+    let syntax_error_oid = heap.alloc_native_fn_object(NAT_SYNTAX_ERROR, func_proto_oid)
+    let agg_error_oid = heap.alloc_native_fn_object(NAT_AGGREGATE_ERROR, func_proto_oid)
+    let map_oid = heap.alloc_native_fn_object(NAT_MAP, func_proto_oid)
+    let set_oid = heap.alloc_native_fn_object(NAT_SET, func_proto_oid)
+    let weakmap_oid = heap.alloc_native_fn_object(NAT_WEAKMAP, func_proto_oid)
+    let weakset_oid = heap.alloc_native_fn_object(NAT_WEAKSET, func_proto_oid)
+    let regexp_oid = heap.alloc_native_fn_object(NAT_REGEXP, func_proto_oid)
+    let promise_oid = heap.alloc_native_fn_object(NAT_PROMISE, func_proto_oid)
+    let symbol_oid = heap.alloc_native_fn_object(NAT_SYMBOL, func_proto_oid)
+    let bigint_oid = heap.alloc_native_fn_object(NAT_BIGINT, func_proto_oid)
+    let proxy_oid = heap.alloc_native_fn_object(NAT_PROXY, func_proto_oid)
+    let array_buffer_oid = heap.alloc_native_fn_object(NAT_ARRAY_BUFFER, func_proto_oid)
+    let data_view_oid = heap.alloc_native_fn_object(NAT_DATA_VIEW, func_proto_oid)
+    let int8_oid = heap.alloc_native_fn_object(NAT_INT8_ARRAY, func_proto_oid)
+    let uint8_oid = heap.alloc_native_fn_object(NAT_UINT8_ARRAY, func_proto_oid)
+    let uint8_clamped_oid = heap.alloc_native_fn_object(NAT_UINT8_CLAMPED_ARRAY, func_proto_oid)
+    let int16_oid = heap.alloc_native_fn_object(NAT_INT16_ARRAY, func_proto_oid)
+    let uint16_oid = heap.alloc_native_fn_object(NAT_UINT16_ARRAY, func_proto_oid)
+    let int32_oid = heap.alloc_native_fn_object(NAT_INT32_ARRAY, func_proto_oid)
+    let uint32_oid = heap.alloc_native_fn_object(NAT_UINT32_ARRAY, func_proto_oid)
+    let float32_oid = heap.alloc_native_fn_object(NAT_FLOAT32_ARRAY, func_proto_oid)
+    let float64_oid = heap.alloc_native_fn_object(NAT_FLOAT64_ARRAY, func_proto_oid)
+    let url_oid = heap.alloc_native_fn_object(NAT_URL, func_proto_oid)
+    let url_search_params_oid = heap.alloc_native_fn_object(NAT_URL_SEARCH_PARAMS, func_proto_oid)
 
     // Wire `.prototype` <-> `.constructor`
-    c.heap.set_prop_non_enum(object_oid, "prototype", .Obj { id: object_proto_oid })
-    c.heap.set_prop_non_enum(object_proto_oid, "constructor", .Obj { id: object_oid })
-    c.heap.set_prop_non_enum(array_oid, "prototype", .Obj { id: array_proto_oid })
-    c.heap.set_prop_non_enum(array_proto_oid, "constructor", .Obj { id: array_oid })
-    c.heap.set_prop_non_enum(error_oid, "prototype", .Obj { id: error_proto_oid })
-    c.heap.set_prop_non_enum(error_proto_oid, "constructor", .Obj { id: error_oid })
-    c.heap.set_prop_non_enum(type_error_oid, "prototype", .Obj { id: type_error_proto_oid })
-    c.heap.set_prop_non_enum(type_error_proto_oid, "constructor", .Obj { id: type_error_oid })
-    c.heap.set_prop_non_enum(ref_error_oid, "prototype", .Obj { id: ref_error_proto_oid })
-    c.heap.set_prop_non_enum(ref_error_proto_oid, "constructor", .Obj { id: ref_error_oid })
-    c.heap.set_prop_non_enum(range_error_oid, "prototype", .Obj { id: range_error_proto_oid })
-    c.heap.set_prop_non_enum(range_error_proto_oid, "constructor", .Obj { id: range_error_oid })
-    c.heap.set_prop_non_enum(syntax_error_oid, "prototype", .Obj { id: syntax_error_proto_oid })
-    c.heap.set_prop_non_enum(syntax_error_proto_oid, "constructor", .Obj { id: syntax_error_oid })
-    c.heap.set_prop_non_enum(map_oid, "prototype", .Obj { id: map_proto_oid })
-    c.heap.set_prop_non_enum(map_proto_oid, "constructor", .Obj { id: map_oid })
-    c.heap.set_prop_non_enum(set_oid, "prototype", .Obj { id: set_proto_oid })
-    c.heap.set_prop_non_enum(set_proto_oid, "constructor", .Obj { id: set_oid })
-    c.heap.set_prop_non_enum(weakmap_oid, "prototype", .Obj { id: weakmap_proto_oid })
-    c.heap.set_prop_non_enum(weakmap_proto_oid, "constructor", .Obj { id: weakmap_oid })
-    c.heap.set_prop_non_enum(weakset_oid, "prototype", .Obj { id: weakset_proto_oid })
-    c.heap.set_prop_non_enum(weakset_proto_oid, "constructor", .Obj { id: weakset_oid })
-    c.heap.set_prop_non_enum(regexp_oid, "prototype", .Obj { id: regexp_proto_oid })
-    c.heap.set_prop_non_enum(regexp_proto_oid, "constructor", .Obj { id: regexp_oid })
-    c.heap.set_prop_non_enum(promise_oid, "prototype", .Obj { id: promise_proto_oid })
-    c.heap.set_prop_non_enum(promise_proto_oid, "constructor", .Obj { id: promise_oid })
-    c.heap.set_prop_non_enum(array_buffer_oid, "prototype", .Obj { id: array_buffer_proto_oid })
-    c.heap.set_prop_non_enum(array_buffer_proto_oid, "constructor", .Obj { id: array_buffer_oid })
-    c.heap.set_prop_non_enum(array_buffer_oid, "isView", .NativeFn { id: NAT_ARRAY_BUFFER_IS_VIEW })
-    c.heap.set_prop_non_enum(data_view_oid, "prototype", .Obj { id: data_view_proto_oid })
-    c.heap.set_prop_non_enum(data_view_proto_oid, "constructor", .Obj { id: data_view_oid })
+    heap.set_prop_non_enum(object_oid, "prototype", .Obj { id: object_proto_oid })
+    heap.set_prop_non_enum(object_proto_oid, "constructor", .Obj { id: object_oid })
+    heap.set_prop_non_enum(array_oid, "prototype", .Obj { id: array_proto_oid })
+    heap.set_prop_non_enum(array_proto_oid, "constructor", .Obj { id: array_oid })
+    heap.set_prop_non_enum(error_oid, "prototype", .Obj { id: error_proto_oid })
+    heap.set_prop_non_enum(error_proto_oid, "constructor", .Obj { id: error_oid })
+    heap.set_prop_non_enum(type_error_oid, "prototype", .Obj { id: type_error_proto_oid })
+    heap.set_prop_non_enum(type_error_proto_oid, "constructor", .Obj { id: type_error_oid })
+    heap.set_prop_non_enum(ref_error_oid, "prototype", .Obj { id: ref_error_proto_oid })
+    heap.set_prop_non_enum(ref_error_proto_oid, "constructor", .Obj { id: ref_error_oid })
+    heap.set_prop_non_enum(range_error_oid, "prototype", .Obj { id: range_error_proto_oid })
+    heap.set_prop_non_enum(range_error_proto_oid, "constructor", .Obj { id: range_error_oid })
+    heap.set_prop_non_enum(syntax_error_oid, "prototype", .Obj { id: syntax_error_proto_oid })
+    heap.set_prop_non_enum(syntax_error_proto_oid, "constructor", .Obj { id: syntax_error_oid })
+    heap.set_prop_non_enum(agg_error_oid, "prototype", .Obj { id: error_proto_oid })
+    heap.set_prop_non_enum(map_oid, "prototype", .Obj { id: map_proto_oid })
+    heap.set_prop_non_enum(map_proto_oid, "constructor", .Obj { id: map_oid })
+    heap.set_prop_non_enum(set_oid, "prototype", .Obj { id: set_proto_oid })
+    heap.set_prop_non_enum(set_proto_oid, "constructor", .Obj { id: set_oid })
+    heap.set_prop_non_enum(weakmap_oid, "prototype", .Obj { id: weakmap_proto_oid })
+    heap.set_prop_non_enum(weakmap_proto_oid, "constructor", .Obj { id: weakmap_oid })
+    heap.set_prop_non_enum(weakset_oid, "prototype", .Obj { id: weakset_proto_oid })
+    heap.set_prop_non_enum(weakset_proto_oid, "constructor", .Obj { id: weakset_oid })
+    heap.set_prop_non_enum(regexp_oid, "prototype", .Obj { id: regexp_proto_oid })
+    heap.set_prop_non_enum(regexp_proto_oid, "constructor", .Obj { id: regexp_oid })
+    heap.set_prop_non_enum(promise_oid, "prototype", .Obj { id: promise_proto_oid })
+    heap.set_prop_non_enum(promise_proto_oid, "constructor", .Obj { id: promise_oid })
+    heap.set_prop_non_enum(array_buffer_oid, "prototype", .Obj { id: array_buffer_proto_oid })
+    heap.set_prop_non_enum(array_buffer_proto_oid, "constructor", .Obj { id: array_buffer_oid })
+    heap.set_prop_non_enum(array_buffer_oid, "isView", .NativeFn { id: NAT_ARRAY_BUFFER_IS_VIEW })
+    heap.set_prop_non_enum(data_view_oid, "prototype", .Obj { id: data_view_proto_oid })
+    heap.set_prop_non_enum(data_view_proto_oid, "constructor", .Obj { id: data_view_oid })
+    heap.set_prop_non_enum(url_oid, "prototype", .Obj { id: url_proto_oid })
+    heap.set_prop_non_enum(url_proto_oid, "constructor", .Obj { id: url_oid })
+    heap.set_prop_non_enum(url_proto_oid, "toString", .NativeFn { id: NAT_URL_TO_STRING })
+    heap.set_prop_non_enum(url_proto_oid, "toJSON", .NativeFn { id: NAT_URL_TO_STRING })
+    heap.set_prop_non_enum(url_search_params_oid, "prototype", .Obj { id: url_search_params_proto_oid })
+    heap.set_prop_non_enum(url_search_params_proto_oid, "constructor", .Obj { id: url_search_params_oid })
 
     let ta_ctors: Vec<(crimson.core.ObjId, crimson.core.ObjId, f64)> = [
         (int8_oid, int8_proto_oid, 1.0)
@@ -3758,141 +4103,170 @@ pub fn eval(source: str) -> EvalResult {
     ]
     for tc in ta_ctors {
         let (coid, poid, bpe) = tc
-        c.heap.set_prop_non_enum(coid, "prototype", .Obj { id: poid })
-        c.heap.set_prop_non_enum(poid, "constructor", .Obj { id: coid })
-        c.heap.set_prop_non_enum(coid, "BYTES_PER_ELEMENT", .Num { v: bpe })
+        heap.set_prop_non_enum(coid, "prototype", .Obj { id: poid })
+        heap.set_prop_non_enum(poid, "constructor", .Obj { id: coid })
+        heap.set_prop_non_enum(coid, "BYTES_PER_ELEMENT", .Num { v: bpe })
     }
 
     // Symbol well-known symbols & global registry methods
-    c.heap.set_prop_non_enum(symbol_oid, "for", .NativeFn { id: NAT_SYMBOL_FOR })
-    c.heap.set_prop_non_enum(symbol_oid, "keyFor", .NativeFn { id: NAT_SYMBOL_KEY_FOR })
-    c.heap.set_prop_non_enum(symbol_oid, "iterator", .Symbol { id: SYM_ITERATOR })
-    c.heap.set_prop_non_enum(symbol_oid, "toStringTag", .Symbol { id: SYM_TO_STRING_TAG })
-    c.heap.set_prop_non_enum(symbol_oid, "hasInstance", .Symbol { id: SYM_HAS_INSTANCE })
-    c.heap.set_prop_non_enum(symbol_oid, "toPrimitive", .Symbol { id: SYM_TO_PRIMITIVE })
+    heap.set_prop_non_enum(symbol_oid, "for", .NativeFn { id: NAT_SYMBOL_FOR })
+    heap.set_prop_non_enum(symbol_oid, "keyFor", .NativeFn { id: NAT_SYMBOL_KEY_FOR })
+    heap.set_prop_non_enum(symbol_oid, "iterator", .Symbol { id: SYM_ITERATOR })
+    heap.set_prop_non_enum(symbol_oid, "toStringTag", .Symbol { id: SYM_TO_STRING_TAG })
+    heap.set_prop_non_enum(symbol_oid, "hasInstance", .Symbol { id: SYM_HAS_INSTANCE })
+    heap.set_prop_non_enum(symbol_oid, "toPrimitive", .Symbol { id: SYM_TO_PRIMITIVE })
 
     // BigInt static methods
-    c.heap.set_prop_non_enum(bigint_oid, "asIntN", .NativeFn { id: NAT_BIGINT_AS_INT_N })
-    c.heap.set_prop_non_enum(bigint_oid, "asUintN", .NativeFn { id: NAT_BIGINT_AS_UINT_N })
+    heap.set_prop_non_enum(bigint_oid, "asIntN", .NativeFn { id: NAT_BIGINT_AS_INT_N })
+    heap.set_prop_non_enum(bigint_oid, "asUintN", .NativeFn { id: NAT_BIGINT_AS_UINT_N })
 
     // Proxy static methods
-    c.heap.set_prop_non_enum(proxy_oid, "revocable", .NativeFn { id: NAT_PROXY_REVOCABLE })
+    heap.set_prop_non_enum(proxy_oid, "revocable", .NativeFn { id: NAT_PROXY_REVOCABLE })
 
     // Reflect namespace methods
-    let refl_tag = c.heap.intern_str("Reflect")
-    c.heap.set_sym_prop_non_enum(reflect_oid, SYM_TO_STRING_TAG, refl_tag)
-    c.heap.set_prop_non_enum(reflect_oid, "get", .NativeFn { id: NAT_REFLECT_GET })
-    c.heap.set_prop_non_enum(reflect_oid, "set", .NativeFn { id: NAT_REFLECT_SET })
-    c.heap.set_prop_non_enum(reflect_oid, "has", .NativeFn { id: NAT_REFLECT_HAS })
-    c.heap.set_prop_non_enum(reflect_oid, "deleteProperty", .NativeFn { id: NAT_REFLECT_DELETE })
-    c.heap.set_prop_non_enum(reflect_oid, "ownKeys", .NativeFn { id: NAT_REFLECT_OWN_KEYS })
-    c.heap.set_prop_non_enum(reflect_oid, "apply", .NativeFn { id: NAT_REFLECT_APPLY })
-    c.heap.set_prop_non_enum(reflect_oid, "construct", .NativeFn { id: NAT_REFLECT_CONSTRUCT })
-    c.heap.set_prop_non_enum(reflect_oid, "getPrototypeOf", .NativeFn { id: NAT_REFLECT_GET_PROTO })
-    c.heap.set_prop_non_enum(reflect_oid, "setPrototypeOf", .NativeFn { id: NAT_REFLECT_SET_PROTO })
-    c.heap.set_prop_non_enum(reflect_oid, "defineProperty", .NativeFn { id: NAT_REFLECT_DEFINE_PROP })
-    c.heap.set_prop_non_enum(reflect_oid, "getOwnPropertyDescriptor", .NativeFn { id: NAT_REFLECT_GET_OWN_DESC })
-    c.heap.set_prop_non_enum(reflect_oid, "isExtensible", .NativeFn { id: NAT_REFLECT_IS_EXTENSIBLE })
-    c.heap.set_prop_non_enum(reflect_oid, "preventExtensions", .NativeFn { id: NAT_REFLECT_PREVENT_EXT })
+    let refl_tag = heap.intern_str("Reflect")
+    heap.set_sym_prop_non_enum(reflect_oid, SYM_TO_STRING_TAG, refl_tag)
+    heap.set_prop_non_enum(reflect_oid, "get", .NativeFn { id: NAT_REFLECT_GET })
+    heap.set_prop_non_enum(reflect_oid, "set", .NativeFn { id: NAT_REFLECT_SET })
+    heap.set_prop_non_enum(reflect_oid, "has", .NativeFn { id: NAT_REFLECT_HAS })
+    heap.set_prop_non_enum(reflect_oid, "deleteProperty", .NativeFn { id: NAT_REFLECT_DELETE })
+    heap.set_prop_non_enum(reflect_oid, "ownKeys", .NativeFn { id: NAT_REFLECT_OWN_KEYS })
+    heap.set_prop_non_enum(reflect_oid, "apply", .NativeFn { id: NAT_REFLECT_APPLY })
+    heap.set_prop_non_enum(reflect_oid, "construct", .NativeFn { id: NAT_REFLECT_CONSTRUCT })
+    heap.set_prop_non_enum(reflect_oid, "getPrototypeOf", .NativeFn { id: NAT_REFLECT_GET_PROTO })
+    heap.set_prop_non_enum(reflect_oid, "setPrototypeOf", .NativeFn { id: NAT_REFLECT_SET_PROTO })
+    heap.set_prop_non_enum(reflect_oid, "defineProperty", .NativeFn { id: NAT_REFLECT_DEFINE_PROP })
+    heap.set_prop_non_enum(reflect_oid, "getOwnPropertyDescriptor", .NativeFn { id: NAT_REFLECT_GET_OWN_DESC })
+    heap.set_prop_non_enum(reflect_oid, "isExtensible", .NativeFn { id: NAT_REFLECT_IS_EXTENSIBLE })
+    heap.set_prop_non_enum(reflect_oid, "preventExtensions", .NativeFn { id: NAT_REFLECT_PREVENT_EXT })
 
     // Built-in constants and static methods
-    c.heap.set_prop(math_oid, "PI", .Num { v: std.f64.PI })
-    c.heap.set_prop(math_oid, "E", .Num { v: std.f64.E })
-    c.heap.set_prop_non_enum(perf_oid, "now", .NativeFn { id: NAT_PERF_NOW })
+    heap.set_prop(math_oid, "PI", .Num { v: std.f64.PI })
+    heap.set_prop(math_oid, "E", .Num { v: std.f64.E })
+    heap.set_prop(math_oid, "LN2", .Num { v: JS_LN2 })
+    heap.set_prop(math_oid, "LN10", .Num { v: JS_LN10 })
+    heap.set_prop(math_oid, "LOG2E", .Num { v: JS_LOG2E })
+    heap.set_prop(math_oid, "LOG10E", .Num { v: JS_LOG10E })
+    heap.set_prop(math_oid, "SQRT2", .Num { v: JS_SQRT2 })
+    heap.set_prop(math_oid, "SQRT1_2", .Num { v: JS_SQRT1_2 })
+    heap.set_prop_non_enum(perf_oid, "now", .NativeFn { id: NAT_PERF_NOW })
 
-    c.heap.set_prop_non_enum(object_oid, "keys", .NativeFn { id: NAT_OBJECT_KEYS })
-    c.heap.set_prop_non_enum(object_oid, "values", .NativeFn { id: NAT_OBJECT_VALUES })
-    c.heap.set_prop_non_enum(object_oid, "entries", .NativeFn { id: NAT_OBJECT_ENTRIES })
-    c.heap.set_prop_non_enum(object_oid, "fromEntries", .NativeFn { id: NAT_OBJECT_FROM_ENTRIES })
-    c.heap.set_prop_non_enum(object_oid, "assign", .NativeFn { id: NAT_OBJECT_ASSIGN })
-    c.heap.set_prop_non_enum(object_oid, "create", .NativeFn { id: NAT_OBJECT_CREATE })
-    c.heap.set_prop_non_enum(object_oid, "getPrototypeOf", .NativeFn { id: NAT_OBJECT_GET_PROTO })
-    c.heap.set_prop_non_enum(object_oid, "setPrototypeOf", .NativeFn { id: NAT_OBJECT_SET_PROTO })
-    c.heap.set_prop_non_enum(object_oid, "is", .NativeFn { id: NAT_OBJECT_IS })
-    c.heap.set_prop_non_enum(object_oid, "defineProperty", .NativeFn { id: NAT_OBJECT_DEFINE_PROP })
-    c.heap.set_prop_non_enum(object_oid, "defineProperties", .NativeFn { id: NAT_OBJECT_DEFINE_PROPS })
-    c.heap.set_prop_non_enum(object_oid, "getOwnPropertyDescriptor", .NativeFn { id: NAT_OBJECT_GET_OWN_DESC })
-    c.heap.set_prop_non_enum(object_oid, "getOwnPropertyNames", .NativeFn { id: NAT_OBJECT_GET_OWN_NAMES })
-    c.heap.set_prop_non_enum(object_oid, "getOwnPropertySymbols", .NativeFn { id: NAT_OBJECT_GET_OWN_SYMS })
-    c.heap.set_prop_non_enum(object_oid, "freeze", .NativeFn { id: NAT_OBJECT_FREEZE })
-    c.heap.set_prop_non_enum(object_oid, "seal", .NativeFn { id: NAT_OBJECT_SEAL })
-    c.heap.set_prop_non_enum(object_oid, "preventExtensions", .NativeFn { id: NAT_OBJECT_PREVENT_EXT })
-    c.heap.set_prop_non_enum(object_oid, "isFrozen", .NativeFn { id: NAT_OBJECT_IS_FROZEN })
-    c.heap.set_prop_non_enum(object_oid, "isSealed", .NativeFn { id: NAT_OBJECT_IS_SEALED })
-    c.heap.set_prop_non_enum(object_oid, "isExtensible", .NativeFn { id: NAT_OBJECT_IS_EXTENSIBLE })
+    heap.set_prop_non_enum(string_oid, "fromCodePoint", .NativeFn { id: NAT_STRING_FROM_CODE_POINT })
+    heap.set_prop_non_enum(string_oid, "fromCharCode", .NativeFn { id: NAT_STRING_FROM_CHAR_CODE })
 
-    c.heap.set_prop_non_enum(array_oid, "isArray", .NativeFn { id: NAT_ARRAY_IS_ARRAY })
-    c.heap.set_prop_non_enum(array_oid, "from", .NativeFn { id: NAT_ARRAY_FROM })
-    c.heap.set_prop_non_enum(array_oid, "of", .NativeFn { id: NAT_ARRAY_OF })
+    heap.set_prop_non_enum(object_oid, "keys", .NativeFn { id: NAT_OBJECT_KEYS })
+    heap.set_prop_non_enum(object_oid, "values", .NativeFn { id: NAT_OBJECT_VALUES })
+    heap.set_prop_non_enum(object_oid, "entries", .NativeFn { id: NAT_OBJECT_ENTRIES })
+    heap.set_prop_non_enum(object_oid, "fromEntries", .NativeFn { id: NAT_OBJECT_FROM_ENTRIES })
+    heap.set_prop_non_enum(object_oid, "hasOwn", .NativeFn { id: NAT_OBJECT_HAS_OWN })
+    heap.set_prop_non_enum(object_oid, "groupBy", .NativeFn { id: NAT_OBJECT_GROUP_BY })
+    heap.set_prop_non_enum(object_oid, "assign", .NativeFn { id: NAT_OBJECT_ASSIGN })
+    heap.set_prop_non_enum(object_oid, "create", .NativeFn { id: NAT_OBJECT_CREATE })
+    heap.set_prop_non_enum(object_oid, "getPrototypeOf", .NativeFn { id: NAT_OBJECT_GET_PROTO })
+    heap.set_prop_non_enum(object_oid, "setPrototypeOf", .NativeFn { id: NAT_OBJECT_SET_PROTO })
+    heap.set_prop_non_enum(object_oid, "is", .NativeFn { id: NAT_OBJECT_IS })
+    heap.set_prop_non_enum(object_oid, "defineProperty", .NativeFn { id: NAT_OBJECT_DEFINE_PROP })
+    heap.set_prop_non_enum(object_oid, "defineProperties", .NativeFn { id: NAT_OBJECT_DEFINE_PROPS })
+    heap.set_prop_non_enum(object_oid, "getOwnPropertyDescriptor", .NativeFn { id: NAT_OBJECT_GET_OWN_DESC })
+    heap.set_prop_non_enum(object_oid, "getOwnPropertyNames", .NativeFn { id: NAT_OBJECT_GET_OWN_NAMES })
+    heap.set_prop_non_enum(object_oid, "getOwnPropertySymbols", .NativeFn { id: NAT_OBJECT_GET_OWN_SYMS })
+    heap.set_prop_non_enum(object_oid, "freeze", .NativeFn { id: NAT_OBJECT_FREEZE })
+    heap.set_prop_non_enum(object_oid, "seal", .NativeFn { id: NAT_OBJECT_SEAL })
+    heap.set_prop_non_enum(object_oid, "preventExtensions", .NativeFn { id: NAT_OBJECT_PREVENT_EXT })
+    heap.set_prop_non_enum(object_oid, "isFrozen", .NativeFn { id: NAT_OBJECT_IS_FROZEN })
+    heap.set_prop_non_enum(object_oid, "isSealed", .NativeFn { id: NAT_OBJECT_IS_SEALED })
+    heap.set_prop_non_enum(object_oid, "isExtensible", .NativeFn { id: NAT_OBJECT_IS_EXTENSIBLE })
 
-    c.heap.set_prop_non_enum(number_oid, "isNaN", .NativeFn { id: NAT_NUMBER_IS_NAN })
-    c.heap.set_prop_non_enum(number_oid, "isFinite", .NativeFn { id: NAT_NUMBER_IS_FINITE })
-    c.heap.set_prop_non_enum(number_oid, "isInteger", .NativeFn { id: NAT_NUMBER_IS_INTEGER })
-    c.heap.set_prop_non_enum(number_oid, "parseInt", .NativeFn { id: NAT_PARSE_INT })
-    c.heap.set_prop_non_enum(number_oid, "parseFloat", .NativeFn { id: NAT_PARSE_FLOAT })
-    c.heap.set_prop_non_enum(number_oid, "NaN", .Num { v: std.f64.NAN })
-    c.heap.set_prop_non_enum(number_oid, "MAX_SAFE_INTEGER", .Num { v: 9007199254740991.0 })
-    c.heap.set_prop_non_enum(number_oid, "MIN_SAFE_INTEGER", .Num { v: -9007199254740991.0 })
+    heap.set_prop_non_enum(array_oid, "isArray", .NativeFn { id: NAT_ARRAY_IS_ARRAY })
+    heap.set_prop_non_enum(array_oid, "from", .NativeFn { id: NAT_ARRAY_FROM })
+    heap.set_prop_non_enum(array_oid, "of", .NativeFn { id: NAT_ARRAY_OF })
 
-    c.heap.set_prop_non_enum(promise_oid, "resolve", .NativeFn { id: NAT_PROMISE_RESOLVE })
-    c.heap.set_prop_non_enum(promise_oid, "reject", .NativeFn { id: NAT_PROMISE_REJECT })
-    c.heap.set_prop_non_enum(promise_oid, "all", .NativeFn { id: NAT_PROMISE_ALL })
-    c.heap.set_prop_non_enum(promise_oid, "race", .NativeFn { id: NAT_PROMISE_RACE })
+    heap.set_prop_non_enum(number_oid, "isNaN", .NativeFn { id: NAT_NUMBER_IS_NAN })
+    heap.set_prop_non_enum(number_oid, "isFinite", .NativeFn { id: NAT_NUMBER_IS_FINITE })
+    heap.set_prop_non_enum(number_oid, "isInteger", .NativeFn { id: NAT_NUMBER_IS_INTEGER })
+    heap.set_prop_non_enum(number_oid, "isSafeInteger", .NativeFn { id: NAT_NUMBER_IS_SAFE_INTEGER })
+    heap.set_prop_non_enum(number_oid, "parseInt", .NativeFn { id: NAT_PARSE_INT })
+    heap.set_prop_non_enum(number_oid, "parseFloat", .NativeFn { id: NAT_PARSE_FLOAT })
+    heap.set_prop_non_enum(number_oid, "NaN", .Num { v: std.f64.NAN })
+    heap.set_prop_non_enum(number_oid, "POSITIVE_INFINITY", .Num { v: std.f64.INFINITY })
+    heap.set_prop_non_enum(number_oid, "NEGATIVE_INFINITY", .Num { v: std.f64.NEG_INFINITY })
+    heap.set_prop_non_enum(number_oid, "EPSILON", .Num { v: 2.220446049250313e-16 })
+    heap.set_prop_non_enum(number_oid, "MAX_SAFE_INTEGER", .Num { v: 9007199254740991.0 })
+    heap.set_prop_non_enum(number_oid, "MIN_SAFE_INTEGER", .Num { v: -9007199254740991.0 })
 
-    c.heap.set_prop_non_enum(json_oid, "stringify", .NativeFn { id: NAT_JSON_STRINGIFY })
-    c.heap.set_prop_non_enum(json_oid, "parse", .NativeFn { id: NAT_JSON_PARSE })
+    heap.set_prop_non_enum(promise_oid, "resolve", .NativeFn { id: NAT_PROMISE_RESOLVE })
+    heap.set_prop_non_enum(promise_oid, "reject", .NativeFn { id: NAT_PROMISE_REJECT })
+    heap.set_prop_non_enum(promise_oid, "all", .NativeFn { id: NAT_PROMISE_ALL })
+    heap.set_prop_non_enum(promise_oid, "race", .NativeFn { id: NAT_PROMISE_RACE })
+    heap.set_prop_non_enum(promise_oid, "allSettled", .NativeFn { id: NAT_PROMISE_ALL_SETTLED })
+    heap.set_prop_non_enum(promise_oid, "any", .NativeFn { id: NAT_PROMISE_ANY })
+    heap.set_prop_non_enum(promise_oid, "withResolvers", .NativeFn { id: NAT_PROMISE_WITH_RESOLVERS })
+
+    heap.set_prop_non_enum(json_oid, "stringify", .NativeFn { id: NAT_JSON_STRINGIFY })
+    heap.set_prop_non_enum(json_oid, "parse", .NativeFn { id: NAT_JSON_PARSE })
 
     // Bind global environment
-    c.heap.env_define(global_env_id, "document", .Obj { id: doc_oid })
-    c.heap.env_define(global_env_id, "console", .Obj { id: console_oid })
-    c.heap.env_define(global_env_id, "Math", .Obj { id: math_oid })
-    c.heap.env_define(global_env_id, "JSON", .Obj { id: json_oid })
-    c.heap.env_define(global_env_id, "performance", .Obj { id: perf_oid })
-    c.heap.env_define(global_env_id, "Reflect", .Obj { id: reflect_oid })
-    c.heap.env_define(global_env_id, "Object", .Obj { id: object_oid })
-    c.heap.env_define(global_env_id, "Array", .Obj { id: array_oid })
-    c.heap.env_define(global_env_id, "Number", .Obj { id: number_oid })
-    c.heap.env_define(global_env_id, "String", .Obj { id: string_oid })
-    c.heap.env_define(global_env_id, "Boolean", .Obj { id: boolean_oid })
-    c.heap.env_define(global_env_id, "Symbol", .Obj { id: symbol_oid })
-    c.heap.env_define(global_env_id, "BigInt", .Obj { id: bigint_oid })
-    c.heap.env_define(global_env_id, "Proxy", .Obj { id: proxy_oid })
-    c.heap.env_define(global_env_id, "Error", .Obj { id: error_oid })
-    c.heap.env_define(global_env_id, "TypeError", .Obj { id: type_error_oid })
-    c.heap.env_define(global_env_id, "ReferenceError", .Obj { id: ref_error_oid })
-    c.heap.env_define(global_env_id, "RangeError", .Obj { id: range_error_oid })
-    c.heap.env_define(global_env_id, "SyntaxError", .Obj { id: syntax_error_oid })
-    c.heap.env_define(global_env_id, "Map", .Obj { id: map_oid })
-    c.heap.env_define(global_env_id, "Set", .Obj { id: set_oid })
-    c.heap.env_define(global_env_id, "WeakMap", .Obj { id: weakmap_oid })
-    c.heap.env_define(global_env_id, "WeakSet", .Obj { id: weakset_oid })
-    c.heap.env_define(global_env_id, "RegExp", .Obj { id: regexp_oid })
-    c.heap.env_define(global_env_id, "Promise", .Obj { id: promise_oid })
-    c.heap.env_define(global_env_id, "ArrayBuffer", .Obj { id: array_buffer_oid })
-    c.heap.env_define(global_env_id, "DataView", .Obj { id: data_view_oid })
-    c.heap.env_define(global_env_id, "Int8Array", .Obj { id: int8_oid })
-    c.heap.env_define(global_env_id, "Uint8Array", .Obj { id: uint8_oid })
-    c.heap.env_define(global_env_id, "Uint8ClampedArray", .Obj { id: uint8_clamped_oid })
-    c.heap.env_define(global_env_id, "Int16Array", .Obj { id: int16_oid })
-    c.heap.env_define(global_env_id, "Uint16Array", .Obj { id: uint16_oid })
-    c.heap.env_define(global_env_id, "Int32Array", .Obj { id: int32_oid })
-    c.heap.env_define(global_env_id, "Uint32Array", .Obj { id: uint32_oid })
-    c.heap.env_define(global_env_id, "Float32Array", .Obj { id: float32_oid })
-    c.heap.env_define(global_env_id, "Float64Array", .Obj { id: float64_oid })
-    c.heap.env_define(global_env_id, "parseInt", .NativeFn { id: NAT_PARSE_INT })
-    c.heap.env_define(global_env_id, "parseFloat", .NativeFn { id: NAT_PARSE_FLOAT })
-    c.heap.env_define(global_env_id, "isNaN", .NativeFn { id: NAT_IS_NAN })
-    c.heap.env_define(global_env_id, "isFinite", .NativeFn { id: NAT_IS_FINITE })
-    c.heap.env_define(global_env_id, "encodeURIComponent", .NativeFn { id: NAT_ENCODE_URI_COMP })
-    c.heap.env_define(global_env_id, "decodeURIComponent", .NativeFn { id: NAT_DECODE_URI_COMP })
-    c.heap.env_define(global_env_id, "queueMicrotask", .NativeFn { id: NAT_QUEUE_MICROTASK })
-    c.heap.env_define(global_env_id, "NaN", .Num { v: std.f64.NAN })
-    c.heap.env_define(global_env_id, "Infinity", .Num { v: std.f64.INFINITY })
-    c.heap.env_define(global_env_id, "undefined", .Undefined)
+    heap.env_define(global_env_id, "document", .Obj { id: doc_oid })
+    heap.env_define(global_env_id, "console", .Obj { id: console_oid })
+    heap.env_define(global_env_id, "Math", .Obj { id: math_oid })
+    heap.env_define(global_env_id, "JSON", .Obj { id: json_oid })
+    heap.env_define(global_env_id, "performance", .Obj { id: perf_oid })
+    heap.env_define(global_env_id, "Reflect", .Obj { id: reflect_oid })
+    heap.env_define(global_env_id, "localStorage", .Obj { id: local_storage_oid })
+    heap.env_define(global_env_id, "Object", .Obj { id: object_oid })
+    heap.env_define(global_env_id, "Array", .Obj { id: array_oid })
+    heap.env_define(global_env_id, "Number", .Obj { id: number_oid })
+    heap.env_define(global_env_id, "String", .Obj { id: string_oid })
+    heap.env_define(global_env_id, "Boolean", .Obj { id: boolean_oid })
+    heap.env_define(global_env_id, "Symbol", .Obj { id: symbol_oid })
+    heap.env_define(global_env_id, "BigInt", .Obj { id: bigint_oid })
+    heap.env_define(global_env_id, "Proxy", .Obj { id: proxy_oid })
+    heap.env_define(global_env_id, "Error", .Obj { id: error_oid })
+    heap.env_define(global_env_id, "TypeError", .Obj { id: type_error_oid })
+    heap.env_define(global_env_id, "ReferenceError", .Obj { id: ref_error_oid })
+    heap.env_define(global_env_id, "RangeError", .Obj { id: range_error_oid })
+    heap.env_define(global_env_id, "SyntaxError", .Obj { id: syntax_error_oid })
+    heap.env_define(global_env_id, "AggregateError", .Obj { id: agg_error_oid })
+    heap.env_define(global_env_id, "Map", .Obj { id: map_oid })
+    heap.env_define(global_env_id, "Set", .Obj { id: set_oid })
+    heap.env_define(global_env_id, "WeakMap", .Obj { id: weakmap_oid })
+    heap.env_define(global_env_id, "WeakSet", .Obj { id: weakset_oid })
+    heap.env_define(global_env_id, "RegExp", .Obj { id: regexp_oid })
+    heap.env_define(global_env_id, "Promise", .Obj { id: promise_oid })
+    heap.env_define(global_env_id, "ArrayBuffer", .Obj { id: array_buffer_oid })
+    heap.env_define(global_env_id, "DataView", .Obj { id: data_view_oid })
+    heap.env_define(global_env_id, "Int8Array", .Obj { id: int8_oid })
+    heap.env_define(global_env_id, "Uint8Array", .Obj { id: uint8_oid })
+    heap.env_define(global_env_id, "Uint8ClampedArray", .Obj { id: uint8_clamped_oid })
+    heap.env_define(global_env_id, "Int16Array", .Obj { id: int16_oid })
+    heap.env_define(global_env_id, "Uint16Array", .Obj { id: uint16_oid })
+    heap.env_define(global_env_id, "Int32Array", .Obj { id: int32_oid })
+    heap.env_define(global_env_id, "Uint32Array", .Obj { id: uint32_oid })
+    heap.env_define(global_env_id, "Float32Array", .Obj { id: float32_oid })
+    heap.env_define(global_env_id, "Float64Array", .Obj { id: float64_oid })
+    heap.env_define(global_env_id, "URL", .Obj { id: url_oid })
+    heap.env_define(global_env_id, "URLSearchParams", .Obj { id: url_search_params_oid })
+    heap.env_define(global_env_id, "structuredClone", .NativeFn { id: NAT_STRUCTURED_CLONE })
+    heap.env_define(global_env_id, "setTimeout", .NativeFn { id: NAT_SET_TIMEOUT })
+    heap.env_define(global_env_id, "clearTimeout", .NativeFn { id: NAT_CLEAR_TIMEOUT })
+    heap.env_define(global_env_id, "setInterval", .NativeFn { id: NAT_SET_INTERVAL })
+    heap.env_define(global_env_id, "clearInterval", .NativeFn { id: NAT_CLEAR_INTERVAL })
+    heap.env_define(global_env_id, "requestAnimationFrame", .NativeFn { id: NAT_REQUEST_ANIM_FRAME })
+    heap.env_define(global_env_id, "cancelAnimationFrame", .NativeFn { id: NAT_CANCEL_ANIM_FRAME })
+    heap.env_define(global_env_id, "parseInt", .NativeFn { id: NAT_PARSE_INT })
+    heap.env_define(global_env_id, "parseFloat", .NativeFn { id: NAT_PARSE_FLOAT })
+    heap.env_define(global_env_id, "isNaN", .NativeFn { id: NAT_IS_NAN })
+    heap.env_define(global_env_id, "isFinite", .NativeFn { id: NAT_IS_FINITE })
+    heap.env_define(global_env_id, "encodeURIComponent", .NativeFn { id: NAT_ENCODE_URI_COMP })
+    heap.env_define(global_env_id, "decodeURIComponent", .NativeFn { id: NAT_DECODE_URI_COMP })
+    heap.env_define(global_env_id, "queueMicrotask", .NativeFn { id: NAT_QUEUE_MICROTASK })
+    heap.env_define(global_env_id, "NaN", .Num { v: std.f64.NAN })
+    heap.env_define(global_env_id, "Infinity", .Num { v: std.f64.INFINITY })
+    heap.env_define(global_env_id, "undefined", .Undefined)
 
-    let vm = Vm {
-        heap: move c.heap
-        chunks: move c.chunks
+    Vm {
+        heap: move heap
+        chunks: []
         global_env_id
         stack: []
         active_envs: []
@@ -3941,30 +4315,37 @@ pub fn eval(source: str) -> EvalResult {
         uint32_proto_oid
         float32_proto_oid
         float64_proto_oid
+        url_proto_oid
+        url_search_params_proto_oid
+        local_storage_oid
         has_exception: false
         exception_val: .Undefined
         steps: 0u64
+        total_steps: 0u64
         perf_calls: 0u64
+        next_brand_id: 1u32
+        tmp_counter: 0u64
+        dom_texts: Map.new<str, str>()
+        dom_htmls: Map.new<str, str>()
+        dom_values: Map.new<str, str>()
+        dom_classes: Map.new<str, Vec<str>>()
+        dom_attrs: Map.new<str, Vec<(str, str)>>()
+        dom_styles: Map.new<str, Vec<(str, str)>>()
+        doc_title: ""
+        event_listeners: []
+        timers: []
+        next_timer_id: 1u64
+        current_time_ms: 0u64
+        cancelled_in_tick: []
+        local_storage: Map.new<str, str>()
+        local_storage_keys: []
     }
-    let result_val = vm.exec_chunk_entry(0u64, 0u32, .Undefined, [], 0u64)
-    if !vm.has_exception {
-        vm.drain_microtasks()
-    }
-    let err = move c.error
-    if err.is_none() && vm.has_exception {
-        err = .Some("Uncaught ${vm.format_exception(vm.exception_val)}")
-    }
-    let val_str = vm.heap.val_to_string(result_val)
-    let live = vm.heap.live_object_count()
-    let gc_runs = vm.heap.gc_runs
-    let gc_reclaimed = vm.heap.gc_reclaimed
-    EvalResult {
-        value: val_str
-        logs: move vm.logs
-        mutations: move vm.mutations
-        error: move err
-        gc_runs
-        gc_reclaimed
-        live_objects: live
-    }
+}
+
+/// Compile and execute JavaScript source inside a fresh Crimson VM, automatically draining
+/// the Promise/microtask queue before returning the result, console output, DOM mutations,
+/// error diagnostics, and GC telemetry.
+pub fn eval(source: str) -> EvalResult {
+    let sess = JsSession.new()
+    sess.eval(source)
 }

@@ -1554,3 +1554,870 @@ test "es2023 end-to-end async app pipeline combining class, Map, Set, RegExp, de
     assert out.mutations[2u64] == .AppendTextElement { parent_id: "board", tag: "div", id: "t2", text: "Ship RegExp (std)" }
     assert out.mutations[3u64] == .AppendTextElement { parent_id: "board", tag: "div", id: "t3", text: "Ship Promises (core)" }
 }
+
+// ============================================================================
+// Phase 5 Track A: Persistent JsSession, Live DOM, Events, Timers, localStorage
+// ============================================================================
+
+test "p5 session persists globals, closures, and functions across eval turns" {
+    let sess = JsSession.new()
+    let r1 = sess.eval(r#"
+    let count = 10;
+    function inc(by = 1) {
+        count += by;
+        return count;
+    }
+    const makeTag = prefix => `${prefix}:${count}`;
+    count
+    "#)
+    assert r1.error.is_none()
+    assert r1.value == "10"
+
+    let r2 = sess.eval("inc(5)")
+    assert r2.error.is_none()
+    assert r2.value == "15"
+
+    let r3 = sess.eval(r#"inc(); makeTag("live")"#)
+    assert r3.error.is_none()
+    assert r3.value == "live:16"
+}
+
+test "p5 session recovers cleanly after compile and runtime errors" {
+    let sess = JsSession.new()
+    let r1 = sess.eval("let state = 42; state")
+    assert r1.error.is_none()
+    assert r1.value == "42"
+
+    let r2 = sess.eval("throw new TypeError('boom');")
+    assert r2.error.is_some()
+
+    let r3 = sess.eval("state += 8; state")
+    assert r3.error.is_none()
+    assert r3.value == "50"
+}
+
+test "p5 session preserves distinct class private brands across multiple eval calls" {
+    let sess = JsSession.new()
+    let r1 = sess.eval(r#"
+    class BoxA {
+        #v = 10;
+        get() { return this.#v; }
+    }
+    const a = new BoxA();
+    a.get()
+    "#)
+    assert r1.error.is_none()
+    assert r1.value == "10"
+
+    let r2 = sess.eval(r#"
+    class BoxB {
+        #v = 99;
+        get() { return this.#v; }
+        readOther(o) { return o.#v; }
+    }
+    const b = new BoxB();
+    let crossErr = false;
+    try { b.readOther(a); } catch (e) { crossErr = e instanceof TypeError; }
+    `${a.get()}|${b.get()}|${crossErr}`
+    "#)
+    assert r2.error.is_none()
+    assert r2.value == "10|99|true"
+}
+
+test "p5 session seed_dom_snapshot enables live DOM reads for textContent, value, classList, and attributes" {
+    let sess = JsSession.new()
+    sess.seed_dom_snapshot(
+        [("heading", "Welcome Crimson"), ("counter", "0")]
+        [("email-input", "ada@crimson.dev")]
+        [("card", "panel active highlighted")]
+    )
+    sess.set_dom_value("card", "data-role", "hero")
+
+    let res = sess.eval(r#"
+    const h = document.getElementById("heading");
+    const inp = document.getElementById("email-input");
+    const card = document.getElementById("card");
+    `${h.textContent}|${inp.value}|${card.classList.contains("active")}|${card.classList.contains("hidden")}|${card.classList.length}|${card.className}|${card.getAttribute("data-role")}|${card.getAttribute("class")}|${card.getAttribute("missing")}`
+    "#)
+    assert res.error.is_none()
+    assert res.value == "Welcome Crimson|ada@crimson.dev|true|false|3|panel active highlighted|hero|panel active highlighted|null"
+}
+
+test "p5 session set_dom_value updates live state and document title" {
+    let sess = JsSession.new()
+    sess.set_dom_value("document", "title", "Crimson Tab")
+    sess.set_dom_value("status", "textContent", "Idle")
+    sess.set_dom_value("query", "value", "rust")
+    sess.set_dom_value("box", "class", "open")
+    sess.set_dom_value("link", "href", "https://example.com")
+
+    let r1 = sess.eval(r#"
+    `${document.title}|${document.getElementById("status").textContent}|${document.getElementById("query").value}|${document.getElementById("box").classList.contains("open")}|${document.getElementById("link").getAttribute("href")}`
+    "#)
+    assert r1.error.is_none()
+    assert r1.value == "Crimson Tab|Idle|rust|true|https://example.com"
+
+    // Host updates input value externally; next eval observes the new live value
+    sess.set_dom_value("query", "value", "blood-lang")
+    let r2 = sess.eval(r#"document.getElementById("query").value"#)
+    assert r2.error.is_none()
+    assert r2.value == "blood-lang"
+}
+
+test "p5 session DOM writes persist into tracked DOM state across evals" {
+    let sess = JsSession.new()
+    let r1 = sess.eval(r#"
+    const el = document.getElementById("banner");
+    el.textContent = "Step 1";
+    el.value = "v1";
+    el.setAttribute("data-step", "1");
+    el.style.backgroundColor = "navy";
+    document.title = "Updated Title";
+    "ok"
+    "#)
+    assert r1.error.is_none()
+    assert r1.mutations.len() == 5u64
+
+    let r2 = sess.eval(r#"
+    const el = document.getElementById("banner");
+    const before = `${document.title}|${el.textContent}|${el.value}|${el.getAttribute("data-step")}|${el.hasAttribute("data-step")}|${el.style.backgroundColor}|${el.style.getPropertyValue("background-color")}`;
+    el.removeAttribute("data-step");
+    `${before}|${el.hasAttribute("data-step")}|${el.getAttribute("data-step")}`
+    "#)
+    assert r2.error.is_none()
+    assert r2.value == "Updated Title|Step 1|v1|1|true|navy|navy|false|null"
+}
+
+test "p5 session classList.toggle emits accurate AddClassById and RemoveClassById mutations" {
+    let sess = JsSession.new()
+    sess.seed_dom_snapshot([], [], [("menu", "nav open")])
+
+    let r1 = sess.eval(r#"
+    const m = document.getElementById("menu");
+    const t1 = m.classList.toggle("open");       // was present -> remove -> false
+    const t2 = m.classList.toggle("open");       // was absent  -> add    -> true
+    const t3 = m.classList.toggle("open", true); // already present + force true -> no extra mutation, returns true
+    const t4 = m.classList.toggle("open", false);// present + force false -> remove -> false
+    const t5 = m.classList.toggle("pinned", true);// absent + force true -> add -> true
+    const rep = m.classList.replace("nav", "sidebar");
+    `${t1},${t2},${t3},${t4},${t5}|${rep}|${m.classList.contains("open")}|${m.classList.contains("pinned")}|${m.classList.contains("sidebar")}|${m.classList.toString()}`
+    "#)
+    assert r1.error.is_none()
+    assert r1.value == "false,true,true,false,true|true|false|true|true|pinned sidebar"
+    assert r1.mutations.len() == 6u64
+    assert r1.mutations[0u64] == .RemoveClassById { element_id: "menu", class_name: "open" }
+    assert r1.mutations[1u64] == .AddClassById { element_id: "menu", class_name: "open" }
+    assert r1.mutations[2u64] == .RemoveClassById { element_id: "menu", class_name: "open" }
+    assert r1.mutations[3u64] == .AddClassById { element_id: "menu", class_name: "pinned" }
+    assert r1.mutations[4u64] == .RemoveClassById { element_id: "menu", class_name: "nav" }
+    assert r1.mutations[5u64] == .AddClassById { element_id: "menu", class_name: "sidebar" }
+}
+
+test "p5 session addEventListener and dispatch_event run persistent closures and return mutations" {
+    let sess = JsSession.new()
+    sess.seed_dom_snapshot([("count", "0")], [], [("btn", "ready")])
+
+    let init = sess.eval(r#"
+    let clicks = 0;
+    const btn = document.getElementById("btn");
+    btn.addEventListener("click", (e) => {
+        clicks += 1;
+        console.log(`clicked:${e.type}:${e.target.id}:${clicks}`);
+        document.getElementById("count").textContent = String(clicks);
+        e.target.classList.toggle("active");
+        return clicks;
+    });
+    "wired"
+    "#)
+    assert init.error.is_none()
+
+    let c1 = sess.dispatch_event("btn", "click")
+    assert c1.error.is_none()
+    assert c1.value == "1"
+    assert c1.logs.len() == 1u64
+    assert c1.logs[0u64] == "clicked:click:btn:1"
+    assert c1.mutations.len() == 2u64
+    assert c1.mutations[0u64] == .SetTextById { element_id: "count", text: "1" }
+    assert c1.mutations[1u64] == .AddClassById { element_id: "btn", class_name: "active" }
+
+    let c2 = sess.dispatch_event("btn", "click")
+    assert c2.error.is_none()
+    assert c2.value == "2"
+    assert c2.logs[0u64] == "clicked:click:btn:2"
+    assert c2.mutations[0u64] == .SetTextById { element_id: "count", text: "2" }
+    assert c2.mutations[1u64] == .RemoveClassById { element_id: "btn", class_name: "active" }
+}
+
+test "p5 session document listeners, event bubbling, stopPropagation, and preventDefault" {
+    let sess = JsSession.new()
+    let r = sess.eval(r#"
+    const trace = [];
+    document.addEventListener("click", (e) => {
+        trace.push(`doc:${e.target.id}:${e.defaultPrevented}`);
+    });
+    document.getElementById("child").addEventListener("click", (e) => {
+        e.preventDefault();
+        trace.push(`child:${e.defaultPrevented}`);
+    });
+    document.getElementById("stopper").addEventListener("click", (e) => {
+        e.stopPropagation();
+        trace.push("stopper");
+    });
+    document.addEventListener("DOMContentLoaded", () => {
+        trace.push("loaded");
+    });
+    "#)
+    assert r.error.is_none()
+
+    let _ = sess.dispatch_event("document", "DOMContentLoaded")
+    let _ = sess.dispatch_event("child", "click")
+    let _ = sess.dispatch_event("stopper", "click")
+
+    let check = sess.eval(r#"trace.join("|")"#)
+    assert check.error.is_none()
+    assert check.value == "loaded|child:true|doc:child:true|stopper"
+}
+
+test "p5 session removeEventListener and once listener option" {
+    let sess = JsSession.new()
+    let r = sess.eval(r#"
+    const log = [];
+    const btn = document.getElementById("b");
+    function onClick() { log.push("perm"); }
+    btn.addEventListener("click", onClick);
+    btn.addEventListener("click", onClick); // duplicate ignored
+    btn.addEventListener("click", () => { log.push("once"); }, { once: true });
+    "#)
+    assert r.error.is_none()
+
+    let _ = sess.dispatch_event("b", "click")
+    let _ = sess.dispatch_event("b", "click")
+    let _ = sess.eval(r#"document.getElementById("b").removeEventListener("click", onClick);"#)
+    let _ = sess.dispatch_event("b", "click")
+
+    let check = sess.eval(r#"log.join(",")"#)
+    assert check.error.is_none()
+    assert check.value == "perm,once,perm"
+}
+
+test "p5 session async event listener drains microtasks on dispatch_event" {
+    let sess = JsSession.new()
+    let _ = sess.eval(r#"
+    document.getElementById("load").addEventListener("click", async () => {
+        const v = await Promise.resolve("hydrated");
+        document.getElementById("panel").textContent = v;
+        console.log("done:" + v);
+    });
+    "#)
+    let ev = sess.dispatch_event("load", "click")
+    assert ev.error.is_none()
+    assert ev.logs.len() == 1u64
+    assert ev.logs[0u64] == "done:hydrated"
+    assert ev.mutations.len() == 1u64
+    assert ev.mutations[0u64] == .SetTextById { element_id: "panel", text: "hydrated" }
+}
+
+test "p5 session setTimeout, tick_timers, pending_timer_count, and chronological firing" {
+    let sess = JsSession.new()
+    let r = sess.eval(r#"
+    const order = [];
+    setTimeout((a, b) => {
+        order.push(`late:${a + b}`);
+        document.getElementById("out").textContent = "done";
+    }, 100, 20, 22);
+    setTimeout(() => {
+        order.push("early");
+        setTimeout(() => order.push("chained"), 30);
+    }, 50);
+    "#)
+    assert r.error.is_none()
+    assert sess.pending_timer_count() == 2u64
+
+    let t1 = sess.tick_timers(40u64)
+    assert t1.error.is_none()
+    assert sess.pending_timer_count() == 2u64
+
+    let t2 = sess.tick_timers(50u64)
+    assert t2.error.is_none()
+    // early fired and queued chained (due at 50 + 30 = 80); late still pending (due at 100)
+    assert sess.pending_timer_count() == 2u64
+
+    let t3 = sess.tick_timers(120u64)
+    assert t3.error.is_none()
+    assert sess.pending_timer_count() == 0u64
+    assert t3.mutations.len() == 1u64
+    assert t3.mutations[0u64] == .SetTextById { element_id: "out", text: "done" }
+
+    let check = sess.eval(r#"order.join(",")"#)
+    assert check.error.is_none()
+    assert check.value == "early,chained,late:42"
+}
+
+test "p5 session clearTimeout cancels pending and same-tick sibling timers" {
+    let sess = JsSession.new()
+    let r = sess.eval(r#"
+    const fired = [];
+    const id1 = setTimeout(() => fired.push("t1"), 10);
+    clearTimeout(id1);
+    let id3 = 0;
+    setTimeout(() => {
+        fired.push("t2");
+        clearTimeout(id3);
+    }, 20);
+    id3 = setTimeout(() => fired.push("t3"), 20);
+    "#)
+    assert r.error.is_none()
+    assert sess.pending_timer_count() == 2u64
+
+    let t = sess.tick_timers(30u64)
+    assert t.error.is_none()
+    assert sess.pending_timer_count() == 0u64
+
+    let check = sess.eval(r#"fired.join(",")"#)
+    assert check.error.is_none()
+    assert check.value == "t2"
+}
+
+test "p5 session requestAnimationFrame schedules frame callback with timestamp without intra-tick recursion" {
+    let sess = JsSession.new()
+    let r = sess.eval(r#"
+    const frames = [];
+    const cancelMe = requestAnimationFrame(() => frames.push("cancelled"));
+    cancelAnimationFrame(cancelMe);
+    function step(ts) {
+        frames.push(ts);
+        if (frames.length < 3) {
+            requestAnimationFrame(step);
+        }
+    }
+    requestAnimationFrame(step);
+    "#)
+    assert r.error.is_none()
+    assert sess.pending_timer_count() == 1u64
+
+    let _ = sess.tick_timers(16u64)
+    assert sess.pending_timer_count() == 1u64
+    let _ = sess.tick_timers(32u64)
+    assert sess.pending_timer_count() == 1u64
+    let _ = sess.tick_timers(48u64)
+    assert sess.pending_timer_count() == 0u64
+
+    let check = sess.eval(r#"frames.join(",")"#)
+    assert check.error.is_none()
+    assert check.value == "16,32,48"
+}
+
+test "p5 session setInterval and clearInterval fire repeatedly across ticks" {
+    let sess = JsSession.new()
+    let _ = sess.eval(r#"
+    let ticks = 0;
+    const handle = setInterval(() => {
+        ticks += 1;
+        if (ticks >= 3) clearInterval(handle);
+    }, 25);
+    "#)
+    assert sess.pending_timer_count() == 1u64
+    let _ = sess.tick_timers(25u64)
+    assert sess.pending_timer_count() == 1u64
+    let _ = sess.tick_timers(50u64)
+    assert sess.pending_timer_count() == 1u64
+    let _ = sess.tick_timers(75u64)
+    assert sess.pending_timer_count() == 0u64
+
+    let check = sess.eval("ticks")
+    assert check.error.is_none()
+    assert check.value == "3"
+}
+
+test "p5 session localStorage persists across eval, dispatch_event, and tick_timers" {
+    let sess = JsSession.new()
+    let r1 = sess.eval(r#"
+    localStorage.setItem("theme", "dark");
+    localStorage.setItem("visits", 1);
+    document.getElementById("save").addEventListener("click", () => {
+        const n = Number(localStorage.getItem("visits")) + 1;
+        localStorage.setItem("visits", n);
+    });
+    setTimeout(() => {
+        localStorage.setItem("synced", "yes");
+    }, 10);
+    `${localStorage.length}|${localStorage.getItem("theme")}|${localStorage.getItem("missing")}|${localStorage.key(0)}`
+    "#)
+    assert r1.error.is_none()
+    assert r1.value == "2|dark|null|theme"
+
+    let _ = sess.dispatch_event("save", "click")
+    let _ = sess.tick_timers(15u64)
+
+    let r2 = sess.eval(r#"
+    const snap = `${localStorage.length}|${localStorage.getItem("theme")}|${localStorage.getItem("visits")}|${localStorage.getItem("synced")}`;
+    localStorage.removeItem("theme");
+    const afterRem = `${localStorage.length}|${localStorage.getItem("theme")}`;
+    localStorage.clear();
+    `${snap}#${afterRem}#${localStorage.length}`
+    "#)
+    assert r2.error.is_none()
+    assert r2.value == "3|dark|2|yes#2|null#0"
+}
+
+test "p5 session GC safety preserves event listeners and queued timers under allocation pressure" {
+    let sess = JsSession.new()
+    let _ = sess.eval(r#"
+    function makeWidget(secret) {
+        const state = { tag: secret, count: 0 };
+        document.getElementById("w").addEventListener("click", () => {
+            state.count += 1;
+            return `${state.tag}:${state.count}`;
+        });
+        setTimeout(() => {
+            state.count += 10;
+            console.log(`timer:${state.tag}:${state.count}`);
+        }, 50);
+    }
+    makeWidget("crimson");
+    "#)
+
+    // Force multiple GC cycles across heap allocations while closures live ONLY in listeners & timers!
+    let stress = sess.eval(r#"
+    for (let i = 0; i < 2000; i++) {
+        const junk = { idx: i, arr: [i, i + 1] };
+        void junk;
+    }
+    "gc-done"
+    "#)
+    assert stress.error.is_none()
+    assert stress.gc_runs > 0u64
+
+    let ev = sess.dispatch_event("w", "click")
+    assert ev.error.is_none()
+    assert ev.value == "crimson:1"
+
+    let tm = sess.tick_timers(60u64)
+    assert tm.error.is_none()
+    assert tm.logs.len() == 1u64
+    assert tm.logs[0u64] == "timer:crimson:11"
+}
+
+// ============================================================================
+// Phase 5 Track A: ES2025 Standard Library & RegExp Expansion
+// ============================================================================
+
+test "p5 es2025 String.prototype replaceAll, trimLeft/trimRight, padStart/padEnd, at, repeat" {
+    let code = r#"
+    const r1 = "a-b-a-c-a".replaceAll("a", "X");
+    const r2 = "cat bat rat".replaceAll(/[cbr]at/g, m => m.toUpperCase());
+    const r3 = "foo bar foo".replaceAll("foo", "[$&]");
+    let nonGlobalErr = false;
+    try { "aaa".replaceAll(/a/, "b"); } catch (e) { nonGlobalErr = e instanceof TypeError; }
+    let negRepErr = false;
+    try { "x".repeat(-1); } catch (e) { negRepErr = e instanceof RangeError; }
+
+    const s = "  hello  ";
+    const t = `${s.trimLeft()}|${s.trimStart()}|${s.trimRight()}|${s.trimEnd()}`;
+    const p = `${"42".padStart(5, "0")}|${"hi".padEnd(6, "-+")}|${"abcdef".at(-1)}|${"abcdef".at(-10)}|${"ab".repeat(3)}`;
+    `${r1}#${r2}#${r3}#${nonGlobalErr},${negRepErr}#${t}#${p}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "X-b-X-c-X#CAT BAT RAT#[foo] bar [foo]#true,true#hello  |hello  |  hello|  hello#00042|hi-+-+|f|undefined|ababab"
+}
+
+test "p5 es2025 String codePointAt, fromCodePoint, fromCharCode, and indexed startsWith/endsWith/includes" {
+    let code = r#"
+    const rocket = String.fromCodePoint(0x1F680);
+    const ascii = String.fromCodePoint(65, 66, 67);
+    const fc = String.fromCharCode(72, 105);
+    const cp0 = rocket.codePointAt(0);
+    const cpOob = ascii.codePointAt(9);
+    const cpNeg = ascii.codePointAt(-1);
+    let badCp = false;
+    try { String.fromCodePoint(0x110000); } catch (e) { badCp = e instanceof RangeError; }
+
+    const hay = "hello crimson world";
+    const sw = `${hay.startsWith("crimson", 6)},${hay.startsWith("crimson", 7)}`;
+    const ew = `${hay.endsWith("crimson", 13)},${hay.endsWith("world", 13)}`;
+    const inc = `${hay.includes("hello", 0)},${hay.includes("hello", 1)}`;
+    let reSwErr = false;
+    try { hay.startsWith(/hello/); } catch (e) { reSwErr = e instanceof TypeError; }
+
+    `${ascii}|${fc}|${cp0}|${cpOob}|${cpNeg}|${badCp}|${sw}|${ew}|${inc}|${reSwErr}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "ABC|Hi|128640|undefined|undefined|true|true,false|true,false|true,false|true"
+}
+
+test "p5 es2025 String.prototype.matchAll with named groups, iterator protocol, and lastIndex isolation" {
+    let code = r#"
+    const re = /(?<k>[a-z]+)=(?<v>\d+)/g;
+    re.lastIndex = 0;
+    const text = "x=10 y=25 z=300";
+    const all = [...text.matchAll(re)];
+    const summary = all.map(m => `${m[0]}:${m.groups.k}->${m.groups.v}@${m.index}`).join("|");
+    // Original RegExp.lastIndex must remain untouched
+    const liAfter = re.lastIndex;
+
+    const it = "a1 b2".matchAll(/([a-z])(\d)/g);
+    const first = it.next();
+    const second = it.next();
+    const end = it.next();
+
+    let nonGlobalErr = false;
+    try { "abc".matchAll(/a/); } catch (e) { nonGlobalErr = e instanceof TypeError; }
+
+    `${summary}#li=${liAfter}#${first.value[0]},${second.value[0]},${end.done}#${nonGlobalErr}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "x=10:x->10@0|y=25:y->25@5|z=300:z->300@10#li=0#a1,b2,true#true"
+}
+
+test "p5 es2025 Array.prototype flat(depth) and flatMap" {
+    let code = r#"
+    const deep = [1, [2, [3, [4, 5]]]];
+    const f0 = deep.flat(0).length;
+    const f1 = JSON.stringify(deep.flat());
+    const f2 = JSON.stringify(deep.flat(2));
+    const fInf = deep.flat(Infinity).join(",");
+    const fm = [1, 2, 3].flatMap(x => [x, x * 10]).join(",");
+    `${f0}|${f1}|${f2}|${fInf}|${fm}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "2|[1,2,[3,[4,5]]]|[1,2,3,[4,5]]|1,2,3,4,5|1,10,2,20,3,30"
+}
+
+test "p5 es2025 Array.prototype findLast, findLastIndex, and at" {
+    let code = r#"
+    const nums = [5, 12, 8, 130, 44, 12];
+    const fl = nums.findLast(x => x > 10);
+    const fli = nums.findLastIndex(x => x > 10);
+    const flMiss = nums.findLast(x => x > 500);
+    const fliMiss = nums.findLastIndex(x => x > 500);
+    const a1 = nums.at(0);
+    const a2 = nums.at(-1);
+    const a3 = nums.at(-2);
+    const a4 = nums.at(99);
+    `${fl}|${fli}|${flMiss}|${fliMiss}|${a1},${a2},${a3},${a4}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "12|5|undefined|-1|5,12,44,undefined"
+}
+
+test "p5 es2025 Array.prototype immutable toSorted, toReversed, toSpliced, and with" {
+    let code = r#"
+    const orig = [30, 5, 20, 10];
+    const sortedDef = orig.toSorted().join(",");
+    const sortedNum = orig.toSorted((a, b) => a - b).join(",");
+    const rev = orig.toReversed().join(",");
+    const spl = orig.toSpliced(1, 2, 99, 100).join(",");
+    const w1 = orig.with(1, 77).join(",");
+    const w2 = orig.with(-1, 88).join(",");
+    let oobErr = false;
+    try { orig.with(10, 1); } catch (e) { oobErr = e instanceof RangeError; }
+    let badCmp = false;
+    try { orig.toSorted(123); } catch (e) { badCmp = e instanceof TypeError; }
+
+    `${orig.join(",")}|${sortedDef}|${sortedNum}|${rev}|${spl}|${w1}|${w2}|${oobErr},${badCmp}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "30,5,20,10|10,20,30,5|5,10,20,30|10,20,5,30|30,99,100,10|30,77,20,10|30,5,20,88|true,true"
+}
+
+test "p5 es2025 Array.prototype copyWithin, fill, and Array statics" {
+    let code = r#"
+    const a = [1, 2, 3, 4, 5];
+    const cw1 = a.copyWithin(0, 3, 5).join(","); // [4, 5, 3, 4, 5]
+    const b = [1, 2, 3, 4, 5];
+    const cw2 = b.copyWithin(1, 0, 3).join(","); // overlapping forward -> [1, 1, 2, 3, 5]
+    const c = [1, 2, 3, 4, 5];
+    const cw3 = c.copyWithin(-2, -3, -1).join(","); // [1, 2, 3, 3, 4]
+
+    const f1 = [1, 2, 3, 4].fill(0, 1, 3).join(",");
+    const f2 = [1, 2, 3].fill(9).join(",");
+    const f3 = [1, 2, 3, 4].fill(7, -2).join(",");
+
+    const af = Array.from({ length: 4 }, (_, i) => i * 2).join(",");
+    const ao = Array.of(7, 8, 9).join(",");
+    const ia = `${Array.isArray(Array.of(1))},${Array.isArray("abc")}`;
+    `${cw1}|${cw2}|${cw3}|${f1}|${f2}|${f3}|${af}|${ao}|${ia}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "4,5,3,4,5|1,1,2,3,5|1,2,3,3,4|1,0,0,4|9,9,9|1,2,7,7|0,2,4,6|7,8,9|true,false"
+}
+
+test "p5 es2025 Object.hasOwn, Object.groupBy, and full Object statics" {
+    let code = r#"
+    const proto = { inherited: 1 };
+    const child = Object.create(proto);
+    child.own = 2;
+    const nullProto = Object.create(null);
+    nullProto.k = 3;
+
+    const ho = [
+        Object.hasOwn(child, "own"),
+        Object.hasOwn(child, "inherited"),
+        Object.hasOwn(nullProto, "k"),
+        Object.hasOwn([10, 20], 1),
+        Object.hasOwn([10, 20], 5),
+        Object.hasOwn("hi", 0)
+    ].join(",");
+    let nullErr = false;
+    try { Object.hasOwn(null, "a"); } catch (e) { nullErr = e instanceof TypeError; }
+
+    const items = [
+        { name: "apple", kind: "fruit" },
+        { name: "carrot", kind: "veg" },
+        { name: "pear", kind: "fruit" }
+    ];
+    const grouped = Object.groupBy(items, x => x.kind);
+    const isNullProto = Object.getPrototypeOf(grouped) === null;
+    const fruits = grouped.fruit.map(x => x.name).join(",");
+    const vegs = grouped.veg.map(x => x.name).join(",");
+
+    const rebuilt = Object.fromEntries(Object.entries({ a: 1, b: 2 }));
+    const isCheck = `${Object.is(NaN, NaN)},${Object.is(+0, -0)},${Object.values(rebuilt).join("+")}`;
+    const names = Object.getOwnPropertyNames(child).join(",");
+
+    `${ho}|${nullErr}|${isNullProto}|${fruits}|${vegs}|${isCheck}|${names}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "true,false,true,true,false,true|true|true|apple,pear|carrot|true,false,1+2|own"
+}
+
+test "p5 es2025 Promise.allSettled and Promise.race" {
+    let code = r#"
+    async function run() {
+        const settled = await Promise.allSettled([
+            Promise.resolve(10),
+            Promise.reject("err1"),
+            30
+        ]);
+        const emptySettled = await Promise.allSettled([]);
+        const desc = settled.map(s => s.status === "fulfilled" ? `ok:${s.value}` : `no:${s.reason}`).join("|");
+
+        let fastRes;
+        const slow = new Promise(r => { fastRes = r; });
+        const won = await Promise.race([slow, Promise.resolve("winner")]);
+        fastRes("late");
+        console.log(`${desc}#empty=${emptySettled.length}#race=${won}`);
+    }
+    run();
+    "ok"
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.logs.len() == 1u64
+    assert out.logs[0u64] == "ok:10|no:err1|ok:30#empty=0#race=winner"
+}
+
+test "p5 es2025 Promise.any and Promise.withResolvers" {
+    let code = r#"
+    async function run() {
+        const d1 = Promise.withResolvers();
+        const d2 = Promise.withResolvers();
+        d1.reject("fail-1");
+        d2.resolve("good-2");
+        const anyOk = await Promise.any([d1.promise, d2.promise, Promise.reject("fail-3")]);
+
+        let aggName = "";
+        let aggErrs = "";
+        try {
+            await Promise.any([Promise.reject("e1"), Promise.reject("e2")]);
+        } catch (e) {
+            aggName = e.name;
+            aggErrs = e.errors.join(",");
+        }
+
+        let emptyAgg = false;
+        try {
+            await Promise.any([]);
+        } catch (e) {
+            emptyAgg = e.name === "AggregateError" && e.errors.length === 0;
+        }
+        console.log(`${anyOk}|${aggName}:${aggErrs}|${emptyAgg}`);
+    }
+    run();
+    "ok"
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.logs.len() == 1u64
+    assert out.logs[0u64] == "good-2|AggregateError:e1,e2|true"
+}
+
+test "p5 es2025 RegExp i, m, s, g flags and positive/negative lookahead" {
+    let code = r#"
+    const reI = /crimson/i;
+    const reM = /^\w+$/gm;
+    const reS = /a.b/s;
+    const reNoS = /a.b/;
+    const lines = "alpha\nbeta\ngamma".match(reM).join(",");
+    const posLa = "100px 200em 300px".match(/\d+(?=px)/g).join(",");
+    const negLa = "foo1 foo2 bar1".match(/foo(?!2)\d/g).join(",");
+    const reG = /\d+/g;
+    const m1 = reG.exec("a10b20c30");
+    const m2 = reG.exec("a10b20c30");
+    const li2 = reG.lastIndex;
+    `${reI.test("CrImSoN")}|${lines}|${reS.test("a\nb")}|${reNoS.test("a\nb")}|${posLa}|${negLa}|${m1[0]},${m2[0]},${li2}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "true|alpha,beta,gamma|true|false|100,300|foo1|10,20,6"
+}
+
+test "p5 es2025 RegExp named capture groups, backreferences, and named replacements" {
+    let code = r#"
+    const dateRe = /(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})/;
+    const m = dateRe.exec("shipped 2026-12-27 ok");
+    const noGroups = /abc/.exec("abc").groups;
+
+    const optRe = /(?:(?<a>foo)|(?<b>bar))/;
+    const mo = optRe.exec("foo");
+    const optCheck = `${mo.groups.a}|${mo.groups.b}|${"b" in mo.groups}`;
+
+    const backRe = /(?<word>[a-z]+)=\k<word>/i;
+    const bk = `${backRe.test("ok=OK")},${backRe.test("ok=no")}`;
+
+    const reformatted = "2026-12-27".replace(dateRe, "$<day>/$<month>/$<year>");
+    const cbRes = "2026-12-27".replace(dateRe, (full, y, mo2, d, off, inp, groups) => {
+        return `${groups.year}.${groups.month}.${groups.day}@${off}`;
+    });
+
+    `${m.groups.year}-${m.groups.month}-${m.groups.day}|${m[1]}|${noGroups}|${optCheck}|${bk}|${reformatted}|${cbRes}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "2026-12-27|2026|undefined|foo|undefined|true|true,false|27/12/2026|2026.12.27@0"
+}
+
+test "p5 es2025 URL and URLSearchParams full API and live synchronization" {
+    let code = r#"
+    const u = new URL("/docs/api?lang=en&tag=js&tag=es2025#intro", "https://crimson.dev:8443/start");
+    const p1 = `${u.protocol}|${u.hostname}|${u.port}|${u.host}|${u.origin}|${u.pathname}|${u.search}|${u.hash}`;
+    const sp = u.searchParams;
+    const q1 = `${sp.get("lang")}|${sp.get("missing")}|${sp.getAll("tag").join(",")}|${sp.has("tag")}|${sp.has("tag", "js")}|${sp.size}`;
+
+    sp.set("tag", "v5");
+    sp.append("q", "hello world");
+    sp.delete("lang");
+    const entries = [...sp.entries()].map(([k, v]) => `${k}=${v}`).join(";");
+    const hrefSynced = u.href;
+
+    const standalone = new URLSearchParams({ b: "2", a: "1" });
+    standalone.sort();
+    const sortedQs = standalone.toString();
+
+    let badUrlErr = false;
+    try { new URL("not a valid url"); } catch (e) { badUrlErr = e instanceof TypeError; }
+    const jsonUrl = JSON.stringify(new URL("https://example.com/path"));
+
+    `${p1}#${q1}#${entries}#${hrefSynced}#${sortedQs}#${badUrlErr}#${jsonUrl}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == r#"https:|crimson.dev|8443|crimson.dev:8443|https://crimson.dev:8443|/docs/api|?lang=en&tag=js&tag=es2025|#intro#en|null|js,es2025|true|true|3#tag=v5;q=hello world#https://crimson.dev:8443/docs/api?tag=v5&q=hello+world#intro#a=1&b=2#true#"https://example.com/path""#
+}
+
+test "p5 es2025 structuredClone deep copy, collections, typed arrays, cycles, and DataCloneError" {
+    let code = r#"
+    const original = {
+        name: "crimson",
+        nested: [1, { deep: true }],
+        map: new Map([["k", { v: 10 }]]),
+        set: new Set(["a", "b"]),
+        re: /foo\d+/gi,
+        bytes: new Uint8Array([10, 20, 30])
+    };
+    original.self = original;
+
+    const copy = structuredClone(original);
+    copy.nested[1].deep = false;
+    copy.map.get("k").v = 99;
+    copy.set.add("c");
+    copy.bytes[0] = 255;
+
+    const cycleOk = copy.self === copy && copy !== original;
+    const isolated = `${original.nested[1].deep}|${original.map.get("k").v}|${original.set.size}|${copy.set.size}|${original.bytes[0]}:${copy.bytes[0]}|${copy.re.source}:${copy.re.flags}`;
+
+    let fnCloneErr = false;
+    try { structuredClone({ f: () => 1 }); } catch (e) { fnCloneErr = e.message.includes("DataCloneError"); }
+
+    `${cycleOk}|${isolated}|${fnCloneErr}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "true|true|10|2|3|10:255|foo\\d+:gi|true"
+}
+
+test "p5 es2025 JSON.stringify pretty indentation, replacer fn/array, toJSON, and circular check" {
+    let code = r#"
+    const obj = { a: 1, b: [2, 3], c: { d: "hi" } };
+    const pretty2 = JSON.stringify(obj, null, 2);
+    const prettyTab = JSON.stringify({ x: 1 }, null, "\t");
+    const picked = JSON.stringify({ a: 1, b: 2, c: 3 }, ["c", "a"]);
+    const replaced = JSON.stringify({ a: 1, secret: 99, b: 2 }, (k, v) => k === "secret" ? undefined : (typeof v === "number" ? v * 10 : v));
+    const custom = JSON.stringify({ val: 7, toJSON() { return { wrapped: this.val }; } });
+    const cyc = {};
+    cyc.self = cyc;
+    let cycErr = false;
+    try { JSON.stringify(cyc); } catch (e) { cycErr = e instanceof TypeError; }
+
+    `${pretty2}#${prettyTab}#${picked}#${replaced}#${custom}#${cycErr}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    let expected = "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ],\n  \"c\": {\n    \"d\": \"hi\"\n  }\n}#{\n\t\"x\": 1\n}#{\"c\":3,\"a\":1}#{\"a\":10,\"b\":20}#{\"wrapped\":7}#true"
+    assert out.value == expected
+}
+
+test "p5 es2025 Number statics, Math functions, and URI component encoding" {
+    let code = r#"
+    const nums = [
+        Number.isFinite(42),
+        Number.isFinite("42"),
+        Number.isFinite(Infinity),
+        Number.isNaN(NaN),
+        Number.isNaN("NaN"),
+        Number.isInteger(5.0),
+        Number.isInteger(5.5),
+        Number.isSafeInteger(9007199254740991),
+        Number.isSafeInteger(9007199254740992),
+        Number.isSafeInteger("10")
+    ].join(",");
+
+    const fmt = `${(3.14159).toFixed(2)}|${(255).toString(16)}|${(10).toString(2)}`;
+
+    const mathRes = [
+        Math.hypot(3, 4),
+        Math.hypot(3, 4, 12),
+        Math.hypot(),
+        Math.sign(-7),
+        Math.sign(0),
+        Math.sign(9),
+        Math.cbrt(27),
+        Math.cbrt(-8),
+        Math.log2(1024),
+        Math.log2(1),
+        Math.log10(1000),
+        Math.log10(1),
+        Math.trunc(-4.9),
+        Math.trunc(4.9),
+        Math.clz32(1),
+        Math.imul(0xffffffff, 5)
+    ].join(",");
+
+    const raw = "hello world & a=1/b?c#d";
+    const enc = encodeURIComponent(raw);
+    const dec = decodeURIComponent(enc);
+    `${nums}#${fmt}#${mathRes}#${enc}#${dec === raw}`
+    "#
+    let out = eval(code)
+    assert out.error.is_none()
+    assert out.value == "true,false,false,true,false,true,false,true,false,false#3.14|ff|1010#5,13,0,-1,0,1,3,-2,10,0,3,0,-4,4,31,-5#hello%20world%20%26%20a%3D1%2Fb%3Fc%23d#true"
+}
+
