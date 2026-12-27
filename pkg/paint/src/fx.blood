@@ -332,3 +332,288 @@ priv fn pop_blend_group_snap(mut fb: Framebuffer, snap: BlendGroupSnap) {
         y += 1
     }
 }
+
+/// Saved backdrop snapshot for an isolated W3C group-opacity layer (`PushOpacity` / `PopOpacity`).
+/// Allocated ONLY when an element uses `0.001 < opacity < 0.999`.
+priv struct OpacityGroupSnap {
+    x0: i64 = 0
+    y0: i64 = 0
+    x1: i64 = 0
+    y1: i64 = 0
+    opacity: f32 = 1.0
+    backdrop: Vec<u8> = []
+}
+
+/// Snapshot the clipped pixels of `fb` inside `sr`, clear them to transparent so the opacity
+/// group renders cleanly in isolation, and return the saved `OpacityGroupSnap`.
+priv fn push_opacity_group_snap(
+    mut fb: Framebuffer
+    sr: crimson.core.Rect
+    clip: crimson.core.Rect
+    opacity: f32
+) -> OpacityGroupSnap {
+    let op = crimson.core.clamp_f32(opacity, 0.0, 1.0)
+    let vis = crimson.core.Rect.intersect(sr, clip)
+    if vis.is_empty() || fb.width == 0u32 || fb.height == 0u32 {
+        return OpacityGroupSnap { opacity: op }
+    }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 {
+        return OpacityGroupSnap { opacity: op }
+    }
+    let rw = (x1 - x0).to_u64()
+    let rh = (y1 - y0).to_u64()
+    let row_bytes = rw * 4u64
+    let stride = fb.width.to_u64() * 4u64
+    let snap: Vec<u8> = Vec.with_capacity<u8>(row_bytes * rh)
+    let x0_b = x0.to_u64() * 4u64
+
+    let y = y0
+    while y < y1 {
+        let row_off = y.to_u64() * stride + x0_b
+        let b: u64 = 0u64
+        while b < row_bytes {
+            snap.push(fb.rgba[row_off + b])
+            b += 1u64
+        }
+        y += 1
+    }
+
+    clear_subrect(mut fb, x0, y0, x1, y1, crimson.core.Color.transparent())
+    OpacityGroupSnap { x0, y0, x1, y1, opacity: op, backdrop: move snap }
+}
+
+/// Composite the isolated opacity group rendered in `fb[x0..x1, y0..y1]` back over `snap.backdrop`
+/// scaled by `snap.opacity`. Works identically in RGBA8 and BGRA8 (channel-symmetric Porter-Duff).
+priv fn pop_opacity_group_snap(mut fb: Framebuffer, snap: OpacityGroupSnap) {
+    if snap.x1 <= snap.x0 || snap.y1 <= snap.y0 { return }
+    let rw = (snap.x1 - snap.x0).to_u64()
+    let stride = fb.width.to_u64() * 4u64
+    let x0_b = snap.x0.to_u64() * 4u64
+    let op_u64 = (crimson.core.clamp_f32(snap.opacity, 0.0, 1.0) * 255.0 + 0.5).to_u64()
+
+    let y = snap.y0
+    while y < snap.y1 {
+        let row_off = y.to_u64() * stride + x0_b
+        let snap_row = (y - snap.y0).to_u64() * rw * 4u64
+        let dx: u64 = 0u64
+        while dx < rw {
+            let fb_off = row_off + dx * 4u64
+            let sp_off = snap_row + dx * 4u64
+            let sa = fb.rgba[fb_off + 3u64]
+            let b0 = snap.backdrop[sp_off]
+            let b1 = snap.backdrop[sp_off + 1u64]
+            let b2 = snap.backdrop[sp_off + 2u64]
+            let b3 = snap.backdrop[sp_off + 3u64]
+            if sa == 0u8 || op_u64 == 0u64 {
+                fb.rgba[fb_off] = b0
+                fb.rgba[fb_off + 1u64] = b1
+                fb.rgba[fb_off + 2u64] = b2
+                fb.rgba[fb_off + 3u64] = b3
+            } else {
+                let eff_a = div255_round(sa.to_u64() * op_u64)
+                let s0 = fb.rgba[fb_off]
+                let s1 = fb.rgba[fb_off + 1u64]
+                let s2 = fb.rgba[fb_off + 2u64]
+                fb.rgba[fb_off] = b0
+                fb.rgba[fb_off + 1u64] = b1
+                fb.rgba[fb_off + 2u64] = b2
+                fb.rgba[fb_off + 3u64] = b3
+                blend_swizzled_at(mut fb, fb_off, s0, s1, s2, eff_a)
+            }
+            dx += 1u64
+        }
+        y += 1
+    }
+}
+
+/// Forward 2D CSS transform around pivot `(cx, cy)`: `T(cx, cy) * Rz(rotate_deg) * S(scale_x, scale_y) * T(-cx, -cy)`.
+priv fn transform_2d_point(
+    x: f32
+    y: f32
+    cx: f32
+    cy: f32
+    scale_x: f32
+    scale_y: f32
+    rotate_deg: f32
+) -> (f32, f32) {
+    let rad = rotate_deg.to_f64() * (std.f64.PI / 180.0)
+    let c_raw = std.f64.cos(rad).to_f32()
+    let s_raw = std.f64.sin(rad).to_f32()
+    let c: f32 = if abs_f32(c_raw) < 0.000001 { 0.0 } else { c_raw }
+    let s: f32 = if abs_f32(s_raw) < 0.000001 { 0.0 } else { s_raw }
+    let us = (x - cx) * scale_x
+    let vs = (y - cy) * scale_y
+    (cx + c * us - s * vs, cy + s * us + c * vs)
+}
+
+/// Compute the tight axis-aligned bounding box of `r`'s 4 corners after a 2D scale + rotation around `(cx, cy)`.
+priv fn transform_2d_rect_aabb(
+    r: crimson.core.Rect
+    cx: f32
+    cy: f32
+    scale_x: f32
+    scale_y: f32
+    rotate_deg: f32
+) -> crimson.core.Rect {
+    if r.is_empty() { return crimson.core.Rect.zero() }
+    let rx = r.x + r.w
+    let by = r.y + r.h
+    let (x0, y0) = transform_2d_point(r.x, r.y, cx, cy, scale_x, scale_y, rotate_deg)
+    let (x1, y1) = transform_2d_point(rx, r.y, cx, cy, scale_x, scale_y, rotate_deg)
+    let (x2, y2) = transform_2d_point(r.x, by, cx, cy, scale_x, scale_y, rotate_deg)
+    let (x3, y3) = transform_2d_point(rx, by, cx, cy, scale_x, scale_y, rotate_deg)
+    let min_x = crimson.core.min_f32(crimson.core.min_f32(x0, x1), crimson.core.min_f32(x2, x3))
+    let max_x = crimson.core.max_f32(crimson.core.max_f32(x0, x1), crimson.core.max_f32(x2, x3))
+    let min_y = crimson.core.min_f32(crimson.core.min_f32(y0, y1), crimson.core.min_f32(y2, y3))
+    let max_y = crimson.core.max_f32(crimson.core.max_f32(y0, y1), crimson.core.max_f32(y2, y3))
+    crimson.core.Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+}
+
+/// Inverse-bilinearly warp and composite a pre-swizzled offscreen `scratch` framebuffer
+/// (whose pixel `(0, 0)` sits at physical `(lx0, ly0)` in parent `fb` space) rotated by `rotate_deg`
+/// and scaled by `(scale_x, scale_y)` around `(pcx, pcy)` onto parent `fb`, strictly honoring `clip`,
+/// rounded clips `rc`, and `fb.bgra_order`.
+priv fn warp_blit_transformed_fb(
+    mut fb: Framebuffer
+    scratch: Framebuffer
+    lx0: i64
+    ly0: i64
+    local_phys: crimson.core.Rect
+    pcx: f32
+    pcy: f32
+    scale_x: f32
+    scale_y: f32
+    rotate_deg: f32
+    dest_aabb: crimson.core.Rect
+    clip: crimson.core.Rect
+    rc: RoundedClipState
+) {
+    if scratch.width == 0u32 || scratch.height == 0u32 || fb.width == 0u32 || fb.height == 0u32 { return }
+    if abs_f32(scale_x) < 0.0001 || abs_f32(scale_y) < 0.0001 { return }
+
+    let vis = crimson.core.Rect.intersect(dest_aabb, clip)
+    if vis.is_empty() { return }
+    let (x0, y0, x1, y1) = clipped_pixel_bounds(fb, vis, clip)
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let rad = rotate_deg.to_f64() * (std.f64.PI / 180.0)
+    let c_raw = std.f64.cos(rad).to_f32()
+    let s_raw = std.f64.sin(rad).to_f32()
+    let cos_t: f32 = if abs_f32(c_raw) < 0.000001 { 0.0 } else { c_raw }
+    let sin_t: f32 = if abs_f32(s_raw) < 0.000001 { 0.0 } else { s_raw }
+    let inv_sx = 1.0 / scale_x
+    let inv_sy = 1.0 / scale_y
+    let abs_sx = abs_f32(scale_x)
+    let abs_sy = abs_f32(scale_y)
+
+    let sw = scratch.width.to_u64()
+    let sh = scratch.height.to_u64()
+    let sw_i = scratch.width.to_i64()
+    let sh_i = scratch.height.to_i64()
+    let src_stride = sw * 4u64
+    let dst_stride = fb.width.to_u64() * 4u64
+    let src_bytes = scratch.rgba.view_of()
+    let use_rclip = rclip_touches_corners(rc, vis)
+
+    let min_sx_i = std.f64.floor(local_phys.x.to_f64()).to_i64() - lx0
+    let max_sx_i = std.f64.ceil(local_phys.right().to_f64()).to_i64() - 1 - lx0
+    let min_sy_i = std.f64.floor(local_phys.y.to_f64()).to_i64() - ly0
+    let max_sy_i = std.f64.ceil(local_phys.bottom().to_f64()).to_i64() - 1 - ly0
+    let cx_lo = (if min_sx_i < 0 { 0 } else if min_sx_i >= sw_i { sw_i - 1 } else { min_sx_i }).to_f32()
+    let cx_hi_raw = (if max_sx_i < 0 { 0 } else if max_sx_i >= sw_i { sw_i - 1 } else { max_sx_i }).to_f32()
+    let cx_hi = if cx_hi_raw < cx_lo { cx_lo } else { cx_hi_raw }
+    let cy_lo = (if min_sy_i < 0 { 0 } else if min_sy_i >= sh_i { sh_i - 1 } else { min_sy_i }).to_f32()
+    let cy_hi_raw = (if max_sy_i < 0 { 0 } else if max_sy_i >= sh_i { sh_i - 1 } else { max_sy_i }).to_f32()
+    let cy_hi = if cy_hi_raw < cy_lo { cy_lo } else { cy_hi_raw }
+
+    let lx0_f = lx0.to_f32()
+    let ly0_f = ly0.to_f32()
+    let loc_r = local_phys.right()
+    let loc_b = local_phys.bottom()
+
+    let y = y0
+    while y < y1 {
+        let fy = y.to_f32() + 0.5
+        let dy = fy - pcy
+        let d_row = y.to_u64() * dst_stride
+        let x = x0
+        while x < x1 {
+            let fx = x.to_f32() + 0.5
+            let dx = fx - pcx
+            let us = cos_t * dx + sin_t * dy
+            let vs = -sin_t * dx + cos_t * dy
+            let src_px = pcx + us * inv_sx
+            let src_py = pcy + vs * inv_sy
+
+            let dist_x = crimson.core.min_f32(src_px - local_phys.x, loc_r - src_px) * abs_sx
+            let dist_y = crimson.core.min_f32(src_py - local_phys.y, loc_b - src_py) * abs_sy
+            let edge_cov = crimson.core.clamp_f32(dist_x + 0.5, 0.0, 1.0) * crimson.core.clamp_f32(dist_y + 0.5, 0.0, 1.0)
+            if edge_cov > 0.0 {
+                let total_cov = if use_rclip { edge_cov * rclip_coverage(rc, fx, fy) } else { edge_cov }
+                if total_cov > 0.0 {
+                    let sx = crimson.core.clamp_f32(src_px - lx0_f - 0.5, cx_lo, cx_hi)
+                    let sy = crimson.core.clamp_f32(src_py - ly0_f - 0.5, cy_lo, cy_hi)
+                    let ix0 = sx.to_u64()
+                    let iy0 = sy.to_u64()
+                    let ix1 = if ix0 + 1u64 < sw { ix0 + 1u64 } else { ix0 }
+                    let iy1 = if iy0 + 1u64 < sh { iy0 + 1u64 } else { iy0 }
+                    let fx_q = ((sx - ix0.to_f32()) * 256.0 + 0.5).to_u64()
+                    let fy_q = ((sy - iy0.to_f32()) * 256.0 + 0.5).to_u64()
+                    let fxc = if fx_q > 256u64 { 256u64 } else { fx_q }
+                    let fyc = if fy_q > 256u64 { 256u64 } else { fy_q }
+                    let ifx = 256u64 - fxc
+                    let ify = 256u64 - fyc
+
+                    let w00 = ifx * ify
+                    let w10 = fxc * ify
+                    let w01 = ifx * fyc
+                    let w11 = fxc * fyc
+
+                    let r0 = iy0 * src_stride
+                    let r1 = iy1 * src_stride
+                    let o00 = r0 + ix0 * 4u64
+                    let o10 = r0 + ix1 * 4u64
+                    let o01 = r1 + ix0 * 4u64
+                    let o11 = r1 + ix1 * 4u64
+
+                    let a00 = src_bytes[o00 + 3u64].to_u64()
+                    let a10 = src_bytes[o10 + 3u64].to_u64()
+                    let a01 = src_bytes[o01 + 3u64].to_u64()
+                    let a11 = src_bytes[o11 + 3u64].to_u64()
+
+                    if a00 == 255u64 && a10 == 255u64 && a01 == 255u64 && a11 == 255u64 {
+                        let c0 = ((src_bytes[o00].to_u64() * w00 + src_bytes[o10].to_u64() * w10 + src_bytes[o01].to_u64() * w01 + src_bytes[o11].to_u64() * w11 + 32768u64) >> 16u64).to_u8()
+                        let c1 = ((src_bytes[o00 + 1u64].to_u64() * w00 + src_bytes[o10 + 1u64].to_u64() * w10 + src_bytes[o01 + 1u64].to_u64() * w01 + src_bytes[o11 + 1u64].to_u64() * w11 + 32768u64) >> 16u64).to_u8()
+                        let c2 = ((src_bytes[o00 + 2u64].to_u64() * w00 + src_bytes[o10 + 2u64].to_u64() * w10 + src_bytes[o01 + 2u64].to_u64() * w01 + src_bytes[o11 + 2u64].to_u64() * w11 + 32768u64) >> 16u64).to_u8()
+                        let ea = mul_alpha_cov(255u8, total_cov)
+                        if ea > 0u8 {
+                            blend_swizzled_at(mut fb, d_row + x.to_u64() * 4u64, c0, c1, c2, ea)
+                        }
+                    } else {
+                        let raw_sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768u64) >> 16u64
+                        if raw_sa > 0u64 {
+                            let p0 = (src_bytes[o00].to_u64() * a00 * w00 + src_bytes[o10].to_u64() * a10 * w10 + src_bytes[o01].to_u64() * a01 * w01 + src_bytes[o11].to_u64() * a11 * w11 + 32768u64) >> 16u64
+                            let p1 = (src_bytes[o00 + 1u64].to_u64() * a00 * w00 + src_bytes[o10 + 1u64].to_u64() * a10 * w10 + src_bytes[o01 + 1u64].to_u64() * a01 * w01 + src_bytes[o11 + 1u64].to_u64() * a11 * w11 + 32768u64) >> 16u64
+                            let p2 = (src_bytes[o00 + 2u64].to_u64() * a00 * w00 + src_bytes[o10 + 2u64].to_u64() * a10 * w10 + src_bytes[o01 + 2u64].to_u64() * a01 * w01 + src_bytes[o11 + 2u64].to_u64() * a11 * w11 + 32768u64) >> 16u64
+                            let half = raw_sa / 2u64
+                            let u0 = (p0 + half) / raw_sa
+                            let u1 = (p1 + half) / raw_sa
+                            let u2 = (p2 + half) / raw_sa
+                            let c0 = if u0 > 255u64 { 255u8 } else { u0.to_u8() }
+                            let c1 = if u1 > 255u64 { 255u8 } else { u1.to_u8() }
+                            let c2 = if u2 > 255u64 { 255u8 } else { u2.to_u8() }
+                            let sa_u8 = if raw_sa > 255u64 { 255u8 } else { raw_sa.to_u8() }
+                            let ea = mul_alpha_cov(sa_u8, total_cov)
+                            if ea > 0u8 {
+                                blend_swizzled_at(mut fb, d_row + x.to_u64() * 4u64, c0, c1, c2, ea)
+                            }
+                        }
+                    }
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}

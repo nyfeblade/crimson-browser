@@ -1,0 +1,336 @@
+/// DisplayList -> CompositorScene Layer-Promotion Bridge and Damage-Tile Scheduler (`crimson.gpu`).
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.gpu
+
+@derive(Copy, Eq)
+priv enum BridgePushKind {
+    Opacity
+    Blend
+    Transform
+    Clip
+}
+
+@derive(Copy)
+priv struct BridgeStackEntry {
+    layer_idx: u64
+    kind: BridgePushKind
+}
+
+@inline
+priv fn blend_mode_from_paint_tag(tag: u8) -> BlendMode {
+    if tag == 1u8 { return .Multiply }
+    if tag == 2u8 { return .Screen }
+    if tag == 3u8 { return .Overlay }
+    if tag == 4u8 { return .Darken }
+    if tag == 5u8 { return .Lighten }
+    .Normal
+}
+
+/// Build an exact 4x4 homogeneous transform matrix for a 2D scale + rotation around `(cx, cy)`:
+/// `T(cx, cy, 0) * Rz(rotate_deg) * S(scale_x, scale_y, 1) * T(-cx, -cy, 0)`.
+priv fn mat4_from_transform_2d(
+    cx: f32
+    cy: f32
+    scale_x: f32
+    scale_y: f32
+    rotate_deg: f32
+) -> Mat4 {
+    if abs_f32_m(rotate_deg) <= 0.0001
+        && abs_f32_m(scale_x - 1.0) <= 0.0001
+        && abs_f32_m(scale_y - 1.0) <= 0.0001
+    {
+        return Mat4.identity()
+    }
+    let to_origin = Mat4.translate3d(-cx, -cy, 0.0)
+    let from_origin = Mat4.translate3d(cx, cy, 0.0)
+    let scaled = Mat4.scale3d(scale_x, scale_y, 1.0)
+    let rad = (rotate_deg.to_f64() * (std.f64.PI / 180.0)).to_f32()
+    let rot = Mat4.rotate_z(rad)
+    Mat4.mul(from_origin, Mat4.mul(rot, Mat4.mul(scaled, to_origin)))
+}
+
+priv fn bridge_pop_matching(mut scene: CompositorScene, mut stack: Vec<BridgeStackEntry>, expected: BridgePushKind) {
+    if stack.is_empty() { return }
+    let top_pos = stack.len() - 1u64
+    if !(stack[top_pos].kind == expected) {
+        return
+    }
+    let popped_idx = stack[top_pos].layer_idx
+    stack.truncate(top_pos)
+
+    if !stack.is_empty() {
+        let parent_idx = stack[stack.len() - 1u64].layer_idx
+        let child = scene.layers[popped_idx]
+        if !child.bounds.is_empty() {
+            let child_in_parent = if child.has_clip {
+                crimson.core.Rect.intersect(Mat4.project_bounds(child.transform, child.bounds), child.clip_rect)
+            } else {
+                Mat4.project_bounds(child.transform, child.bounds)
+            }
+            if !child_in_parent.is_empty() {
+                scene.layers[parent_idx].bounds = rect_union(scene.layers[parent_idx].bounds, child_in_parent)
+            }
+        }
+    }
+}
+
+/// Convert a painted `crimson.paint.DisplayList` into a hierarchical GPU `CompositorScene`,
+/// promoting `PushOpacity`, `PushBlendGroup`, `PushTransform2D`, `ApplyFilterRect`,
+/// `ApplyBackdropBlur`, `PushClip`, and `PushRoundedClip` commands into composite `RenderLayer`s
+/// with exact `Mat4` transforms, blend modes, blur/backdrop-blur radii, clip rects, and painter's z-order.
+pub fn build_compositor_scene_from_display_list(
+    dl: crimson.paint.DisplayList
+    viewport: crimson.core.Rect
+) -> CompositorScene {
+    let scene = CompositorScene.new()
+    if dl.commands.is_empty() {
+        return scene
+    }
+
+    let next_id: u32 = 1u32
+    let next_z: i32 = 0
+    let stack: Vec<BridgeStackEntry> = []
+    let active_root: Option<u64> = .None
+
+    for cmd in dl.commands {
+        let parent_id: u32 = if !stack.is_empty() {
+            scene.layers[stack[stack.len() - 1u64].layer_idx].id
+        } else {
+            0u32
+        }
+
+        match cmd {
+            .PushOpacity { rect, opacity } => {
+                if stack.is_empty() { active_root = .None }
+                let idx = scene.layers.len()
+                scene.add_layer(RenderLayer {
+                    id: next_id
+                    parent_id
+                    bounds: rect
+                    opacity: crimson.core.clamp_f32(opacity, 0.0, 1.0)
+                    transform: Mat4.identity()
+                    z_index: next_z
+                    will_change_promote: true
+                })
+                next_id += 1u32
+                next_z += 1
+                stack.push(BridgeStackEntry { layer_idx: idx, kind: .Opacity })
+            }
+            .PopOpacity => {
+                bridge_pop_matching(mut scene, mut stack, .Opacity)
+            }
+            .PushBlendGroup { rect, mode } => {
+                if stack.is_empty() { active_root = .None }
+                let idx = scene.layers.len()
+                let bm = blend_mode_from_paint_tag(crimson.paint.mix_blend_mode_tag(mode))
+                scene.add_layer(RenderLayer {
+                    id: next_id
+                    parent_id
+                    bounds: rect
+                    transform: Mat4.identity()
+                    blend_mode: bm
+                    z_index: next_z
+                    will_change_promote: true
+                })
+                next_id += 1u32
+                next_z += 1
+                stack.push(BridgeStackEntry { layer_idx: idx, kind: .Blend })
+            }
+            .PopBlendGroup => {
+                bridge_pop_matching(mut scene, mut stack, .Blend)
+            }
+            .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
+                if stack.is_empty() { active_root = .None }
+                let idx = scene.layers.len()
+                let m = mat4_from_transform_2d(cx, cy, scale_x, scale_y, rotate_deg)
+                scene.add_layer(RenderLayer {
+                    id: next_id
+                    parent_id
+                    bounds: crimson.core.Rect.zero()
+                    transform: m
+                    z_index: next_z
+                    will_change_promote: true
+                })
+                next_id += 1u32
+                next_z += 1
+                stack.push(BridgeStackEntry { layer_idx: idx, kind: .Transform })
+            }
+            .PopTransform2D => {
+                bridge_pop_matching(mut scene, mut stack, .Transform)
+            }
+            .PushClip { rect } => {
+                if stack.is_empty() { active_root = .None }
+                let idx = scene.layers.len()
+                scene.add_layer(RenderLayer {
+                    id: next_id
+                    parent_id
+                    bounds: rect
+                    clip_rect: rect
+                    has_clip: true
+                    transform: Mat4.identity()
+                    z_index: next_z
+                })
+                next_id += 1u32
+                next_z += 1
+                stack.push(BridgeStackEntry { layer_idx: idx, kind: .Clip })
+            }
+            .PushRoundedClip { rect, .. } => {
+                if stack.is_empty() { active_root = .None }
+                let idx = scene.layers.len()
+                scene.add_layer(RenderLayer {
+                    id: next_id
+                    parent_id
+                    bounds: rect
+                    clip_rect: rect
+                    has_clip: true
+                    transform: Mat4.identity()
+                    z_index: next_z
+                })
+                next_id += 1u32
+                next_z += 1
+                stack.push(BridgeStackEntry { layer_idx: idx, kind: .Clip })
+            }
+            .PopClip => {
+                bridge_pop_matching(mut scene, mut stack, .Clip)
+            }
+            .ApplyBackdropBlur { rect, blur_px, .. } => {
+                if !rect.is_empty() && blur_px >= 0.5 {
+                    if stack.is_empty() { active_root = .None }
+                    scene.add_layer(RenderLayer {
+                        id: next_id
+                        parent_id
+                        bounds: rect
+                        transform: Mat4.identity()
+                        z_index: next_z
+                        will_change_promote: true
+                        backdrop_blur_radius: blur_px
+                    })
+                    next_id += 1u32
+                    next_z += 1
+                }
+            }
+            .ApplyFilterRect { rect, blur_px, opacity, is_backdrop, .. } => {
+                if !rect.is_empty() {
+                    if stack.is_empty() { active_root = .None }
+                    if is_backdrop {
+                        scene.add_layer(RenderLayer {
+                            id: next_id
+                            parent_id
+                            bounds: rect
+                            transform: Mat4.identity()
+                            z_index: next_z
+                            will_change_promote: true
+                            backdrop_blur_radius: blur_px
+                        })
+                    } else {
+                        scene.add_layer(RenderLayer {
+                            id: next_id
+                            parent_id
+                            bounds: rect
+                            opacity: crimson.core.clamp_f32(opacity, 0.0, 1.0)
+                            transform: Mat4.identity()
+                            z_index: next_z
+                            will_change_promote: true
+                            blur_radius: blur_px
+                        })
+                    }
+                    next_id += 1u32
+                    next_z += 1
+                }
+            }
+            other => {
+                if crimson.paint.display_command_bounds(other) is .Some(r) {
+                    if !stack.is_empty() {
+                        let top_idx = stack[stack.len() - 1u64].layer_idx
+                        scene.layers[top_idx].bounds = rect_union(scene.layers[top_idx].bounds, r)
+                    } else if active_root is .Some(ridx) {
+                        scene.layers[ridx].bounds = rect_union(scene.layers[ridx].bounds, r)
+                    } else {
+                        let idx = scene.layers.len()
+                        let has_vp = !viewport.is_empty()
+                        scene.add_layer(RenderLayer {
+                            id: next_id
+                            parent_id: 0u32
+                            bounds: r
+                            clip_rect: viewport
+                            has_clip: has_vp
+                            transform: Mat4.identity()
+                            z_index: next_z
+                        })
+                        next_id += 1u32
+                        next_z += 1
+                        active_root = .Some(idx)
+                    }
+                }
+            }
+        }
+    }
+
+    scene
+}
+
+/// Coalesce `dirty_rects` into a `DamageTracker`, mark ONLY the intersected 256x256 cached tiles
+/// dirty in `scene.tile_cache`, build the frustum/damage-culled z-ordered `CompositorFrame`,
+/// and mark all scheduled dirty tiles warm in `scene.tile_cache` for subsequent frames.
+pub fn compute_frame_damage_tiles(
+    mut scene: CompositorScene
+    viewport: crimson.core.Rect
+    dirty_rects: Vec<crimson.core.Rect>
+) -> CompositorFrame {
+    let damage = DamageTracker.new()
+    for dr in dirty_rects {
+        damage.mark_dirty(dr)
+    }
+
+    if !damage.is_empty() {
+        let tile_f = TILE_SIZE_PX.to_f32()
+        let li: u64 = 0u64
+        while li < scene.layers.len() {
+            let layer = scene.layers[li]
+            let st = resolve_layer_hierarchy(scene.layers, li, viewport)
+            if st.visible && st.world_opacity > 0.001 {
+                let screen_bounds = Mat4.project_bounds(st.world_transform, layer.bounds)
+                let clipped = crimson.core.Rect.intersect(screen_bounds, st.eff_clip)
+                if !clipped.is_empty() {
+                    for dr in damage.rects {
+                        let hit = crimson.core.Rect.intersect(clipped, dr)
+                        if !hit.is_empty() {
+                            let lx0 = crimson.core.max_f32(0.0, hit.x - screen_bounds.x)
+                            let ly0 = crimson.core.max_f32(0.0, hit.y - screen_bounds.y)
+                            let lx1 = crimson.core.max_f32(lx0, hit.right() - screen_bounds.x)
+                            let ly1 = crimson.core.max_f32(ly0, hit.bottom() - screen_bounds.y)
+                            if lx1 > lx0 && ly1 > ly0 {
+                                let tx0 = std.f64.floor((lx0 / tile_f).to_f64()).to_u32()
+                                let ty0 = std.f64.floor((ly0 / tile_f).to_f64()).to_u32()
+                                let tx1 = std.f64.floor(((lx1 - 0.001) / tile_f).to_f64()).to_u32()
+                                let ty1 = std.f64.floor(((ly1 - 0.001) / tile_f).to_f64()).to_u32()
+                                let max_tx = if tx1 - tx0 > 64u32 { tx0 + 64u32 } else { tx1 }
+                                let max_ty = if ty1 - ty0 > 64u32 { ty0 + 64u32 } else { ty1 }
+                                let ty = ty0
+                                while ty <= max_ty {
+                                    let tx = tx0
+                                    while tx <= max_tx {
+                                        scene.tile_cache.mark_tile_dirty(TileKey { layer_id: layer.id, tx, ty })
+                                        tx += 1u32
+                                    }
+                                    ty += 1u32
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            li += 1u64
+        }
+    }
+
+    let frame = scene.build_frame(viewport, damage)
+
+    for call in frame.draw_calls {
+        for tk in call.tile_coords {
+            let _ = scene.tile_cache.touch_or_insert(tk)
+        }
+    }
+
+    frame
+}

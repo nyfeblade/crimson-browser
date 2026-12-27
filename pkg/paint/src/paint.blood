@@ -110,6 +110,12 @@ pub enum DisplayCommand {
         contrast: f32 = 1.0
         invert: f32 = 0.0
         saturate: f32 = 1.0
+        is_backdrop: bool = false
+    }
+    ApplyBackdropBlur {
+        rect: crimson.core.Rect
+        blur_px: f32
+        radius: f32 = 0.0
     }
     DrawFormControl {
         rect: crimson.core.Rect
@@ -127,6 +133,19 @@ pub enum DisplayCommand {
         mode: crimson.css.MixBlendMode
     }
     PopBlendGroup
+    PushOpacity {
+        rect: crimson.core.Rect
+        opacity: f32
+    }
+    PopOpacity
+    PushTransform2D {
+        cx: f32
+        cy: f32
+        scale_x: f32
+        scale_y: f32
+        rotate_deg: f32
+    }
+    PopTransform2D
 }
 
 pub struct DisplayList {
@@ -1865,6 +1884,168 @@ priv fn draw_background_image(
     }
 }
 
+@inline
+priv fn face_has_colr_tables(face: crimson.font.FontFace) -> bool {
+    face.colr_len >= 14u64 && face.cpal_len >= 12u64
+}
+
+priv fn fontset_has_any_colr(fonts: crimson.font.FontSet) -> bool {
+    if fonts.regular is .Some(f) && face_has_colr_tables(f) { return true }
+    if fonts.fallback is .Some(f) && face_has_colr_tables(f) { return true }
+    if fonts.bold is .Some(f) && face_has_colr_tables(f) { return true }
+    if fonts.italic is .Some(f) && face_has_colr_tables(f) { return true }
+    if fonts.mono is .Some(f) && face_has_colr_tables(f) { return true }
+    false
+}
+
+priv fn try_face_color_glyph(
+    face: crimson.font.FontFace
+    cp: u32
+    phys_size: f32
+    fg_color: crimson.core.Color
+) -> Option<crimson.font.ColorGlyphBitmap> {
+    if !face_has_colr_tables(face) { return .None }
+    let gid = face.glyph_id(cp)
+    if gid == 0u16 { return .None }
+    if !face.has_color_glyph(gid) { return .None }
+    face.rasterize_color_glyph(gid, phys_size, fg_color)
+}
+
+/// Resolve and rasterize an OpenType `COLR`/`CPAL` color emoji glyph matching `FontSet`'s face fallback chain.
+priv fn resolve_color_glyph(
+    fonts: crimson.font.FontSet
+    cp: u32
+    spec: crimson.core.FontSpec
+    phys_size: f32
+    fg_color: crimson.core.Color
+) -> Option<crimson.font.ColorGlyphBitmap> {
+    if spec.monospace && fonts.mono is .Some(f) {
+        let gid = f.glyph_id(cp)
+        if gid != 0u16 {
+            return if face_has_colr_tables(f) && f.has_color_glyph(gid) {
+                f.rasterize_color_glyph(gid, phys_size, fg_color)
+            } else { .None }
+        }
+        if fonts.regular is .Some(r) && r.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(r, cp, phys_size, fg_color)
+        }
+        if fonts.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(fb, cp, phys_size, fg_color)
+        }
+        return .None
+    }
+    if spec.bold && fonts.bold is .Some(f) {
+        let gid = f.glyph_id(cp)
+        if gid != 0u16 {
+            return if face_has_colr_tables(f) && f.has_color_glyph(gid) {
+                f.rasterize_color_glyph(gid, phys_size, fg_color)
+            } else { .None }
+        }
+        if fonts.regular is .Some(r) && r.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(r, cp, phys_size, fg_color)
+        }
+        if fonts.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(fb, cp, phys_size, fg_color)
+        }
+        return .None
+    }
+    if spec.italic && fonts.italic is .Some(f) {
+        let gid = f.glyph_id(cp)
+        if gid != 0u16 {
+            return if face_has_colr_tables(f) && f.has_color_glyph(gid) {
+                f.rasterize_color_glyph(gid, phys_size, fg_color)
+            } else { .None }
+        }
+        if fonts.regular is .Some(r) && r.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(r, cp, phys_size, fg_color)
+        }
+        if fonts.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(fb, cp, phys_size, fg_color)
+        }
+        return .None
+    }
+    if fonts.regular is .Some(f) {
+        let gid = f.glyph_id(cp)
+        if gid != 0u16 {
+            return if face_has_colr_tables(f) && f.has_color_glyph(gid) {
+                f.rasterize_color_glyph(gid, phys_size, fg_color)
+            } else { .None }
+        }
+        if fonts.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 {
+            return try_face_color_glyph(fb, cp, phys_size, fg_color)
+        }
+        return .None
+    }
+    if fonts.fallback is .Some(fb) {
+        return try_face_color_glyph(fb, cp, phys_size, fg_color)
+    }
+    .None
+}
+
+/// Alpha-composite a rasterized straight-RGBA8 `COLR`/`CPAL` color glyph onto `fb`,
+/// honoring `fb.bgra_order`, integer clip bounds `[eff_x0..eff_x1) x [eff_y0..eff_y1)`, and rounded clips `rc`.
+priv fn blit_color_glyph(
+    mut fb: Framebuffer
+    cbmp: crimson.font.ColorGlyphBitmap
+    pen_x: f32
+    baseline_y: f32
+    eff_x0: i64
+    eff_y0: i64
+    eff_x1: i64
+    eff_y1: i64
+    rc: RoundedClipState
+) {
+    let gw = cbmp.w.to_i64()
+    let gh = cbmp.h.to_i64()
+    if gw <= 0 || gh <= 0 { return }
+    let needed = (gw * gh * 4).to_u64()
+    if cbmp.rgba.len() < needed { return }
+
+    let gx0 = (pen_x + 0.5).to_i64() + cbmp.offset_x.to_i64()
+    let gy0 = (baseline_y + 0.5).to_i64() + cbmp.offset_y.to_i64()
+    let dy_start = if gy0 < eff_y0 { eff_y0 - gy0 } else { 0 }
+    let dy_end = if gy0 + gh > eff_y1 { eff_y1 - gy0 } else { gh }
+    let dx_start = if gx0 < eff_x0 { eff_x0 - gx0 } else { 0 }
+    let dx_end = if gx0 + gw > eff_x1 { eff_x1 - gx0 } else { gw }
+    if dy_start >= dy_end || dx_start >= dx_end { return }
+
+    let stride = fb.width.to_u64() * 4u64
+    let src_stride = gw.to_u64() * 4u64
+    let r_off: u64 = if fb.bgra_order { 2u64 } else { 0u64 }
+    let b_off: u64 = if fb.bgra_order { 0u64 } else { 2u64 }
+    let has_rclip = rc.depth > 0u64
+    let rgba_view = cbmp.rgba.view_of()
+
+    let dy = dy_start
+    while dy < dy_end {
+        let py_i = gy0 + dy
+        let fy_p = py_i.to_f32() + 0.5
+        let dst_row = py_i.to_u64() * stride
+        let src_row = dy.to_u64() * src_stride
+        let dx = dx_start
+        while dx < dx_end {
+            let soff = src_row + dx.to_u64() * 4u64
+            let sa = rgba_view[soff + 3u64]
+            if sa > 0u8 {
+                let px_i = gx0 + dx
+                let ea = if has_rclip {
+                    mul_alpha_cov(sa, rclip_coverage(rc, px_i.to_f32() + 0.5, fy_p))
+                } else {
+                    sa
+                }
+                if ea > 0u8 {
+                    let c0 = rgba_view[soff + r_off]
+                    let c1 = rgba_view[soff + 1u64]
+                    let c2 = rgba_view[soff + b_off]
+                    blend_swizzled_at(mut fb, dst_row + px_i.to_u64() * 4u64, c0, c1, c2, ea)
+                }
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
 priv fn draw_ttf_text_run(
     mut fb: Framebuffer
     text: str
@@ -1892,6 +2073,7 @@ priv fn draw_ttf_text_run(
     let eff_y1 = if clip_b > fh { fh } else { clip_b }
     if eff_x1 <= eff_x0 || eff_y1 <= eff_y0 { return }
     let has_rclip = rc.depth > 0u64
+    let has_colr = fontset_has_any_colr(fonts)
 
     let phys_size = (if font.size_px < 4.0 { 4.0 } else { font.size_px }) * scale
     let asc = fonts.ascent_px(font) * scale
@@ -1925,81 +2107,93 @@ priv fn draw_ttf_text_run(
             break
         }
         if cp > 32u32 && cur_x + adv + phys_size > eff_x0_f {
-            if fonts.get_or_rasterize(cp, font, phys_size) is .Some(cache_idx) {
-                let gw = fonts.cache_vals[cache_idx].w.to_i64()
-                let gh = fonts.cache_vals[cache_idx].h.to_i64()
-                if gw > 0 && gh > 0 {
-                    let gx0 = (cur_x + 0.5).to_i64() + fonts.cache_vals[cache_idx].offset_x.to_i64()
-                    let gy0 = (baseline_y + 0.5).to_i64() + fonts.cache_vals[cache_idx].offset_y.to_i64()
+            let drew_color = if has_colr {
+                if resolve_color_glyph(fonts, cp_val, font, phys_size, color) is .Some(cbmp) {
+                    blit_color_glyph(mut fb, cbmp, cur_x, baseline_y, eff_x0, eff_y0, eff_x1, eff_y1, rc)
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if !drew_color {
+                if fonts.get_or_rasterize(cp, font, phys_size) is .Some(cache_idx) {
+                    let gw = fonts.cache_vals[cache_idx].w.to_i64()
+                    let gh = fonts.cache_vals[cache_idx].h.to_i64()
+                    if gw > 0 && gh > 0 {
+                        let gx0 = (cur_x + 0.5).to_i64() + fonts.cache_vals[cache_idx].offset_x.to_i64()
+                        let gy0 = (baseline_y + 0.5).to_i64() + fonts.cache_vals[cache_idx].offset_y.to_i64()
 
-                    // Pre-clip glyph rect once per glyph so the inner pixel loop has ZERO bounds checks
-                    let dy_start = if gy0 < eff_y0 { eff_y0 - gy0 } else { 0 }
-                    let dy_end = if gy0 + gh > eff_y1 { eff_y1 - gy0 } else { gh }
-                    let dx_start = if gx0 < eff_x0 { eff_x0 - gx0 } else { 0 }
-                    let dx_end = if gx0 + gw > eff_x1 { eff_x1 - gx0 } else { gw }
+                        // Pre-clip glyph rect once per glyph so the inner pixel loop has ZERO bounds checks
+                        let dy_start = if gy0 < eff_y0 { eff_y0 - gy0 } else { 0 }
+                        let dy_end = if gy0 + gh > eff_y1 { eff_y1 - gy0 } else { gh }
+                        let dx_start = if gx0 < eff_x0 { eff_x0 - gx0 } else { 0 }
+                        let dx_end = if gx0 + gw > eff_x1 { eff_x1 - gx0 } else { gw }
 
-                    if dy_start < dy_end && dx_start < dx_end {
-                        let alpha_buf = fonts.cache_vals[cache_idx].alpha.view_of()
-                        if !has_rclip {
-                            let dy = dy_start
-                            while dy < dy_end {
-                                let dst_row = (gy0 + dy).to_u64() * stride
-                                let src_row = (dy * gw).to_u64()
-                                let dx = dx_start
-                                while dx < dx_end {
-                                    let cov = alpha_buf[src_row + dx.to_u64()]
-                                    if cov > 0u8 {
-                                        let sa = if color_opaque {
-                                            cov.to_u64()
-                                        } else {
-                                            div255_round(cov.to_u64() * color_a_u).to_u64()
-                                        }
-                                        let off = dst_row + (gx0 + dx).to_u64() * 4u64
-                                        if sa >= 255u64 {
-                                            fb.rgba[off] = c0
-                                            fb.rgba[off + 1u64] = c1
-                                            fb.rgba[off + 2u64] = c2
-                                            fb.rgba[off + 3u64] = 255u8
-                                        } else if sa > 0u64 {
-                                            if fb.rgba[off + 3u64] == 255u8 {
-                                                let inv = 255u64 - sa
-                                                fb.rgba[off] = div255_round(c0_u * sa + fb.rgba[off].to_u64() * inv)
-                                                fb.rgba[off + 1u64] = div255_round(c1_u * sa + fb.rgba[off + 1u64].to_u64() * inv)
-                                                fb.rgba[off + 2u64] = div255_round(c2_u * sa + fb.rgba[off + 2u64].to_u64() * inv)
-                                                fb.rgba[off + 3u64] = 255u8
+                        if dy_start < dy_end && dx_start < dx_end {
+                            let alpha_buf = fonts.cache_vals[cache_idx].alpha.view_of()
+                            if !has_rclip {
+                                let dy = dy_start
+                                while dy < dy_end {
+                                    let dst_row = (gy0 + dy).to_u64() * stride
+                                    let src_row = (dy * gw).to_u64()
+                                    let dx = dx_start
+                                    while dx < dx_end {
+                                        let cov = alpha_buf[src_row + dx.to_u64()]
+                                        if cov > 0u8 {
+                                            let sa = if color_opaque {
+                                                cov.to_u64()
                                             } else {
-                                                blend_swizzled_at(mut fb, off, c0, c1, c2, sa.to_u8())
+                                                div255_round(cov.to_u64() * color_a_u).to_u64()
+                                            }
+                                            let off = dst_row + (gx0 + dx).to_u64() * 4u64
+                                            if sa >= 255u64 {
+                                                fb.rgba[off] = c0
+                                                fb.rgba[off + 1u64] = c1
+                                                fb.rgba[off + 2u64] = c2
+                                                fb.rgba[off + 3u64] = 255u8
+                                            } else if sa > 0u64 {
+                                                if fb.rgba[off + 3u64] == 255u8 {
+                                                    let inv = 255u64 - sa
+                                                    fb.rgba[off] = div255_round(c0_u * sa + fb.rgba[off].to_u64() * inv)
+                                                    fb.rgba[off + 1u64] = div255_round(c1_u * sa + fb.rgba[off + 1u64].to_u64() * inv)
+                                                    fb.rgba[off + 2u64] = div255_round(c2_u * sa + fb.rgba[off + 2u64].to_u64() * inv)
+                                                    fb.rgba[off + 3u64] = 255u8
+                                                } else {
+                                                    blend_swizzled_at(mut fb, off, c0, c1, c2, sa.to_u8())
+                                                }
                                             }
                                         }
+                                        dx += 1
                                     }
-                                    dx += 1
+                                    dy += 1
                                 }
-                                dy += 1
-                            }
-                        } else {
-                            let dy = dy_start
-                            while dy < dy_end {
-                                let py_i = gy0 + dy
-                                let fy_p = py_i.to_f32() + 0.5
-                                let dst_row = py_i.to_u64() * stride
-                                let src_row = (dy * gw).to_u64()
-                                let dx = dx_start
-                                while dx < dx_end {
-                                    let cov = alpha_buf[src_row + dx.to_u64()]
-                                    if cov > 0u8 {
-                                        let px_i = gx0 + dx
-                                        let ccov = rclip_coverage(rc, px_i.to_f32() + 0.5, fy_p)
-                                        if ccov > 0.0 {
-                                            let base_sa = if color_opaque { cov } else { div255_round(cov.to_u64() * color_a_u) }
-                                            let ea = mul_alpha_cov(base_sa, ccov)
-                                            if ea > 0u8 {
-                                                blend_swizzled_at(mut fb, dst_row + px_i.to_u64() * 4u64, c0, c1, c2, ea)
+                            } else {
+                                let dy = dy_start
+                                while dy < dy_end {
+                                    let py_i = gy0 + dy
+                                    let fy_p = py_i.to_f32() + 0.5
+                                    let dst_row = py_i.to_u64() * stride
+                                    let src_row = (dy * gw).to_u64()
+                                    let dx = dx_start
+                                    while dx < dx_end {
+                                        let cov = alpha_buf[src_row + dx.to_u64()]
+                                        if cov > 0u8 {
+                                            let px_i = gx0 + dx
+                                            let ccov = rclip_coverage(rc, px_i.to_f32() + 0.5, fy_p)
+                                            if ccov > 0.0 {
+                                                let base_sa = if color_opaque { cov } else { div255_round(cov.to_u64() * color_a_u) }
+                                                let ea = mul_alpha_cov(base_sa, ccov)
+                                                if ea > 0u8 {
+                                                    blend_swizzled_at(mut fb, dst_row + px_i.to_u64() * 4u64, c0, c1, c2, ea)
+                                                }
                                             }
                                         }
+                                        dx += 1
                                     }
-                                    dx += 1
+                                    dy += 1
                                 }
-                                dy += 1
                             }
                         }
                     }
@@ -2394,19 +2588,37 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
     let min_r = crimson.core.min_f32(crimson.core.min_f32(rtl, rtr), crimson.core.min_f32(rbr, rbl))
     let is_form_toggle = b.tag == "input" && b.text_runs.is_empty() && br.w >= 6.0 && br.h >= 6.0 && br.w <= 28.0 && br.h <= 28.0 && abs_f32(br.w - br.h) <= 6.0
 
-    let blend_pushed = !st.visibility_hidden && !(st.mix_blend_mode is .Normal) && !br.is_empty()
-    if !st.visibility_hidden {
-        if st.backdrop_blur_px >= 0.5 {
-            cmds.push(.ApplyFilterRect {
-                rect: br
-                blur_px: st.backdrop_blur_px
-                grayscale: 0.0
-                brightness: 1.0
-                opacity: 1.0
-                radius: max_r
-            })
-        }
+    let transform_pushed = !br.is_empty() && (abs_f32(st.transform_rotate_deg) > 0.001
+        || abs_f32(st.transform_scale_x - 1.0) > 0.001
+        || abs_f32(st.transform_scale_y - 1.0) > 0.001)
+    if transform_pushed {
+        cmds.push(.PushTransform2D {
+            cx: br.x + br.w * 0.5
+            cy: br.y + br.h * 0.5
+            scale_x: st.transform_scale_x
+            scale_y: st.transform_scale_y
+            rotate_deg: st.transform_rotate_deg
+        })
+    }
 
+    let opacity_pushed = eff_op < 0.999
+    let inner_op: f32 = if opacity_pushed { 1.0 } else { eff_op }
+    let blend_pushed = !st.visibility_hidden && !(st.mix_blend_mode is .Normal) && !br.is_empty()
+    if !st.visibility_hidden && st.backdrop_blur_px >= 0.5 {
+        cmds.push(.ApplyFilterRect {
+            rect: br
+            blur_px: st.backdrop_blur_px
+            grayscale: 0.0
+            brightness: 1.0
+            opacity: 1.0
+            radius: max_r
+            is_backdrop: true
+        })
+    }
+    if opacity_pushed {
+        cmds.push(.PushOpacity { rect: br, opacity: eff_op })
+    }
+    if !st.visibility_hidden {
         if blend_pushed {
             cmds.push(.PushBlendGroup {
                 rect: br
@@ -2435,14 +2647,9 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
                     radius: max_r
                 })
             } else if !st.bg_color.is_transparent() {
-                let bg = if eff_op < 0.999 {
-                    st.bg_color.with_alpha((st.bg_color.a.to_f32() * eff_op).to_u8())
-                } else {
-                    st.bg_color
-                }
                 cmds.push(.FillRect {
                     rect: br
-                    color: bg
+                    color: st.bg_color
                     radius: max_r
                     r_tl: rtl
                     r_tr: rtr
@@ -2454,7 +2661,7 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
                 cmds.push(.DrawImage {
                     rect: br
                     key: b.bg_img_src.clone()
-                    opacity: eff_op
+                    opacity: inner_op
                     is_background: true
                     bg_size: st.bg_size
                     bg_repeat: st.bg_repeat
@@ -2479,20 +2686,20 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
             cmds.push(.DrawImage {
                 rect: b.content_rect.offset(0.0, -eff_scroll)
                 key: b.img_src.clone()
-                opacity: eff_op
+                opacity: inner_op
                 object_fit: st.object_fit
             })
         } else if !b.svg_markup.is_empty() {
             cmds.push(.DrawImage {
                 rect: b.content_rect.offset(0.0, -eff_scroll)
                 key: "svg:${b.id.raw}"
-                opacity: eff_op
+                opacity: inner_op
                 object_fit: st.object_fit
             })
         }
 
         if !is_form_toggle {
-            emit_box_borders(br, st, eff_op, mut cmds)
+            emit_box_borders(br, st, inner_op, mut cmds)
         }
 
         if b.tag == "input" || b.tag == "select" || b.tag == "textarea" {
@@ -2537,7 +2744,7 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
     }
     if !any_z {
         if !st.visibility_hidden {
-            emit_text_runs(b, eff_scroll, eff_op, mut cmds)
+            emit_text_runs(b, eff_scroll, inner_op, mut cmds)
         }
         for k in b.children {
             emit_box(tree, k, eff_scroll, mut cmds)
@@ -2565,7 +2772,7 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
             }
         }
         if !st.visibility_hidden {
-            emit_text_runs(b, eff_scroll, eff_op, mut cmds)
+            emit_text_runs(b, eff_scroll, inner_op, mut cmds)
         }
         for k in ordered {
             let kz = if k.is_some() && k.index() < tree.boxes.len() { tree.boxes[k.index()].style.z_index } else { 0 }
@@ -2601,6 +2808,12 @@ priv fn emit_box(tree: crimson.layout.LayoutTree, id: crimson.core.BoxId, scroll
     if blend_pushed {
         cmds.push(.PopBlendGroup)
     }
+    if opacity_pushed {
+        cmds.push(.PopOpacity)
+    }
+    if transform_pushed {
+        cmds.push(.PopTransform2D)
+    }
 }
 
 priv fn emit_box_with_doc(
@@ -2635,19 +2848,37 @@ priv fn emit_box_with_doc(
         false
     }
 
-    let blend_pushed = !st.visibility_hidden && !(st.mix_blend_mode is .Normal) && !br.is_empty()
-    if !st.visibility_hidden {
-        if st.backdrop_blur_px >= 0.5 {
-            cmds.push(.ApplyFilterRect {
-                rect: br
-                blur_px: st.backdrop_blur_px
-                grayscale: 0.0
-                brightness: 1.0
-                opacity: 1.0
-                radius: max_r
-            })
-        }
+    let transform_pushed = !br.is_empty() && (abs_f32(st.transform_rotate_deg) > 0.001
+        || abs_f32(st.transform_scale_x - 1.0) > 0.001
+        || abs_f32(st.transform_scale_y - 1.0) > 0.001)
+    if transform_pushed {
+        cmds.push(.PushTransform2D {
+            cx: br.x + br.w * 0.5
+            cy: br.y + br.h * 0.5
+            scale_x: st.transform_scale_x
+            scale_y: st.transform_scale_y
+            rotate_deg: st.transform_rotate_deg
+        })
+    }
 
+    let opacity_pushed = eff_op < 0.999
+    let inner_op: f32 = if opacity_pushed { 1.0 } else { eff_op }
+    let blend_pushed = !st.visibility_hidden && !(st.mix_blend_mode is .Normal) && !br.is_empty()
+    if !st.visibility_hidden && st.backdrop_blur_px >= 0.5 {
+        cmds.push(.ApplyFilterRect {
+            rect: br
+            blur_px: st.backdrop_blur_px
+            grayscale: 0.0
+            brightness: 1.0
+            opacity: 1.0
+            radius: max_r
+            is_backdrop: true
+        })
+    }
+    if opacity_pushed {
+        cmds.push(.PushOpacity { rect: br, opacity: eff_op })
+    }
+    if !st.visibility_hidden {
         if blend_pushed {
             cmds.push(.PushBlendGroup {
                 rect: br
@@ -2705,14 +2936,9 @@ priv fn emit_box_with_doc(
                     radius: max_r
                 })
             } else if !st.bg_color.is_transparent() {
-                let bg = if eff_op < 0.999 {
-                    st.bg_color.with_alpha((st.bg_color.a.to_f32() * eff_op).to_u8())
-                } else {
-                    st.bg_color
-                }
                 cmds.push(.FillRect {
                     rect: br
-                    color: bg
+                    color: st.bg_color
                     radius: max_r
                     r_tl: rtl
                     r_tr: rtr
@@ -2724,7 +2950,7 @@ priv fn emit_box_with_doc(
                 cmds.push(.DrawImage {
                     rect: br
                     key: b.bg_img_src.clone()
-                    opacity: eff_op
+                    opacity: inner_op
                     is_background: true
                     bg_size: st.bg_size
                     bg_repeat: st.bg_repeat
@@ -2749,20 +2975,20 @@ priv fn emit_box_with_doc(
             cmds.push(.DrawImage {
                 rect: b.content_rect.offset(0.0, -eff_scroll)
                 key: b.img_src.clone()
-                opacity: eff_op
+                opacity: inner_op
                 object_fit: st.object_fit
             })
         } else if !b.svg_markup.is_empty() {
             cmds.push(.DrawImage {
                 rect: b.content_rect.offset(0.0, -eff_scroll)
                 key: "svg:${b.id.raw}"
-                opacity: eff_op
+                opacity: inner_op
                 object_fit: st.object_fit
             })
         }
 
         if !is_custom_widget {
-            emit_box_borders(br, st, eff_op, mut cmds)
+            emit_box_borders(br, st, inner_op, mut cmds)
         }
 
         if b.tag == "input" || b.tag == "select" || b.tag == "textarea" {
@@ -2804,7 +3030,7 @@ priv fn emit_box_with_doc(
     }
     if !any_z {
         if !st.visibility_hidden {
-            emit_text_runs(b, eff_scroll, eff_op, mut cmds)
+            emit_text_runs(b, eff_scroll, inner_op, mut cmds)
         }
         for k in b.children {
             emit_box_with_doc(tree, doc, styles, k, eff_scroll, mut cmds)
@@ -2832,7 +3058,7 @@ priv fn emit_box_with_doc(
             }
         }
         if !st.visibility_hidden {
-            emit_text_runs(b, eff_scroll, eff_op, mut cmds)
+            emit_text_runs(b, eff_scroll, inner_op, mut cmds)
         }
         for k in ordered {
             let kz = if k.is_some() && k.index() < tree.boxes.len() { tree.boxes[k.index()].style.z_index } else { 0 }
@@ -2868,6 +3094,12 @@ priv fn emit_box_with_doc(
     if blend_pushed {
         cmds.push(.PopBlendGroup)
     }
+    if opacity_pushed {
+        cmds.push(.PopOpacity)
+    }
+    if transform_pushed {
+        cmds.push(.PopTransform2D)
+    }
 }
 
 /// Build an ordered `DisplayList` from `tree` scrolled vertically by `scroll_y`.
@@ -2899,10 +3131,21 @@ priv fn scale_rect(r: crimson.core.Rect, s: f32) -> crimson.core.Rect {
     crimson.core.Rect.new(r.x * s, r.y * s, r.w * s, r.h * s)
 }
 
-/// Shared zero-allocation command rasterizer restricted strictly to `root_clip`.
-priv fn rasterize_commands_clipped(
+@inline
+priv fn scale_shift_rect(r: crimson.core.Rect, s: f32, off_x: f32, off_y: f32) -> crimson.core.Rect {
+    crimson.core.Rect.new(r.x * s - off_x, r.y * s - off_y, r.w * s, r.h * s)
+}
+
+/// Core range command rasterizer supporting arbitrary physical origin shift `(off_x, off_y)`,
+/// nested `PushTransform2D` offscreen warp-blitting, `PushOpacity`, `PushBlendGroup`, `ApplyBackdropBlur`,
+/// and zero-allocation fast path when no transforms/blend/opacity groups are active.
+priv fn rasterize_commands_range(
     dl: DisplayList
+    start_ci: u64
+    end_ci: u64
     s: f32
+    off_x: f32
+    off_y: f32
     root_clip: crimson.core.Rect
     mut fonts: crimson.font.FontSet
     images: ImageBank
@@ -2915,15 +3158,20 @@ priv fn rasterize_commands_clipped(
     let clip_overflow: u64 = 0u64
     let rclip = rclip_empty()
     let blend_stack: Vec<BlendGroupSnap> = []
+    let opacity_stack: Vec<OpacityGroupSnap> = []
+    let opacity_noop_depth: u64 = 0u64
     let use_ttf = fonts.has_fonts()
+    let inv_s = 1.0 / s
+    let log_off_x = off_x * inv_s
+    let log_off_y = off_y * inv_s
 
-    let n_cmds = dl.commands.len()
-    let ci: u64 = 0u64
+    let n_cmds = if end_ci < dl.commands.len() { end_ci } else { dl.commands.len() }
+    let ci = start_ci
     while ci < n_cmds {
         let cur_clip = clip_stack[clip_depth - 1u64]
         match dl.commands[ci] {
             .FillRect { rect, color, radius, r_tl, r_tr, r_br, r_bl } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     let (ftl, ftr, fbr, fbl) = resolve_cmd_radii(radius, r_tl, r_tr, r_br, r_bl)
                     if corners_are_uniform(ftl, ftr, fbr, fbl) {
@@ -2939,7 +3187,7 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .BorderRect { rect, top, right, bottom, left, color } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     let vis = crimson.core.Rect.intersect(sr, cur_clip)
                     if rclip_touches_corners(rclip, vis) {
@@ -2950,7 +3198,7 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .RoundedBorderRect { rect, top, right, bottom, left, color, radius, r_tl, r_tr, r_br, r_bl } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     let (ftl, ftr, fbr, fbl) = resolve_cmd_radii(radius, r_tl, r_tr, r_br, r_bl)
                     if corners_are_uniform(ftl, ftr, fbr, fbl) {
@@ -2967,14 +3215,16 @@ priv fn rasterize_commands_clipped(
             }
             .DrawText { text, x, y, w, h, color, font, underline, strike } => {
                 let phys_size = (if font.size_px < 4.0 { 4.0 } else { font.size_px }) * s
-                let ty0 = y * s - phys_size * 0.5
+                let px = x * s - off_x
+                let py = y * s - off_y
+                let ty0 = py - phys_size * 0.5
                 let th_eff = if h > 0.0 { h * s + phys_size * 1.1 } else { phys_size * 2.5 }
-                let tx0 = x * s - phys_size * 0.5
+                let tx0 = px - phys_size * 0.5
                 let culled_v = ty0 + th_eff <= cur_clip.y || ty0 >= cur_clip.y + cur_clip.h
-                let culled_h = tx0 >= cur_clip.x + cur_clip.w || (w > 0.0 && (x + w) * s + phys_size <= cur_clip.x)
+                let culled_h = tx0 >= cur_clip.x + cur_clip.w || (w > 0.0 && px + w * s + phys_size <= cur_clip.x)
                 if !culled_v && !culled_h && cur_clip.w > 0.0 && cur_clip.h > 0.0 {
                     if use_ttf {
-                        draw_ttf_text_run(mut fb, text, x, y, w, h, s, color, font, underline, strike, cur_clip, rclip, mut fonts)
+                        draw_ttf_text_run(mut fb, text, x - log_off_x, y - log_off_y, w, h, s, color, font, underline, strike, cur_clip, rclip, mut fonts)
                     } else {
                         let scaled_font = crimson.core.FontSpec {
                             size_px: font.size_px * s
@@ -2982,12 +3232,12 @@ priv fn rasterize_commands_clipped(
                             italic: font.italic
                             monospace: font.monospace
                         }
-                        draw_text_run(mut fb, text, x * s, y * s, w * s, h * s, color, scaled_font, underline, strike, cur_clip, rclip)
+                        draw_text_run(mut fb, text, px, py, w * s, h * s, color, scaled_font, underline, strike, cur_clip, rclip)
                     }
                 }
             }
             .FillGradient { rect, start, end, horiz, radius } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     let vis = crimson.core.Rect.intersect(sr, cur_clip)
                     if rclip_touches_corners(rclip, vis) {
@@ -2998,7 +3248,7 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .DrawShadow { rect, dx, dy, blur, color, radius } => {
-                let srect = scale_rect(rect, s)
+                let srect = scale_shift_rect(rect, s, off_x, off_y)
                 let sdx = dx * s
                 let sdy = dy * s
                 let sblur = blur * s
@@ -3038,12 +3288,13 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .DrawImage { rect, key, opacity, object_fit, is_background, bg_size, bg_repeat, bg_pos_x, bg_pos_y } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     if images.get_index(key) is .Some(img_idx) {
                         if img_idx < images.images.len() {
                             if is_background {
-                                draw_background_image(mut fb, rect, sr, s, images.images[img_idx], bg_size, bg_repeat, bg_pos_x, bg_pos_y, cur_clip, rclip, opacity)
+                                let shifted_logical = crimson.core.Rect.new(rect.x - log_off_x, rect.y - log_off_y, rect.w, rect.h)
+                                draw_background_image(mut fb, shifted_logical, sr, s, images.images[img_idx], bg_size, bg_repeat, bg_pos_x, bg_pos_y, cur_clip, rclip, opacity)
                             } else {
                                 draw_replaced_image(mut fb, sr, s, images.images[img_idx], object_fit, cur_clip, rclip, opacity)
                             }
@@ -3052,7 +3303,7 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .PushClip { rect } => {
-                let next_clip = crimson.core.Rect.intersect(cur_clip, scale_rect(rect, s))
+                let next_clip = crimson.core.Rect.intersect(cur_clip, scale_shift_rect(rect, s, off_x, off_y))
                 if clip_depth < 64u64 {
                     clip_stack[clip_depth] = next_clip
                     clip_is_round[clip_depth] = false
@@ -3062,7 +3313,7 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .PushRoundedClip { rect, radius } => {
-                let srect = scale_rect(rect, s)
+                let srect = scale_shift_rect(rect, s, off_x, off_y)
                 let next_clip = crimson.core.Rect.intersect(cur_clip, srect)
                 if clip_depth < 64u64 {
                     clip_stack[clip_depth] = next_clip
@@ -3091,37 +3342,43 @@ priv fn rasterize_commands_clipped(
                 }
             }
             .FillMultiGradient { rect, kind, angle_deg, cx_frac, cy_frac, rx_px, ry_px, stops, radius } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     fill_multi_gradient(mut fb, sr, kind, angle_deg, cx_frac, cy_frac, rx_px * s, ry_px * s, stops, radius * s, cur_clip, rclip)
                 }
             }
             .DrawDashedBorder { rect, top, right, bottom, left, color, style, radius } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     draw_dashed_border(mut fb, sr, top * s, right * s, bottom * s, left * s, color, style, radius * s, cur_clip, rclip)
                 }
             }
             .DrawInsetShadow { rect, dx, dy, blur, color, radius } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     draw_inset_shadow(mut fb, sr, dx * s, dy * s, blur * s, color, radius * s, cur_clip, rclip)
                 }
             }
-            .ApplyFilterRect { rect, blur_px, grayscale, brightness, opacity, radius, contrast, invert, saturate } => {
-                let sr = scale_rect(rect, s)
+            .ApplyFilterRect { rect, blur_px, grayscale, brightness, opacity, radius, contrast, invert, saturate, is_backdrop: _ } => {
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     apply_filter_rect(mut fb, sr, blur_px * s, grayscale, brightness, contrast, invert, saturate, opacity, radius * s, cur_clip, rclip)
                 }
             }
+            .ApplyBackdropBlur { rect, blur_px, radius } => {
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
+                if !rect_culled(sr, cur_clip) && blur_px >= 0.5 {
+                    apply_filter_rect(mut fb, sr, blur_px * s, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, radius * s, cur_clip, rclip)
+                }
+            }
             .DrawFormControl { rect, kind, accent, border_color, bg_color } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     draw_form_control(mut fb, sr, kind, accent, border_color, bg_color, s, cur_clip, rclip)
                 }
             }
             .PushBlendGroup { rect, mode } => {
-                let sr = scale_rect(rect, s)
+                let sr = scale_shift_rect(rect, s, off_x, off_y)
                 let snap = push_blend_group_snap(mut fb, sr, cur_clip, mode)
                 blend_stack.push(move snap)
             }
@@ -3133,9 +3390,110 @@ priv fn rasterize_commands_clipped(
                     }
                 }
             }
+            .PushOpacity { rect, opacity } => {
+                let pop_i = find_matching_opacity_pop(dl, ci, n_cmds)
+                if opacity <= 0.001 {
+                    ci = pop_i
+                } else if opacity >= 0.999 {
+                    opacity_noop_depth += 1u64
+                } else {
+                    let sub_b = subtree_logical_bounds(dl, ci + 1u64, pop_i)
+                    let group_r = rect_union_paint(rect, sub_b)
+                    let sr = scale_shift_rect(group_r, s, off_x, off_y)
+                    let snap = push_opacity_group_snap(mut fb, sr, cur_clip, opacity)
+                    opacity_stack.push(move snap)
+                }
+            }
+            .PopOpacity => {
+                if opacity_noop_depth > 0u64 {
+                    opacity_noop_depth -= 1u64
+                } else if !opacity_stack.is_empty() {
+                    let popped = try { opacity_stack.pop()? }
+                    if popped is .Ok(snap) {
+                        pop_opacity_group_snap(mut fb, snap)
+                    }
+                }
+            }
+            .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
+                let is_ident = abs_f32(rotate_deg) <= 0.001
+                    && abs_f32(scale_x - 1.0) <= 0.001
+                    && abs_f32(scale_y - 1.0) <= 0.001
+                if !is_ident {
+                    let pop_i = find_matching_transform_pop(dl, ci, n_cmds)
+                    if abs_f32(scale_x) >= 0.0001 && abs_f32(scale_y) >= 0.0001 {
+                        let local_log = subtree_logical_bounds(dl, ci + 1u64, pop_i)
+                        if !local_log.is_empty() {
+                            let local_phys = scale_shift_rect(local_log, s, off_x, off_y)
+                            let pcx = cx * s - off_x
+                            let pcy = cy * s - off_y
+                            let dest_raw = transform_2d_rect_aabb(local_phys, pcx, pcy, scale_x, scale_y, rotate_deg)
+                            let dest_aabb = crimson.core.Rect.new(
+                                dest_raw.x - 1.5
+                                dest_raw.y - 1.5
+                                dest_raw.w + 3.0
+                                dest_raw.h + 3.0
+                            )
+                            if !rect_culled(dest_aabb, cur_clip) {
+                                let lx0 = std.f64.floor(local_phys.x.to_f64()).to_i64() - 1
+                                let ly0 = std.f64.floor(local_phys.y.to_f64()).to_i64() - 1
+                                let lx1 = std.f64.ceil(local_phys.right().to_f64()).to_i64() + 1
+                                let ly1 = std.f64.ceil(local_phys.bottom().to_f64()).to_i64() + 1
+                                let sw_i = lx1 - lx0
+                                let sh_i = ly1 - ly0
+                                if sw_i > 0 && sh_i > 0 && sw_i <= 4096 && sh_i <= 4096 {
+                                    let scratch = Framebuffer.empty()
+                                    scratch.reset(sw_i.to_u32(), sh_i.to_u32(), crimson.core.Color.transparent(), fb.bgra_order)
+                                    let s_clip = crimson.core.Rect.new(0.0, 0.0, sw_i.to_f32(), sh_i.to_f32())
+                                    rasterize_commands_range(
+                                        dl
+                                        ci + 1u64
+                                        pop_i
+                                        s
+                                        off_x + lx0.to_f32()
+                                        off_y + ly0.to_f32()
+                                        s_clip
+                                        mut fonts
+                                        images
+                                        mut scratch
+                                    )
+                                    warp_blit_transformed_fb(
+                                        mut fb
+                                        scratch
+                                        lx0
+                                        ly0
+                                        local_phys
+                                        pcx
+                                        pcy
+                                        scale_x
+                                        scale_y
+                                        rotate_deg
+                                        dest_aabb
+                                        cur_clip
+                                        rclip
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    ci = pop_i
+                }
+            }
+            .PopTransform2D => {}
         }
         ci += 1u64
     }
+}
+
+/// Shared zero-allocation command rasterizer restricted strictly to `root_clip`.
+priv fn rasterize_commands_clipped(
+    dl: DisplayList
+    s: f32
+    root_clip: crimson.core.Rect
+    mut fonts: crimson.font.FontSet
+    images: ImageBank
+    mut fb: Framebuffer
+) {
+    rasterize_commands_range(dl, 0u64, dl.commands.len(), s, 0.0, 0.0, root_clip, mut fonts, images, mut fb)
 }
 
 /// Rasterize `dl` directly into reusable `fb` in either RGBA8 (`bgra == false`) or native BGRA8
