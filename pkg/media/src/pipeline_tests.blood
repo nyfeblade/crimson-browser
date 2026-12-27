@@ -1,0 +1,391 @@
+/// Phase 9C unit tests for `pkg/media/src/pipeline.blood`:
+/// - `detect_media_format` across all 12 formats
+/// - `decode_audio_auto` for WAV, FLAC, QOA, and IMA-ADPCM (WAV 0x0011 + framed IMAD)
+/// - `MediaPlayerState.render_audio_block` through WebAudio DSP mixer & `AnalyserNode` FFT
+/// - `AnimatedImageTimeline` stepping GIF/APNG & raw frame specs with disposal methods
+namespace crimson.media
+
+priv fn make_sine_audio(freq_hz: f64, sample_rate: u32, frames: u64) -> AudioBuffer {
+    let samples: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let sr_f = sample_rate.to_f64()
+    for i in 0..frames {
+        let s = std.f64.sin(std.f64.TAU * freq_hz * i.to_f64() / sr_f)
+        samples.push((s * 0.8).to_f32())
+    }
+    AudioBuffer.from_mono(samples.view_of(), sample_rate)
+}
+
+priv fn build_minimal_flac_constant(sample_rate: u32, block_size: u16, sample_val: i16) -> Vec<u8> {
+    // Minimal RFC 9639 mono 16-bit FLAC with 1 CONSTANT subframe + valid CRC-8 and CRC-16
+    let out: Vec<u8> = [0x66u8, 0x4Cu8, 0x61u8, 0x43u8] // "fLaC"
+    // Last metadata block (0x80 | 0 = STREAMINFO), length 34
+    out.push(0x80u8); out.push(0u8); out.push(0u8); out.push(34u8)
+    out.push(((block_size >> 8u16) & 0xFFu16).to_u8())
+    out.push((block_size & 0xFFu16).to_u8())
+    out.push(((block_size >> 8u16) & 0xFFu16).to_u8())
+    out.push((block_size & 0xFFu16).to_u8())
+    // min/max frame size = 0 (6 bytes)
+    for _ in 0..6u64 { out.push(0u8) }
+    // 20-bit sample_rate, 3-bit channels-1 (0=mono), 5-bit bps-1 (15=16bit), 36-bit total_samples
+    let b10 = ((sample_rate >> 12u32) & 0xFFu32).to_u8()
+    let b11 = ((sample_rate >> 4u32) & 0xFFu32).to_u8()
+    let b12 = (((sample_rate & 0x0Fu32) << 4u32) | 0x00u32).to_u8() // ch=1 -> 0, top bit of bps-1 (15=01111) is 0
+    let b13 = 0xF0u8 // low 4 bits of bps-1 = 15 (0xF), top 4 bits of total_samples = 0
+    out.push(b10); out.push(b11); out.push(b12); out.push(b13)
+    out.push(0u8); out.push(0u8)
+    out.push(((block_size >> 8u16) & 0xFFu16).to_u8())
+    out.push((block_size & 0xFFu16).to_u8())
+    for _ in 0..16u64 { out.push(0u8) } // MD5
+
+    let frame_start = out.len()
+    // Frame sync 0xFFF8 (fixed block size), bs_code=6 (8-bit blocksize-1), sr_code=0 (from streaminfo)
+    out.push(0xFFu8); out.push(0xF8u8)
+    out.push(0x60u8) // bs_code=6, sr_code=0
+    out.push(0x00u8) // ch_assign=0 (mono), ss_code=0 (from streaminfo), reserved=0
+    out.push(0x00u8) // frame number 0 (UTF-8)
+    out.push((block_size - 1u16).to_u8())
+    let crc8 = flac_crc8(out[frame_start..out.len()])
+    out.push(crc8)
+
+    // Subframe header: pad=0, type=000000 (CONSTANT), wasted=0 -> 0x00
+    out.push(0x00u8)
+    let raw_u16 = sample_val.to_u16()
+    out.push(((raw_u16 >> 8u16) & 0xFFu16).to_u8())
+    out.push((raw_u16 & 0xFFu16).to_u8())
+    let crc16 = flac_crc16(out[frame_start..out.len()])
+    out.push(((crc16 >> 8u16) & 0xFFu16).to_u8())
+    out.push((crc16 & 0xFFu16).to_u8())
+    out
+}
+
+priv fn build_minimal_qoa_mono(sample_rate: u32) -> Vec<u8> {
+    // 1-channel, 20-sample QOA stream ("qoaf")
+    let out: Vec<u8> = [0x71u8, 0x6Fu8, 0x61u8, 0x66u8]
+    // total_samples = 20 (u32 BE)
+    out.push(0u8); out.push(0u8); out.push(0u8); out.push(20u8)
+    // Frame header (8 bytes BE): channels(8)=1, samplerate(24), fsamples(16)=20, fsize(16)=8+16+8=32
+    out.push(1u8)
+    out.push(((sample_rate >> 16u32) & 0xFFu32).to_u8())
+    out.push(((sample_rate >> 8u32) & 0xFFu32).to_u8())
+    out.push((sample_rate & 0xFFu32).to_u8())
+    out.push(0u8); out.push(20u8)
+    out.push(0u8); out.push(32u8)
+    // LMS history (4 x i16 = 8 zero bytes) + LMS weights (4 x i16 = 8 zero bytes)
+    for _ in 0..16u64 { out.push(0u8) }
+    // 1 slice (8 bytes): sf_quant=10 (731), all 20 qr = 0 (+0.75 * 731 ~= +548)
+    out.push(0xA0u8)
+    for _ in 0..7u64 { out.push(0u8) }
+    out
+}
+
+priv fn build_wav_ima_adpcm_mono(sample_rate: u32, init_pred: i16, nibbles: [u8]) -> Vec<u8> {
+    let block_align = (4u64 + nibbles.len()).to_u16()
+    let data_sz = block_align.to_u32()
+    let riff_sz = 36u32 + data_sz
+    let out = std.bytes.Bytes.with_capacity(44u64 + data_sz.to_u64())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_sz)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(0x0011u16) // WAVE_FORMAT_DVI_ADPCM
+    out.push_u16_le(1u16)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate / 2u32)
+    out.push_u16_le(block_align)
+    out.push_u16_le(4u16)
+    out.push_str("data")
+    out.push_u32_le(data_sz)
+    out.push_u16_le(init_pred.to_u16())
+    out.push_byte(10u8) // initial step index
+    out.push_byte(0u8)  // reserved
+    for i in 0..nibbles.len() {
+        out.push_byte(nibbles[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_minimal_apng_header_bytes() -> Vec<u8> {
+    let out: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    // IHDR (13 bytes): 2x2 RGBA
+    let ihdr: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 8u8, 6u8, 0u8, 0u8, 0u8]
+    append_png_chunk(mut out, "IHDR", ihdr.view_of())
+    // acTL (8 bytes): 2 frames, infinite plays
+    let actl: Vec<u8> = [0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 0u8]
+    append_png_chunk(mut out, "acTL", actl.view_of())
+    let empty: Vec<u8> = []
+    append_png_chunk(mut out, "IEND", empty.view_of())
+    out
+}
+
+priv fn build_two_frame_gif() -> Vec<u8> {
+    // Valid 2x2 GIF89a with 2 frames (frame 0 = red 50ms, frame 1 = blue 100ms, infinite loop)
+    let out: Vec<u8> = [
+        0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, // GIF89a
+        2u8, 0u8, 2u8, 0u8, // 2x2 canvas
+        0x80u8, 0u8, 0u8,   // GCT flag, 2 colors (2^(0+1))
+        255u8, 0u8, 0u8,    // color 0 = red
+        0u8, 0u8, 255u8,    // color 1 = blue
+        // NETSCAPE2.0 infinite loop (loop_count = 0)
+        0x21u8, 0xFFu8, 11u8,
+        0x4Eu8, 0x45u8, 0x54u8, 0x53u8, 0x43u8, 0x41u8, 0x50u8, 0x45u8, 0x32u8, 0x2Eu8, 0x30u8,
+        3u8, 1u8, 0u8, 0u8, 0u8,
+        // Frame 0 GCE: delay = 5cs (50ms)
+        0x21u8, 0xF9u8, 4u8, 0x04u8, 5u8, 0u8, 0u8, 0u8,
+        // Frame 0 Image Descriptor: 2x2 at (0,0), min_code_size=2, 4 pixels of color 0
+        // 3-bit codes: Clear(4), 0, 0, 0, 0, EOI(5) -> bits LSB first:
+        // 100 | 000 | 000 | 000 | 000 | 101 => bytes: 0x04, 0x80, 0x02
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8,
+        2u8, 3u8, 0x04u8, 0x80u8, 0x02u8, 0u8,
+        // Frame 1 GCE: delay = 10cs (100ms)
+        0x21u8, 0xF9u8, 4u8, 0x04u8, 10u8, 0u8, 0u8, 0u8,
+        // Frame 1 Image Descriptor: 2x2 at (0,0), 4 pixels of color 1
+        // 3-bit codes: Clear(4), 1, 1, 1, 1, EOI(5) => 0b101_001_001_001_001_100
+        // byte0 = 0b01_001_100 = 0x4C, byte1 = 0b1_001_001_0 = 0x92, byte2 = 0b000000_10 = 0x02
+        0x2Cu8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 2u8, 0u8, 0u8,
+        2u8, 3u8, 0x4Cu8, 0x92u8, 0x02u8, 0u8,
+        0x3Bu8 // Trailer
+    ]
+    out
+}
+
+test "Phase 9C: detect_media_format classifies all 12 supported formats accurately" {
+    let wav = encode_wav_pcm16(make_sine_audio(440.0, 8000u32, 32u64))
+    assert detect_media_format(wav.view_of()) == .Wav
+
+    let flac = build_minimal_flac_constant(44100u32, 16u16, 1000i16)
+    assert detect_media_format(flac.view_of()) == .Flac
+
+    let qoa = build_minimal_qoa_mono(44100u32)
+    assert detect_media_format(qoa.view_of()) == .Qoa
+
+    let ogg: Vec<u8> = [0x4Fu8, 0x67u8, 0x67u8, 0x53u8, 0u8, 2u8]
+    assert detect_media_format(ogg.view_of()) == .Ogg
+
+    let mp4: Vec<u8> = [0u8, 0u8, 0u8, 16u8, 0x66u8, 0x74u8, 0x79u8, 0x70u8, 0x69u8, 0x73u8, 0x6Fu8, 0x6Du8]
+    assert detect_media_format(mp4.view_of()) == .Mp4
+
+    let webm: Vec<u8> = [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8, 0x9Fu8]
+    assert detect_media_format(webm.view_of()) == .WebM
+
+    let gif = build_two_frame_gif()
+    assert detect_media_format(gif.view_of()) == .Gif
+
+    let apng = build_minimal_apng_header_bytes()
+    assert detect_media_format(apng.view_of()) == .Apng
+
+    // Static PNG (no acTL)
+    let static_png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8, 0u8, 0u8]
+    assert detect_media_format(static_png.view_of()) == .Png
+
+    let jpeg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    assert detect_media_format(jpeg.view_of()) == .Jpeg
+
+    let webp: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 20u8, 0u8, 0u8, 0u8, 0x57u8, 0x45u8, 0x42u8, 0x50u8]
+    assert detect_media_format(webp.view_of()) == .WebP
+
+    let junk: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    assert detect_media_format(junk.view_of()) == .Unknown
+}
+
+test "Phase 9C: decode_audio_auto dispatches WAV, FLAC, QOA, and IMA-ADPCM cleanly" {
+    // 1. WAV PCM16
+    let wav = encode_wav_pcm16(make_sine_audio(440.0, 22050u32, 256u64))
+    let wav_res = decode_audio_auto(wav.view_of())
+    assert wav_res is .Ok(wb) && wb.sample_rate == 22050u32 && wb.channel_count() == 1u32 && wb.frame_count() == 256u64
+
+    // 2. FLAC lossless
+    let flac = build_minimal_flac_constant(48000u32, 32u16, 16384i16)
+    let flac_res = decode_audio_auto(flac.view_of())
+    assert flac_res is .Ok(fb)
+        && fb.sample_rate == 48000u32
+        && fb.frame_count() == 32u64
+        && std.f32.abs(fb.channels[0u64][0u64] - 0.5) < 0.001
+
+    // 3. QOA compressed
+    let qoa = build_minimal_qoa_mono(44100u32)
+    let qoa_res = decode_audio_auto(qoa.view_of())
+    assert qoa_res is .Ok(qb) && qb.sample_rate == 44100u32 && qb.frame_count() == 20u64 && qb.to_interleaved().len() == 20u64
+
+    // 4. WAV IMA-ADPCM (fmt_tag 0x0011)
+    let nibs: Vec<u8> = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let ima_wav = build_wav_ima_adpcm_mono(16000u32, 4096i16, nibs.view_of())
+    let ima_res = decode_audio_auto(ima_wav.view_of())
+    assert ima_res is .Ok(ib)
+        && ib.sample_rate == 16000u32
+        && ib.frame_count() == 9u64
+        && std.f32.abs(ib.channels[0u64][0u64] - 0.125) < 0.001
+
+    // 5. Framed raw IMA-ADPCM ("IMAD")
+    let imad = std.bytes.Bytes.with_capacity(16u64)
+    imad.push_str("IMAD")
+    imad.push_u32_le(8000u32)
+    imad.push_u16_le(8192i16.to_u16())
+    imad.push_byte(5u8)
+    imad.push_byte(0u8)
+    imad.push_byte(0x01u8)
+    imad.push_byte(0x02u8)
+    let imad_bytes = std.bytes.Bytes.into_vec(move imad)
+    let imad_res = decode_audio_auto(imad_bytes.view_of())
+    assert imad_res is .Ok(imb) && imb.sample_rate == 8000u32 && imb.frame_count() == 5u64
+
+    // 6. Unknown garbage rejected cleanly
+    let bad: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    assert decode_audio_auto(bad.view_of()) is .Err(_)
+}
+
+test "Phase 9C: MediaPlayerState render_audio_block drives WebAudio DSP mixer, volume/mute/seek/loop, and AnalyserNode FFT" {
+    // 1 second of pure 440 Hz sine wave at 44100 Hz encoded as WAV
+    let wav = encode_wav_pcm16(make_sine_audio(440.0, 44100u32, 44100u64))
+    let res = MediaPlayerState.from_audio_bytes(wav.view_of())
+    let .Ok(player) = move res else { assert false; return }
+
+    assert player.has_audio()
+    assert player.audio_sample_rate() == 44100u32
+    assert player.duration_ms == 1000u64
+    assert player.paused
+
+    // Paused render yields exact silence and does not advance current_time_ms
+    let silent = player.render_audio_block(256u64)
+    assert silent.frame_count() == 256u64
+    assert silent.channels[0u64][100u64] == 0.0
+    assert player.current_time_ms == 0u64
+
+    // Play and render 2048 frames (filling 1024-pt AnalyserNode FFT buffer cleanly)
+    player.play()
+    let blk1 = player.render_audio_block(2048u64)
+    assert blk1.channel_count() == 2u32 && blk1.frame_count() == 2048u64
+    assert player.current_time_ms >= 45u64 && player.current_time_ms <= 47u64
+
+    // AnalyserNode FFT detects 440 Hz tone accurately (bin width = 44100 / 1024 = 43.07 Hz)
+    let mags = player.get_analyser_magnitudes()
+    assert mags.len() == 512u64
+    let peak_hz = player.get_analyser_peak_hz()
+    assert std.f64.abs(peak_hz - 440.0) <= 45.0
+
+    // Volume scaling: compare same seek position at volume 1.0 vs 0.25
+    player.seek(100u64)
+    assert player.current_time_ms == 100u64
+    player.set_volume(1.0)
+    let full_v = player.render_audio_block(128u64)
+    let peak_full: f32 = 0.0
+    for i in 0..128u64 {
+        let a = std.f32.abs(full_v.channels[0u64][i])
+        if a > peak_full { peak_full = a }
+    }
+    assert peak_full > 0.7
+
+    player.seek(100u64)
+    player.set_volume(0.25)
+    let qtr_v = player.render_audio_block(128u64)
+    let peak_qtr: f32 = 0.0
+    for i in 0..128u64 {
+        let a = std.f32.abs(qtr_v.channels[0u64][i])
+        if a > peak_qtr { peak_qtr = a }
+    }
+    assert std.f32.abs(peak_qtr - peak_full * 0.25) < 0.02
+
+    // Mute produces silence while still advancing timeline
+    player.mute()
+    let muted_blk = player.render_audio_block(441u64)
+    for i in 0..441u64 {
+        assert muted_blk.channels[0u64][i] == 0.0
+    }
+    assert player.current_time_ms >= 110u64
+
+    // Loop mode wraps past 1000ms cleanly
+    player.unmute()
+    player.set_volume(1.0)
+    player.set_loop(.Loop)
+    player.seek(990u64)
+    let _ = player.render_audio_block(1000u64)
+    assert !player.ended
+    assert player.completed_loops == 1u32
+    assert player.current_time_ms < 50u64
+
+    // Non-loop mode ends cleanly at duration_ms
+    player.set_loop(.Once)
+    player.seek(995u64)
+    let _ = player.render_audio_block(1000u64)
+    assert player.ended && player.paused && player.current_time_ms == 1000u64
+}
+
+test "Phase 9C: AnimatedImageTimeline decodes animated GIF, steps delays, and honors loop_count" {
+    let gif = build_two_frame_gif()
+    let tl_res = AnimatedImageTimeline.from_bytes(gif.view_of())
+    let .Ok(tl) = move tl_res else { assert false; return }
+
+    assert tl.format == .Gif
+    assert tl.frame_count() == 2u64
+    assert tl.total_duration_ms() == 150u64
+    assert tl.current_frame_index == 0u64
+    assert tl.time_until_next_frame_ms() == 50u64
+
+    // Frame 0 pixel (0,0) is red
+    let f0 = tl.current_frame_rgba()
+    assert f0[0u64] == 255u8 && f0[2u64] == 0u8
+
+    // Advance 30ms -> still frame 0, returns false
+    assert !tl.advance(30u64)
+    assert tl.current_frame_index == 0u64
+    assert tl.time_until_next_frame_ms() == 20u64
+
+    // Advance 25ms (total 55ms) -> switches to frame 1 (blue), returns true!
+    assert tl.advance(25u64)
+    assert tl.current_frame_index == 1u64
+    let f1 = tl.current_frame_rgba()
+    assert f1[0u64] == 0u8 && f1[2u64] == 255u8
+
+    // Advance 100ms (total 155ms) -> wraps infinitely back to frame 0, completed_loops == 1
+    assert tl.advance(100u64)
+    assert tl.current_frame_index == 0u64
+    assert tl.completed_loops == 1u32
+
+    // Seek deterministically to 70ms -> frame 1
+    assert tl.seek_ms(70u64) == 1u64
+}
+
+test "Phase 9C: AnimatedImageTimeline.from_frame_specs honors None, Background, and Previous disposal methods" {
+    // 2x2 canvas, 3 frames:
+    // Frame 0: full red (255,0,0,255), disposal = None
+    // Frame 1: top-left green (0,255,0,255) 1x1, disposal = Previous (so Frame 2 restores red at (0,0)!)
+    // Frame 2: bottom-right blue (0,0,255,255) 1x1, disposal = Background (so Frame 3 sees transparent at (1,1)!)
+    // Frame 3: top-right white 1x1, disposal = None
+    let red_2x2: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,   255u8, 0u8, 0u8, 255u8,
+        255u8, 0u8, 0u8, 255u8,   255u8, 0u8, 0u8, 255u8
+    ]
+    let green_1x1: Vec<u8> = [0u8, 255u8, 0u8, 255u8]
+    let blue_1x1: Vec<u8> = [0u8, 0u8, 255u8, 255u8]
+    let white_1x1: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+    let specs: Vec<AnimatedFrameSpec> = [
+        AnimatedFrameSpec { width: 2u32, height: 2u32, delay_ms: 40u32, disposal: .None, blend: .Source, rgba: move red_2x2 }
+        AnimatedFrameSpec { width: 1u32, height: 1u32, x_offset: 0u32, y_offset: 0u32, delay_ms: 40u32, disposal: .Previous, blend: .Over, rgba: move green_1x1 }
+        AnimatedFrameSpec { width: 1u32, height: 1u32, x_offset: 1u32, y_offset: 1u32, delay_ms: 40u32, disposal: .Background, blend: .Over, rgba: move blue_1x1 }
+        AnimatedFrameSpec { width: 1u32, height: 1u32, x_offset: 1u32, y_offset: 0u32, delay_ms: 40u32, disposal: .None, blend: .Over, rgba: move white_1x1 }
+    ]
+    let res = AnimatedImageTimeline.from_frame_specs(2u32, 2u32, 1u32, specs)
+    let .Ok(tl) = move res else { assert false; return }
+
+    // Frame 1 has green at (0,0) and red at (1,1)
+    assert tl.seek_ms(50u64) == 1u64
+    let r1 = tl.current_frame_rgba()
+    assert r1[0u64] == 0u8 && r1[1u64] == 255u8
+    assert r1[12u64] == 255u8 && r1[14u64] == 0u8
+
+    // Frame 2 restored (0,0) back to red (Previous disposal!) and painted blue at (1,1)
+    assert tl.seek_ms(90u64) == 2u64
+    let r2 = tl.current_frame_rgba()
+    assert r2[0u64] == 255u8 && r2[1u64] == 0u8
+    assert r2[12u64] == 0u8 && r2[14u64] == 255u8
+
+    // Frame 3 saw (1,1) cleared to transparent alpha=0 by Frame 2's Background disposal!
+    assert tl.seek_ms(130u64) == 3u64
+    let r3 = tl.current_frame_rgba()
+    assert r3[15u64] == 0u8
+    assert r3[4u64] == 255u8 && r3[5u64] == 255u8 && r3[6u64] == 255u8
+
+    // Finite loop_count = 1 finishes cleanly on last frame
+    assert !tl.advance(200u64)
+    assert tl.finished && tl.current_frame_index == 3u64
+}

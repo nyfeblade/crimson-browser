@@ -1,0 +1,319 @@
+/// Live Tiled Frame Compositor & Telemetry (`crimson.gpu`).
+/// Tracks previous `DisplayList`, coalesced `DamageTracker`, 256x256 `TileCache`, and
+/// `AnimationTimeline` to repaint ONLY changed dirty tiles on incremental frames (0-ms no-op
+/// when unchanged) and report exact DevTools `% repainted` & dirty-tile metrics.
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.gpu
+
+/// Per-frame compositor telemetry suitable for live DevTools HUD reporting.
+@derive(Copy, Eq, Show)
+pub struct FrameCompositeStats {
+    pub dirty_rect_empty: bool = false
+    pub dirty_px_x: u32 = 0u32
+    pub dirty_px_y: u32 = 0u32
+    pub dirty_px_w: u32 = 0u32
+    pub dirty_px_h: u32 = 0u32
+    pub dirty_tiles: u32 = 0u32
+    pub total_tiles: u32 = 0u32
+    pub percent_repainted: f32 = 0.0
+    pub full_repaint: bool = false
+}
+
+/// Stateful tiled compositor bridging `crimson.paint.DisplayList` diffing, 256x256 tile invalidation,
+/// incremental dirty-rect rasterization, and CSS `@keyframes` animation sampling.
+pub struct FrameCompositor {
+    pub previous_display_list: crimson.paint.DisplayList
+    pub damage: DamageTracker
+    pub tile_cache: TileCache
+    pub timeline: AnimationTimeline
+    pub has_previous: bool = false
+    pub last_width: u32 = 0u32
+    pub last_height: u32 = 0u32
+    pub last_scale: f32 = 1.0
+    pub last_bgra: bool = false
+    pub frame_count: u64 = 0u64
+    pub last_dirty_tile_coords: Vec<TileKey> = []
+}
+
+/// Create a new `FrameCompositor` with the default 64 MiB 256x256 tile cache budget.
+pub fn FrameCompositor.new() -> FrameCompositor {
+    FrameCompositor {
+        previous_display_list: crimson.paint.DisplayList { commands: [] }
+        damage: DamageTracker.new()
+        tile_cache: TileCache.with_default_budget()
+        timeline: AnimationTimeline.new()
+    }
+}
+
+/// Create a new `FrameCompositor` with an explicit LRU tile cache byte budget.
+pub fn FrameCompositor.with_tile_budget(max_bytes: u64) -> FrameCompositor {
+    FrameCompositor {
+        previous_display_list: crimson.paint.DisplayList { commands: [] }
+        damage: DamageTracker.new()
+        tile_cache: TileCache.new(max_bytes)
+        timeline: AnimationTimeline.new()
+    }
+}
+
+/// Force the next `composite_frame` call to perform a full repaint (e.g., on page navigation).
+pub fn FrameCompositor.invalidate(mut fc: FrameCompositor) {
+    fc.has_previous = false
+    fc.previous_display_list = crimson.paint.DisplayList { commands: [] }
+    fc.damage.clear()
+    fc.tile_cache.mark_layer_dirty(1u32)
+    fc.last_dirty_tile_coords.clear()
+}
+
+/// Queue an external logical dirty rectangle (e.g., animated image frame or caret blink) for the next composite.
+pub fn FrameCompositor.mark_damage(mut fc: FrameCompositor, logical_rect: crimson.core.Rect) {
+    fc.damage.mark_dirty(logical_rect)
+}
+
+/// Sample active GPU layer transforms from `fc.timeline` at `elapsed_ms`.
+pub fn FrameCompositor.sample_animations(fc: FrameCompositor, elapsed_ms: f64) -> Vec<LayerTransformSample> {
+    fc.timeline.sample_layer_transforms(elapsed_ms)
+}
+
+@inline
+priv fn tile_grid_dims(pw: u32, ph: u32) -> (u32, u32, u32) {
+    let tx = (pw + TILE_SIZE_PX - 1u32) / TILE_SIZE_PX
+    let ty = (ph + TILE_SIZE_PX - 1u32) / TILE_SIZE_PX
+    (tx, ty, tx * ty)
+}
+
+/// Composite `dl` into `fb` with explicit background `bg` and `bgra` channel layout.
+/// Performs a full repaint on the first frame or after resize/scale/invalidation, a 0-ms fast no-op
+/// when `dl` is identical to `fc.previous_display_list` (with no queued external damage), or an
+/// exact incremental dirty-rect repaint updating only affected 256x256 tiles.
+pub fn FrameCompositor.composite_frame_with_bg(
+    mut fc: FrameCompositor
+    dl: crimson.paint.DisplayList
+    mut fb: crimson.paint.Framebuffer
+    mut fonts: crimson.font.FontSet
+    images: crimson.paint.ImageBank
+    width: u32
+    height: u32
+    scale: f32
+    bg: crimson.core.Color
+    bgra: bool
+) -> FrameCompositeStats {
+    fc.last_dirty_tile_coords.clear()
+    let s = if scale < 1.0 { 1.0 } else { scale }
+    let pw = (width.to_f32() * s + 0.5).to_u32()
+    let ph = (height.to_f32() * s + 0.5).to_u32()
+    if pw == 0u32 || ph == 0u32 {
+        fc.frame_count += 1u64
+        return FrameCompositeStats { dirty_rect_empty: true }
+    }
+
+    let (tiles_x, tiles_y, total_tiles) = tile_grid_dims(pw, ph)
+    let needed_bytes = pw.to_u64() * ph.to_u64() * 4u64
+    let fb_ready = fb.width == pw
+        && fb.height == ph
+        && fb.bgra_order == bgra
+        && fb.rgba.len() >= needed_bytes
+    let geom_match = fc.has_previous
+        && fc.last_width == width
+        && fc.last_height == height
+        && abs_f32_m(fc.last_scale - s) <= 0.001
+        && fc.last_bgra == bgra
+
+    if !fb_ready || !geom_match {
+        crimson.paint.rasterize_into_with_images(dl, width, height, s, bg, bgra, mut fonts, images, mut fb)
+        let ty: u32 = 0u32
+        while ty < tiles_y {
+            let tx: u32 = 0u32
+            while tx < tiles_x {
+                let tk = TileKey { layer_id: 1u32, tx, ty }
+                fc.tile_cache.mark_tile_dirty(tk)
+                let _ = fc.tile_cache.touch_or_insert(tk)
+                fc.last_dirty_tile_coords.push(tk)
+                tx += 1u32
+            }
+            ty += 1u32
+        }
+        fc.previous_display_list = crimson.paint.clone_display_list(dl)
+        fc.has_previous = true
+        fc.last_width = width
+        fc.last_height = height
+        fc.last_scale = s
+        fc.last_bgra = bgra
+        fc.damage.clear()
+        fc.frame_count += 1u64
+        return FrameCompositeStats {
+            dirty_rect_empty: false
+            dirty_px_x: 0u32
+            dirty_px_y: 0u32
+            dirty_px_w: pw
+            dirty_px_h: ph
+            dirty_tiles: total_tiles
+            total_tiles
+            percent_repainted: 100.0
+            full_repaint: true
+        }
+    }
+
+    // Incremental path: diff against retained previous display list
+    if crimson.paint.diff_display_lists_dirty_rect(fc.previous_display_list, dl) is .Some(diff_r) {
+        fc.damage.mark_dirty(diff_r)
+    }
+
+    if fc.damage.is_empty() {
+        // 0-ms fast no-op: display list unchanged and no external damage queued
+        fc.frame_count += 1u64
+        return FrameCompositeStats {
+            dirty_rect_empty: true
+            dirty_px_x: 0u32
+            dirty_px_y: 0u32
+            dirty_px_w: 0u32
+            dirty_px_h: 0u32
+            dirty_tiles: 0u32
+            total_tiles
+            percent_repainted: 0.0
+            full_repaint: false
+        }
+    }
+
+    let logical_dirty = fc.damage.bounding_rect()
+    let phys_full = crimson.core.Rect.new(0.0, 0.0, pw.to_f32(), ph.to_f32())
+    let scaled_dirty = crimson.core.Rect.new(
+        logical_dirty.x * s
+        logical_dirty.y * s
+        logical_dirty.w * s
+        logical_dirty.h * s
+    )
+    let phys_dirty = crimson.core.Rect.intersect(scaled_dirty, phys_full)
+
+    if phys_dirty.is_empty() {
+        fc.previous_display_list = crimson.paint.clone_display_list(dl)
+        fc.damage.clear()
+        fc.frame_count += 1u64
+        return FrameCompositeStats {
+            dirty_rect_empty: true
+            dirty_px_x: 0u32
+            dirty_px_y: 0u32
+            dirty_px_w: 0u32
+            dirty_px_h: 0u32
+            dirty_tiles: 0u32
+            total_tiles
+            percent_repainted: 0.0
+            full_repaint: false
+        }
+    }
+
+    let raw_x0 = std.f64.floor(phys_dirty.x.to_f64()).to_i64()
+    let raw_y0 = std.f64.floor(phys_dirty.y.to_f64()).to_i64()
+    let raw_x1 = std.f64.ceil(phys_dirty.right().to_f64()).to_i64()
+    let raw_y1 = std.f64.ceil(phys_dirty.bottom().to_f64()).to_i64()
+    let fw_i = pw.to_i64()
+    let fh_i = ph.to_i64()
+    let cx0 = if raw_x0 < 0 { 0 } else if raw_x0 > fw_i { fw_i } else { raw_x0 }
+    let cy0 = if raw_y0 < 0 { 0 } else if raw_y0 > fh_i { fh_i } else { raw_y0 }
+    let cx1 = if raw_x1 < cx0 { cx0 } else if raw_x1 > fw_i { fw_i } else { raw_x1 }
+    let cy1 = if raw_y1 < cy0 { cy0 } else if raw_y1 > fh_i { fh_i } else { raw_y1 }
+
+    if cx1 <= cx0 || cy1 <= cy0 {
+        fc.previous_display_list = crimson.paint.clone_display_list(dl)
+        fc.damage.clear()
+        fc.frame_count += 1u64
+        return FrameCompositeStats {
+            dirty_rect_empty: true
+            dirty_px_x: 0u32
+            dirty_px_y: 0u32
+            dirty_px_w: 0u32
+            dirty_px_h: 0u32
+            dirty_tiles: 0u32
+            total_tiles
+            percent_repainted: 0.0
+            full_repaint: false
+        }
+    }
+
+    let dx = cx0.to_u32()
+    let dy = cy0.to_u32()
+    let dw = (cx1 - cx0).to_u32()
+    let dh = (cy1 - cy0).to_u32()
+
+    // Map physical dirty rect to affected 256x256 tile coordinates and refresh TileCache
+    let tx0 = dx / TILE_SIZE_PX
+    let ty0 = dy / TILE_SIZE_PX
+    let tx1 = (dx + dw - 1u32) / TILE_SIZE_PX
+    let ty1 = (dy + dh - 1u32) / TILE_SIZE_PX
+    let dirty_tile_count: u32 = 0u32
+    let ty = ty0
+    while ty <= ty1 && ty < tiles_y {
+        let tx = tx0
+        while tx <= tx1 && tx < tiles_x {
+            let tk = TileKey { layer_id: 1u32, tx, ty }
+            fc.tile_cache.mark_tile_dirty(tk)
+            let _ = fc.tile_cache.touch_or_insert(tk)
+            fc.last_dirty_tile_coords.push(tk)
+            dirty_tile_count += 1u32
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+
+    // Repaint strictly the dirty region into `fb` (preserving all untouched pixels!)
+    crimson.paint.rasterize_dirty_rect_with_images(
+        dl
+        width
+        height
+        s
+        bg
+        bgra
+        logical_dirty
+        mut fonts
+        images
+        mut fb
+    )
+
+    fc.previous_display_list = crimson.paint.clone_display_list(dl)
+    fc.damage.clear()
+    fc.frame_count += 1u64
+
+    let dirty_area = dw.to_f64() * dh.to_f64()
+    let total_area = pw.to_f64() * ph.to_f64()
+    let pct = if total_area > 0.0 {
+        crimson.core.clamp_f32((dirty_area * 100.0 / total_area).to_f32(), 0.0, 100.0)
+    } else {
+        0.0
+    }
+
+    FrameCompositeStats {
+        dirty_rect_empty: false
+        dirty_px_x: dx
+        dirty_px_y: dy
+        dirty_px_w: dw
+        dirty_px_h: dh
+        dirty_tiles: dirty_tile_count
+        total_tiles
+        percent_repainted: pct
+        full_repaint: false
+    }
+}
+
+/// Composite `dl` into `fb` using a white default canvas background and preserving `fb.bgra_order`.
+pub fn FrameCompositor.composite_frame(
+    mut fc: FrameCompositor
+    dl: crimson.paint.DisplayList
+    mut fb: crimson.paint.Framebuffer
+    mut fonts: crimson.font.FontSet
+    images: crimson.paint.ImageBank
+    width: u32
+    height: u32
+    scale: f32
+) -> FrameCompositeStats {
+    let bgra = fb.bgra_order
+    fc.composite_frame_with_bg(
+        dl
+        mut fb
+        mut fonts
+        images
+        width
+        height
+        scale
+        crimson.core.Color.white()
+        bgra
+    )
+}

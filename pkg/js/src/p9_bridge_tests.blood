@@ -1,0 +1,637 @@
+/// Comprehensive Phase 9 unit test suite for `crimson.js`:
+/// - Live Pure-Blood `WebAssembly` JS API (`crimson.js` <-> `crimson.wasm`)
+/// - Shadow DOM (`attachShadow`, `ShadowRoot` encapsulation, `JsSession` shadow update export)
+/// - Custom Elements (`HTMLElement`, `customElements.define`/`get`/`whenDefined`, lifecycles)
+/// - Live `indexedDB` + `JsSession.export_idb_json` / `import_idb_json` persistence round-trip
+/// - Live `WebSocket` + `JsSession.drain_ws_outbound` / `deliver_ws_event` host transport queue
+/// - Real ES2025 Polish (`Promise.try`, `Iterator` helpers, `RegExp.escape`, `Error.isError`,
+///   `Math.sumPrecise`, `Float16Array`, `DataView.getFloat16`/`setFloat16`, `Math.f16round`)
+namespace crimson.js
+
+// ============================================================================
+// 1. Live Pure-Blood WebAssembly JS Bridge (`pkg/js` <-> `pkg/wasm`)
+// ============================================================================
+
+test "wasm bridge: WebAssembly.validate accepts valid wasm and rejects corrupt bytes" {
+    let r = eval(r##"
+        const valid = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        const badMagic = new Uint8Array([0x01, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        const truncated = new Uint8Array([0x00, 0x61, 0x73]);
+        const fromArr = WebAssembly.validate([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        const fromBuf = WebAssembly.validate(valid.buffer);
+        [
+            WebAssembly.validate(valid),
+            WebAssembly.validate(badMagic),
+            WebAssembly.validate(truncated),
+            fromArr,
+            fromBuf
+        ].join("|");
+    "##)
+    assert r.error.is_none()
+    assert r.value == "true|false|false|true|true"
+}
+
+test "wasm bridge: WebAssembly.instantiate executes real add and recursive fib bytecode" {
+    let r = eval(r##"
+        // (module
+        //   (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+        //   (func $fib (export "fib") (param i32) (result i32)
+        //     local.get 0 i32.const 2 i32.lt_s
+        //     if (result i32) local.get 0 else
+        //       local.get 0 i32.const 1 i32.sub call 1
+        //       local.get 0 i32.const 2 i32.sub call 1
+        //       i32.add
+        //     end))
+        const bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x0c, 0x02,
+              0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+              0x60, 0x01, 0x7f, 0x01, 0x7f,
+            0x03, 0x03, 0x02, 0x00, 0x01,
+            0x07, 0x0d, 0x02,
+              0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+              0x03, 0x66, 0x69, 0x62, 0x00, 0x01,
+            0x0a, 0x26, 0x02,
+              0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+              0x1c, 0x00,
+                0x20, 0x00, 0x41, 0x02, 0x48,
+                0x04, 0x7f,
+                  0x20, 0x00,
+                0x05,
+                  0x20, 0x00, 0x41, 0x01, 0x6b, 0x10, 0x01,
+                  0x20, 0x00, 0x41, 0x02, 0x6b, 0x10, 0x01,
+                  0x6a,
+                0x0b,
+              0x0b
+        ]);
+        WebAssembly.instantiate(bytes).then(({ module, instance }) => {
+            const exps = WebAssembly.Module.exports(module).map(e => `${e.name}:${e.kind}`).join(",");
+            const sum = instance.exports.add(19, 23);
+            const f10 = instance.exports.fib(10);
+            const f12 = instance.exports.fib(12);
+            console.log(`${exps}|${sum}|${f10}|${f12}`);
+        });
+    "##)
+    assert r.error.is_none()
+    assert r.logs.len() == 1u64
+    assert r.logs[0u64] == "add:function,fib:function|42|55|144"
+}
+
+test "wasm bridge: linear memory bidirectional sync and WebAssembly.Memory.grow" {
+    let r = eval(r##"
+        // Module with exported 1-page memory (max 3), active data "Hi" at offset 0,
+        // and func "double_u32(addr)" that loads i32 at addr, doubles it, stores at addr+4, returns doubled.
+        const bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x03,
+            0x07, 0x17, 0x02,
+              0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+              0x0a, 0x64, 0x6f, 0x75, 0x62, 0x6c, 0x65, 0x5f, 0x75, 0x33, 0x32, 0x00, 0x00,
+            0x0a, 0x16, 0x01,
+              0x14, 0x00,
+                // store at addr+4 = load(addr) * 2
+                0x20, 0x00,
+                0x20, 0x00, 0x28, 0x02, 0x00, 0x41, 0x02, 0x6c,
+                0x36, 0x02, 0x04,
+                // return load(addr+4)
+                0x20, 0x00, 0x28, 0x02, 0x04,
+              0x0b,
+            // Data section: offset 0, "Hi" (0x48, 0x69)
+            0x0b, 0x08, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x48, 0x69
+        ]);
+        const mod = new WebAssembly.Module(bytes);
+        const inst = new WebAssembly.Instance(mod);
+        const mem = inst.exports.memory;
+        const u8 = new Uint8Array(mem.buffer);
+        const hi = String.fromCharCode(u8[0], u8[1]);
+        const i32 = new Int32Array(mem.buffer);
+        i32[4] = 21; // byte offset 16
+        const res = inst.exports.double_u32(16);
+        const readBack = new Int32Array(mem.buffer)[5]; // byte offset 20
+        const prevPages = mem.grow(1);
+        const newBytes = mem.buffer.byteLength;
+        const stillThere = new Int32Array(mem.buffer)[5];
+        `${hi}|${res}|${readBack}|${prevPages}|${newBytes}|${stillThere}`;
+    "##)
+    assert r.error.is_none()
+    assert r.value == "Hi|42|42|1|131072|42"
+}
+
+test "wasm bridge: live JS host import functions and imported WebAssembly.Memory" {
+    let r = eval(r##"
+        // Imports env.memory (1 page) and env.mul(i32, i32) -> i32,
+        // exports calc(x) = env.mul(x, 6) + i32.load(0)
+        const bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x0c, 0x02,
+              0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+              0x60, 0x01, 0x7f, 0x01, 0x7f,
+            0x02, 0x19, 0x02,
+              0x03, 0x65, 0x6e, 0x76, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00, 0x01,
+              0x03, 0x65, 0x6e, 0x76, 0x03, 0x6d, 0x75, 0x6c, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x01,
+            0x07, 0x08, 0x01, 0x04, 0x63, 0x61, 0x6c, 0x63, 0x00, 0x01,
+            0x0a, 0x10, 0x01,
+              0x0e, 0x00,
+                0x20, 0x00, 0x41, 0x06, 0x10, 0x00,
+                0x41, 0x00, 0x28, 0x02, 0x00,
+                0x6a,
+              0x0b
+        ]);
+        const mem = new WebAssembly.Memory({ initial: 1 });
+        new Int32Array(mem.buffer)[0] = 12;
+        const calls = [];
+        WebAssembly.compile(bytes)
+            .then(mod => WebAssembly.instantiate(mod, {
+                env: {
+                    memory: mem,
+                    mul(a, b) { calls.push(`${a}*${b}`); return a * b; }
+                }
+            }))
+            .then(inst => {
+                const out = inst.exports.calc(5);
+                console.log(`${out}|${calls.join(",")}`);
+            });
+    "##)
+    assert r.error.is_none()
+    assert r.logs.len() == 1u64
+    assert r.logs[0u64] == "42|5*6"
+}
+
+test "wasm bridge: CompileError, LinkError, RuntimeError constructors and trap handling" {
+    let r = eval(r##"
+        const ce = new WebAssembly.CompileError("bad");
+        const le = new WebAssembly.LinkError("missing");
+        const re = new WebAssembly.RuntimeError("trap");
+        let caughtCompile = false;
+        try { new WebAssembly.Module(new Uint8Array([1, 2, 3, 4])); }
+        catch (e) { caughtCompile = (e instanceof WebAssembly.CompileError) && (e instanceof Error); }
+
+        // div_s trap module: func div(a, b) = a / b
+        const divBytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x07, 0x01, 0x03, 0x64, 0x69, 0x76, 0x00, 0x00,
+            0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6d, 0x0b
+        ]);
+        const inst = new WebAssembly.Instance(new WebAssembly.Module(divBytes));
+        let caughtTrap = false;
+        try { inst.exports.div(10, 0); }
+        catch (e) { caughtTrap = (e instanceof WebAssembly.RuntimeError) && Error.isError(e); }
+
+        [
+            ce instanceof WebAssembly.CompileError,
+            le instanceof WebAssembly.LinkError,
+            re instanceof WebAssembly.RuntimeError,
+            Error.isError(ce),
+            caughtCompile,
+            caughtTrap,
+            inst.exports.div(84, 2)
+        ].join("|");
+    "##)
+    assert r.error.is_none()
+    assert r.value == "true|true|true|true|true|true|42"
+}
+
+// ============================================================================
+// 2. Shadow DOM & Custom Elements (`attachShadow`, `customElements`)
+// ============================================================================
+
+test "shadow dom: attachShadow open/closed, innerHTML parsing, encapsulation, and JsSession export" {
+    let sess = JsSession.new()
+    sess.seed_dom_tree([
+        DomNodeSnapshot { id: "host1", node_id: 10u64, tag: "div", parent_id: "body" }
+        DomNodeSnapshot { id: "host2", node_id: 20u64, tag: "div", parent_id: "body" }
+    ])
+    let r = sess.eval(r##"
+        const h1 = document.getElementById("host1");
+        const sr1 = h1.attachShadow({ mode: "open" });
+        sr1.innerHTML = `<div class="panel"><span id="badge" class="pill">Hello Shadow</span></div>`;
+
+        const h2 = document.getElementById("host2");
+        const sr2 = h2.attachShadow({ mode: "closed" });
+        const p = document.createElement("p");
+        p.textContent = "Secret";
+        sr2.appendChild(p);
+
+        const inside = sr1.querySelector(".panel .pill");
+        const byId = sr1.getElementById("badge");
+        const leaked = document.querySelector(".pill");
+        [
+            sr1.mode,
+            sr1.host.id,
+            h1.shadowRoot === sr1,
+            h2.shadowRoot === null,
+            sr2.mode,
+            inside ? inside.textContent : "missing",
+            byId ? byId.textContent : "missing",
+            leaked === null,
+            sr2.textContent
+        ].join("|");
+    "##)
+    assert r.error.is_none()
+    assert r.value == "open|host1|true|true|closed|Hello Shadow|Hello Shadow|true|Secret"
+
+    // Verify JsSession Wave 9 shadow DOM getters & update queue
+    assert sess.shadow_html_for("host1") == .Some("<div class=\"panel\"><span id=\"badge\" class=\"pill\">Hello Shadow</span></div>")
+    assert sess.shadow_html_for_node(10u64).is_some()
+    assert sess.shadow_html_for_node(20u64) == .Some("<p>Secret</p>")
+    let updates = sess.drain_shadow_updates()
+    assert updates.len() >= 2u64
+    assert sess.drain_shadow_updates().is_empty()
+}
+
+test "customElements: define, get, whenDefined, connectedCallback, attributeChangedCallback, and upgrade" {
+    let sess = JsSession.new()
+    sess.seed_dom_tree([
+        DomNodeSnapshot { id: "root", node_id: 1u64, tag: "div" }
+        DomNodeSnapshot { id: "pre", node_id: 2u64, tag: "x-badge", parent_id: "root" }
+    ])
+    let r = sess.eval(r##"
+        const log = [];
+        customElements.whenDefined("x-badge").then(ctor => {
+            log.push("whenDefined:" + (ctor === customElements.get("x-badge")));
+        });
+
+        class XBadge extends HTMLElement {
+            static observedAttributes = ["label"];
+            constructor() {
+                super();
+                this.constructed = true;
+                this.attachShadow({ mode: "open" });
+            }
+            connectedCallback() {
+                log.push("connected:" + this.id);
+                this.shadowRoot.innerHTML = `<span class="tag">${this.getAttribute("label") || "default"}</span>`;
+            }
+            attributeChangedCallback(name, oldVal, newVal) {
+                log.push(`attr:${name}:${oldVal}->${newVal}`);
+            }
+        }
+
+        customElements.define("x-badge", XBadge);
+        const el = document.createElement("x-badge");
+        el.id = "dyn";
+        el.setAttribute("label", "v1");
+        document.getElementById("root").appendChild(el);
+        el.setAttribute("label", "v2");
+
+        Promise.resolve().then(() => {
+            console.log(`${el instanceof XBadge}|${el.constructed}|${el.shadowRoot.querySelector(".tag").textContent}|${log.join(",")}`);
+        });
+    "##)
+    assert r.error.is_none()
+    assert r.logs.len() == 1u64
+    assert r.logs[0u64] == "true|true|v1|connected:pre,attr:label:null->v1,connected:dyn,attr:label:v1->v2,whenDefined:true"
+}
+
+// ============================================================================
+// 3. Live `indexedDB` & `JsSession` JSON Persistence Round-Trip
+// ============================================================================
+
+test "indexedDB: open, onupgradeneeded, put/add/get/getAll/delete/count/clear and JSON roundtrip" {
+    let sess1 = JsSession.new()
+    let r1 = sess1.eval(r##"
+        const req = indexedDB.open("appdb", 1);
+        req.onupgradeneeded = (ev) => {
+            const db = ev.target.result;
+            db.createObjectStore("users", { keyPath: "id", autoIncrement: true });
+        };
+        req.onsuccess = (ev) => {
+            const db = ev.target.result;
+            const tx = db.transaction("users", "readwrite");
+            const store = tx.objectStore("users");
+            store.put({ id: 1, name: "Ada" });
+            store.put({ id: 2, name: "Linus" });
+            store.add({ name: "Grace" }); // autoIncrement -> id 3
+            const dup = store.add({ id: 1, name: "Clash" });
+            dup.onerror = () => console.log("dup-err:" + dup.error.name);
+            tx.oncomplete = () => {
+                const tx2 = db.transaction("users", "readonly");
+                const st2 = tx2.objectStore("users");
+                const rGet = st2.get(2);
+                const rAll = st2.getAll();
+                const rCnt = st2.count();
+                rCnt.onsuccess = () => {
+                    console.log(`users:${rGet.result.name}|all:${rAll.result.map(u => u.id + ":" + u.name).join(",")}|cnt:${rCnt.result}`);
+                };
+            };
+        };
+    "##)
+    assert r1.error.is_none()
+    assert r1.logs.len() == 2u64
+    assert r1.logs[0u64] == "dup-err:ConstraintError"
+    assert r1.logs[1u64] == "users:Linus|all:1:Ada,2:Linus,3:Grace|cnt:3"
+
+    // Export from sess1 and import into brand-new sess2!
+    let exported = sess1.export_idb_json()
+    let sess2 = JsSession.new()
+    assert sess2.import_idb_json(exported).is_ok()
+    let r2 = sess2.eval(r##"
+        const req = indexedDB.open("appdb", 1);
+        req.onsuccess = (ev) => {
+            const db = ev.target.result;
+            const tx = db.transaction("users", "readwrite");
+            const store = tx.objectStore("users");
+            store.delete(2);
+            const rAll = store.getAll();
+            rAll.onsuccess = () => {
+                console.log(`restored:${rAll.result.map(u => u.name).join(",")}`);
+            };
+        };
+    "##)
+    assert r2.error.is_none()
+    assert r2.logs.len() == 1u64
+    assert r2.logs[0u64] == "restored:Ada,Grace"
+}
+
+// ============================================================================
+// 4. Live `WebSocket` & `JsSession` Host Transport Queue
+// ============================================================================
+
+test "WebSocket: outbound Connect/Send/Close queue and inbound Open/Message/Close delivery" {
+    let sess = JsSession.new()
+    let r1 = sess.eval(r##"
+        var wsLog = [];
+        var sock = new WebSocket("wss://echo.example/ws", ["chat"]);
+        let threwConnecting = false;
+        try { sock.send("too-early"); } catch (e) { threwConnecting = true; }
+        sock.onopen = () => {
+            wsLog.push("open:" + sock.readyState + ":" + sock.protocol);
+            sock.send("hello server");
+            sock.send(new Uint8Array([1, 2, 3]));
+        };
+        sock.onmessage = (ev) => {
+            if (typeof ev.data === "string") {
+                wsLog.push("msg:" + ev.data);
+            } else {
+                const u8 = new Uint8Array(ev.data);
+                wsLog.push("bin:" + u8.join(","));
+            }
+        };
+        sock.addEventListener("close", (ev) => {
+            wsLog.push(`close:${ev.code}:${ev.reason}:${ev.wasClean}:${sock.readyState}`);
+        });
+        `${sock.readyState}|${sock.url}|${threwConnecting}`;
+    "##)
+    assert r1.error.is_none()
+    assert r1.value == "0|wss://echo.example/ws|true"
+
+    let ops1 = sess.drain_ws_outbound()
+    assert ops1.len() == 1u64
+    let sid = match ops1[0u64] {
+        .Connect { socket_id, url, protocols } => {
+            assert url == "wss://echo.example/ws"
+            assert protocols.len() == 1u64 && protocols[0u64] == "chat"
+            socket_id
+        }
+        _ => { assert false; 0u64 }
+    }
+
+    // Deliver Open -> triggers onopen which sends text + binary!
+    let r_open = sess.deliver_ws_event(.Open { socket_id: sid, protocol: "chat" })
+    assert r_open.error.is_none()
+    let ops2 = sess.drain_ws_outbound()
+    assert ops2.len() == 2u64
+    assert ops2[0u64] == .SendText { socket_id: sid, data: "hello server" }
+    assert ops2[1u64] == .SendBinary { socket_id: sid, data: [1u8, 2u8, 3u8] }
+
+    // Deliver text message, binary message, then close
+    let _ = sess.deliver_ws_event(.MessageText { socket_id: sid, data: "pong" })
+    let _ = sess.deliver_ws_event(.MessageBinary { socket_id: sid, data: [9u8, 8u8] })
+    let _ = sess.eval("sock.close(1000, 'done');")
+    let ops3 = sess.drain_ws_outbound()
+    assert ops3.len() == 1u64
+    assert ops3[0u64] == .Close { socket_id: sid, code: 1000u16, reason: "done" }
+    let _ = sess.deliver_ws_event(.Close { socket_id: sid, code: 1000u16, reason: "done", was_clean: true })
+
+    let r_final = sess.eval("wsLog.join('|')")
+    assert r_final.error.is_none()
+    assert r_final.value == "open:1:chat|msg:pong|bin:9,8|close:1000:done:true:3"
+}
+
+// ============================================================================
+// 5. Real ES2025 Polish
+// ============================================================================
+
+test "es2025 polish: Promise.try, Iterator helpers, RegExp.escape, Error.isError, Math.sumPrecise, Float16Array" {
+    let r = eval(r##"
+        // Iterator.prototype helpers (lazy + chained!)
+        function* naturals() { let i = 1; while (true) yield i++; }
+        const itArr = naturals()
+            .drop(2)
+            .filter(x => x % 2 === 0)
+            .map(x => x * 10)
+            .take(3)
+            .toArray();
+        const fromArr = Iterator.from([1, 2, 3, 4]).reduce((a, b) => a + b, 0);
+        const flatArr = [1, 2].values().flatMap(x => [x, x * 100]).toArray();
+
+        // RegExp.escape
+        const lit = "a.b+c?(d)[e]{1}$^|\\";
+        const escaped = RegExp.escape(lit);
+        const reMatch = new RegExp("^" + escaped + "$").test(lit);
+        const reNoMatch = new RegExp("^" + escaped + "$").test("axb+c?(d)[e]{1}$^|\\");
+
+        // Error.isError
+        const isErrChecks = [
+            Error.isError(new Error("x")),
+            Error.isError(new TypeError("y")),
+            Error.isError({ name: "Error", message: "fake" }),
+            Error.isError(null),
+            Error.isError("Error")
+        ].join(",");
+
+        // Math.sumPrecise
+        const sumExact = Math.sumPrecise([1e20, 0.1, -1e20]);
+        const sumEmptyNegZero = Object.is(Math.sumPrecise([]), -0);
+
+        // Float16Array & DataView float16 & Math.f16round
+        const f16 = new Float16Array([1.5, -2.25, 0.5, 1.337]);
+        const dv = new DataView(new ArrayBuffer(4));
+        dv.setFloat16(0, 3.5, true);
+        const dvBack = dv.getFloat16(0, true);
+        const f16r = Math.f16round(1.5);
+
+        // Promise.try
+        const pResults = [];
+        Promise.try((a, b) => a + b, 19, 23).then(v => pResults.push("ok:" + v));
+        Promise.try(() => { throw new Error("boom"); }).catch(e => pResults.push("err:" + e.message));
+        Promise.resolve().then(() => {
+            console.log([
+                itArr.join(","),
+                fromArr,
+                flatArr.join(","),
+                reMatch,
+                reNoMatch,
+                isErrChecks,
+                sumExact,
+                sumEmptyNegZero,
+                `${f16[0]},${f16[1]},${f16[2]}:${f16.BYTES_PER_ELEMENT}`,
+                dvBack,
+                f16r,
+                pResults.join(";")
+            ].join("|"));
+        });
+    "##)
+    assert r.error.is_none()
+    assert r.logs.len() == 1u64
+    assert r.logs[0u64] == "40,60,80|10|1,100,2,200|true|false|true,true,false,false,false|0.1|true|1.5,-2.25,0.5:2|3.5|1.5|ok:42;err:boom"
+}
+
+test "wasm bridge: i64 BigInt marshaling, mutable WebAssembly.Global, Table, and guest memory.grow buffer refresh" {
+    let r = eval(r##"
+        const bytes = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x10, 0x03,
+            0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e, 0x60, 0x00, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+            0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+            0x04, 0x04, 0x01, 0x70, 0x00, 0x02,
+            0x05, 0x04, 0x01, 0x01, 0x01, 0x04,
+            0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x0a, 0x0b,
+            0x07, 0x36, 0x06,
+              0x05, 0x61, 0x64, 0x64, 0x36, 0x34, 0x00, 0x00,
+              0x06, 0x62, 0x75, 0x6d, 0x70, 0x5f, 0x67, 0x00, 0x01,
+              0x0e, 0x67, 0x72, 0x6f, 0x77, 0x5f, 0x61, 0x6e, 0x64, 0x5f, 0x77, 0x72, 0x69, 0x74, 0x65, 0x00, 0x02,
+              0x03, 0x74, 0x62, 0x6c, 0x01, 0x00,
+              0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+              0x01, 0x67, 0x03, 0x00,
+            0x09, 0x08, 0x01, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01,
+            0x0a, 0x28, 0x03,
+              0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x7c, 0x0b,
+              0x0b, 0x00, 0x23, 0x00, 0x41, 0x05, 0x6a, 0x24, 0x00, 0x23, 0x00, 0x0b,
+              0x12, 0x00, 0x41, 0x01, 0x40, 0x00, 0x1a, 0x41, 0x80, 0x80, 0x04, 0x20, 0x00, 0x36, 0x02, 0x00, 0x3f, 0x00, 0x0b
+        ]);
+        const inst = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+        const bigSum = inst.exports.add64(1000000000000n, 42n);
+        const g0 = inst.exports.g.value;
+        inst.exports.g.value = 37;
+        const g1 = inst.exports.bump_g();
+        const g2 = inst.exports.g.value;
+        const pagesAfter = inst.exports.grow_and_write(777);
+        const newBufLen = inst.exports.memory.buffer.byteLength;
+        const written = new Int32Array(inst.exports.memory.buffer)[16384];
+        const tblLen = inst.exports.tbl.length;
+        `${typeof bigSum}:${bigSum}|${g0}:${g1}:${g2}|${pagesAfter}:${newBufLen}:${written}|${tblLen}`;
+    "##)
+    assert r.error.is_none()
+    assert r.value == "bigint:1000000000042|10:42:42|2:131072:777|2"
+}
+
+test "shadow dom & customElements: edge cases (duplicate attachShadow, removeChild, invalid CE name)" {
+    let r = eval(r##"
+        const el = document.getElementById("box");
+        const sr = el.attachShadow({ mode: "open" });
+        let dupThrew = false;
+        try { el.attachShadow({ mode: "open" }); } catch (e) { dupThrew = true; }
+        let badModeThrew = false;
+        try { document.createElement("div").attachShadow({ mode: "invalid" }); } catch (e) { badModeThrew = e instanceof TypeError; }
+        const child = document.createElement("span");
+        child.textContent = "bye";
+        sr.appendChild(child);
+        const before = sr.children.length;
+        sr.removeChild(child);
+        const after = sr.children.length;
+
+        let badCeThrew = false;
+        try { customElements.define("nohyphen", class extends HTMLElement {}); } catch (e) { badCeThrew = e instanceof SyntaxError; }
+
+        customElements.whenDefined("badname").catch(e => {
+            console.log(`${dupThrew}|${badModeThrew}|${before}->${after}|${badCeThrew}|${e.name}`);
+        });
+    "##)
+    assert r.error.is_none()
+    assert r.logs.len() == 1u64
+    assert r.logs[0u64] == "true|true|1->0|true|SyntaxError"
+}
+
+test "indexedDB: deleteDatabase, databases(), clear(), getAllKeys(), and version downgrade error" {
+    let r = eval(r##"
+        const r1 = indexedDB.open("tempdb", 2);
+        r1.onupgradeneeded = (ev) => {
+            ev.target.result.createObjectStore("kv");
+        };
+        r1.onsuccess = (ev) => {
+            const db = ev.target.result;
+            const tx = db.transaction("kv", "readwrite");
+            const st = tx.objectStore("kv");
+            st.put("alpha", "a");
+            st.put("beta", "b");
+            const rk = st.getAllKeys();
+            rk.onsuccess = () => {
+                const keysStr = rk.result.join(",");
+                st.clear().onsuccess = () => {
+                    st.count().onsuccess = (ce) => {
+                        const cntAfterClear = ce.target.result;
+                        const rDown = indexedDB.open("tempdb", 1);
+                        rDown.onerror = () => {
+                            const errName = rDown.error.name;
+                            indexedDB.databases().then(dbs1 => {
+                                const del = indexedDB.deleteDatabase("tempdb");
+                                del.onsuccess = () => {
+                                    indexedDB.databases().then(dbs2 => {
+                                        console.log(`${keysStr}|${cntAfterClear}|${errName}|${dbs1.length}->${dbs2.length}`);
+                                    });
+                                };
+                            });
+                        };
+                    };
+                };
+            };
+        };
+    "##)
+    assert r.error.is_none()
+    assert r.logs.len() == 1u64
+    assert r.logs[0u64] == "a,b|0|VersionError|1->0"
+}
+
+test "WebSocket: invalid scheme SyntaxError and Error event delivery" {
+    let sess = JsSession.new()
+    let r1 = sess.eval(r##"
+        var invalidThrew = false;
+        try { new WebSocket("ftp://bad.example/ws"); } catch (e) { invalidThrew = e instanceof SyntaxError; }
+        var errMsg = "";
+        var s = new WebSocket("ws://localhost:8080/live");
+        s.onerror = (ev) => { errMsg = ev.message; };
+        `${invalidThrew}|${WebSocket.CONNECTING}:${WebSocket.OPEN}:${WebSocket.CLOSING}:${WebSocket.CLOSED}`;
+    "##)
+    assert r1.error.is_none()
+    assert r1.value == "true|0:1:2:3"
+    let ops = sess.drain_ws_outbound()
+    assert ops.len() == 1u64
+    let sid = match ops[0u64] {
+        .Connect { socket_id, .. } => socket_id
+        _ => 0u64
+    }
+    let _ = sess.deliver_ws_event(.Error { socket_id: sid, message: "connection refused" })
+    let r2 = sess.eval("errMsg")
+    assert r2.value == "connection refused"
+}
+
+test "es2025 polish: Iterator some/every/find/forEach and Float16Array edge values" {
+    let r = eval(r##"
+        const seen = [];
+        Iterator.from([2, 4, 6]).forEach((v, i) => seen.push(`${i}:${v}`));
+        const allEven = Iterator.from([2, 4, 6]).every(x => x % 2 === 0);
+        const hasBig = Iterator.from([1, 5, 9]).some(x => x > 7);
+        const found = Iterator.from([3, 7, 11, 15]).find(x => x > 8);
+        const f16 = new Float16Array([0, -0, 65504, 70000, -70000, NaN, 0.00006103515625]);
+        [
+            seen.join(","),
+            allEven,
+            hasBig,
+            found,
+            f16[0] === 0,
+            Object.is(f16[1], -0),
+            f16[2],
+            f16[3] === Infinity,
+            f16[4] === -Infinity,
+            Number.isNaN(f16[5]),
+            f16[6] > 0 && f16[6] < 0.0001
+        ].join("|");
+    "##)
+    assert r.error.is_none()
+    assert r.value == "0:2,1:4,2:6|true|true|11|true|true|65504|true|true|true|true"
+}

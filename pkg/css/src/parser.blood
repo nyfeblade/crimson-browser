@@ -39,10 +39,18 @@ pub struct CssKeyframesRule {
     pub stops: Vec<CssKeyframeStop>
 }
 
+@derive(Eq, Show)
+pub struct CssImport {
+    pub url: str
+    pub media: str
+    pub layer: str
+}
+
 pub struct Stylesheet {
     pub rules: Vec<Rule>
     pub layer_order: Vec<str> = []
     pub keyframes: Vec<CssKeyframesRule> = []
+    pub imports: Vec<CssImport> = []
 }
 priv fn strip_comments(src: str) -> str {
     let n = src.len()
@@ -211,7 +219,153 @@ priv struct ParseState {
     rules: Vec<Rule>
     layer_order: Vec<str>
     keyframes: Vec<CssKeyframesRule>
+    imports: Vec<CssImport>
     anon_layer_seq: u64
+    has_non_import_rule: bool
+}
+
+priv fn unescape_css_quoted(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < n {
+            out.push_byte(raw.byte(i + 1u64))
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn scan_matching_paren(s: str, open_idx: u64) -> Option<u64> {
+    let n = s.len()
+    if open_idx >= n || s.byte(open_idx) != 40u8 { return .None }
+    let depth: i32 = 1
+    let quote: u8 = 0u8
+    let i = open_idx + 1u64
+    while i < n && depth > 0 {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+        } else if b == 34u8 || b == 39u8 {
+            quote = b
+        } else if b == 40u8 {
+            depth += 1
+        } else if b == 41u8 {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_import_at_rule_header(header_lower: str) -> bool {
+    if !header_lower.starts_with("@import") { return false }
+    if header_lower.len() == 7u64 { return false }
+    let next_b = header_lower.byte(7u64)
+    crimson.core.is_ascii_whitespace(next_b) || next_b == 34u8 || next_b == 39u8
+}
+
+/// Parse a CSS Cascade Level 5 `@import` statement header (without trailing `;`).
+/// Supports `@import url("a.css")`, `@import url('a.css')`, `@import url(a.css)`,
+/// `@import "a.css"`, `@import 'a.css'`, optional `layer` / `layer(name)`,
+/// optional `supports(...)`, and optional trailing `<media-query-list>`.
+priv fn parse_import_statement(
+    raw_header: str
+    mut layer_order: Vec<str>
+    mut anon_layer_seq: u64
+) -> Option<CssImport> {
+    if raw_header.len() <= 7u64 { return .None }
+    let rest = raw_header[7..raw_header.len()].trim()
+    if rest.is_empty() { return .None }
+
+    let url = ""
+    let after_url_idx: u64 = 0u64
+    let first_b = rest.byte(0u64)
+    if first_b == 34u8 || first_b == 39u8 {
+        let i: u64 = 1u64
+        let closed = false
+        while i < rest.len() {
+            let b = rest.byte(i)
+            if b == 92u8 && i + 1u64 < rest.len() {
+                i += 2u64
+                continue
+            }
+            if b == first_b {
+                url = unescape_css_quoted(rest[1..i].clone())
+                after_url_idx = i + 1u64
+                closed = true
+                break
+            }
+            i += 1u64
+        }
+        if !closed { return .None }
+    } else if crimson.core.ascii_lower(rest).starts_with("url(") {
+        let close = scan_matching_paren(rest, 3u64)
+        let .Some(ci) = close else { return .None }
+        let inner = rest[4..ci].trim()
+        if inner.len() >= 2u64 {
+            let ib0 = inner.byte(0u64)
+            let ib1 = inner.byte(inner.len() - 1u64)
+            if (ib0 == 34u8 && ib1 == 34u8) || (ib0 == 39u8 && ib1 == 39u8) {
+                url = unescape_css_quoted(inner[1..inner.len() - 1u64].clone())
+            } else {
+                url = inner
+            }
+        } else {
+            url = inner
+        }
+        after_url_idx = ci + 1u64
+    } else {
+        return .None
+    }
+
+    url = url.trim()
+    if url.is_empty() { return .None }
+
+    let tail = if after_url_idx < rest.len() { rest[after_url_idx..rest.len()].trim() } else { "" }
+    let layer = ""
+
+    // Optional `layer` or `layer(<layer-name>)` clause
+    let low_tail = crimson.core.ascii_lower(tail)
+    if low_tail.starts_with("layer(") {
+        if scan_matching_paren(tail, 5u64) is .Some(ci) {
+            layer = tail[6..ci].trim()
+            if !layer.is_empty() {
+                register_layer_name(mut layer_order, layer)
+            }
+            tail = if ci + 1u64 < tail.len() { tail[ci + 1..tail.len()].trim() } else { "" }
+            low_tail = crimson.core.ascii_lower(tail)
+        }
+    } else if low_tail == "layer" || (low_tail.starts_with("layer") && tail.len() > 5u64 && crimson.core.is_ascii_whitespace(tail.byte(5u64))) {
+        anon_layer_seq += 1u64
+        layer = "__anon_${anon_layer_seq}"
+        register_layer_name(mut layer_order, layer)
+        tail = if tail.len() > 5u64 { tail[5..tail.len()].trim() } else { "" }
+        low_tail = crimson.core.ascii_lower(tail)
+    }
+
+    // Optional `supports(<supports-condition> | <declaration>)` clause
+    if low_tail.starts_with("supports(") {
+        if scan_matching_paren(tail, 8u64) is .Some(ci) {
+            let cond = tail[9..ci].trim()
+            if !cond.is_empty() && !eval_supports_query("($cond)") {
+                return .None
+            }
+            tail = if ci + 1u64 < tail.len() { tail[ci + 1..tail.len()].trim() } else { "" }
+        }
+    }
+
+    .Some(CssImport { url, media: tail, layer })
 }
 
 priv fn strip_keyframe_name_quotes(raw: str) -> str {
@@ -506,7 +660,7 @@ priv fn parse_stylesheet_block(
         }
         if i >= n { break }
 
-        // Handle @-rules (@media, @layer, @supports, @container; skip @keyframes/@font-face/@import)
+        // Handle @-rules (@import, @media, @layer, @supports, @container, @keyframes; skip @font-face/@charset)
         if src.byte(i) == 64u8 {
             let at_start = i
             let paren: i32 = 0
@@ -539,11 +693,18 @@ priv fn parse_stylesheet_block(
                         let full = combine_layer_names(scope.layer_name, nm)
                         register_layer_name(mut state.layer_order, full)
                     }
+                } else if depth == 0u64 && !state.has_non_import_rule && is_import_at_rule_header(header) {
+                    if parse_import_statement(raw_header, mut state.layer_order, mut state.anon_layer_seq) is .Some(imp) {
+                        state.imports.push(move imp)
+                    }
+                } else if !header.starts_with("@charset") && !header.starts_with("@namespace") {
+                    if depth == 0u64 { state.has_non_import_rule = true }
                 }
                 i += 1u64
                 continue
             }
             if i < n && src.byte(i) == 123u8 {
+                if depth == 0u64 { state.has_non_import_rule = true }
                 i += 1u64
                 let body_start = i
                 i = scan_balanced_block(src, i)
@@ -602,6 +763,7 @@ priv fn parse_stylesheet_block(
         }
 
         let sel_start = i
+        if depth == 0u64 { state.has_non_import_rule = true }
         let q: u8 = 0u8
         while i < n {
             let b = src.byte(i)
@@ -631,13 +793,68 @@ priv fn parse_stylesheet_block(
     }
 }
 
+/// Extract all valid top-level `@import` rules from a raw CSS stylesheet string.
+/// Stops at the first non-`@charset`/non-`@layer`-statement/non-`@import` rule per CSS Cascade L5.
+pub fn extract_stylesheet_imports(css: str) -> Vec<CssImport> {
+    let src = strip_comments(css)
+    let imports: Vec<CssImport> = []
+    let layer_order: Vec<str> = []
+    let anon_layer_seq: u64 = 0u64
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (crimson.core.is_ascii_whitespace(src.byte(i)) || src.byte(i) == 59u8) {
+            i += 1u64
+        }
+        if i >= n || src.byte(i) != 64u8 { break }
+        let at_start = i
+        let paren: i32 = 0
+        let quote: u8 = 0u8
+        while i < n {
+            let b = src.byte(i)
+            if quote != 0u8 {
+                if b == 92u8 && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if b == quote { quote = 0u8 }
+            } else if b == 34u8 || b == 39u8 {
+                quote = b
+            } else if b == 40u8 {
+                paren += 1
+            } else if b == 41u8 {
+                if paren > 0 { paren -= 1 }
+            } else if paren == 0 && (b == 123u8 || b == 59u8) {
+                break
+            }
+            i += 1u64
+        }
+        if i >= n || src.byte(i) != 59u8 { break }
+        let raw_header = src[at_start..i].trim()
+        let header = crimson.core.ascii_lower(raw_header)
+        i += 1u64
+        if is_import_at_rule_header(header) {
+            if parse_import_statement(raw_header, mut layer_order, mut anon_layer_seq) is .Some(imp) {
+                imports.push(move imp)
+            }
+        } else if header.starts_with("@charset") || header.starts_with("@layer") || header.starts_with("@namespace") {
+            continue
+        } else {
+            break
+        }
+    }
+    imports
+}
+
 pub fn parse_stylesheet(raw_css: str) -> Stylesheet {
     let src = strip_comments(raw_css)
     let state = ParseState {
         rules: []
         layer_order: []
         keyframes: []
+        imports: []
         anon_layer_seq: 0u64
+        has_non_import_rule: false
     }
     let root_scope = ParseScope { media_query: "", container_query: "", layer_name: "" }
     parse_stylesheet_block(src, root_scope, mut state, 0u64)
@@ -645,5 +862,6 @@ pub fn parse_stylesheet(raw_css: str) -> Stylesheet {
         rules: move state.rules
         layer_order: move state.layer_order
         keyframes: move state.keyframes
+        imports: move state.imports
     }
 }

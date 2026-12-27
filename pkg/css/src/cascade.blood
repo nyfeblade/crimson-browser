@@ -170,17 +170,24 @@ priv struct MatchedDecl {
     important: bool
     layer_rank: u32
     order: u64
+    context_depth: u8 = 0u8
 }
 
 /// W3C CSS Cascade Level 5 winner comparison:
 /// 1. `!important` beats normal declarations.
-/// 2. Cascade Layers:
+/// 2. Encapsulation context (Shadow DOM `:host`):
+///    - For normal declarations: outer context (`0`) beats inner shadow `:host` (`1`).
+///    - For `!important` declarations: inner shadow `:host` (`1`) beats outer context (`0`).
+/// 3. Cascade Layers:
 ///    - For normal declarations: lower layer < higher layer < unlayered (rank 0).
 ///    - For `!important` declarations: unlayered (rank 0) < higher layer < lower layer (reversed!).
-/// 3. Specificity (ID, class/attr/pseudo, tag/pseudo-element).
-/// 4. Source order (later wins).
+/// 4. Specificity (ID, class/attr/pseudo, tag/pseudo-element).
+/// 5. Source order (later wins).
 priv fn matched_wins(cand: MatchedDecl, cur: MatchedDecl) -> bool {
     if cand.important != cur.important { return cand.important }
+    if cand.context_depth != cur.context_depth {
+        return if cand.important { cand.context_depth > cur.context_depth } else { cand.context_depth < cur.context_depth }
+    }
     let max_u32 = 4294967295u32
     if cand.important {
         let cand_lp = if cand.layer_rank == 0u32 { 0u32 } else { max_u32 - cand.layer_rank }
@@ -211,6 +218,7 @@ priv fn resolve_winners(matched: Vec<MatchedDecl>) -> Vec<MatchedDecl> {
                         important: m.important
                         layer_rank: m.layer_rank
                         order: m.order
+                        context_depth: m.context_depth
                     }
                 }
                 break true
@@ -226,6 +234,7 @@ priv fn resolve_winners(matched: Vec<MatchedDecl>) -> Vec<MatchedDecl> {
                 important: m.important
                 layer_rank: m.layer_rank
                 order: m.order
+                context_depth: m.context_depth
             })
         }
     }
@@ -240,6 +249,7 @@ priv fn resolve_winners(matched: Vec<MatchedDecl>) -> Vec<MatchedDecl> {
             important: winners[wi].important
             layer_rank: winners[wi].layer_rank
             order: winners[wi].order
+            context_depth: winners[wi].context_depth
         }
         let wj = wi
         while wj > 0u64 {
@@ -251,6 +261,7 @@ priv fn resolve_winners(matched: Vec<MatchedDecl>) -> Vec<MatchedDecl> {
                 important: winners[wj - 1u64].important
                 layer_rank: winners[wj - 1u64].layer_rank
                 order: winners[wj - 1u64].order
+                context_depth: winners[wj - 1u64].context_depth
             }
             wj -= 1u64
         }
@@ -533,6 +544,32 @@ priv struct CascadeNodeLists {
     after_matched: Vec<MatchedDecl>
 }
 
+priv struct CascadeTreeScope {
+    sheets: Vec<Stylesheet>
+    layer_ranks: Map<str, u32>
+    index: RuleIndex
+    shadow_host: crimson.core.NodeId
+}
+
+priv fn build_layer_ranks(sheets: Vec<Stylesheet>) -> Map<str, u32> {
+    let all_layers: Vec<str> = []
+    for sh in sheets {
+        for ln in sh.layer_order {
+            register_layer_name(mut all_layers, ln)
+        }
+        for r in sh.rules {
+            if !r.layer_name.is_empty() {
+                register_layer_name(mut all_layers, r.layer_name)
+            }
+        }
+    }
+    let layer_ranks = Map.new<str, u32>()
+    for li in 0..all_layers.len() {
+        layer_ranks.insert(all_layers[li].clone(), (li + 1u64).to_u32())
+    }
+    layer_ranks
+}
+
 priv fn test_bucket(
     doc: crimson.dom.Document
     id: crimson.core.NodeId
@@ -544,19 +581,30 @@ priv fn test_bucket(
     node_avail_w: Vec<f32>
     node_avail_h: Vec<f32>
     interned_names: Vec<str>
+    shadow_host: crimson.core.NodeId
+    host_only: bool
+    context_depth: u8
     mut lists: CascadeNodeLists
 ) {
     let bn = bucket.len()
     for bi in 0..bn {
         let ei = bucket[bi]
         let ent = index.entries[ei]
+        let sel_to_match = if ent.pseudo_elem.is_empty() { ent.selector } else { ent.base_selector }
+        if host_only && !selector_rightmost_mentions_host(sel_to_match) {
+            continue
+        }
         if !ent.container_query.is_empty() {
             if !matches_ancestor_container(doc, id, ent.container_query, styles, node_avail_w, node_avail_h, interned_names) {
                 continue
             }
         }
-        let sel_to_match = if ent.pseudo_elem.is_empty() { ent.selector } else { ent.base_selector }
-        if matches_selector(doc, id, sel_to_match) is .Some(sp) {
+        let mres = if shadow_host.is_some() {
+            matches_selector_in_shadow(doc, id, sel_to_match, shadow_host)
+        } else {
+            matches_selector(doc, id, sel_to_match)
+        }
+        if mres is .Some(sp) {
             let decls = sheets[ent.sheet_idx].rules[ent.rule_idx].declarations
             let dn = decls.len()
             let base_ord = ent.rule_order * 65536u64
@@ -571,6 +619,7 @@ priv fn test_bucket(
                         important: d.important
                         layer_rank: lrank
                         order: base_ord + di
+                        context_depth
                     }
                     if d.property.starts_with("--") {
                         lists.var_decls.push(move md)
@@ -589,6 +638,7 @@ priv fn test_bucket(
                         important: d.important
                         layer_rank: lrank
                         order: base_ord + di
+                        context_depth
                     }
                     if ent.pseudo_elem == "before" {
                         lists.before_matched.push(move md)
@@ -729,6 +779,15 @@ priv fn apply_presentational_attrs(
         if dl == "rtl" { st.direction = .Rtl }
         else if dl == "ltr" { st.direction = .Ltr }
     }
+    // HTML5 `<br clear="left | right | all | both">` presentational hint
+    if tag == "br" {
+        if doc.get_attr(id, "clear") is .Some(clr_raw) {
+            let cl = crimson.core.ascii_lower(clr_raw.trim())
+            if cl == "left" { st.clear_mode = .Left }
+            else if cl == "right" { st.clear_mode = .Right }
+            else if cl == "all" || cl == "both" { st.clear_mode = .Both }
+        }
+    }
     if tag == "table" {
         // HTML5 UA stylesheet resets inherited `text-align` inside `<table>`, while honoring `<center>` block alignment
         st.text_align = .Left
@@ -844,7 +903,7 @@ priv fn apply_presentational_attrs(
 
 @derive(Copy)
 priv enum CascadeWalkStep {
-    Enter { id: crimson.core.NodeId, depth: u64 }
+    Enter { id: crimson.core.NodeId, depth: u64, scope_idx: u64 }
     Leave { depth: u64 }
     LeaveWithAfter { id: crimson.core.NodeId, depth: u64 }
 }
@@ -884,25 +943,11 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
     }
     let root_font_px: f32 = 16.0
 
-    // Build global @layer priority ranking across all stylesheets (1-based; 0 = unlayered)
-    let all_layers: Vec<str> = []
-    for sh in sheets {
-        for ln in sh.layer_order {
-            register_layer_name(mut all_layers, ln)
-        }
-        for r in sh.rules {
-            if !r.layer_name.is_empty() {
-                register_layer_name(mut all_layers, r.layer_name)
-            }
-        }
-    }
-    let layer_ranks = Map.new<str, u32>()
-    for li in 0..all_layers.len() {
-        layer_ranks.insert(all_layers[li].clone(), (li + 1u64).to_u32())
-    }
-
-    // Build bucketed rule index (filtering @media against actual vp_w, vp_h)
-    let index = RuleIndex.build(sheets, vp_w, vp_h)
+    // Build global @layer priority ranking & bucketed rule index for document scope (scope 0)
+    let doc_layer_ranks = build_layer_ranks(sheets)
+    let doc_index = RuleIndex.build(sheets, vp_w, vp_h)
+    let has_shadows = doc.has_shadow_roots()
+    let shadow_scopes: Vec<CascadeTreeScope> = []
 
     // Copy-on-write custom property scopes indexed per DOM node
     let var_scopes: Vec<Map<str, str>> = []
@@ -915,7 +960,7 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
 
     // Compute top-down via stack (Enter -> children -> Leave guarantees counter scoping & ::after evaluation)
     let stack: Vec<CascadeWalkStep> = []
-    stack.push(.Enter { id: doc.root, depth: 0u64 })
+    stack.push(.Enter { id: doc.root, depth: 0u64, scope_idx: 0u64 })
     while !stack.is_empty() {
         let step = stack.pop() ?? .Leave { depth: 0u64 }
         match step {
@@ -937,10 +982,20 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                 }
                 continue
             }
-            .Enter { id, depth } => {
+            .Enter { id, depth, scope_idx } => {
                 if !doc.is_valid(id) { continue }
                 let idx = id.index()
-                let parent_id = doc.nodes[idx].parent
+                let parent_id = if has_shadows && (doc.nodes[idx].kind is .ShadowRoot) {
+                    doc.nodes[idx].shadow_host
+                } else if has_shadows {
+                    if doc.internal_assigned_slot(id) is .Some(slot_id) {
+                        slot_id
+                    } else {
+                        doc.nodes[idx].parent
+                    }
+                } else {
+                    doc.nodes[idx].parent
+                }
                 let parent_st = if parent_id.is_some() && doc.is_valid(parent_id) {
                     styles[parent_id.index()]
                 } else {
@@ -964,11 +1019,16 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                 node_var_scope[idx] = parent_scope_idx
 
                 let has_after = false
+                let pending_shadow_root = crimson.core.NodeId.none()
+                let pending_shadow_scope_idx: u64 = 0u64
                 let st = ComputedStyle.inherit_from(parent_st)
                 if doc.nodes[idx].kind is .Document {
                     st.display = .Block
                     node_avail_w[idx] = vp_w
                     node_avail_h[idx] = vp_h
+                } else if doc.nodes[idx].kind is .ShadowRoot {
+                    node_avail_w[idx] = parent_w
+                    node_avail_h[idx] = parent_h
                 } else if doc.nodes[idx].kind is .Element {
                     let tag = doc.nodes[idx].tag
                     st = apply_ua_defaults(mut st, tag)
@@ -1006,33 +1066,87 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                         after_matched: []
                     }
 
-                    // Test ONLY candidate rules from matching #id, .class, tag, and universal buckets
-                    if doc.get_attr(id, "id") is .Some(el_id) {
-                        if index.id_map.lookup(el_id) is .Some(bi) {
-                            test_bucket(doc, id, sheets, index, index.id_buckets[bi], layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, mut lists)
-                        }
-                    }
-                    if doc.get_attr(id, "class") is .Some(cls_attr) {
-                        let collapsed = crimson.core.collapse_whitespace(cls_attr)
-                        for cls in collapsed.split(" ") {
-                            if cls.is_empty() { continue }
-                            if index.class_map.lookup(cls) is .Some(bi) {
-                                test_bucket(doc, id, sheets, index, index.class_buckets[bi], layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, mut lists)
+                    // Test ONLY candidate rules from active scope (scope 0 = document, scope k > 0 = shadow_scopes[k-1])
+                    let active_total_rules: u64 = if scope_idx == 0u64 {
+                        let none_host = crimson.core.NodeId.none()
+                        if doc.get_attr(id, "id") is .Some(el_id) {
+                            if doc_index.id_map.lookup(el_id) is .Some(bi) {
+                                test_bucket(doc, id, sheets, doc_index, doc_index.id_buckets[bi], doc_layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, none_host, false, 0u8, mut lists)
                             }
                         }
+                        if doc.get_attr(id, "class") is .Some(cls_attr) {
+                            let collapsed = crimson.core.collapse_whitespace(cls_attr)
+                            for cls in collapsed.split(" ") {
+                                if cls.is_empty() { continue }
+                                if doc_index.class_map.lookup(cls) is .Some(bi) {
+                                    test_bucket(doc, id, sheets, doc_index, doc_index.class_buckets[bi], doc_layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, none_host, false, 0u8, mut lists)
+                                }
+                            }
+                        }
+                        if doc_index.tag_map.lookup(tag) is .Some(bi) {
+                            test_bucket(doc, id, sheets, doc_index, doc_index.tag_buckets[bi], doc_layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, none_host, false, 0u8, mut lists)
+                        }
+                        if !doc_index.universal.is_empty() {
+                            test_bucket(doc, id, sheets, doc_index, doc_index.universal, doc_layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, none_host, false, 0u8, mut lists)
+                        }
+                        doc_index.total_rules
+                    } else {
+                        let sc = shadow_scopes[scope_idx - 1u64]
+                        if doc.get_attr(id, "id") is .Some(el_id) {
+                            if sc.index.id_map.lookup(el_id) is .Some(bi) {
+                                test_bucket(doc, id, sc.sheets, sc.index, sc.index.id_buckets[bi], sc.layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, sc.shadow_host, false, 0u8, mut lists)
+                            }
+                        }
+                        if doc.get_attr(id, "class") is .Some(cls_attr) {
+                            let collapsed = crimson.core.collapse_whitespace(cls_attr)
+                            for cls in collapsed.split(" ") {
+                                if cls.is_empty() { continue }
+                                if sc.index.class_map.lookup(cls) is .Some(bi) {
+                                    test_bucket(doc, id, sc.sheets, sc.index, sc.index.class_buckets[bi], sc.layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, sc.shadow_host, false, 0u8, mut lists)
+                                }
+                            }
+                        }
+                        if sc.index.tag_map.lookup(tag) is .Some(bi) {
+                            test_bucket(doc, id, sc.sheets, sc.index, sc.index.tag_buckets[bi], sc.layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, sc.shadow_host, false, 0u8, mut lists)
+                        }
+                        if !sc.index.universal.is_empty() {
+                            test_bucket(doc, id, sc.sheets, sc.index, sc.index.universal, sc.layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, sc.shadow_host, false, 0u8, mut lists)
+                        }
+                        sc.index.total_rules
                     }
-                    if index.tag_map.lookup(tag) is .Some(bi) {
-                        test_bucket(doc, id, sheets, index, index.tag_buckets[bi], layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, mut lists)
-                    }
-                    if !index.universal.is_empty() {
-                        test_bucket(doc, id, sheets, index, index.universal, layer_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, mut lists)
+
+                    // If this element hosts a ShadowRoot, compile its scoped <style> sheets and match `:host` / `:host(...)`
+                    if has_shadows {
+                        if doc.internal_shadow_root(id) is .Some(sr) {
+                            let raw_shadow_css = doc.extract_shadow_style_sheets(sr)
+                            let sh_sheets: Vec<Stylesheet> = []
+                            for css_txt in raw_shadow_css {
+                                sh_sheets.push(parse_stylesheet(css_txt))
+                            }
+                            let sh_ranks = build_layer_ranks(sh_sheets)
+                            let sh_index = RuleIndex.build(sh_sheets, vp_w, vp_h)
+                            if !sh_index.universal.is_empty() {
+                                test_bucket(doc, id, sh_sheets, sh_index, sh_index.universal, sh_ranks, styles, node_avail_w, node_avail_h, arena.interned_names, id, true, 1u8, mut lists)
+                            }
+                            if sh_index.total_rules > active_total_rules {
+                                active_total_rules = sh_index.total_rules
+                            }
+                            shadow_scopes.push(CascadeTreeScope {
+                                sheets: move sh_sheets
+                                layer_ranks: move sh_ranks
+                                index: move sh_index
+                                shadow_host: id
+                            })
+                            pending_shadow_root = sr
+                            pending_shadow_scope_idx = shadow_scopes.len()
+                        }
                     }
 
                     // Inline style="" gets highest specificity and highest source order (unlayered: layer_rank = 0)
                     if doc.get_attr(id, "style") is .Some(inline_css) {
                         let idecls = parse_declarations(inline_css)
                         let inline_spec = Specificity { id: 10000u32, class_attr: 0u32, tag: 0u32 }
-                        let inline_base = (index.total_rules + 1u64) * 65536u64
+                        let inline_base = (active_total_rules + 1u64) * 65536u64
                         for di in 0..idecls.len() {
                             let d = idecls[di]
                             let md = MatchedDecl {
@@ -1042,6 +1156,7 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                                 important: d.important
                                 layer_rank: 0u32
                                 order: inline_base + di
+                                context_depth: 0u8
                             }
                             if d.property.starts_with("--") {
                                 lists.var_decls.push(move md)
@@ -1135,12 +1250,16 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                     stack.push(.Leave { depth })
                 }
 
-                // Push children in reverse so first child pops first
+                // Push light-DOM children in reverse (staying in outer `scope_idx`), then push attached ShadowRoot
+                // on top of the stack so the ShadowRoot and its `<slot>` elements are styled FIRST before slotted light-DOM children!
                 let kids = doc.children(id)
                 let k = kids.len()
                 while k > 0u64 {
                     k -= 1u64
-                    stack.push(.Enter { id: kids[k], depth: depth + 1u64 })
+                    stack.push(.Enter { id: kids[k], depth: depth + 1u64, scope_idx })
+                }
+                if pending_shadow_root.is_some() {
+                    stack.push(.Enter { id: pending_shadow_root, depth: depth + 1u64, scope_idx: pending_shadow_scope_idx })
                 }
             }
         }

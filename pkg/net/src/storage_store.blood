@@ -1,0 +1,487 @@
+/// Disk-Backed Per-Origin Persistent Storage (`crimson.net`):
+/// - Persists `localStorage`, serialized `IndexedDB` databases, and RFC 6265bis `CookieJar`
+///   entries per origin as RFC 8259 JSON files under a configurable profile directory.
+/// - Deterministic SHA-256 origin filename hashing with strict ASCII allowlist sanitization
+///   (zero path traversal possible even for adversarial origin strings).
+/// - Strict per-origin byte quota cap (default 5 MB) enforced on both write and read.
+/// - Atomic write-temp-then-rename persistence (`<target>.tmp` -> `<target>`).
+namespace crimson.net
+
+pub const DEFAULT_ORIGIN_QUOTA_BYTES: u64 = 5u64 * 1024u64 * 1024u64
+pub const ORIGIN_STORAGE_SCHEMA_VERSION: u32 = 1u32
+
+@derive(Eq, Show, std.Json)
+pub struct PersistedKvEntry {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PersistedIdbDatabase {
+    pub name: str
+    pub version: u64
+    pub payload_json: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PersistedCookie {
+    pub name: str
+    pub value: str
+    pub domain: str
+    pub path: str
+    pub host_only: bool
+    pub secure: bool
+    pub http_only: bool
+    pub same_site: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct OriginStorageData {
+    pub schema_version: u32 = ORIGIN_STORAGE_SCHEMA_VERSION
+    pub origin: str = ""
+    pub local_storage: Vec<PersistedKvEntry> = []
+    pub indexed_db: Vec<PersistedIdbDatabase> = []
+    pub cookies: Vec<PersistedCookie> = []
+}
+
+pub fn OriginStorageData.empty(origin: str) -> OriginStorageData {
+    OriginStorageData {
+        schema_version: ORIGIN_STORAGE_SCHEMA_VERSION
+        origin: origin.trim()
+        local_storage: []
+        indexed_db: []
+        cookies: []
+    }
+}
+
+priv fn storage_hex_lower(nibble: u8) -> u8 {
+    let d = nibble & 0x0Fu8
+    if d < 10u8 { 48u8 + d } else { 87u8 + d }
+}
+
+priv fn canonicalize_origin_key(origin: str) -> str {
+    let trimmed = origin.trim()
+    if trimmed.is_empty() {
+        return "opaque:empty"
+    }
+    let lowered = crimson.core.ascii_lower(trimmed)
+    if (try { lowered.find("://")? }).is_ok() {
+        if crimson.core.Url.parse(lowered) is .Some(u) {
+            if u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" {
+                let eff_port = crimson.core.Url.effective_port(u)
+                return "${u.scheme}://${u.host}:${eff_port}"
+            }
+        }
+    }
+    lowered
+}
+
+/// Produce a strictly sanitized, collision-resistant filename for `origin` using SHA-256.
+/// Guaranteed to contain only `[a-z0-9_-]` + `.json` (impossible to traverse directories).
+pub fn origin_storage_filename(origin: str) -> str {
+    let canon = canonicalize_origin_key(origin)
+    let raw = std.bytes.of_str(canon)
+    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
+
+    let prefix = std.bytes.Bytes.with_capacity(24u64)
+    for i in 0..canon.len() {
+        if prefix.len() >= 24u64 {
+            break
+        }
+        let b = canon.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            prefix.push_byte(b)
+        } else if (b == 45u8 || b == 46u8 || b == 58u8) && !prefix.is_empty() {
+            // Replace punctuation with single '-' without ever emitting '.' or '/' or '\\'
+            let last = prefix.view_of()[prefix.len() - 1u64]
+            if last != 45u8 {
+                prefix.push_byte(45u8)
+            }
+        }
+    }
+    let prefix_s = prefix.to_str() ?? ""
+    let clean_prefix = if prefix_s.is_empty() { "origin" } else { prefix_s }
+
+    let hex = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0..16u64 {
+        let b = digest[i]
+        hex.push_byte(storage_hex_lower(b >> 4u8))
+        hex.push_byte(storage_hex_lower(b & 0x0Fu8))
+    }
+    let hex_s = hex.to_str() ?? "00000000000000000000000000000000"
+    "origin_${clean_prefix}_${hex_s}.json"
+}
+
+/// Resolve the default user profile storage directory (`~/.crimson/profile`).
+pub fn default_profile_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.join(std.path.join(home, ".crimson"), "profile")
+    }
+    if std.sys.Env.var_non_empty("USERPROFILE") is .Some(home) {
+        return std.path.join(std.path.join(home, ".crimson"), "profile")
+    }
+    ".crimson/profile"
+}
+
+/// Atomic, quota-enforced per-origin disk storage manager (`localStorage`, `IndexedDB`, `CookieJar`).
+@derive(Eq, Show)
+pub struct OriginStorageStore {
+    pub profile_dir: str
+    pub max_bytes_per_origin: u64 = DEFAULT_ORIGIN_QUOTA_BYTES
+}
+
+pub fn OriginStorageStore.new(profile_dir: str) -> OriginStorageStore {
+    OriginStorageStore {
+        profile_dir: profile_dir.trim()
+        max_bytes_per_origin: DEFAULT_ORIGIN_QUOTA_BYTES
+    }
+}
+
+pub fn OriginStorageStore.with_quota(profile_dir: str, max_bytes_per_origin: u64) -> OriginStorageStore {
+    let cap = if max_bytes_per_origin == 0u64 { DEFAULT_ORIGIN_QUOTA_BYTES } else { max_bytes_per_origin }
+    OriginStorageStore {
+        profile_dir: profile_dir.trim()
+        max_bytes_per_origin: cap
+    }
+}
+
+/// Compute the sanitized absolute/joined file path for `origin` strictly inside `store.profile_dir`.
+pub fn OriginStorageStore.origin_path(store: OriginStorageStore, origin: str) -> str {
+    let fname = origin_storage_filename(origin)
+    std.path.join(store.profile_dir, fname)
+}
+
+/// Serialize `data` to RFC 8259 JSON.
+pub fn serialize_origin_storage_json(data: OriginStorageData) -> str {
+    std.json.encode(data)
+}
+
+/// Parse RFC 8259 JSON back into `OriginStorageData`.
+pub fn parse_origin_storage_json(raw: str) -> Result<OriginStorageData, str> {
+    let res = try { std.json.decode<OriginStorageData>(raw)? }
+    match move res {
+        .Ok(data) => .Ok(move data)
+        .Err(bad) => .Err("invalid origin storage JSON: ${bad.format()}")
+    }
+}
+
+priv fn cleanup_temp_file_note(path: str) -> str needs { std.sys.Fs } {
+    match try { std.sys.Fs.remove(path)? } {
+        .Ok(()) => ""
+        .Err(cleanup_err) => " (temp cleanup: $cleanup_err)"
+    }
+}
+
+/// Atomically persist `data` for its origin (`write <target>.tmp` then `rename` to `<target>`),
+/// enforcing `store.max_bytes_per_origin`. Returns serialized byte size written.
+pub fn OriginStorageStore.save_origin(
+    store: OriginStorageStore
+    data: OriginStorageData
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if store.profile_dir.is_empty() {
+        return .Err("profile_dir must not be empty")
+    }
+    let json = std.json.encode(data)
+    let raw_bytes = std.bytes.of_str(json)
+    let byte_len = raw_bytes.len()
+    if byte_len > store.max_bytes_per_origin {
+        return .Err("origin storage quota exceeded: $byte_len bytes > max ${store.max_bytes_per_origin} bytes")
+    }
+
+    let mk = try { std.sys.Fs.make_dir_all(store.profile_dir)? }
+    if mk is .Err(io_err) {
+        return .Err("failed to create profile dir ${store.profile_dir}: $io_err")
+    }
+
+    let target = store.origin_path(data.origin)
+    let tmp_path = "${target}.tmp"
+    let wr = try { std.sys.Fs.write(tmp_path, raw_bytes)? }
+    if wr is .Err(io_err) {
+        let note = cleanup_temp_file_note(tmp_path)
+        return .Err("failed to write temp storage file ${tmp_path}: ${io_err}${note}")
+    }
+
+    let ren = try { std.sys.Fs.rename(tmp_path, target)? }
+    if ren is .Err(io_err) {
+        let note = cleanup_temp_file_note(tmp_path)
+        return .Err("failed to atomically rename ${tmp_path} -> ${target}: ${io_err}${note}")
+    }
+
+    .Ok(byte_len)
+}
+
+/// Return `true` if a persisted storage file exists on disk for `origin`.
+pub fn OriginStorageStore.has_origin(store: OriginStorageStore, origin: str) -> bool needs { std.sys.Fs } {
+    if store.profile_dir.is_empty() {
+        return false
+    }
+    let path = store.origin_path(origin)
+    let ex = try { std.sys.Fs.exists(path)? }
+    match ex {
+        .Ok(yes) => yes
+        .Err(_) => false
+    }
+}
+
+/// Load persisted `OriginStorageData` for `origin`. Returns an empty record when no file exists yet.
+pub fn OriginStorageStore.load_origin(
+    store: OriginStorageStore
+    origin: str
+) -> Result<OriginStorageData, str> needs { std.sys.Fs } {
+    if store.profile_dir.is_empty() {
+        return .Err("profile_dir must not be empty")
+    }
+    let path = store.origin_path(origin)
+    let ex = try { std.sys.Fs.exists(path)? }
+    match ex {
+        .Err(io_err) => return .Err("failed to stat origin storage ${path}: $io_err")
+        .Ok(false) => return .Ok(OriginStorageData.empty(origin))
+        .Ok(true) => ()
+    }
+
+    let rd = try { std.sys.Fs.read(path)? }
+    let bytes = match move rd {
+        .Ok(b) => b
+        .Err(io_err) => return .Err("failed to read origin storage ${path}: $io_err")
+    }
+    if bytes.len() > store.max_bytes_per_origin {
+        return .Err("persisted origin storage file exceeds quota (${bytes.len()} > ${store.max_bytes_per_origin})")
+    }
+
+    let dec = try { std.json.decode_bytes<OriginStorageData>(bytes.view_of())? }
+    match move dec {
+        .Ok(data) => .Ok(move data)
+        .Err(bad) => .Err("corrupt origin storage JSON at ${path}: ${bad.format()}")
+    }
+}
+
+/// Remove the persisted storage file for `origin`. Returns `true` if a file was deleted.
+pub fn OriginStorageStore.delete_origin(
+    store: OriginStorageStore
+    origin: str
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if store.profile_dir.is_empty() {
+        return .Err("profile_dir must not be empty")
+    }
+    let path = store.origin_path(origin)
+    let ex = try { std.sys.Fs.exists(path)? }
+    match ex {
+        .Err(io_err) => return .Err("failed to check origin storage ${path}: $io_err")
+        .Ok(false) => return .Ok(false)
+        .Ok(true) => ()
+    }
+    let rm = try { std.sys.Fs.remove(path)? }
+    match rm {
+        .Ok(()) => .Ok(true)
+        .Err(io_err) => .Err("failed to remove origin storage ${path}: $io_err")
+    }
+}
+
+/// List all persisted `origin_*.json` filenames currently inside `store.profile_dir`.
+pub fn OriginStorageStore.list_origin_files(
+    store: OriginStorageStore
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if store.profile_dir.is_empty() {
+        return .Ok([])
+    }
+    let ex = try { std.sys.Fs.exists(store.profile_dir)? }
+    match ex {
+        .Err(io_err) => return .Err("failed to check profile dir: $io_err")
+        .Ok(false) => return .Ok([])
+        .Ok(true) => ()
+    }
+    let entries_res = try { std.sys.Fs.list(store.profile_dir)? }
+    let entries = match move entries_res {
+        .Ok(es) => es
+        .Err(io_err) => return .Err("failed to list profile dir: $io_err")
+    }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("origin_") && e.name.ends_with(".json") {
+            files.push(e.name.clone())
+        }
+    }
+    .Ok(move files)
+}
+
+/// Set or update a `localStorage` key/value pair for `origin` and atomically flush to disk.
+pub fn OriginStorageStore.set_local_storage(
+    store: OriginStorageStore
+    origin: str
+    key: str
+    value: str
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let updated = for i in 0..data.local_storage.len() {
+        if data.local_storage[i].key == key {
+            data.local_storage[i].value = value.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        data.local_storage.push(PersistedKvEntry { key: key.clone(), value: value.clone() })
+    }
+    store.save_origin(data)
+}
+
+/// Read a single `localStorage` item for `origin` from disk.
+pub fn OriginStorageStore.get_local_storage(
+    store: OriginStorageStore
+    origin: str
+    key: str
+) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    for i in 0..data.local_storage.len() {
+        if data.local_storage[i].key == key {
+            return .Ok(.Some(data.local_storage[i].value.clone()))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Remove a `localStorage` key for `origin` and atomically flush to disk. Returns `true` if removed.
+pub fn OriginStorageStore.remove_local_storage(
+    store: OriginStorageStore
+    origin: str
+    key: str
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let kept: Vec<PersistedKvEntry> = []
+    let found = false
+    for entry in data.local_storage {
+        if entry.key == key {
+            found = true
+        } else {
+            kept.push(PersistedKvEntry { key: entry.key.clone(), value: entry.value.clone() })
+        }
+    }
+    if !found {
+        return .Ok(false)
+    }
+    data.local_storage = move kept
+    match store.save_origin(data) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Persist or update a serialized `IndexedDB` database snapshot for `origin` atomically on disk.
+pub fn OriginStorageStore.save_indexed_db(
+    store: OriginStorageStore
+    origin: str
+    db_name: str
+    version: u64
+    payload_json: str
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let updated = for i in 0..data.indexed_db.len() {
+        if data.indexed_db[i].name == db_name {
+            data.indexed_db[i].version = version
+            data.indexed_db[i].payload_json = payload_json.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !updated {
+        data.indexed_db.push(PersistedIdbDatabase {
+            name: db_name.clone()
+            version
+            payload_json: payload_json.clone()
+        })
+    }
+    store.save_origin(data)
+}
+
+/// Load a persisted `IndexedDB` database snapshot for `origin` by name.
+pub fn OriginStorageStore.load_indexed_db(
+    store: OriginStorageStore
+    origin: str
+    db_name: str
+) -> Result<Option<PersistedIdbDatabase>, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    for i in 0..data.indexed_db.len() {
+        if data.indexed_db[i].name == db_name {
+            return .Ok(.Some(PersistedIdbDatabase {
+                name: data.indexed_db[i].name.clone()
+                version: data.indexed_db[i].version
+                payload_json: data.indexed_db[i].payload_json.clone()
+            }))
+        }
+    }
+    .Ok(.None)
+}
+
+/// Persist all cookies currently inside `jar` into `origin`'s disk storage file atomically.
+pub fn OriginStorageStore.save_cookie_jar(
+    store: OriginStorageStore
+    origin: str
+    jar: CookieJar
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let exported = jar.export_cookies()
+    let persisted: Vec<PersistedCookie> = Vec.with_capacity<PersistedCookie>(exported.len())
+    for c in exported {
+        persisted.push(PersistedCookie {
+            name: c.name.clone()
+            value: c.value.clone()
+            domain: c.domain.clone()
+            path: c.path.clone()
+            host_only: c.host_only
+            secure: c.secure
+            http_only: c.http_only
+            same_site: c.same_site.clone()
+        })
+    }
+    data.cookies = move persisted
+    store.save_origin(data)
+}
+
+/// Load persisted cookies for `origin` from disk into `jar`. Returns the number of cookies imported.
+pub fn OriginStorageStore.load_cookie_jar(
+    store: OriginStorageStore
+    origin: str
+    mut jar: CookieJar
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let data = match store.load_origin(origin) {
+        .Ok(d) => d
+        .Err(e) => return .Err(e)
+    }
+    let count = data.cookies.len()
+    let imported: Vec<Cookie> = Vec.with_capacity<Cookie>(count)
+    for pc in data.cookies {
+        imported.push(Cookie {
+            name: pc.name.clone()
+            value: pc.value.clone()
+            domain: pc.domain.clone()
+            path: pc.path.clone()
+            host_only: pc.host_only
+            secure: pc.secure
+            http_only: pc.http_only
+            same_site: pc.same_site.clone()
+            stamp: 0u64
+        })
+    }
+    jar.import_cookies(imported.view_of())
+    .Ok(count)
+}

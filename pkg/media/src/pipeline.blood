@@ -1,0 +1,774 @@
+/// Unified Media Decode, WebAudio DSP Playback & Animated Image Frame Stepper (`crimson.media`).
+/// Exposes:
+/// - `detect_media_format(bytes)` covering WAV, FLAC, QOA, Ogg, MP4, WebM, GIF, APNG, PNG, JPEG, WebP, Unknown
+/// - `decode_audio_auto(bytes)` dispatching WAV (PCM/Float/IMA-ADPCM), FLAC, QOA, and framed IMA-ADPCM
+/// - `MediaPlayerState` WebAudio DSP mixer + `AnalyserNode` FFT playback (`render_audio_block`)
+/// - `AnimatedImageTimeline` for GIF/APNG & raw frame specs with disposal methods and frame delays
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.media
+
+/// Unified media container / image format classification returned by `detect_media_format`.
+@derive(Copy, Eq, Show)
+pub enum MediaFormat {
+    Wav
+    Flac
+    Qoa
+    Ogg
+    Mp4
+    WebM
+    Gif
+    Apng
+    Png
+    Jpeg
+    WebP
+    Unknown
+}
+
+/// Detect media format strictly from container magic bytes (distinguishing APNG from static PNG,
+/// and WAV/FLAC/QOA/Ogg/MP4/WebM/GIF/JPEG/WebP).
+pub fn detect_media_format(bytes: [u8]) -> MediaFormat {
+    let n = bytes.len()
+    if n >= 12u64 && bytes[0u64] == 0x52u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x46u8 && bytes[3u64] == 0x46u8 {
+        if bytes[8u64] == 0x57u8 && bytes[9u64] == 0x41u8 && bytes[10u64] == 0x56u8 && bytes[11u64] == 0x45u8 {
+            return .Wav
+        }
+        if bytes[8u64] == 0x57u8 && bytes[9u64] == 0x45u8 && bytes[10u64] == 0x42u8 && bytes[11u64] == 0x50u8 {
+            return .WebP
+        }
+    }
+    if n >= 4u64 && bytes[0u64] == 0x66u8 && bytes[1u64] == 0x4Cu8 && bytes[2u64] == 0x61u8 && bytes[3u64] == 0x43u8 {
+        return .Flac
+    }
+    if n >= 4u64 && bytes[0u64] == 0x71u8 && bytes[1u64] == 0x6Fu8 && bytes[2u64] == 0x61u8 && bytes[3u64] == 0x66u8 {
+        return .Qoa
+    }
+    if n >= 4u64 && bytes[0u64] == 0x4Fu8 && bytes[1u64] == 0x67u8 && bytes[2u64] == 0x67u8 && bytes[3u64] == 0x53u8 {
+        return .Ogg
+    }
+    if n >= 8u64 && bytes[4u64] == 0x66u8 && bytes[5u64] == 0x74u8 && bytes[6u64] == 0x79u8 && bytes[7u64] == 0x70u8 {
+        return .Mp4
+    }
+    if n >= 4u64 && bytes[0u64] == 0x1Au8 && bytes[1u64] == 0x45u8 && bytes[2u64] == 0xDFu8 && bytes[3u64] == 0xA3u8 {
+        return .WebM
+    }
+    if n >= 6u64 && bytes[0u64] == 0x47u8 && bytes[1u64] == 0x49u8 && bytes[2u64] == 0x46u8 && bytes[3u64] == 0x38u8
+        && (bytes[4u64] == 0x37u8 || bytes[4u64] == 0x39u8) && bytes[5u64] == 0x61u8 {
+        return .Gif
+    }
+    if n >= 8u64 && bytes[0u64] == 0x89u8 && bytes[1u64] == 0x50u8 && bytes[2u64] == 0x4Eu8 && bytes[3u64] == 0x47u8
+        && bytes[4u64] == 0x0Du8 && bytes[5u64] == 0x0Au8 && bytes[6u64] == 0x1Au8 && bytes[7u64] == 0x0Au8 {
+        if is_apng(bytes) {
+            return .Apng
+        }
+        return .Png
+    }
+    if n >= 3u64 && bytes[0u64] == 0xFFu8 && bytes[1u64] == 0xD8u8 && bytes[2u64] == 0xFFu8 {
+        return .Jpeg
+    }
+    .Unknown
+}
+
+/// Duration of `buf` in milliseconds.
+pub fn AudioBuffer.duration_ms(buf: AudioBuffer) -> u64 {
+    if buf.sample_rate == 0u32 { return 0u64 }
+    mul_div_u64(buf.frame_count(), 1000u64, buf.sample_rate.to_u64())
+}
+
+/// Decode a RIFF/WAVE IMA-ADPCM (`fmt_tag == 0x0011`) audio stream (mono or stereo) into normalized `AudioBuffer`.
+pub fn decode_wav_ima_adpcm(bytes: [u8]) -> Result<AudioBuffer, str> {
+    let n = bytes.len()
+    if n < 36u64 {
+        return .Err("IMA-ADPCM wav stream too short")
+    }
+    if bytes[0u64] != 0x52u8 || bytes[1u64] != 0x49u8 || bytes[2u64] != 0x46u8 || bytes[3u64] != 0x46u8
+        || bytes[8u64] != 0x57u8 || bytes[9u64] != 0x41u8 || bytes[10u64] != 0x56u8 || bytes[11u64] != 0x45u8 {
+        return .Err("invalid RIFF/WAVE header")
+    }
+
+    let saw_fmt = false
+    let fmt_tag: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let block_align: u16 = 0u16
+    let data_off: u64 = 0u64
+    let data_size: u64 = 0u64
+    let saw_data = false
+
+    let pos: u64 = 12u64
+    while pos + 8u64 <= n {
+        let cid = read_fourcc(bytes, pos)
+        let .Some(csz32) = read_u32_le(bytes, pos + 4u64) else { break }
+        let csz = csz32.to_u64()
+        let poff = pos + 8u64
+        let avail = n - poff
+        let clamped = if csz > avail { avail } else { csz }
+        if cid == "fmt " && clamped >= 16u64 {
+            fmt_tag = read_u16_le(bytes, poff) ?? 0u16
+            channels = read_u16_le(bytes, poff + 2u64) ?? 0u16
+            sample_rate = read_u32_le(bytes, poff + 4u64) ?? 0u32
+            block_align = read_u16_le(bytes, poff + 12u64) ?? 0u16
+            saw_fmt = true
+        } else if cid == "data" && !saw_data {
+            data_off = poff
+            data_size = clamped
+            saw_data = true
+        }
+        let step = csz + (csz & 1u64)
+        if step > n - poff { break }
+        pos = poff + step
+    }
+
+    if !saw_fmt || !saw_data {
+        return .Err("IMA-ADPCM wav missing fmt or data chunk")
+    }
+    if fmt_tag != 0x0011u16 {
+        return .Err("wav format tag is not IMA-ADPCM (0x0011)")
+    }
+    if (channels != 1u16 && channels != 2u16) || sample_rate == 0u32 {
+        return .Err("unsupported IMA-ADPCM wav channel count or sample rate")
+    }
+    let ch_u64 = channels.to_u64()
+    let min_blk = ch_u64 * 4u64
+    let blk_sz: u64 = if block_align.to_u64() >= min_blk { block_align.to_u64() } else { data_size }
+    if blk_sz < min_blk || data_size < min_blk {
+        return .Err("IMA-ADPCM wav block size too small")
+    }
+
+    let ch_out: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(ch_u64)
+    for _ in 0..ch_u64 {
+        ch_out.push([])
+    }
+
+    let cur = data_off
+    let data_end = data_off + data_size
+    while cur + min_blk <= data_end {
+        let this_end = if cur + blk_sz <= data_end { cur + blk_sz } else { data_end }
+        if channels == 1u16 {
+            let decoded = decode_ima_adpcm_block(bytes[cur..this_end], sample_rate)?
+            for i in 0..decoded.frame_count() {
+                ch_out[0u64].push(decoded.channels[0u64][i])
+            }
+        } else {
+            // Stereo MS IMA-ADPCM: 4-byte header L, 4-byte header R, then alternating 4-byte (8-sample) L/R words
+            let pred_l = (read_u16_le(bytes, cur) ?? 0u16).to_i16().to_i32()
+            let idx_l = if bytes[cur + 2u64] > 88u8 { 88i32 } else { bytes[cur + 2u64].to_i32() }
+            let pred_r = (read_u16_le(bytes, cur + 4u64) ?? 0u16).to_i16().to_i32()
+            let idx_r = if bytes[cur + 6u64] > 88u8 { 88i32 } else { bytes[cur + 6u64].to_i32() }
+            ch_out[0u64].push(pred_l.to_f32() / 32768.0)
+            ch_out[1u64].push(pred_r.to_f32() / 32768.0)
+            let p = cur + 8u64
+            while p + 8u64 <= this_end {
+                for b_i in 0..4u64 {
+                    let bl = bytes[p + b_i]
+                    let sl0 = ima_decode_nibble(bl & 0x0Fu8, mut pred_l, mut idx_l)
+                    let sl1 = ima_decode_nibble((bl >> 4u8) & 0x0Fu8, mut pred_l, mut idx_l)
+                    ch_out[0u64].push(sl0.to_f32() / 32768.0)
+                    ch_out[0u64].push(sl1.to_f32() / 32768.0)
+                }
+                for b_i in 0..4u64 {
+                    let br = bytes[p + 4u64 + b_i]
+                    let sr0 = ima_decode_nibble(br & 0x0Fu8, mut pred_r, mut idx_r)
+                    let sr1 = ima_decode_nibble((br >> 4u8) & 0x0Fu8, mut pred_r, mut idx_r)
+                    ch_out[1u64].push(sr0.to_f32() / 32768.0)
+                    ch_out[1u64].push(sr1.to_f32() / 32768.0)
+                }
+                p += 8u64
+            }
+        }
+        if ch_out[0u64].len() > MAX_AUDIO_FRAMES {
+            return .Err("IMA-ADPCM wav exceeds maximum frame limit")
+        }
+        cur += blk_sz
+    }
+
+    .Ok(AudioBuffer { sample_rate, channels: move ch_out })
+}
+
+priv fn peek_wav_fmt_tag(bytes: [u8]) -> Option<u16> {
+    let n = bytes.len()
+    let pos: u64 = 12u64
+    while pos + 8u64 <= n {
+        let cid = read_fourcc(bytes, pos)
+        let .Some(csz32) = read_u32_le(bytes, pos + 4u64) else { break }
+        let csz = csz32.to_u64()
+        let poff = pos + 8u64
+        if cid == "fmt " && poff + 2u64 <= n {
+            return read_u16_le(bytes, poff)
+        }
+        let step = csz + (csz & 1u64)
+        if step > n - poff { break }
+        pos = poff + step
+    }
+    .None
+}
+
+/// Auto-detect and decode WAV (PCM 8/16/24/32, IEEE float, or IMA-ADPCM 0x0011), RFC 9639 FLAC,
+/// QOA (`qoaf`), or framed IMA-ADPCM (`IMAD` + u32_le sample_rate + IMA block) into normalized
+/// `f32` `AudioBuffer` (use `.to_interleaved()` for interleaved `f32` PCM).
+pub fn decode_audio_auto(bytes: [u8]) -> Result<AudioBuffer, str> {
+    let fmt = detect_media_format(bytes)
+    match fmt {
+        .Wav => {
+            if peek_wav_fmt_tag(bytes) is .Some(tag) {
+                if tag == 0x0011u16 {
+                    return decode_wav_ima_adpcm(bytes)
+                }
+            }
+            decode_wav(bytes)
+        }
+        .Flac => {
+            let decoded = decode_flac(bytes)?
+            .Ok(move decoded.audio)
+        }
+        .Qoa => decode_qoa(bytes)
+        .Unknown => {
+            // Support compact framed IMA-ADPCM container: "IMAD" + u32_le sample_rate + IMA block
+            if bytes.len() >= 12u64
+                && bytes[0u64] == 0x49u8 && bytes[1u64] == 0x4Du8
+                && bytes[2u64] == 0x41u8 && bytes[3u64] == 0x44u8 {
+                let sr = read_u32_le(bytes, 4u64) ?? 44100u32
+                let eff_sr = if sr == 0u32 { 44100u32 } else { sr }
+                return decode_ima_adpcm_block(bytes[8u64..bytes.len()], eff_sr)
+            }
+            .Err("unsupported or unrecognized audio format")
+        }
+        _ => .Err("media format is not a decodable audio stream")
+    }
+}
+
+// ============================================================================
+// MediaPlayerState WebAudio DSP Mixer & AnalyserNode FFT Integration
+// ============================================================================
+
+priv fn sync_player_audio_read_pos(mut state: MediaPlayerState) {
+    if !state.has_audio_track { return }
+    let idx = state.audio_source_id.index.to_u64()
+    if idx >= state.audio_graph.nodes.len() { return }
+    let taken = std.Vec.replace(mut state.audio_graph.nodes, idx, AudioNode.Destination) ?? AudioNode.Destination
+    let updated = match move taken {
+        .BufferSource { node } => {
+            node.read_pos = state.audio_cursor_frame
+            AudioNode.BufferSource { node: move node }
+        }
+        other => move other
+    }
+    state.audio_graph.nodes[idx] = move updated
+}
+
+priv fn sync_player_audio_dsp_params(mut state: MediaPlayerState) {
+    if !state.has_audio_track { return }
+    let eff_vol = state.effective_volume()
+    let g_idx = state.audio_gain_id.index.to_u64()
+    if g_idx < state.audio_graph.nodes.len() {
+        let taken_g = std.Vec.replace(mut state.audio_graph.nodes, g_idx, AudioNode.Destination) ?? AudioNode.Destination
+        let updated_g = match move taken_g {
+            .Gain { node } => {
+                node.gain.value = eff_vol
+                AudioNode.Gain { node: move node }
+            }
+            other => move other
+        }
+        state.audio_graph.nodes[g_idx] = move updated_g
+    }
+
+    let s_idx = state.audio_source_id.index.to_u64()
+    if s_idx < state.audio_graph.nodes.len() {
+        let taken_s = std.Vec.replace(mut state.audio_graph.nodes, s_idx, AudioNode.Destination) ?? AudioNode.Destination
+        let updated_s = match move taken_s {
+            .BufferSource { node } => {
+                node.playback_rate = state.playback_rate.to_f64()
+                node.loop_mode = if state.loop_enabled { .Loop } else { .Once }
+                node.read_pos = state.audio_cursor_frame
+                AudioNode.BufferSource { node: move node }
+            }
+            other => move other
+        }
+        state.audio_graph.nodes[s_idx] = move updated_s
+    }
+}
+
+/// Attach a decoded `AudioBuffer` to `state`, wiring `BufferSource -> Gain -> Analyser -> Destination`
+/// inside `pkg/media`'s WebAudio DSP graph.
+pub fn MediaPlayerState.load_audio_buffer(mut state: MediaPlayerState, move buf: AudioBuffer) {
+    let sr = if buf.sample_rate == 0u32 { 44100u32 } else { buf.sample_rate }
+    let total_frames = buf.frame_count()
+    let dur_ms = buf.duration_ms()
+
+    let graph = AudioGraph.new(sr)
+    let src_id = graph.add_buffer_source(BufferSourceNode.new(move buf))
+    let gain_id = graph.add_gain(GainNode.new(state.effective_volume()))
+    let analyser_id = graph.add_analyser(AnalyserNode.new(1024u32))
+    graph.connect(src_id, gain_id)
+    graph.connect(gain_id, analyser_id)
+    graph.connect_to_destination(analyser_id)
+
+    state.duration_ms = dur_ms
+    state.current_time_ms = 0u64
+    state.ended = false
+    state.completed_loops = 0u32
+    state.frac_ms = 0.0
+    state.buffered.clear()
+    if dur_ms > 0u64 {
+        state.buffered.push(TimeRange { start_ms: 0u64, end_ms: dur_ms })
+    }
+    state.has_audio_track = true
+    state.audio_graph = move graph
+    state.audio_source_id = src_id
+    state.audio_gain_id = gain_id
+    state.audio_analyser_id = analyser_id
+    state.audio_sample_rate = sr
+    state.audio_total_frames = total_frames
+    state.audio_cursor_frame = 0.0
+}
+
+/// Auto-decode `bytes` (WAV/FLAC/QOA/IMA-ADPCM) and load the resulting audio track into `state`.
+pub fn MediaPlayerState.load_audio_bytes(mut state: MediaPlayerState, bytes: [u8]) -> Result<(), str> {
+    let buf = decode_audio_auto(bytes)?
+    state.load_audio_buffer(move buf)
+    .Ok(())
+}
+
+/// Construct a new paused `MediaPlayerState` loaded with `buf` and a live WebAudio DSP + FFT pipeline.
+pub fn MediaPlayerState.from_audio_buffer(move buf: AudioBuffer) -> MediaPlayerState {
+    let st = MediaPlayerState.new(0u64)
+    st.load_audio_buffer(move buf)
+    st
+}
+
+/// Construct a new paused `MediaPlayerState` by auto-decoding `bytes` via `decode_audio_auto`.
+pub fn MediaPlayerState.from_audio_bytes(bytes: [u8]) -> Result<MediaPlayerState, str> {
+    let buf = decode_audio_auto(bytes)?
+    .Ok(MediaPlayerState.from_audio_buffer(move buf))
+}
+
+/// Returns `true` if `state` currently has a decoded audio buffer attached.
+pub fn MediaPlayerState.has_audio(state: MediaPlayerState) -> bool {
+    state.has_audio_track
+}
+
+/// Sample rate of the attached audio DSP graph (default `44100`).
+pub fn MediaPlayerState.audio_sample_rate(state: MediaPlayerState) -> u32 {
+    state.audio_sample_rate
+}
+
+/// Reconfigure the attached `AnalyserNode` FFT window size (normalized to a power of 2 in `32..=32768`).
+pub fn MediaPlayerState.set_analyser_fft_size(mut state: MediaPlayerState, fft_size: u32) {
+    if !state.has_audio_track { return }
+    let idx = state.audio_analyser_id.index.to_u64()
+    if idx >= state.audio_graph.nodes.len() { return }
+    state.audio_graph.nodes[idx] = AudioNode.Analyser { node: AnalyserNode.new(fft_size) }
+}
+
+/// Render `frames` stereo `f32` PCM samples from `state` through its WebAudio DSP mixer
+/// (`BufferSource -> Gain(volume/muted) -> Analyser(FFT) -> Destination`), advancing playback
+/// time deterministically and honoring pause, seek, volume, mute, loop, and playback rate.
+pub fn MediaPlayerState.render_audio_block(mut state: MediaPlayerState, frames: u64) -> AudioBuffer {
+    let sr = state.audio_sample_rate
+    if !state.has_audio_track || state.paused || state.ended || frames == 0u64 || state.playback_rate <= 0.0 {
+        return AudioBuffer.new(2u32, frames, sr)
+    }
+
+    sync_player_audio_dsp_params(mut state)
+    let out = state.audio_graph.render_block(frames)
+
+    let total_f = state.audio_total_frames.to_f64()
+    let next_cursor = state.audio_cursor_frame + frames.to_f64() * state.playback_rate.to_f64()
+    if total_f > 0.0 && next_cursor >= total_f {
+        if state.loop_enabled {
+            let wraps = std.f64.floor(next_cursor / total_f).to_u64()
+            let wrapped_pos = next_cursor - wraps.to_f64() * total_f
+            if state.loop_count == 0u32 {
+                state.completed_loops += wraps.to_u32()
+                state.audio_cursor_frame = wrapped_pos
+                state.current_time_ms = std.f64.floor((wrapped_pos * 1000.0) / sr.to_f64()).to_u64()
+            } else {
+                let total_loops = state.completed_loops.to_u64() + wraps
+                if total_loops >= state.loop_count.to_u64() {
+                    state.completed_loops = state.loop_count
+                    state.audio_cursor_frame = total_f
+                    state.current_time_ms = state.duration_ms
+                    state.ended = true
+                    state.paused = true
+                } else {
+                    state.completed_loops = total_loops.to_u32()
+                    state.audio_cursor_frame = wrapped_pos
+                    state.current_time_ms = std.f64.floor((wrapped_pos * 1000.0) / sr.to_f64()).to_u64()
+                }
+            }
+        } else {
+            state.audio_cursor_frame = total_f
+            state.current_time_ms = state.duration_ms
+            state.ended = true
+            state.paused = true
+        }
+    } else {
+        state.audio_cursor_frame = next_cursor
+        state.current_time_ms = std.f64.floor((next_cursor * 1000.0) / sr.to_f64()).to_u64()
+    }
+    sync_player_audio_read_pos(mut state)
+    out
+}
+
+/// Read single-sided FFT linear magnitude bins (`fft_size / 2`) from the player's `AnalyserNode`.
+pub fn MediaPlayerState.get_analyser_magnitudes(state: MediaPlayerState) -> Vec<f32> {
+    if !state.has_audio_track { return [] }
+    state.audio_graph.get_analyser_magnitudes(state.audio_analyser_id)
+}
+
+/// Read single-sided FFT magnitude spectrum in dB (`20 * log10(mag)`) from the player's `AnalyserNode`.
+pub fn MediaPlayerState.get_analyser_db(state: MediaPlayerState) -> Vec<f32> {
+    if !state.has_audio_track { return [] }
+    let idx = state.audio_analyser_id.index.to_u64()
+    if idx >= state.audio_graph.nodes.len() { return [] }
+    if state.audio_graph.nodes[idx] is .Analyser { node } {
+        return node.get_frequency_db()
+    }
+    []
+}
+
+/// Read ordered time-domain mono waveform samples from the player's `AnalyserNode`.
+pub fn MediaPlayerState.get_analyser_time_domain(state: MediaPlayerState) -> Vec<f32> {
+    if !state.has_audio_track { return [] }
+    state.audio_graph.get_analyser_time_domain(state.audio_analyser_id)
+}
+
+/// Return the dominant non-DC frequency in Hz measured by the player's `AnalyserNode` FFT.
+pub fn MediaPlayerState.get_analyser_peak_hz(state: MediaPlayerState) -> f64 {
+    if !state.has_audio_track { return 0.0 }
+    state.audio_graph.get_analyser_peak_hz(state.audio_analyser_id)
+}
+
+// ============================================================================
+// AnimatedImageTimeline (GIF / APNG Frame Stepper with Disposal & Delays)
+// ============================================================================
+
+/// Frame disposal method matching GIF89a (1=None, 2=Background, 3=Previous) and APNG (0/1/2).
+@derive(Copy, Eq, Show)
+pub enum ImageDisposalMethod {
+    None
+    Background
+    Previous
+}
+
+/// Frame blend mode matching APNG `APNG_BLEND_OP_SOURCE` / `APNG_BLEND_OP_OVER`.
+@derive(Copy, Eq, Show)
+pub enum ImageBlendOp {
+    Source
+    Over
+}
+
+/// Uncomposed sub-rectangle frame input for `AnimatedImageTimeline.from_frame_specs`.
+pub struct AnimatedFrameSpec {
+    pub width: u32
+    pub height: u32
+    pub x_offset: u32 = 0u32
+    pub y_offset: u32 = 0u32
+    pub delay_ms: u32 = 100u32
+    pub disposal: ImageDisposalMethod = .None
+    pub blend: ImageBlendOp = .Over
+    pub rgba: Vec<u8>
+}
+
+/// Deterministic animated image frame stepper for `<img src="anim.gif">` and APNG playback.
+pub struct AnimatedImageTimeline {
+    pub format: MediaFormat = .Unknown
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub frames: Vec<AnimationFrame> = []
+    pub loop_count: u32 = 0u32
+    pub completed_loops: u32 = 0u32
+    pub current_frame_index: u64 = 0u64
+    pub elapsed_in_frame_ms: u64 = 0u64
+    pub total_elapsed_ms: u64 = 0u64
+    pub paused: bool = false
+    pub finished: bool = false
+}
+
+/// Build an `AnimatedImageTimeline` from a decoded `AnimatedMedia`.
+pub fn AnimatedImageTimeline.from_media(move media: AnimatedMedia) -> AnimatedImageTimeline {
+    let fmt = match media.kind {
+        .Gif => MediaFormat.Gif
+        .Png => if media.frames.len() > 1u64 { MediaFormat.Apng } else { MediaFormat.Png }
+        .WebP => MediaFormat.WebP
+        _ => MediaFormat.Unknown
+    }
+    let w: u32 = if !media.frames.is_empty() { media.frames[0u64].width } else { 0u32 }
+    let h: u32 = if !media.frames.is_empty() { media.frames[0u64].height } else { 0u32 }
+    let single = media.frames.len() <= 1u64
+    AnimatedImageTimeline {
+        format: fmt
+        width: w
+        height: h
+        frames: move media.frames
+        loop_count: media.loop_count
+        paused: single
+        finished: single
+    }
+}
+
+/// Auto-decode animated GIF or APNG (or static PNG) bytes into an `AnimatedImageTimeline`.
+pub fn AnimatedImageTimeline.from_bytes(bytes: [u8]) -> Result<AnimatedImageTimeline, str> {
+    let fmt = detect_media_format(bytes)
+    match fmt {
+        .Gif => {
+            let .Some(media) = decode_gif(bytes) else {
+                return .Err("failed to decode animated GIF")
+            }
+            .Ok(AnimatedImageTimeline.from_media(move media))
+        }
+        .Apng | .Png => {
+            let .Some(media) = decode_apng(bytes) else {
+                return .Err("failed to decode PNG/APNG")
+            }
+            let tl = AnimatedImageTimeline.from_media(move media)
+            tl.format = fmt
+            .Ok(move tl)
+        }
+        _ => .Err("unsupported animated image format (expected GIF or APNG/PNG)")
+    }
+}
+
+priv fn composite_spec_onto_canvas(
+    mut canvas: Vec<u8>
+    canvas_w: u32
+    canvas_h: u32
+    spec: AnimatedFrameSpec
+) {
+    let fw = spec.width.to_u64()
+    let fh = spec.height.to_u64()
+    let cw = canvas_w.to_u64()
+    let ch = canvas_h.to_u64()
+    let fx = spec.x_offset.to_u64()
+    let fy = spec.y_offset.to_u64()
+    let rgba_len = spec.rgba.len()
+
+    for y in 0..fh {
+        let dy = fy + y
+        if dy >= ch { continue }
+        for x in 0..fw {
+            let dx = fx + x
+            if dx >= cw { continue }
+            let si = (y * fw + x) * 4u64
+            if si + 3u64 >= rgba_len { return }
+            let di = (dy * cw + dx) * 4u64
+            let src_c = crimson.core.Color.rgba(
+                spec.rgba[si]
+                spec.rgba[si + 1u64]
+                spec.rgba[si + 2u64]
+                spec.rgba[si + 3u64]
+            )
+            let out_c = match spec.blend {
+                .Source => src_c
+                .Over => {
+                    let dst_c = crimson.core.Color.rgba(
+                        canvas[di]
+                        canvas[di + 1u64]
+                        canvas[di + 2u64]
+                        canvas[di + 3u64]
+                    )
+                    src_c.blend_over(dst_c)
+                }
+            }
+            canvas[di] = out_c.r
+            canvas[di + 1u64] = out_c.g
+            canvas[di + 2u64] = out_c.b
+            canvas[di + 3u64] = out_c.a
+        }
+    }
+}
+
+/// Compose a sequence of `AnimatedFrameSpec` frames honoring `ImageBlendOp` and `ImageDisposalMethod`
+/// (`None`, `Background`, `Previous`) into a ready-to-step `AnimatedImageTimeline`.
+pub fn AnimatedImageTimeline.from_frame_specs(
+    canvas_w: u32
+    canvas_h: u32
+    loop_count: u32
+    specs: Vec<AnimatedFrameSpec>
+) -> Result<AnimatedImageTimeline, str> {
+    let .Some(canvas_len) = checked_rgba_len(canvas_w, canvas_h) else {
+        return .Err("invalid animated image canvas dimensions")
+    }
+    if specs.is_empty() {
+        return .Err("animated image frame list must not be empty")
+    }
+
+    let canvas: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let prev_canvas: Vec<u8> = Vec.filled<u8>(canvas_len, 0u8)
+    let composed: Vec<AnimationFrame> = Vec.with_capacity<AnimationFrame>(specs.len())
+
+    for spec in specs {
+        if spec.disposal is .Previous {
+            prev_canvas = canvas.clone()
+        }
+        composite_spec_onto_canvas(mut canvas, canvas_w, canvas_h, spec)
+        composed.push(AnimationFrame {
+            width: canvas_w
+            height: canvas_h
+            delay_ms: normalized_frame_delay(spec.delay_ms)
+            rgba: canvas.clone()
+        })
+        match spec.disposal {
+            .None => {}
+            .Background => {
+                clear_canvas_rect(mut canvas, canvas_w, canvas_h, spec.x_offset, spec.y_offset, spec.width, spec.height)
+            }
+            .Previous => {
+                canvas = prev_canvas.clone()
+            }
+        }
+    }
+
+    let single = composed.len() <= 1u64
+    .Ok(AnimatedImageTimeline {
+        format: .Apng
+        width: canvas_w
+        height: canvas_h
+        frames: move composed
+        loop_count
+        paused: single
+        finished: single
+    })
+}
+
+pub fn AnimatedImageTimeline.frame_count(tl: AnimatedImageTimeline) -> u64 {
+    tl.frames.len()
+}
+
+pub fn AnimatedImageTimeline.total_duration_ms(tl: AnimatedImageTimeline) -> u64 {
+    let total: u64 = 0u64
+    for i in 0..tl.frames.len() {
+        total += normalized_frame_delay(tl.frames[i].delay_ms).to_u64()
+    }
+    total
+}
+
+pub fn AnimatedImageTimeline.current_frame_delay_ms(tl: AnimatedImageTimeline) -> u32 {
+    if tl.frames.is_empty() || tl.current_frame_index >= tl.frames.len() { return 0u32 }
+    normalized_frame_delay(tl.frames[tl.current_frame_index].delay_ms)
+}
+
+/// Milliseconds remaining until the next frame transition (0 when paused/finished/single-frame).
+pub fn AnimatedImageTimeline.time_until_next_frame_ms(tl: AnimatedImageTimeline) -> u64 {
+    if tl.paused || tl.finished || tl.frames.len() <= 1u64 { return 0u64 }
+    let d = tl.current_frame_delay_ms().to_u64()
+    if tl.elapsed_in_frame_ms >= d { 0u64 } else { d - tl.elapsed_in_frame_ms }
+}
+
+pub fn AnimatedImageTimeline.pause(mut tl: AnimatedImageTimeline) {
+    tl.paused = true
+}
+
+pub fn AnimatedImageTimeline.play(mut tl: AnimatedImageTimeline) {
+    if tl.frames.len() <= 1u64 { return }
+    if tl.finished {
+        tl.reset()
+    }
+    tl.paused = false
+}
+
+pub fn AnimatedImageTimeline.reset(mut tl: AnimatedImageTimeline) {
+    tl.current_frame_index = 0u64
+    tl.elapsed_in_frame_ms = 0u64
+    tl.total_elapsed_ms = 0u64
+    tl.completed_loops = 0u32
+    tl.finished = tl.frames.len() <= 1u64
+}
+
+/// Advance `tl` by `delta_ms` milliseconds, stepping across frame delays and honoring `loop_count`.
+/// Returns `true` if `current_frame_index` changed so callers know whether to re-upload the frame.
+pub fn AnimatedImageTimeline.advance(mut tl: AnimatedImageTimeline, delta_ms: u64) -> bool {
+    let n = tl.frames.len()
+    if tl.paused || tl.finished || n <= 1u64 || delta_ms == 0u64 {
+        return false
+    }
+    let old_idx = tl.current_frame_index
+    tl.total_elapsed_ms += delta_ms
+    let rem = tl.elapsed_in_frame_ms + delta_ms
+
+    let total = tl.total_duration_ms()
+    if total == 0u64 { return false }
+
+    // Fast-forward full loop cycles when delta_ms spans multiple complete iterations
+    if rem >= total {
+        let full_cycles = rem / total
+        if tl.loop_count == 0u32 {
+            tl.completed_loops += full_cycles.to_u32()
+            rem = rem % total
+        } else {
+            let max_rem_loops = if tl.loop_count > tl.completed_loops {
+                (tl.loop_count - tl.completed_loops).to_u64()
+            } else {
+                0u64
+            }
+            if full_cycles >= max_rem_loops {
+                tl.completed_loops = tl.loop_count
+                tl.current_frame_index = n - 1u64
+                tl.elapsed_in_frame_ms = 0u64
+                tl.finished = true
+                return tl.current_frame_index != old_idx
+            }
+            tl.completed_loops += full_cycles.to_u32()
+            rem = rem % total
+        }
+    }
+
+    let steps: u64 = 0u64
+    let max_steps = n * 2u64 + 2u64
+    while steps < max_steps {
+        let cur_delay = normalized_frame_delay(tl.frames[tl.current_frame_index].delay_ms).to_u64()
+        if rem < cur_delay {
+            break
+        }
+        rem -= cur_delay
+        if tl.current_frame_index + 1u64 < n {
+            tl.current_frame_index += 1u64
+        } else {
+            tl.completed_loops += 1u32
+            if tl.loop_count > 0u32 && tl.completed_loops >= tl.loop_count {
+                tl.current_frame_index = n - 1u64
+                tl.elapsed_in_frame_ms = 0u64
+                tl.finished = true
+                return tl.current_frame_index != old_idx
+            }
+            tl.current_frame_index = 0u64
+        }
+        steps += 1u64
+    }
+
+    tl.elapsed_in_frame_ms = rem
+    tl.current_frame_index != old_idx
+}
+
+/// Seek deterministically to `target_ms` from the start of the animation, returning the selected frame index.
+pub fn AnimatedImageTimeline.seek_ms(mut tl: AnimatedImageTimeline, target_ms: u64) -> u64 {
+    let n = tl.frames.len()
+    if n == 0u64 { return 0u64 }
+    let was_paused = tl.paused
+    tl.reset()
+    tl.paused = false
+    let _ = tl.advance(target_ms)
+    tl.paused = was_paused
+    tl.current_frame_index
+}
+
+/// Return a clone of the current composed `AnimationFrame` (or `.None` if empty).
+pub fn AnimatedImageTimeline.current_frame(tl: AnimatedImageTimeline) -> Option<AnimationFrame> {
+    if tl.frames.is_empty() || tl.current_frame_index >= tl.frames.len() {
+        return .None
+    }
+    let f = tl.frames[tl.current_frame_index]
+    .Some(AnimationFrame {
+        width: f.width
+        height: f.height
+        delay_ms: f.delay_ms
+        rgba: f.rgba.clone()
+    })
+}
+
+/// Return a cloned RGBA8 pixel buffer for the active animation frame.
+pub fn AnimatedImageTimeline.current_frame_rgba(tl: AnimatedImageTimeline) -> Vec<u8> {
+    if tl.frames.is_empty() || tl.current_frame_index >= tl.frames.len() {
+        return []
+    }
+    tl.frames[tl.current_frame_index].rgba.clone()
+}

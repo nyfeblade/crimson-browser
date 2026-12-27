@@ -162,6 +162,52 @@ SELF_CHECK_VECTORS = [
     # Head metadata: <base>, <meta>, <link>, <noscript>
     ("head_base_and_security_meta", "<!DOCTYPE html><html><head><base href='https://example.org/docs/'><meta http-equiv='Content-Security-Policy' content=\"default-src 'self'\"><meta name='referrer' content='no-referrer'><link rel='canonical' href='https://example.org/docs/home'></head><body>ok</body></html>", ["<base", "href=\"https://example.org/docs/\"", "http-equiv=\"Content-Security-Policy\"", "name=\"referrer\"", "rel=\"canonical\""], []),
     ("head_style_and_script_module", "<!DOCTYPE html><html><head><script type='module' src='/app.mjs'></script><noscript><p>no js</p></noscript></head><body><main>hi</main></body></html>", ["<script", "type=\"module\"", "<noscript>", "<main>", "hi"], []),
+
+    # --- Phase 9B Expansion (70..100): Tokenizer states, adoption agency, foster parenting, <template>, SVG/MathML, entities, charset ---
+    # Tokenizer edge cases & attribute states
+    ("tokenizer_non_void_self_closing_ignored", "<div/><span>still inside</span></div>", ["<div>", "<span>", "still inside"], []),
+    ("tokenizer_bogus_comment_xml_pi", "<?xml version='1.0' encoding='utf-8'?><p>survived</p>", ["<p>", "survived"], ["<?xml>"]),
+    ("tokenizer_unquoted_attr_url_chars", "<a href=https://example.org/a?b=1&amp;c=2 class=btn-primary>go</a>", ["href=\"https://example.org/a?b=1&c=2\"", "class=\"btn-primary\"", "go"], []),
+    ("tokenizer_empty_quoted_and_bool_attrs", "<input value=\"\" title='' readonly>", ["<input", "readonly"], []),
+    ("tokenizer_slash_separator_attrs", "<div id=\"x\"/class=\"y\">ok</div>", ["id=\"x\"", "class=\"y\"", "ok"], []),
+    ("tokenizer_uppercase_tag_and_attr_folded", "<DIV DATA-KEY='Val'><SPAN>hi</SPAN></DIV>", ["<div", "data-key=\"Val\"", "<span>", "hi"], ["<DIV>"]),
+    ("tokenizer_script_html_comment_escape", "<script><!-- var s = '<div>not dom</div>'; --></script><p>ok</p>", ["<script>", "<p>", "ok"], ["<div>"]),
+    ("tokenizer_script_case_insensitive_end", "<script>var x = 1 < 2;</SCRIPT><p>after</p>", ["<script>", "<p>", "after"], []),
+    ("tokenizer_style_case_insensitive_end", "<style>div > span { color: red; }</STYLE><p>styled</p>", ["<style>", "<p>", "styled"], ["<span>"]),
+
+    # Rawtext & RCDATA edge elements (<iframe/noembed/xmp/plaintext/title>)
+    ("rawtext_iframe_fallback_not_parsed", "<iframe src='/frame'><b>fallback</b></iframe><p>outside</p>", ["<iframe", "src=\"/frame\"", "<p>", "outside"], ["<b>"]),
+    ("rawtext_noembed_and_noframes", "<noembed><i>no</i></noembed><p>live</p>", ["<noembed>", "<p>", "live"], ["<i>"]),
+    ("rawtext_xmp_literal_tags", "<xmp><section>literal</section></xmp><p>after</p>", ["<xmp>", "<p>", "after"], ["<section>"]),
+    ("rawtext_plaintext_consumes_eof", "<p>before</p><plaintext><div>plain</div>", ["<p>", "before", "<plaintext>"], ["<div>"]),
+    ("rcdata_title_numeric_entities", "<!DOCTYPE html><html><head><title>A &#38; B &#x2014; C</title></head><body>ok</body></html>", ["<title>", "A & B — C"], []),
+
+    # Adoption agency & formatting recovery
+    ("adoption_agency_three_nested_marks", "<b>1<em>2<s>3</b>4</em>5</s>", ["<b>", "<em>", "<s>", "1", "2", "3", "4", "5"], []),
+    ("adoption_agency_block_inside_inline", "<p><b>one<div>two</b>three</div></p>", ["<p>", "<b>", "<div>", "one", "two", "three"], []),
+    ("adoption_agency_nested_same_tag", "<b>a<b>b</b>c</b>", ["<b>", "a", "b", "c"], []),
+    ("adoption_agency_code_and_i_overlap", "<code>x<i>y</code>z</i>", ["<code>", "<i>", "x", "y", "z"], []),
+
+    # Table foster parenting & implicit colgroup/tbody/caption
+    ("foster_parent_span_in_tr", "<table><tr><span>fostered</span><td>cell</td></tr></table>", ["<span>", "fostered", "<table>", "<td>", "cell"], []),
+    ("foster_parent_hidden_input_in_table", "<table><input type='hidden' name='csrf'><tr><td>val</td></tr></table>", ["<input", "type=\"hidden\"", "name=\"csrf\"", "<td>", "val"], []),
+    ("table_implicit_colgroup_for_col", "<table><col class='c1'><col class='c2'><tr><td>x</td></tr></table>", ["<colgroup>", "<col", "class=\"c1\"", "class=\"c2\"", "<td>"], []),
+    ("table_nested_table_in_td", "<table><tr><td><table><tr><td>inner</td></tr></table></td></tr></table>", ["<table>", "<tbody>", "<tr>", "<td>", "inner"], []),
+
+    # <template> edge cases (nested, table fragments, inside <head>)
+    ("template_table_row_content", "<template id='row-tpl'><tr><td>A</td><td>B</td></tr></template><p>after</p>", ["<template", "id=\"row-tpl\"", "<p>", "after"], []),
+    ("template_nested_and_in_head", "<!DOCTYPE html><html><head><template id='ht'><span>meta</span></template></head><body><template id='outer'><template id='inner'><b>x</b></template></template><p>ok</p></body></html>", ["<template", "id=\"ht\"", "id=\"outer\"", "<p>", "ok"], []),
+
+    # Foreign SVG & MathML edge cases
+    ("foreign_svg_camelcase_and_foreignobject", "<svg viewBox='0 0 20 20'><feGaussianBlur stdDeviation='2'/><foreignObject><p>inside</p></foreignObject></svg>", ["<svg", "viewBox=\"0 0 20 20\"", "<feGaussianBlur", "<foreignObject>", "<p>", "inside"], []),
+    ("foreign_svg_html_breakout_tag", "<svg><g><rect width='5' height='5'/></g><p>escaped</p></svg>", ["<svg>", "<g>", "<rect", "<p>", "escaped"], []),
+    ("foreign_mathml_semantics_mtext", "<math><semantics><mrow><mi>x</mi><mo>=</mo><mn>1</mn></mrow><mtext>formula</mtext></semantics></math>", ["<math>", "<semantics>", "<mrow>", "<mtext>", "formula"], []),
+
+    # Entities, C1 Windows-1252 remapping, charset meta, headings & void elements
+    ("entities_greek_and_math_named", "<p>&alpha; &beta; &lambda; &pi; &infin; &sum; &radic;</p>", ["α", "β", "λ", "π", "∞", "∑", "√"], []),
+    ("entities_windows1252_c1_numeric", "<p>&#128; &#147; &#148; &#151;</p>", ["€", "“", "”", "—"], []),
+    ("entities_attr_legacy_equals_preserved", "<a href='/p?a=1&copy=2&reg1=3&reg_id=4'>url</a>", ["&copy=2", "&reg1=3", "®_id=4"], []),
+    ("charset_meta_and_heading_sibling_close", "<!DOCTYPE html><html><head><meta charset='utf-8'><meta http-equiv='Content-Type' content='text/html; charset=utf-8'></head><body><h1>One<h2>Two</h3><map name='m'><area shape='rect' href='#'></map><embed src='x'></body></html>", ["charset=\"utf-8\"", "<h1>", "One", "<h2>", "Two", "<map", "<area", "<embed"], []),
 ]
 
 

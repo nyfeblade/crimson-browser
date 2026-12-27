@@ -1,0 +1,347 @@
+/// HTML5 Canvas2D drop-shadow rasterizer (`shadowBlur`, `shadowColor`, `shadowOffsetX`,
+/// `shadowOffsetY`) and sprite-sheet sub-rect image blitter (`crimson.canvas`).
+/// Strictly `caps: []`, zero `unsafe`, byte-exact RGBA8 == BGRA8 parity.
+namespace crimson.canvas
+
+@inline
+priv fn canvas_has_shadow(st: CanvasState) -> bool {
+    st.shadow_color.a > 0u8
+        && (st.shadow_blur > 0.0 || cv_abs(st.shadow_offset_x) > 0.001 || cv_abs(st.shadow_offset_y) > 0.001)
+}
+
+/// Composite the blurred alpha channel of `scratch` (anchored at `(sx0, sy0)` in canvas space)
+/// onto `c.fb` shifted by `(shadow_offset_x, shadow_offset_y)` and tinted with `shadow_color`,
+/// strictly honoring `c.state.has_clip`, `c.state.clip_rect`, `c.state.clip_mask_id`, and `bgra_order`.
+priv fn composite_shadow_mask(
+    mut c: Canvas2D
+    scratch: crimson.paint.Framebuffer
+    sx0: i64
+    sy0: i64
+) {
+    if scratch.width == 0u32 || scratch.height == 0u32 || c.fb.width == 0u32 || c.fb.height == 0u32 {
+        return
+    }
+    let sh_col = c.state.shadow_color
+    if sh_col.a == 0u8 { return }
+
+    let ox = std.f64.round(c.state.shadow_offset_x.to_f64()).to_i64()
+    let oy = std.f64.round(c.state.shadow_offset_y.to_f64()).to_i64()
+    let dst_x0 = sx0 + ox
+    let dst_y0 = sy0 + oy
+
+    let fw = c.fb.width.to_i64()
+    let fh = c.fb.height.to_i64()
+    let clip_x0 = if c.state.has_clip { crimson.core.max_f32(0.0, c.state.clip_rect.x).to_i64() } else { 0 }
+    let clip_y0 = if c.state.has_clip { crimson.core.max_f32(0.0, c.state.clip_rect.y).to_i64() } else { 0 }
+    let clip_x1 = if c.state.has_clip { crimson.core.min_f32(c.fb.width.to_f32(), c.state.clip_rect.right()).to_i64() } else { fw }
+    let clip_y1 = if c.state.has_clip { crimson.core.min_f32(c.fb.height.to_f32(), c.state.clip_rect.bottom()).to_i64() } else { fh }
+
+    let x0 = if dst_x0 > clip_x0 { dst_x0 } else { clip_x0 }
+    let y0 = if dst_y0 > clip_y0 { dst_y0 } else { clip_y0 }
+    let raw_x1 = dst_x0 + scratch.width.to_i64()
+    let raw_y1 = dst_y0 + scratch.height.to_i64()
+    let x1 = if raw_x1 < clip_x1 { raw_x1 } else { clip_x1 }
+    let y1 = if raw_y1 < clip_y1 { raw_y1 } else { clip_y1 }
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let has_mask = c.state.clip_mask_id > 0u32 && (c.state.clip_mask_id - 1u32).to_u64() < c.clip_masks.len()
+    let mask_idx = if has_mask { (c.state.clip_mask_id - 1u32).to_u64() } else { 0u64 }
+
+    let c0 = if c.fb.bgra_order { sh_col.b } else { sh_col.r }
+    let c1 = sh_col.g
+    let c2 = if c.fb.bgra_order { sh_col.r } else { sh_col.b }
+    let sh_a = sh_col.a.to_u64()
+    let src_stride = scratch.width.to_u64() * 4u64
+    let dst_stride = c.fb.width.to_u64() * 4u64
+    let fw_u64 = c.fb.width.to_u64()
+
+    let y = y0
+    while y < y1 {
+        let sy = (y - dst_y0).to_u64()
+        let src_row = sy * src_stride
+        let dst_row = y.to_u64() * dst_stride
+        let mask_row = y.to_u64() * fw_u64
+        let x = x0
+        while x < x1 {
+            let sx = (x - dst_x0).to_u64()
+            let mask_a = scratch.rgba[src_row + sx * 4u64 + 3u64].to_u64()
+            if mask_a > 0u64 {
+                let eff_a_u64: u64 = if has_mask {
+                    let mi = mask_row + x.to_u64()
+                    let ca = if mi < c.clip_masks[mask_idx].alpha.len() {
+                        c.clip_masks[mask_idx].alpha[mi].to_u64()
+                    } else {
+                        0u64
+                    }
+                    let m1 = cv_div255(mask_a * sh_a).to_u64()
+                    cv_div255(m1 * ca).to_u64()
+                } else {
+                    cv_div255(mask_a * sh_a).to_u64()
+                }
+                if eff_a_u64 > 0u64 {
+                    let ea = if eff_a_u64 > 255u64 { 255u8 } else { eff_a_u64.to_u8() }
+                    blend_swizzled_fb(mut c.fb, dst_row + x.to_u64() * 4u64, c0, c1, c2, ea)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Render drop shadow for a scanline polygon edge set prior to painting the foreground shape.
+priv fn render_edges_shadow(
+    mut c: Canvas2D
+    edges: Vec<CanvasEdge>
+    rule: FillRule
+    shape_alpha: u8
+) {
+    if !canvas_has_shadow(c.state) || edges.is_empty() || shape_alpha == 0u8 { return }
+    if c.fb.width == 0u32 || c.fb.height == 0u32 { return }
+
+    // Unclipped edge bounds so shapes near or slightly past canvas edges still cast shadows inward
+    let min_x = edges[0u64].x0
+    let max_x = edges[0u64].x0
+    let min_y = edges[0u64].y0
+    let max_y = edges[0u64].y0
+    for e in edges {
+        if e.x0 < min_x { min_x = e.x0 }
+        if e.x1 < min_x { min_x = e.x1 }
+        if e.x0 > max_x { max_x = e.x0 }
+        if e.x1 > max_x { max_x = e.x1 }
+        if e.y0 < min_y { min_y = e.y0 }
+        if e.y1 < min_y { min_y = e.y1 }
+        if e.y0 > max_y { max_y = e.y0 }
+        if e.y1 > max_y { max_y = e.y1 }
+    }
+
+    let blur = if c.state.shadow_blur < 0.0 { 0.0 } else { c.state.shadow_blur }
+    let pad = if blur >= 0.5 { std.f64.ceil((blur * 1.5).to_f64()).to_i64() + 2 } else { 1 }
+    let ox = std.f64.round(c.state.shadow_offset_x.to_f64()).to_i64()
+    let oy = std.f64.round(c.state.shadow_offset_y.to_f64()).to_i64()
+
+    // Restrict scratch region to what can actually affect [0..fb.width] x [0..fb.height] after offset + blur
+    let vis_sx0 = -ox - pad
+    let vis_sy0 = -oy - pad
+    let vis_sx1 = c.fb.width.to_i64() - ox + pad
+    let vis_sy1 = c.fb.height.to_i64() - oy + pad
+
+    let raw_x0 = std.f64.floor(min_x.to_f64()).to_i64() - pad
+    let raw_y0 = std.f64.floor(min_y.to_f64()).to_i64() - pad
+    let raw_x1 = std.f64.ceil(max_x.to_f64()).to_i64() + pad
+    let raw_y1 = std.f64.ceil(max_y.to_f64()).to_i64() + pad
+
+    let sx0 = if raw_x0 > vis_sx0 { raw_x0 } else { vis_sx0 }
+    let sy0 = if raw_y0 > vis_sy0 { raw_y0 } else { vis_sy0 }
+    let sx1 = if raw_x1 < vis_sx1 { raw_x1 } else { vis_sx1 }
+    let sy1 = if raw_y1 < vis_sy1 { raw_y1 } else { vis_sy1 }
+    if sx1 <= sx0 || sy1 <= sy0 { return }
+
+    let sw = (sx1 - sx0).to_u32()
+    let sh = (sy1 - sy0).to_u32()
+    if sw > 4096u32 || sh > 4096u32 { return }
+
+    let scratch = crimson.paint.Framebuffer.new(sw, sh, crimson.core.Color.transparent())
+    let rw = sw.to_u64()
+    let cov_row: Vec<f32> = Vec.filled<f32>(rw, 0.0)
+    let crossings: Vec<Crossing> = Vec.with_capacity<Crossing>(32u64)
+    let sa_f = shape_alpha.to_f32()
+    let stride = rw * 4u64
+
+    let y = sy0
+    while y < sy1 {
+        compute_scanline_coverage(edges, y, sx0, sx1, rule, mut cov_row, mut crossings)
+        let row_base = (y - sy0).to_u64() * stride
+        let x = sx0
+        while x < sx1 {
+            let cov = cov_row[(x - sx0).to_u64()]
+            if cov > 0.001 {
+                let a = if cov >= 0.999 { shape_alpha } else { (sa_f * cov + 0.5).to_u8() }
+                if a > 0u8 {
+                    let off = row_base + (x - sx0).to_u64() * 4u64
+                    scratch.rgba[off] = 255u8
+                    scratch.rgba[off + 1u64] = 255u8
+                    scratch.rgba[off + 2u64] = 255u8
+                    scratch.rgba[off + 3u64] = a
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+
+    if blur >= 0.5 {
+        let full_r = crimson.core.Rect.new(0.0, 0.0, sw.to_f32(), sh.to_f32())
+        crimson.paint.apply_separable_blur(mut scratch, full_r, blur)
+    }
+
+    composite_shadow_mask(mut c, scratch, sx0, sy0)
+}
+
+/// Blit a source sub-rectangle `(sx, sy, sw, sh)` of a raw straight RGBA8/BGRA8 buffer into
+/// destination rectangle `(dx, dy, dw, dh)` under the current affine transform, `global_alpha`,
+/// `shadowBlur`/`shadowColor`, and clip mask/rect with premultiplied 2x2 bilinear filtering.
+priv fn blit_pixel_subrect(
+    mut c: Canvas2D
+    src_w: u32
+    src_h: u32
+    src_bytes: Vec<u8>
+    order: BlitOrder
+    sx: f32
+    sy: f32
+    sw_r: f32
+    sh_r: f32
+    dx: f32
+    dy: f32
+    dw: f32
+    dh: f32
+) {
+    if src_w == 0u32 || src_h == 0u32 || sw_r <= 0.0 || sh_r <= 0.0 || dw <= 0.0 || dh <= 0.0 { return }
+    let sw_u = src_w.to_u64()
+    let sh_u = src_h.to_u64()
+    if src_bytes.len() < sw_u * sh_u * 4u64 { return }
+    let ga = crimson.core.clamp_f32(c.state.global_alpha, 0.0, 1.0)
+    if ga <= 0.0 { return }
+    let .Some(inv_mat) = Affine2D.invert(c.state.mat) else { return }
+
+    // If drop shadow is active, render image quad silhouette shadow first
+    if canvas_has_shadow(c.state) {
+        let (q0x, q0y) = c.state.mat.apply(dx, dy)
+        let (q1x, q1y) = c.state.mat.apply(dx + dw, dy)
+        let (q2x, q2y) = c.state.mat.apply(dx + dw, dy + dh)
+        let (q3x, q3y) = c.state.mat.apply(dx, dy + dh)
+        let sh_edges: Vec<CanvasEdge> = []
+        emit_poly_edges(mut sh_edges, [q0x, q1x, q2x, q3x], [q0y, q1y, q2y, q3y])
+        let sh_a = (ga * 255.0 + 0.5).to_u8()
+        render_edges_shadow(mut c, sh_edges, .NonZero, sh_a)
+    }
+
+    let (c0x, c0y) = c.state.mat.apply(dx, dy)
+    let (c1x, c1y) = c.state.mat.apply(dx + dw, dy)
+    let (c2x, c2y) = c.state.mat.apply(dx + dw, dy + dh)
+    let (c3x, c3y) = c.state.mat.apply(dx, dy + dh)
+    let min_x = crimson.core.min_f32(crimson.core.min_f32(c0x, c1x), crimson.core.min_f32(c2x, c3x))
+    let max_x = crimson.core.max_f32(crimson.core.max_f32(c0x, c1x), crimson.core.max_f32(c2x, c3x))
+    let min_y = crimson.core.min_f32(crimson.core.min_f32(c0y, c1y), crimson.core.min_f32(c2y, c3y))
+    let max_y = crimson.core.max_f32(crimson.core.max_f32(c0y, c1y), crimson.core.max_f32(c2y, c3y))
+
+    let bx0 = std.f64.floor(min_x.to_f64()).to_i64()
+    let by0 = std.f64.floor(min_y.to_f64()).to_i64()
+    let bx1 = std.f64.ceil(max_x.to_f64()).to_i64()
+    let by1 = std.f64.ceil(max_y.to_f64()).to_i64()
+    let cx0 = if c.state.has_clip { std.f64.floor(c.state.clip_rect.x.to_f64()).to_i64() } else { 0 }
+    let cy0 = if c.state.has_clip { std.f64.floor(c.state.clip_rect.y.to_f64()).to_i64() } else { 0 }
+    let cx1 = if c.state.has_clip { std.f64.ceil(c.state.clip_rect.right().to_f64()).to_i64() } else { c.fb.width.to_i64() }
+    let cy1 = if c.state.has_clip { std.f64.ceil(c.state.clip_rect.bottom().to_f64()).to_i64() } else { c.fb.height.to_i64() }
+
+    let x0 = if bx0 > cx0 { bx0 } else { cx0 }
+    let y0 = if by0 > cy0 { by0 } else { cy0 }
+    let x1 = if bx1 < cx1 { bx1 } else { cx1 }
+    let y1 = if by1 < cy1 { by1 } else { cy1 }
+    let fx0 = if x0 < 0 { 0 } else if x0 > c.fb.width.to_i64() { c.fb.width.to_i64() } else { x0 }
+    let fy0 = if y0 < 0 { 0 } else if y0 > c.fb.height.to_i64() { c.fb.height.to_i64() } else { y0 }
+    let fx1 = if x1 < fx0 { fx0 } else if x1 > c.fb.width.to_i64() { c.fb.width.to_i64() } else { x1 }
+    let fy1 = if y1 < fy0 { fy0 } else if y1 > c.fb.height.to_i64() { c.fb.height.to_i64() } else { y1 }
+    if fx1 <= fx0 || fy1 <= fy0 { return }
+
+    let has_mask = c.state.clip_mask_id > 0u32 && (c.state.clip_mask_id - 1u32).to_u64() < c.clip_masks.len()
+    let mask_idx = if has_mask { (c.state.clip_mask_id - 1u32).to_u64() } else { 0u64 }
+    let sr_off: u64 = if order is .Bgra { 2u64 } else { 0u64 }
+    let sb_off: u64 = if order is .Bgra { 0u64 } else { 2u64 }
+    let src_stride = sw_u * 4u64
+    let dst_stride = c.fb.width.to_u64() * 4u64
+    let max_ix = sw_u - 1u64
+    let max_iy = sh_u - 1u64
+    let s_lo_x = crimson.core.clamp_f32(sx, 0.0, max_ix.to_f32())
+    let s_lo_y = crimson.core.clamp_f32(sy, 0.0, max_iy.to_f32())
+    let s_hi_x = crimson.core.clamp_f32(sx + sw_r - 1.0, s_lo_x, max_ix.to_f32())
+    let s_hi_y = crimson.core.clamp_f32(sy + sh_r - 1.0, s_lo_y, max_iy.to_f32())
+    let scale_x = sw_r / dw
+    let scale_y = sh_r / dh
+
+    let py = fy0
+    while py < fy1 {
+        let pfy = py.to_f32() + 0.5
+        let dst_row = py.to_u64() * dst_stride
+        let mask_row = py.to_u64() * c.fb.width.to_u64()
+        let px = fx0
+        while px < fx1 {
+            let pfx = px.to_f32() + 0.5
+            let (lx, ly) = inv_mat.apply(pfx, pfy)
+            if lx >= dx && lx < dx + dw && ly >= dy && ly < dy + dh {
+                let m_cov: f32 = if has_mask {
+                    let mi = mask_row + px.to_u64()
+                    if mi < c.clip_masks[mask_idx].alpha.len() {
+                        c.clip_masks[mask_idx].alpha[mi].to_f32() / 255.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    1.0
+                }
+                if m_cov > 0.001 {
+                    let raw_sx = sx + (lx - dx) * scale_x - 0.5
+                    let raw_sy = sy + (ly - dy) * scale_y - 0.5
+                    let csx = crimson.core.clamp_f32(raw_sx, s_lo_x, s_hi_x)
+                    let csy = crimson.core.clamp_f32(raw_sy, s_lo_y, s_hi_y)
+                    let ix0 = csx.to_u64()
+                    let iy0 = csy.to_u64()
+                    let ix1 = if ix0 < max_ix && (ix0 + 1u64).to_f32() <= s_hi_x + 0.5 { ix0 + 1u64 } else { ix0 }
+                    let iy1 = if iy0 < max_iy && (iy0 + 1u64).to_f32() <= s_hi_y + 0.5 { iy0 + 1u64 } else { iy0 }
+                    let ffx = ((csx - ix0.to_f32()) * 256.0 + 0.5).to_u64()
+                    let ffy = ((csy - iy0.to_f32()) * 256.0 + 0.5).to_u64()
+                    let wx = if ffx > 256u64 { 256u64 } else { ffx }
+                    let wy = if ffy > 256u64 { 256u64 } else { ffy }
+                    let iwx = 256u64 - wx
+                    let iwy = 256u64 - wy
+                    let w00 = iwx * iwy
+                    let w10 = wx * iwy
+                    let w01 = iwx * wy
+                    let w11 = wx * wy
+
+                    let o00 = iy0 * src_stride + ix0 * 4u64
+                    let o10 = iy0 * src_stride + ix1 * 4u64
+                    let o01 = iy1 * src_stride + ix0 * 4u64
+                    let o11 = iy1 * src_stride + ix1 * 4u64
+                    let a00 = src_bytes[o00 + 3u64].to_u64()
+                    let a10 = src_bytes[o10 + 3u64].to_u64()
+                    let a01 = src_bytes[o01 + 3u64].to_u64()
+                    let a11 = src_bytes[o11 + 3u64].to_u64()
+                    let sa = (a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11 + 32768u64) >> 16u64
+                    if sa > 0u64 {
+                        let half_sa = sa / 2u64
+                        let rr = if a00 == 255u64 && a10 == 255u64 && a01 == 255u64 && a11 == 255u64 {
+                            (src_bytes[o00 + sr_off].to_u64() * w00 + src_bytes[o10 + sr_off].to_u64() * w10 + src_bytes[o01 + sr_off].to_u64() * w01 + src_bytes[o11 + sr_off].to_u64() * w11 + 32768u64) >> 16u64
+                        } else {
+                            let pr = (src_bytes[o00 + sr_off].to_u64() * a00 * w00 + src_bytes[o10 + sr_off].to_u64() * a10 * w10 + src_bytes[o01 + sr_off].to_u64() * a01 * w01 + src_bytes[o11 + sr_off].to_u64() * a11 * w11 + 32768u64) >> 16u64
+                            (pr + half_sa) / sa
+                        }
+                        let rg = if a00 == 255u64 && a10 == 255u64 && a01 == 255u64 && a11 == 255u64 {
+                            (src_bytes[o00 + 1u64].to_u64() * w00 + src_bytes[o10 + 1u64].to_u64() * w10 + src_bytes[o01 + 1u64].to_u64() * w01 + src_bytes[o11 + 1u64].to_u64() * w11 + 32768u64) >> 16u64
+                        } else {
+                            let pg = (src_bytes[o00 + 1u64].to_u64() * a00 * w00 + src_bytes[o10 + 1u64].to_u64() * a10 * w10 + src_bytes[o01 + 1u64].to_u64() * a01 * w01 + src_bytes[o11 + 1u64].to_u64() * a11 * w11 + 32768u64) >> 16u64
+                            (pg + half_sa) / sa
+                        }
+                        let rb = if a00 == 255u64 && a10 == 255u64 && a01 == 255u64 && a11 == 255u64 {
+                            (src_bytes[o00 + sb_off].to_u64() * w00 + src_bytes[o10 + sb_off].to_u64() * w10 + src_bytes[o01 + sb_off].to_u64() * w01 + src_bytes[o11 + sb_off].to_u64() * w11 + 32768u64) >> 16u64
+                        } else {
+                            let pb = (src_bytes[o00 + sb_off].to_u64() * a00 * w00 + src_bytes[o10 + sb_off].to_u64() * a10 * w10 + src_bytes[o01 + sb_off].to_u64() * a01 * w01 + src_bytes[o11 + sb_off].to_u64() * a11 * w11 + 32768u64) >> 16u64
+                            (pb + half_sa) / sa
+                        }
+                        let r8 = if rr > 255u64 { 255u8 } else { rr.to_u8() }
+                        let g8 = if rg > 255u64 { 255u8 } else { rg.to_u8() }
+                        let b8 = if rb > 255u64 { 255u8 } else { rb.to_u8() }
+                        let eff_a = (sa.to_f32() * ga * m_cov + 0.5).to_u8()
+                        if eff_a > 0u8 {
+                            let dc0 = if c.fb.bgra_order { b8 } else { r8 }
+                            let dc2 = if c.fb.bgra_order { r8 } else { b8 }
+                            blend_swizzled_fb(mut c.fb, dst_row + px.to_u64() * 4u64, dc0, g8, dc2, eff_a)
+                        }
+                    }
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}

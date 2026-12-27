@@ -1,0 +1,1302 @@
+/// Live RFC 6455 WebSocket Network Client (`crimson.net`):
+/// - Full RFC 6455 HTTP/1.1 `Upgrade: websocket` handshake with CSPRNG 16-byte Base64
+///   `Sec-WebSocket-Key` and constant-time SHA-1 `Sec-WebSocket-Accept` verification.
+/// - Masked client frame encoder & unmasked server frame decoder supporting 7-bit, 16-bit (`126`),
+///   and 64-bit (`127`) payload lengths, control frames (`Ping`/`Pong`/`Close`), and multi-frame
+///   fragmented message reassembly with interleaved control frames & strict UTF-8 validation.
+/// - Real network transport: `ws://` over direct `std.sys.Net` TCP sockets and `wss://` over
+///   TLS via Blood's `http.WsConn` (`tls.io.Stream`), with SSRF protection enabled by default.
+namespace crimson.net
+
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_OP_CONTINUATION: u8 = 0x0u8
+pub const WS_OP_TEXT: u8 = 0x1u8
+pub const WS_OP_BINARY: u8 = 0x2u8
+pub const WS_OP_CLOSE: u8 = 0x8u8
+pub const WS_OP_PING: u8 = 0x9u8
+pub const WS_OP_PONG: u8 = 0xAu8
+pub const WS_DEFAULT_MAX_FRAME_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const WS_DEFAULT_MAX_MESSAGE_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const WS_MAX_HANDSHAKE_BYTES: u64 = 16384u64
+
+// ============================================================================
+// Pure RFC 6455 Crypto, Base64, URL Parsing & HTTP/1.1 Upgrade Handshake
+// ============================================================================
+
+priv fn ws_b64_char(idx: u8) -> u8 {
+    if idx < 26u8 {
+        65u8 + idx
+    } else if idx < 52u8 {
+        97u8 + (idx - 26u8)
+    } else if idx < 62u8 {
+        48u8 + (idx - 52u8)
+    } else if idx == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+/// Encode bytes as RFC 4648 standard Base64 with `=` padding.
+pub fn ws_base64_encode(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1: u32 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(ws_b64_char(((triple >> 18u32) & 0x3Fu32).to_u8()))
+        out.push_byte(ws_b64_char(((triple >> 12u32) & 0x3Fu32).to_u8()))
+        if has1 {
+            out.push_byte(ws_b64_char(((triple >> 6u32) & 0x3Fu32).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        if has2 {
+            out.push_byte(ws_b64_char((triple & 0x3Fu32).to_u8()))
+        } else {
+            out.push_byte(61u8)
+        }
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+/// Compute the RFC 6455 §1.3 `Sec-WebSocket-Accept` token using `std.crypto.sha1` + Base64.
+pub fn ws_compute_accept_key(client_key: str) -> str {
+    let combined = "${client_key.trim()}${WS_GUID}"
+    let raw = std.bytes.of_str(combined)
+    let digest: [u8; 20] = std.crypto.sha1(raw.view_of())
+    let dvec: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    for i in 0..20u64 {
+        dvec.push(digest[i])
+    }
+    ws_base64_encode(dvec.view_of())
+}
+
+/// Constant-time verification of a server's `Sec-WebSocket-Accept` header against `client_key`.
+pub fn ws_verify_accept_key(client_key: str, server_accept: str) -> bool {
+    let expected = ws_compute_accept_key(client_key)
+    let actual = server_accept.trim()
+    let eb = std.bytes.of_str(expected)
+    let ab = std.bytes.of_str(actual)
+    std.crypto.ct_eq(eb.view_of(), ab.view_of())
+}
+
+/// Generate a cryptographically random RFC 6455 §4.1 16-byte Base64 `Sec-WebSocket-Key`.
+pub fn ws_generate_client_key() -> Result<str, str> needs { std.sys.Random } {
+    let res = try { std.sys.Random.bytes(16u64)? }
+    match move res {
+        .Ok(nonce) => {
+            if nonce.len() != 16u64 {
+                return .Err("random source returned short WebSocket nonce")
+            }
+            .Ok(ws_base64_encode(nonce.view_of()))
+        }
+        .Err(e) => .Err("failed to generate WebSocket nonce: $e")
+    }
+}
+
+/// Generate a cryptographically random 4-byte RFC 6455 client frame masking key.
+pub fn ws_random_mask() -> Result<[u8; 4], str> needs { std.sys.Random } {
+    let res = try { std.sys.Random.bytes(4u64)? }
+    match move res {
+        .Ok(bs) => {
+            if bs.len() < 4u64 {
+                return .Err("random source returned short masking key")
+            }
+            .Ok([bs[0u64], bs[1u64], bs[2u64], bs[3u64]])
+        }
+        .Err(e) => .Err("failed to generate WebSocket mask: $e")
+    }
+}
+
+@derive(Eq, Show)
+pub struct WsParsedUrl {
+    pub is_tls: bool
+    pub host: str
+    pub port: u16
+    pub target: str
+    pub host_header: str
+}
+
+priv fn ws_has_ctl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse a `ws://` or `wss://` URL into host, effective port, request-target, and Host header.
+pub fn parse_ws_url(raw_url: str) -> Result<WsParsedUrl, str> {
+    let trimmed = raw_url.trim()
+    if trimmed.is_empty() || ws_has_ctl_or_space(trimmed) {
+        return .Err("invalid WebSocket URL")
+    }
+    let sep = try { trimmed.find("://")? }
+    let .Ok(sep_idx) = sep else {
+        return .Err("WebSocket URL missing scheme")
+    }
+    let scheme = crimson.core.ascii_lower(trimmed[0..sep_idx].clone())
+    if scheme != "ws" && scheme != "wss" {
+        return .Err("WebSocket URL must use ws:// or wss:// scheme")
+    }
+    let is_tls = scheme == "wss"
+    let default_port: u16 = if is_tls { 443u16 } else { 80u16 }
+    let rest = trimmed[sep_idx + 3u64..trimmed.len()].clone()
+
+    // Reject fragments per RFC 6455 §3
+    if find_byte_in(rest, 35u8).is_some() {
+        return .Err("WebSocket URL must not contain a fragment")
+    }
+
+    // Split authority and path/query
+    let auth_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0..auth_end].clone()
+    if authority.is_empty() {
+        return .Err("WebSocket URL missing host")
+    }
+    if find_byte_in(authority, 64u8).is_some() {
+        return .Err("WebSocket URL must not contain userinfo")
+    }
+
+    let target = if auth_end >= rest.len() {
+        "/"
+    } else if rest.byte(auth_end) == 63u8 {
+        "/${rest[auth_end..rest.len()]}"
+    } else {
+        rest[auth_end..rest.len()].clone()
+    }
+
+    let host = ""
+    let port = default_port
+    let has_explicit_port = false
+    if authority.starts_with("[") {
+        let .Some(close_br) = find_byte_in(authority, 93u8) else {
+            return .Err("unterminated IPv6 literal in WebSocket URL")
+        }
+        host = authority[1..close_br].clone()
+        if close_br + 1u64 < authority.len() {
+            if authority.byte(close_br + 1u64) != 58u8 {
+                return .Err("invalid authority after IPv6 literal")
+            }
+            let port_s = authority[close_br + 2u64..authority.len()].clone()
+            let parsed: Option<u64> = try { std.num.parse_u64(port_s)? }
+            let .Some(pv) = parsed else {
+                return .Err("invalid port in WebSocket URL")
+            }
+            if pv == 0u64 || pv > 65535u64 {
+                return .Err("port out of range in WebSocket URL")
+            }
+            port = pv.to_u16()
+            has_explicit_port = true
+        }
+    } else if find_byte_in(authority, 58u8) is .Some(ci) {
+        host = authority[0..ci].clone()
+        let port_s = authority[ci + 1u64..authority.len()].clone()
+        let parsed: Option<u64> = try { std.num.parse_u64(port_s)? }
+        let .Some(pv) = parsed else {
+            return .Err("invalid port in WebSocket URL")
+        }
+        if pv == 0u64 || pv > 65535u64 {
+            return .Err("port out of range in WebSocket URL")
+        }
+        port = pv.to_u16()
+        has_explicit_port = true
+    } else {
+        host = authority.clone()
+    }
+
+    if host.is_empty() {
+        return .Err("WebSocket URL missing host")
+    }
+    let host_header = if has_explicit_port && port != default_port {
+        if host.contains(":") { "[${host}]:${port}" } else { "${host}:${port}" }
+    } else if host.contains(":") {
+        "[${host}]"
+    } else {
+        host.clone()
+    }
+
+    .Ok(WsParsedUrl {
+        is_tls
+        host
+        port
+        target
+        host_header
+    })
+}
+
+priv fn ws_is_safe_header_str(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Build an RFC 6455 HTTP/1.1 client opening handshake request.
+pub fn ws_build_upgrade_request(
+    host_header: str
+    target: str
+    client_key: str
+    extra_headers: [HeaderPair]
+    protocol: Option<str>
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("GET ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+    out.push_str("Host: ")
+    out.push_str(host_header)
+    out.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+    out.push_str(client_key.trim())
+    out.push_str("\r\nSec-WebSocket-Version: 13\r\n")
+    if protocol is .Some(proto) {
+        let pt = proto.trim()
+        if !pt.is_empty() && ws_is_safe_header_str(pt) {
+            out.push_str("Sec-WebSocket-Protocol: ")
+            out.push_str(pt)
+            out.push_str("\r\n")
+        }
+    }
+    for i in 0..extra_headers.len() {
+        let hn = extra_headers[i].name.trim()
+        let hv = extra_headers[i].value.trim()
+        if !hn.is_empty() && ws_is_safe_header_str(hn) && ws_is_safe_header_str(hv) {
+            out.push_str(hn)
+            out.push_str(": ")
+            out.push_str(hv)
+            out.push_str("\r\n")
+        }
+    }
+    out.push_str("\r\n")
+    out.to_str() ?? ""
+}
+
+@derive(Eq, Show)
+pub struct WsHandshakeReply {
+    pub status: u16
+    pub selected_protocol: Option<str>
+    pub header_end: u64
+}
+
+priv fn ws_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n < 4u64 {
+        return .None
+    }
+    for i in 0..(n - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn ws_header_has_token(value: str, token_lower: str) -> bool {
+    for part in value.split(",") {
+        if crimson.core.ascii_lower(part.trim()) == token_lower {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse and validate an RFC 6455 HTTP/1.1 `101 Switching Protocols` server handshake response.
+/// Returns `.Ok(.None)` if more bytes are needed before `\r\n\r\n`.
+pub fn ws_parse_upgrade_response(raw: [u8], expected_client_key: str) -> Result<Option<WsHandshakeReply>, str> {
+    let .Some(header_end) = ws_find_crlfcrlf(raw) else {
+        if raw.len() > WS_MAX_HANDSHAKE_BYTES {
+            return .Err("WebSocket handshake response exceeds header size cap")
+        }
+        return .Ok(.None)
+    }
+    let head_res = try { std.text.from_utf8_slice(raw[0..header_end])? }
+    let .Ok(head_text) = head_res else {
+        return .Err("WebSocket handshake response is not valid UTF-8")
+    }
+    let lines = head_text.split("\r\n")
+    if lines.is_empty() {
+        return .Err("empty WebSocket handshake response")
+    }
+    let status_line = lines[0u64].trim()
+    if !status_line.starts_with("HTTP/1.1 ") && !status_line.starts_with("HTTP/1.0 ") {
+        return .Err("invalid HTTP status line in WebSocket handshake")
+    }
+    let after_ver = status_line[9..status_line.len()].trim()
+    let code_str = if find_byte_in(after_ver, 32u8) is .Some(sp) {
+        after_ver[0..sp].clone()
+    } else {
+        after_ver
+    }
+    let code_parsed: Option<u64> = try { std.num.parse_u64(code_str)? }
+    let .Some(code_u64) = code_parsed else {
+        return .Err("invalid HTTP status code in WebSocket handshake")
+    }
+    let status = code_u64.to_u16()
+    if status != 101u16 {
+        return .Err("WebSocket upgrade rejected with HTTP $status")
+    }
+
+    let has_upgrade_ws = false
+    let has_conn_upgrade = false
+    let accept_val = ""
+    let selected_proto: Option<str> = .None
+
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        let .Some(colon) = find_byte_in(line, 58u8) else {
+            return .Err("malformed header in WebSocket upgrade response")
+        }
+        let hname = crimson.core.ascii_lower(line[0..colon].trim())
+        let hval = line[colon + 1u64..line.len()].trim()
+        if hname == "upgrade" {
+            if crimson.core.ascii_lower(hval) == "websocket" {
+                has_upgrade_ws = true
+            }
+        } else if hname == "connection" {
+            if ws_header_has_token(hval, "upgrade") {
+                has_conn_upgrade = true
+            }
+        } else if hname == "sec-websocket-accept" {
+            accept_val = hval.clone()
+        } else if hname == "sec-websocket-protocol" {
+            if !hval.is_empty() {
+                selected_proto = .Some(hval.clone())
+            }
+        }
+    }
+
+    if !has_upgrade_ws {
+        return .Err("missing Upgrade: websocket header")
+    }
+    if !has_conn_upgrade {
+        return .Err("missing Connection: Upgrade header")
+    }
+    if accept_val.is_empty() || !ws_verify_accept_key(expected_client_key, accept_val) {
+        return .Err("Sec-WebSocket-Accept SHA-1 verification failed")
+    }
+
+    .Ok(.Some(WsHandshakeReply {
+        status
+        selected_protocol: selected_proto
+        header_end
+    }))
+}
+
+// ============================================================================
+// Pure RFC 6455 Binary Frame Codec & Fragmented Message Reassembler
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct WsWireFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub masked: bool
+    pub payload: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum WsFrameDecode {
+    Incomplete
+    Frame { frame: WsWireFrame, consumed: u64 }
+    Error(str)
+}
+
+@derive(Eq, Show)
+pub enum WsEvent {
+    Text(str)
+    Binary(Vec<u8>)
+    Ping(Vec<u8>)
+    Pong(Vec<u8>)
+    Close { code: u16, reason: str }
+}
+
+priv fn ws_is_valid_opcode(op: u8) -> bool {
+    op == WS_OP_CONTINUATION
+        || op == WS_OP_TEXT
+        || op == WS_OP_BINARY
+        || op == WS_OP_CLOSE
+        || op == WS_OP_PING
+        || op == WS_OP_PONG
+}
+
+/// Encode an RFC 6455 binary frame (7-bit, 16-bit `126`, or 64-bit `127` payload length) with
+/// optional 4-byte XOR client masking.
+pub fn ws_encode_frame(fin: bool, opcode: u8, payload: [u8], mask_key: Option<[u8; 4]>) -> Vec<u8> {
+    let plen = payload.len()
+    let header_len: u64 = 2u64
+        + (if plen <= 125u64 { 0u64 } else if plen <= 65535u64 { 2u64 } else { 8u64 })
+        + (if mask_key.is_some() { 4u64 } else { 0u64 })
+    let out: Vec<u8> = Vec.with_capacity<u8>(header_len + plen)
+
+    let b0 = (if fin { 0x80u8 } else { 0x00u8 }) | (opcode & 0x0Fu8)
+    out.push(b0)
+
+    let mask_bit: u8 = if mask_key.is_some() { 0x80u8 } else { 0x00u8 }
+    if plen <= 125u64 {
+        out.push(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push(mask_bit | 126u8)
+        out.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    } else {
+        out.push(mask_bit | 127u8)
+        out.push(((plen >> 56u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 48u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 40u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 32u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 24u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 16u64) & 0xFFu64).to_u8())
+        out.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    }
+
+    if mask_key is .Some(mk) {
+        out.push(mk[0u64])
+        out.push(mk[1u64])
+        out.push(mk[2u64])
+        out.push(mk[3u64])
+        for i in 0..plen {
+            out.push(payload[i] ^ mk[i & 3u64])
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+/// Encode a client-to-server RFC 6455 frame (always masked with 4-byte `mask_key`).
+pub fn ws_encode_client_frame(fin: bool, opcode: u8, payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+    ws_encode_frame(fin, opcode, payload, .Some(mask_key))
+}
+
+/// Encode an RFC 6455 §5.5.1 Close frame payload (`[code:u16 BE][reason UTF-8]`, max 125 bytes).
+pub fn ws_encode_close_payload(code: u16, reason: str) -> Vec<u8> {
+    let raw_reason = std.bytes.of_str(reason)
+    let max_reason = if raw_reason.len() > 123u64 { 123u64 } else { raw_reason.len() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(2u64 + max_reason)
+    out.push(((code >> 8u16) & 0xFFu16).to_u8())
+    out.push((code & 0xFFu16).to_u8())
+    if max_reason > 0u64 {
+        out.push_bytes(raw_reason.view_of()[0..max_reason])
+    }
+    out
+}
+
+/// Decode one RFC 6455 frame from `buf`, validating RSV bits, opcode, control-frame rules,
+/// masking direction (`expect_masked == false` for server frames, `true` for client frames),
+/// 7/16/64-bit payload lengths, and `max_payload` ceiling.
+pub fn ws_decode_frame(buf: [u8], expect_masked: bool, max_payload: u64) -> WsFrameDecode {
+    let n = buf.len()
+    if n < 2u64 {
+        return .Incomplete
+    }
+    let b0 = buf[0u64]
+    let b1 = buf[1u64]
+    if (b0 & 0x70u8) != 0u8 {
+        return .Error("non-zero reserved WebSocket frame bits")
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    if !ws_is_valid_opcode(opcode) {
+        return .Error("unknown WebSocket opcode $opcode")
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if masked != expect_masked {
+        if expect_masked {
+            return .Error("client WebSocket frame must be masked")
+        }
+        return .Error("server WebSocket frame must not be masked")
+    }
+    let is_control = (opcode & 0x08u8) != 0u8
+    if is_control && !fin {
+        return .Error("fragmented WebSocket control frame")
+    }
+
+    let len7 = (b1 & 0x7Fu8).to_u64()
+    let off: u64 = 2u64
+    let plen: u64 = len7
+    if len7 == 126u64 {
+        if n < 4u64 {
+            return .Incomplete
+        }
+        plen = (buf[2u64].to_u64() << 8u64) | buf[3u64].to_u64()
+        off = 4u64
+    } else if len7 == 127u64 {
+        if n < 10u64 {
+            return .Incomplete
+        }
+        if (buf[2u64] & 0x80u8) != 0u8 {
+            return .Error("64-bit WebSocket payload length has MSB set")
+        }
+        plen = (buf[2u64].to_u64() << 56u64)
+            | (buf[3u64].to_u64() << 48u64)
+            | (buf[4u64].to_u64() << 40u64)
+            | (buf[5u64].to_u64() << 32u64)
+            | (buf[6u64].to_u64() << 24u64)
+            | (buf[7u64].to_u64() << 16u64)
+            | (buf[8u64].to_u64() << 8u64)
+            | buf[9u64].to_u64()
+        off = 10u64
+    }
+
+    if is_control && plen > 125u64 {
+        return .Error("WebSocket control frame payload exceeds 125 bytes")
+    }
+    if plen > max_payload {
+        return .Error("WebSocket frame payload $plen exceeds limit $max_payload")
+    }
+
+    let mask_len: u64 = if masked { 4u64 } else { 0u64 }
+    let total = off + mask_len + plen
+    if n < total {
+        return .Incomplete
+    }
+
+    let payload: Vec<u8> = Vec.with_capacity<u8>(plen)
+    if masked {
+        let mk: [u8; 4] = [buf[off], buf[off + 1u64], buf[off + 2u64], buf[off + 3u64]]
+        let pstart = off + 4u64
+        for i in 0..plen {
+            payload.push(buf[pstart + i] ^ mk[i & 3u64])
+        }
+    } else if plen > 0u64 {
+        payload.push_bytes(buf[off..off + plen])
+    }
+
+    .Frame {
+        frame: WsWireFrame {
+            fin
+            opcode
+            masked
+            payload: move payload
+        }
+        consumed: total
+    }
+}
+
+/// Streaming RFC 6455 fragmented message reassembler handling continuation frames,
+/// interleaved control frames (`Ping`/`Pong`/`Close`), strict UTF-8 text validation,
+/// and `max_message_bytes` bounds.
+pub struct WsMessageAssembler {
+    priv active_opcode: u8
+    priv buf: Vec<u8>
+    pub max_message_bytes: u64
+}
+
+pub fn WsMessageAssembler.new(max_message_bytes: u64) -> WsMessageAssembler {
+    let cap = if max_message_bytes == 0u64 { WS_DEFAULT_MAX_MESSAGE_BYTES } else { max_message_bytes }
+    WsMessageAssembler {
+        active_opcode: 0u8
+        buf: []
+        max_message_bytes: cap
+    }
+}
+
+priv fn ws_parse_close_frame_payload(payload: [u8]) -> Result<(u16, str), str> {
+    if payload.is_empty() {
+        return .Ok((1005u16, ""))
+    }
+    if payload.len() == 1u64 {
+        return .Err("malformed 1-byte WebSocket close payload")
+    }
+    let code = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+    if payload.len() == 2u64 {
+        return .Ok((code, ""))
+    }
+    let reason_res = try { std.text.from_utf8_slice(payload[2..payload.len()])? }
+    match move reason_res {
+        .Ok(reason) => .Ok((code, reason))
+        .Err(_) => .Err("invalid UTF-8 in WebSocket close reason")
+    }
+}
+
+/// Feed a decoded `WsWireFrame` into the reassembler, yielding a completed `WsEvent` if ready.
+pub fn WsMessageAssembler.push_frame(
+    mut asm: WsMessageAssembler
+    move frame: WsWireFrame
+) -> Result<Option<WsEvent>, str> {
+    // Control frames may be interleaved at any point in a fragmented message (RFC 6455 §5.4).
+    if frame.opcode == WS_OP_PING {
+        return .Ok(.Some(.Ping(move frame.payload)))
+    }
+    if frame.opcode == WS_OP_PONG {
+        return .Ok(.Some(.Pong(move frame.payload)))
+    }
+    if frame.opcode == WS_OP_CLOSE {
+        let (code, reason) = match ws_parse_close_frame_payload(frame.payload.view_of()) {
+            .Ok(pair) => pair
+            .Err(err) => return .Err(err)
+        }
+        return .Ok(.Some(.Close { code, reason }))
+    }
+
+    if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+        if asm.active_opcode != 0u8 {
+            return .Err("interleaved data frame during active fragmented WebSocket message")
+        }
+        if frame.payload.len() > asm.max_message_bytes {
+            return .Err("WebSocket message exceeds max_message_bytes")
+        }
+        if frame.fin {
+            if frame.opcode == WS_OP_TEXT {
+                let text_res = try { std.text.from_utf8_slice(frame.payload.view_of())? }
+                match move text_res {
+                    .Ok(s) => return .Ok(.Some(.Text(s)))
+                    .Err(_) => return .Err("invalid UTF-8 in WebSocket text frame")
+                }
+            }
+            return .Ok(.Some(.Binary(move frame.payload)))
+        }
+        asm.active_opcode = frame.opcode
+        asm.buf = move frame.payload
+        return .Ok(.None)
+    }
+
+    if frame.opcode == WS_OP_CONTINUATION {
+        if asm.active_opcode == 0u8 {
+            return .Err("unexpected WebSocket continuation frame")
+        }
+        if asm.buf.len() + frame.payload.len() > asm.max_message_bytes {
+            asm.active_opcode = 0u8
+            asm.buf.clear()
+            return .Err("reassembled WebSocket message exceeds max_message_bytes")
+        }
+        asm.buf.push_bytes(frame.payload.view_of())
+        if !frame.fin {
+            return .Ok(.None)
+        }
+        let kind = asm.active_opcode
+        asm.active_opcode = 0u8
+        let assembled = std.mem.replace(mut asm.buf, [])
+        if kind == WS_OP_TEXT {
+            let text_res = try { std.text.from_utf8_slice(assembled.view_of())? }
+            match move text_res {
+                .Ok(s) => return .Ok(.Some(.Text(s)))
+                .Err(_) => return .Err("invalid UTF-8 in reassembled WebSocket text message")
+            }
+        }
+        return .Ok(.Some(.Binary(move assembled)))
+    }
+
+    .Err("unsupported WebSocket opcode ${frame.opcode}")
+}
+
+// ============================================================================
+// Live Network WebSocket Client (`ws://` over TCP + `wss://` over TLS)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct WsConnectOptions {
+    pub allow_private_ips: bool = false
+    pub timeout_ms: u64 = 10000u64
+    pub max_frame_bytes: u64 = WS_DEFAULT_MAX_FRAME_BYTES
+    pub max_message_bytes: u64 = WS_DEFAULT_MAX_MESSAGE_BYTES
+    pub auto_pong: bool = true
+}
+
+pub fn WsConnectOptions.default() -> WsConnectOptions {
+    WsConnectOptions {}
+}
+
+/// Live RFC 6455 WebSocket network client (`linear` so the underlying TCP/TLS socket is always
+/// explicitly closed via `.close(move ws, ...)` or `.abort(move ws)`).
+pub linear struct LiveWebSocketClient {
+    priv tcp_fd: Option<std.os.Fd>
+    priv tls_conn: Option<http.WsConn>
+    priv rx: Vec<u8>
+    priv rx_pos: u64
+    priv reasm: WsMessageAssembler
+    priv max_frame_bytes: u64
+    priv auto_pong: bool
+    priv timeout_ms: u64
+    priv is_tls_flag: bool
+    priv open: bool
+    priv selected_proto: Option<str>
+}
+
+pub fn LiveWebSocketClient.is_tls(ws: LiveWebSocketClient) -> bool {
+    ws.is_tls_flag
+}
+
+pub fn LiveWebSocketClient.is_open(ws: LiveWebSocketClient) -> bool {
+    ws.open
+}
+
+pub fn LiveWebSocketClient.selected_protocol(ws: LiveWebSocketClient) -> Option<str> {
+    if ws.selected_proto is .Some(p) { .Some(p.clone()) } else { .None }
+}
+
+priv fn ws_is_private_target(parsed: WsParsedUrl) -> bool {
+    let synth = if parsed.is_tls {
+        "https://${parsed.host_header}${parsed.target}"
+    } else {
+        "http://${parsed.host_header}${parsed.target}"
+    }
+    is_private_target(synth)
+}
+
+priv fn ws_resolve_socket_addrs(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
+    let lit = try { std.sys.SocketAddr.parse_ip(host, port)? }
+    if lit is .Ok(sa) {
+        return .Ok([sa])
+    }
+    let dns_res = try { std.sys.Dns.resolve(host)? }
+    match move dns_res {
+        .Err(err) => .Err("DNS lookup failed for ${host}: $err")
+        .Ok(ips) => {
+            let addrs: Vec<std.sys.SocketAddr> = []
+            for ip_s in ips {
+                if try { std.sys.SocketAddr.parse_ip(ip_s, port)? } is .Ok(sa) {
+                    addrs.push(sa)
+                }
+            }
+            if addrs.is_empty() {
+                return .Err("DNS returned no usable IP addresses for $host")
+            }
+            .Ok(move addrs)
+        }
+    }
+}
+
+priv fn ws_socket_addr_is_private(addr: std.sys.SocketAddr) -> bool {
+    let ip_txt = match addr {
+        .V4 { ip, .. } => ip.text()
+        .V6 { ip, .. } => "[${ip.text()}]"
+    }
+    is_private_target("http://${ip_txt}/")
+}
+
+priv fn ws_tcp_send_all(fd: std.os.Fd, bytes: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    if bytes.is_empty() {
+        return .Ok(())
+    }
+    let res = try { std.sys.Net.send(fd, bytes)? }
+    match move res {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err("WebSocket TCP send failed: $e")
+    }
+}
+
+priv fn ws_compact_rx(mut ws: LiveWebSocketClient) {
+    if ws.rx_pos == 0u64 {
+        return
+    }
+    let total = ws.rx.len()
+    if ws.rx_pos >= total {
+        ws.rx.clear()
+        ws.rx_pos = 0u64
+        return
+    }
+    let rem = total - ws.rx_pos
+    let fresh: Vec<u8> = Vec.with_capacity<u8>(rem)
+    fresh.push_bytes(ws.rx.view_of()[ws.rx_pos..total])
+    ws.rx = move fresh
+    ws.rx_pos = 0u64
+}
+
+/// Connect to a `ws://` WebSocket server directly over `std.sys.Net` TCP, performing the full
+/// RFC 6455 HTTP/1.1 Upgrade handshake and SHA-1 `Sec-WebSocket-Accept` verification.
+pub fn LiveWebSocketClient.connect_ws(
+    url: str
+    extra_headers: [HeaderPair]
+    protocol: Option<str>
+    options: WsConnectOptions
+) -> Result<LiveWebSocketClient, str> needs { std.sys.Net, std.sys.Dns, std.sys.Random } {
+    let parsed = match parse_ws_url(url) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if parsed.is_tls {
+        return .Err("use LiveWebSocketClient.connect for wss:// TLS connections")
+    }
+    if !options.allow_private_ips && ws_is_private_target(parsed) {
+        return .Err("Blocked private/SSRF WebSocket target: $url")
+    }
+
+    let addrs = match ws_resolve_socket_addrs(parsed.host, parsed.port) {
+        .Ok(a) => a
+        .Err(e) => return .Err(e)
+    }
+    if !options.allow_private_ips {
+        for a in addrs {
+            if ws_socket_addr_is_private(a) {
+                return .Err("Blocked private resolved IP for WebSocket target: $url")
+            }
+        }
+    }
+
+    let timeout_sec = (options.timeout_ms / 1000u64).to_i64()
+    let timeout_nsec = ((options.timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    let ts = std.os.Timespec {
+        sec: if timeout_sec == 0i64 && timeout_nsec == 0i64 { 10i64 } else { timeout_sec }
+        nsec: timeout_nsec
+    }
+
+    let conn_res = try { std.sys.Net.connect(addrs[0u64], .Some(ts))? }
+    let fd = match move conn_res {
+        .Ok(f) => f
+        .Err(e) => return .Err("WebSocket TCP connect failed: $e")
+    }
+
+    let client_key = match ws_generate_client_key() {
+        .Ok(k) => k
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(e)
+        }
+    }
+
+    let req_str = ws_build_upgrade_request(parsed.host_header, parsed.target, client_key, extra_headers, protocol)
+    let req_bytes = std.bytes.of_str(req_str)
+    if ws_tcp_send_all(fd, req_bytes.view_of()) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        return .Err(e)
+    }
+
+    let rx: Vec<u8> = []
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    let reply_opt: Option<WsHandshakeReply> = .None
+    while reply_opt.is_none() {
+        tmp.clear()
+        let rd = try { std.sys.Net.recv_upto(fd, mut tmp, 4096u64)? }
+        match move rd {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("WebSocket handshake recv failed: $e")
+            }
+            .Ok(nread) => {
+                if nread == 0u64 {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Err("EOF during WebSocket upgrade handshake")
+                }
+                rx.push_bytes(tmp.view_of())
+                match ws_parse_upgrade_response(rx.view_of(), client_key) {
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move fd)
+                        return .Err(err)
+                    }
+                    .Ok(.Some(rep)) => {
+                        reply_opt = .Some(move rep)
+                    }
+                    .Ok(.None) => ()
+                }
+            }
+        }
+    }
+
+    let .Some(reply) = reply_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("WebSocket handshake incomplete")
+    }
+
+    // Preserve any frame bytes that arrived immediately after `\r\n\r\n`.
+    let leftover: Vec<u8> = []
+    if reply.header_end < rx.len() {
+        leftover.push_bytes(rx.view_of()[reply.header_end..rx.len()])
+    }
+
+    .Ok(LiveWebSocketClient {
+        tcp_fd: .Some(move fd)
+        tls_conn: .None
+        rx: move leftover
+        rx_pos: 0u64
+        reasm: WsMessageAssembler.new(options.max_message_bytes)
+        max_frame_bytes: if options.max_frame_bytes == 0u64 { WS_DEFAULT_MAX_FRAME_BYTES } else { options.max_frame_bytes }
+        auto_pong: options.auto_pong
+        timeout_ms: if options.timeout_ms == 0u64 { 10000u64 } else { options.timeout_ms }
+        is_tls_flag: false
+        open: true
+        selected_proto: reply.selected_protocol
+    })
+}
+
+/// Connect to either a `ws://` (direct TCP) or `wss://` (TLS via `http.WsConn`) WebSocket endpoint.
+pub fn LiveWebSocketClient.connect(
+    url: str
+    extra_headers: [HeaderPair]
+    protocol: Option<str>
+    options: WsConnectOptions
+) -> Result<LiveWebSocketClient, str> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup
+} {
+    let parsed = match parse_ws_url(url) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if !options.allow_private_ips && ws_is_private_target(parsed) {
+        return .Err("Blocked private/SSRF WebSocket target: $url")
+    }
+    if !parsed.is_tls {
+        return LiveWebSocketClient.connect_ws(url, extra_headers, protocol, options)
+    }
+
+    // `wss://` over TLS via Blood's `http.WsConn` (`tls.io.Stream` + system trust roots).
+    let hdr_pairs: Vec<(str, str)> = []
+    for i in 0..extra_headers.len() {
+        hdr_pairs.push((extra_headers[i].name.clone(), extra_headers[i].value.clone()))
+    }
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: false
+        allow_private_ips: options.allow_private_ips
+        connect_timeout_ms: if options.timeout_ms == 0u64 { 10000u64 } else { options.timeout_ms }
+        client: http.WsClientConfig {
+            max_frame_bytes: if options.max_frame_bytes == 0u64 { WS_DEFAULT_MAX_FRAME_BYTES } else { options.max_frame_bytes }
+            max_message_bytes: if options.max_message_bytes == 0u64 { WS_DEFAULT_MAX_MESSAGE_BYTES } else { options.max_message_bytes }
+            max_header_bytes: WS_MAX_HANDSHAKE_BYTES
+            auto_pong: options.auto_pong
+        }
+    }
+    let conn_res = try { http.WsConn.connect(url, hdr_pairs.view_of(), protocol, dial_cfg)? }
+    match move conn_res {
+        .Err(e) => .Err("TLS WebSocket connect failed: $e")
+        .Ok(conn) => {
+            let sel = conn.protocol_cloned()
+            .Ok(LiveWebSocketClient {
+                tcp_fd: .None
+                tls_conn: .Some(move conn)
+                rx: []
+                rx_pos: 0u64
+                reasm: WsMessageAssembler.new(options.max_message_bytes)
+                max_frame_bytes: if options.max_frame_bytes == 0u64 { WS_DEFAULT_MAX_FRAME_BYTES } else { options.max_frame_bytes }
+                auto_pong: options.auto_pong
+                timeout_ms: if options.timeout_ms == 0u64 { 10000u64 } else { options.timeout_ms }
+                is_tls_flag: true
+                open: true
+                selected_proto: sel
+            })
+        }
+    }
+}
+
+priv fn ws_deadline_ns(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let eff = if timeout_ms == 0u64 { 10000u64 } else { timeout_ms }
+    now + eff * 1_000_000u64
+}
+
+priv fn ws_restore_tls_conn(
+    mut ws: LiveWebSocketClient
+    move c: http.WsConn
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move std.mem.replace(mut ws.tls_conn, .Some(move c)) {
+        .None => ()
+        .Some(old) => old.abort()
+    }
+}
+
+priv fn ws_send_plain_frame(
+    mut ws: LiveWebSocketClient
+    opcode: u8
+    payload: [u8]
+) -> Result<(), str> needs { std.sys.Net, std.sys.Random } {
+    if !ws.open {
+        return .Err("WebSocket is closed")
+    }
+    let mask = match ws_random_mask() {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let wire = ws_encode_client_frame(true, opcode, payload, mask)
+    if ws.tcp_fd is .Some(fd) {
+        return ws_tcp_send_all(fd, wire.view_of())
+    }
+    .Err("WebSocket TCP transport unavailable")
+}
+
+/// Send a masked RFC 6455 UTF-8 text message frame.
+pub fn LiveWebSocketClient.send_text(
+    mut ws: LiveWebSocketClient
+    text: str
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !ws.open {
+        return .Err("WebSocket is closed")
+    }
+    if ws.is_tls_flag {
+        match move std.mem.replace(mut ws.tls_conn, .None) {
+            .Some(c) => {
+                let dl = ws_deadline_ns(ws.timeout_ms)
+                let res = try { c.send_text(text, dl)? }
+                ws_restore_tls_conn(mut ws, move c)
+                return match move res {
+                    .Ok(()) => .Ok(())
+                    .Err(e) => .Err("TLS WebSocket send_text failed: $e")
+                }
+            }
+            .None => return .Err("TLS WebSocket transport unavailable")
+        }
+    }
+    let raw = std.bytes.of_str(text)
+    ws_send_plain_frame(mut ws, WS_OP_TEXT, raw.view_of())
+}
+
+/// Send a masked RFC 6455 binary message frame.
+pub fn LiveWebSocketClient.send_binary(
+    mut ws: LiveWebSocketClient
+    data: [u8]
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !ws.open {
+        return .Err("WebSocket is closed")
+    }
+    if ws.is_tls_flag {
+        match move std.mem.replace(mut ws.tls_conn, .None) {
+            .Some(c) => {
+                let dl = ws_deadline_ns(ws.timeout_ms)
+                let res = try { c.send_binary(data, dl)? }
+                ws_restore_tls_conn(mut ws, move c)
+                return match move res {
+                    .Ok(()) => .Ok(())
+                    .Err(e) => .Err("TLS WebSocket send_binary failed: $e")
+                }
+            }
+            .None => return .Err("TLS WebSocket transport unavailable")
+        }
+    }
+    ws_send_plain_frame(mut ws, WS_OP_BINARY, data)
+}
+
+/// Send a masked RFC 6455 Ping control frame (payload <= 125 bytes).
+pub fn LiveWebSocketClient.send_ping(
+    mut ws: LiveWebSocketClient
+    payload: [u8]
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !ws.open {
+        return .Err("WebSocket is closed")
+    }
+    if payload.len() > 125u64 {
+        return .Err("WebSocket ping payload exceeds 125 bytes")
+    }
+    if ws.is_tls_flag {
+        match move std.mem.replace(mut ws.tls_conn, .None) {
+            .Some(c) => {
+                let dl = ws_deadline_ns(ws.timeout_ms)
+                let res = try { c.send_ping(payload, dl)? }
+                ws_restore_tls_conn(mut ws, move c)
+                return match move res {
+                    .Ok(()) => .Ok(())
+                    .Err(e) => .Err("TLS WebSocket send_ping failed: $e")
+                }
+            }
+            .None => return .Err("TLS WebSocket transport unavailable")
+        }
+    }
+    ws_send_plain_frame(mut ws, WS_OP_PING, payload)
+}
+
+/// Send a masked RFC 6455 Pong control frame (payload <= 125 bytes).
+pub fn LiveWebSocketClient.send_pong(
+    mut ws: LiveWebSocketClient
+    payload: [u8]
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !ws.open {
+        return .Err("WebSocket is closed")
+    }
+    if payload.len() > 125u64 {
+        return .Err("WebSocket pong payload exceeds 125 bytes")
+    }
+    if ws.is_tls_flag {
+        match move std.mem.replace(mut ws.tls_conn, .None) {
+            .Some(c) => {
+                let dl = ws_deadline_ns(ws.timeout_ms)
+                let res = try { c.send_pong(payload, dl)? }
+                ws_restore_tls_conn(mut ws, move c)
+                return match move res {
+                    .Ok(()) => .Ok(())
+                    .Err(e) => .Err("TLS WebSocket send_pong failed: $e")
+                }
+            }
+            .None => return .Err("TLS WebSocket transport unavailable")
+        }
+    }
+    ws_send_plain_frame(mut ws, WS_OP_PONG, payload)
+}
+
+/// Receive the next decoded RFC 6455 WebSocket event (assembling fragmented messages and
+/// auto-replying to server `Ping` frames with `Pong` when `auto_pong` is enabled).
+pub fn LiveWebSocketClient.recv_event(
+    mut ws: LiveWebSocketClient
+) -> Result<Option<WsEvent>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if !ws.open {
+        return .Ok(.None)
+    }
+
+    if ws.is_tls_flag {
+        loop {
+            let dl = ws_deadline_ns(ws.timeout_ms)
+            let res = match move std.mem.replace(mut ws.tls_conn, .None) {
+                .Some(c) => {
+                    let r = try { c.next_event(dl)? }
+                    ws_restore_tls_conn(mut ws, move c)
+                    r
+                }
+                .None => return .Err("TLS WebSocket transport unavailable")
+            }
+            match move res {
+                .Err(e) => return .Err("TLS WebSocket recv failed: $e")
+                .Ok(.None) => return .Ok(.None)
+                .Ok(.Some(ev)) => {
+                    match move ev {
+                        .Opened { .. } => continue
+                        .Message(.Text(s)) => return .Ok(.Some(.Text(s)))
+                        .Message(.Binary(b)) => return .Ok(.Some(.Binary(move b)))
+                        .Ping(p) => return .Ok(.Some(.Ping(move p)))
+                        .Pong(p) => return .Ok(.Some(.Pong(move p)))
+                        .Closed(.Clean(.Status { code, reason })) => {
+                            ws.open = false
+                            return .Ok(.Some(.Close { code, reason }))
+                        }
+                        .Closed(.Clean(.NoStatus)) => {
+                            ws.open = false
+                            return .Ok(.Some(.Close { code: 1005u16, reason: "" }))
+                        }
+                        .Closed(.Abnormal) => {
+                            ws.open = false
+                            return .Ok(.Some(.Close { code: 1006u16, reason: "abnormal closure" }))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let tmp = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        if ws.rx_pos < ws.rx.len() {
+            let unread = ws.rx.view_of()[ws.rx_pos..ws.rx.len()]
+            match ws_decode_frame(unread, false, ws.max_frame_bytes) {
+                .Error(err) => {
+                    ws.open = false
+                    return .Err(err)
+                }
+                .Frame { frame, consumed } => {
+                    ws.rx_pos += consumed
+                    if ws.rx_pos >= ws.rx.len() || ws.rx_pos >= 4096u64 {
+                        ws_compact_rx(mut ws)
+                    }
+                    match ws.reasm.push_frame(move frame) {
+                        .Err(err) => {
+                            ws.open = false
+                            return .Err(err)
+                        }
+                        .Ok(.None) => continue
+                        .Ok(.Some(ev)) => {
+                            if ev is .Ping(ping_payload) && ws.auto_pong {
+                                let _ = ws_send_plain_frame(mut ws, WS_OP_PONG, ping_payload.view_of())
+                            }
+                            if ev is .Close { .. } {
+                                ws.open = false
+                            }
+                            return .Ok(.Some(move ev))
+                        }
+                    }
+                }
+                .Incomplete => ()
+            }
+        }
+
+        tmp.clear()
+        let rd_res = if ws.tcp_fd is .Some(fd) {
+            try { std.sys.Net.recv_upto(fd, mut tmp, 4096u64)? }
+        } else {
+            return .Err("WebSocket TCP transport unavailable")
+        }
+        match move rd_res {
+            .Err(e) => {
+                ws.open = false
+                return .Err("WebSocket TCP recv failed: $e")
+            }
+            .Ok(nread) => {
+                if nread == 0u64 {
+                    ws.open = false
+                    return .Ok(.None)
+                }
+                ws.rx.push_bytes(tmp.view_of())
+            }
+        }
+    }
+}
+
+/// Send an RFC 6455 Close frame and cleanly close the underlying TCP or TLS connection.
+pub fn LiveWebSocketClient.close(
+    move ws: LiveWebSocketClient
+    code: u16
+    reason: str
+) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let LiveWebSocketClient { tcp_fd, tls_conn, open, timeout_ms, .. } = ws
+    let send_err: Option<str> = .None
+
+    match move tcp_fd {
+        .Some(fd) => {
+            if open {
+                let close_payload = ws_encode_close_payload(code, reason)
+                if ws_random_mask() is .Ok(mk) {
+                    let wire = ws_encode_client_frame(true, WS_OP_CLOSE, close_payload.view_of(), mk)
+                    if ws_tcp_send_all(fd, wire.view_of()) is .Err(e) {
+                        send_err = .Some(e)
+                    }
+                }
+            }
+            std.sys.Net.close_quiet(move fd)
+        }
+        .None => ()
+    }
+
+    match move tls_conn {
+        .Some(c) => {
+            let ws_close = try { http.WsClose.try_new(code, reason)? }
+            let close_arg = match move ws_close {
+                .Ok(cl) => cl
+                .Err(_) => http.WsClose.normal()
+            }
+            c.close(close_arg, timeout_ms)
+        }
+        .None => ()
+    }
+
+    if send_err is .Some(e) {
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+/// Immediately tear down the WebSocket socket without sending a Close frame.
+pub fn LiveWebSocketClient.abort(
+    move ws: LiveWebSocketClient
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let LiveWebSocketClient { tcp_fd, tls_conn, .. } = ws
+    match move tcp_fd {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+    match move tls_conn {
+        .Some(c) => c.abort()
+        .None => ()
+    }
+}

@@ -7,6 +7,9 @@ namespace crimson.gpu
 pub const MAX_WORKGROUPS_PER_DIM: u32 = 65535u32
 pub const MAX_BIND_GROUPS: u32 = 4u32
 pub const MAX_VERTEX_SLOTS: u32 = 8u32
+pub const MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT: u64 = 256u64
+pub const MAX_UNIFORM_BUFFER_BINDING_SIZE: u64 = 65536u64
+pub const MAX_VERTEX_BUFFER_STRIDE: u32 = 2048u32
 
 pub const BUF_USAGE_VERTEX: u32 = 1u32
 pub const BUF_USAGE_INDEX: u32 = 2u32
@@ -145,6 +148,13 @@ pub enum GpuBindGroupEntry {
     Buffer { binding: u32, buffer_id: u32, offset: u64, size: u64 }
     Texture { binding: u32, texture_id: u32 }
     Sampler { binding: u32, sampler_id: u32 }
+}
+
+/// Bind group descriptor pairing a `bind_group_id` with its validated uniform/storage/texture entries.
+pub struct GpuBindGroupDesc {
+    pub id: u32 = 0u32
+    pub label: str = ""
+    pub entries: Vec<GpuBindGroupEntry> = []
 }
 
 /// Portable WebGPU command-buffer instruction set.
@@ -523,4 +533,194 @@ pub fn validate_command_buffer(
     }
 
     .Ok(summary)
+}
+
+priv fn push_f32_le_bytes(mut out: Vec<u8>, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Pack a `Mat4` into a 64-byte WGSL column-major little-endian uniform buffer payload.
+pub fn GpuCommandEncoder.encode_uniform_mat4_bytes(m: Mat4) -> Vec<u8> {
+    let arr = m.to_col_major_array()
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
+    for i in 0..16u64 {
+        push_f32_le_bytes(mut out, arr[i])
+    }
+    out
+}
+
+/// Pack standard compositor per-layer frame uniforms (80 bytes, 16-byte std140 aligned):
+/// column-major `Mat4` (64 bytes) + `[opacity, viewport_w, viewport_h, time_sec]` (16 bytes).
+pub fn GpuCommandEncoder.encode_frame_uniforms(
+    transform: Mat4
+    opacity: f32
+    viewport_w: f32
+    viewport_h: f32
+    time_sec: f32
+) -> Vec<u8> {
+    let out = GpuCommandEncoder.encode_uniform_mat4_bytes(transform)
+    push_f32_le_bytes(mut out, crimson.core.clamp_f32(opacity, 0.0, 1.0))
+    push_f32_le_bytes(mut out, viewport_w)
+    push_f32_le_bytes(mut out, viewport_h)
+    push_f32_le_bytes(mut out, time_sec)
+    out
+}
+
+/// Validate a WebGPU `GpuRenderPipelineDesc` against shader entry-point, color-target format,
+/// and vertex-stride alignment/limit rules.
+pub fn validate_render_pipeline_desc(desc: GpuRenderPipelineDesc) -> Result<(), str> {
+    if desc.id == 0u32 {
+        return .Err("RenderPipelineDesc id must be non-zero")
+    }
+    if desc.vertex_entry.trim().is_empty() {
+        return .Err("RenderPipelineDesc vertex_entry must not be empty")
+    }
+    if desc.fragment_entry.trim().is_empty() {
+        return .Err("RenderPipelineDesc fragment_entry must not be empty")
+    }
+    if desc.target_format is .Depth24Plus {
+        return .Err("RenderPipelineDesc target_format cannot be Depth24Plus for color attachment")
+    }
+    if desc.vertex_stride > MAX_VERTEX_BUFFER_STRIDE {
+        return .Err("RenderPipelineDesc vertex_stride exceeds WebGPU maxVertexBufferArrayStride (2048)")
+    }
+    if (desc.vertex_stride % 4u32) != 0u32 {
+        return .Err("RenderPipelineDesc vertex_stride must be a multiple of 4 bytes")
+    }
+    .Ok(())
+}
+
+/// Validate a WebGPU uniform buffer binding against `UNIFORM` usage, 256-byte offset alignment,
+/// max binding size (65536 bytes), and overflow-safe buffer bounds.
+pub fn validate_uniform_buffer_binding(buf: GpuBufferDesc, offset: u64, size: u64) -> Result<(), str> {
+    if !buf.usage.contains(GpuBufferUsage.uniform()) {
+        return .Err("Uniform buffer binding missing UNIFORM usage flag")
+    }
+    if (offset % MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT) != 0u64 {
+        return .Err("Uniform buffer binding offset must be 256-byte aligned")
+    }
+    if size == 0u64 {
+        return .Err("Uniform buffer binding size must be greater than zero")
+    }
+    if size > MAX_UNIFORM_BUFFER_BINDING_SIZE {
+        return .Err("Uniform buffer binding size exceeds WebGPU maxUniformBufferBindingSize (65536)")
+    }
+    if offset > buf.size_bytes || size > buf.size_bytes - offset {
+        return .Err("Uniform buffer binding range exceeds buffer bounds")
+    }
+    .Ok(())
+}
+
+priv fn find_texture_desc(textures: Vec<GpuTextureDesc>, id: u32) -> Option<GpuTextureDesc> {
+    for t in textures {
+        if t.id == id { return .Some(t) }
+    }
+    .None
+}
+
+priv fn has_bind_group_id(bind_groups: Vec<GpuBindGroupDesc>, id: u32) -> bool {
+    for bg in bind_groups {
+        if bg.id == id { break true }
+    } else {
+        false
+    }
+}
+
+priv fn bind_group_entry_binding(entry: GpuBindGroupEntry) -> u32 {
+    match entry {
+        .Buffer { binding, .. } => binding
+        .Texture { binding, .. } => binding
+        .Sampler { binding, .. } => binding
+    }
+}
+
+/// Validate a `GpuBindGroupDesc` against declared `buffers` and `textures`, enforcing unique binding
+/// slots, uniform/storage usage flags, alignment, and non-empty texture dimensions.
+pub fn validate_bind_group_desc(
+    bg: GpuBindGroupDesc
+    buffers: Vec<GpuBufferDesc>
+    textures: Vec<GpuTextureDesc>
+) -> Result<(), str> {
+    if bg.id == 0u32 {
+        return .Err("BindGroupDesc id must be non-zero")
+    }
+    let n = bg.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        let bi = bind_group_entry_binding(bg.entries[i])
+        let j = i + 1u64
+        while j < n {
+            if bind_group_entry_binding(bg.entries[j]) == bi {
+                return .Err("BindGroupDesc contains duplicate binding index")
+            }
+            j += 1u64
+        }
+        match bg.entries[i] {
+            .Buffer { buffer_id, offset, size, .. } => {
+                let .Some(buf) = find_buffer_desc(buffers, buffer_id) else {
+                    return .Err("BindGroup buffer entry references unknown buffer id")
+                }
+                if buf.usage.contains(GpuBufferUsage.storage()) && !buf.usage.contains(GpuBufferUsage.uniform()) {
+                    if (offset % 4u64) != 0u64 || size == 0u64 || offset > buf.size_bytes || size > buf.size_bytes - offset {
+                        return .Err("BindGroup storage buffer entry alignment or bounds invalid")
+                    }
+                } else {
+                    validate_uniform_buffer_binding(buf, offset, size)?
+                }
+            }
+            .Texture { texture_id, .. } => {
+                let .Some(tex) = find_texture_desc(textures, texture_id) else {
+                    return .Err("BindGroup texture entry references unknown texture id")
+                }
+                if tex.width == 0u32 || tex.height == 0u32 {
+                    return .Err("BindGroup texture entry has zero width or height")
+                }
+            }
+            .Sampler { .. } => {}
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+/// Full WebGPU submission validator checking render pipeline descriptors, uniform/texture bind groups,
+/// render-pass color targets, and all command-buffer pass/draw/copy invariants.
+pub fn validate_command_buffer_full(
+    cmd_buf: GpuCommandBuffer
+    buffers: Vec<GpuBufferDesc>
+    textures: Vec<GpuTextureDesc>
+    bind_groups: Vec<GpuBindGroupDesc>
+    pipelines: GpuPipelineSet
+) -> Result<GpuValidationSummary, str> {
+    for rp in pipelines.render {
+        validate_render_pipeline_desc(rp)?
+    }
+    for bg in bind_groups {
+        validate_bind_group_desc(bg, buffers, textures)?
+    }
+    for cmd in cmd_buf.commands {
+        match cmd {
+            .SetBindGroup { bind_group_id, .. } => {
+                if !has_bind_group_id(bind_groups, bind_group_id) {
+                    return .Err("SetBindGroup references unknown bind group id")
+                }
+            }
+            .BeginRenderPass { target_texture_id, .. } => {
+                if !textures.is_empty() {
+                    let .Some(tex) = find_texture_desc(textures, target_texture_id) else {
+                        return .Err("BeginRenderPass references unknown target texture id")
+                    }
+                    if tex.format is .Depth24Plus || tex.width == 0u32 || tex.height == 0u32 {
+                        return .Err("BeginRenderPass target texture is not a valid color attachment")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    validate_command_buffer(cmd_buf, buffers, pipelines)
 }

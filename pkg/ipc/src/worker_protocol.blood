@@ -1,0 +1,748 @@
+/// Multi-Process Renderer Worker Binary IPC Codec (`crimson.ipc`).
+/// Wire format over stdin/stdout pipes:
+///   `[magic:u32 LE ("CRW1")][payload_len:u32 LE][crc32:u32 LE][kind:u8][tag:u8][fields...]`
+/// - Strict 16 MB frame cap (`WORKER_MAX_FRAME_BYTES`).
+/// - IEEE 802.3 CRC32 integrity verification over `[kind || tag || fields...]`.
+/// - Role-based privilege validation ensuring sandboxed Workers can only emit `WorkerResponse`
+///   and never forge `WorkerRequest` control frames.
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.ipc
+
+pub const WORKER_PACKET_MAGIC: u32 = 0x43525731u32
+pub const WORKER_PACKET_HEADER_BYTES: u64 = 12u64
+pub const WORKER_MAX_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const WORKER_MAX_STRING_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const WORKER_MAX_VIEWPORT_DIM: u32 = 16384u32
+
+priv const WORKER_KIND_REQUEST: u8 = 1u8
+priv const WORKER_KIND_RESPONSE: u8 = 2u8
+priv const WORKER_COMPACT_THRESHOLD: u64 = 4096u64
+
+@derive(Copy, Eq, Show)
+pub enum WorkerRole {
+    Broker
+    Worker
+}
+
+@derive(Show)
+pub enum WorkerRequest {
+    Ping(u64)
+    Navigate { url: str, html: str, css: str, viewport_w: u32, viewport_h: u32, dpr: f32 }
+    EvalJs { expr: str }
+    RenderPng { width: u32, height: u32 }
+    ExtractMarkdown
+    Shutdown
+}
+
+impl std.Eq for WorkerRequest {
+    fn eq(a: WorkerRequest, b: WorkerRequest) -> bool {
+        match (a, b) {
+            (.Ping(x), .Ping(y)) => x == y
+            (
+                .Navigate { url: u1, html: h1, css: c1, viewport_w: w1, viewport_h: vh1, dpr: d1 },
+                .Navigate { url: u2, html: h2, css: c2, viewport_w: w2, viewport_h: vh2, dpr: d2 },
+            ) => u1 == u2
+                && h1 == h2
+                && c1 == c2
+                && w1 == w2
+                && vh1 == vh2
+                && std.f32.to_bits(d1) == std.f32.to_bits(d2)
+            (.EvalJs { expr: e1 }, .EvalJs { expr: e2 }) => e1 == e2
+            (.RenderPng { width: w1, height: h1 }, .RenderPng { width: w2, height: h2 }) => w1 == w2 && h1 == h2
+            (.ExtractMarkdown, .ExtractMarkdown) => true
+            (.Shutdown, .Shutdown) => true
+            _ => false
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum WorkerResponse {
+    Pong(u64)
+    Navigated { title: str, node_count: u32, box_count: u32, elapsed_us: u64 }
+    JsResult { value: str, is_error: bool }
+    Rendered { width: u32, height: u32, byte_len: u64, hash_hex: str }
+    Markdown { text: str }
+    Error { code: u32, message: str }
+    AckShutdown
+}
+
+@derive(Eq, Show)
+pub enum WorkerPacket {
+    Request(WorkerRequest)
+    Response(WorkerResponse)
+}
+
+@derive(Eq, Show)
+pub enum WorkerDecodeStatus {
+    NeedMore
+    Packet { packet: WorkerPacket, consumed: u64 }
+    Error(str)
+}
+
+/// Wire tag byte identifying a `WorkerRequest` variant.
+pub fn WorkerRequest.tag(req: WorkerRequest) -> u8 {
+    match req {
+        .Ping(_) => 1u8
+        .Navigate { .. } => 2u8
+        .EvalJs { .. } => 3u8
+        .RenderPng { .. } => 4u8
+        .ExtractMarkdown => 5u8
+        .Shutdown => 6u8
+    }
+}
+
+/// Wire tag byte identifying a `WorkerResponse` variant.
+pub fn WorkerResponse.tag(resp: WorkerResponse) -> u8 {
+    match resp {
+        .Pong(_) => 1u8
+        .Navigated { .. } => 2u8
+        .JsResult { .. } => 3u8
+        .Rendered { .. } => 4u8
+        .Markdown { .. } => 5u8
+        .Error { .. } => 6u8
+        .AckShutdown => 7u8
+    }
+}
+
+/// Validate that `sender` (`Broker` or `Worker`) is permitted to send `packet` and that
+/// dimensions/fields stay within safe anti-DoS ceilings.
+pub fn validate_worker_packet_privilege(sender: WorkerRole, packet: WorkerPacket) -> Result<(), str> {
+    match sender {
+        .Broker => {
+            match packet {
+                .Response(_) => .Err("role violation: Broker cannot emit WorkerResponse")
+                .Request(req) => {
+                    match req {
+                        .Navigate { url, html, css, viewport_w, viewport_h, dpr } => {
+                            if viewport_w == 0u32 || viewport_w > WORKER_MAX_VIEWPORT_DIM
+                                || viewport_h == 0u32 || viewport_h > WORKER_MAX_VIEWPORT_DIM
+                            {
+                                return .Err("invalid Navigate viewport dimensions")
+                            }
+                            if !std.f32.is_finite(dpr) || dpr <= 0.0f32 || dpr > 16.0f32 {
+                                return .Err("invalid Navigate device pixel ratio")
+                            }
+                            if url.len() > WORKER_MAX_STRING_BYTES
+                                || html.len() > WORKER_MAX_STRING_BYTES
+                                || css.len() > WORKER_MAX_STRING_BYTES
+                            {
+                                return .Err("Navigate string payload exceeds max cap")
+                            }
+                            .Ok(())
+                        }
+                        .EvalJs { expr } => {
+                            if expr.len() > WORKER_MAX_STRING_BYTES {
+                                return .Err("EvalJs expression exceeds max cap")
+                            }
+                            .Ok(())
+                        }
+                        .RenderPng { width, height } => {
+                            if width == 0u32 || width > WORKER_MAX_VIEWPORT_DIM
+                                || height == 0u32 || height > WORKER_MAX_VIEWPORT_DIM
+                            {
+                                return .Err("invalid RenderPng dimensions")
+                            }
+                            .Ok(())
+                        }
+                        .Ping(_) | .ExtractMarkdown | .Shutdown => .Ok(())
+                    }
+                }
+            }
+        }
+        .Worker => {
+            match packet {
+                .Request(_) => .Err("privilege escalation: sandboxed Worker cannot send WorkerRequest")
+                .Response(resp) => {
+                    match resp {
+                        .Rendered { width, height, byte_len, hash_hex } => {
+                            if width > WORKER_MAX_VIEWPORT_DIM || height > WORKER_MAX_VIEWPORT_DIM {
+                                return .Err("Worker Rendered dimensions exceed safe limit")
+                            }
+                            if byte_len > WORKER_MAX_FRAME_BYTES {
+                                return .Err("Worker Rendered byte_len exceeds 16 MB cap")
+                            }
+                            if hash_hex.len() > 128u64 {
+                                return .Err("Worker Rendered hash_hex exceeds max length")
+                            }
+                            .Ok(())
+                        }
+                        .Markdown { text } => {
+                            if text.len() > WORKER_MAX_STRING_BYTES {
+                                return .Err("Worker Markdown text exceeds max cap")
+                            }
+                            .Ok(())
+                        }
+                        .JsResult { value, .. } => {
+                            if value.len() > WORKER_MAX_STRING_BYTES {
+                                return .Err("Worker JsResult exceeds max cap")
+                            }
+                            .Ok(())
+                        }
+                        .Error { message, .. } => {
+                            if message.len() > WORKER_MAX_STRING_BYTES {
+                                return .Err("Worker Error message exceeds max cap")
+                            }
+                            .Ok(())
+                        }
+                        .Navigated { title, .. } => {
+                            if title.len() > WORKER_MAX_STRING_BYTES {
+                                return .Err("Worker Navigated title exceeds max cap")
+                            }
+                            .Ok(())
+                        }
+                        .Pong(_) | .AckShutdown => .Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn encode_worker_request_payload(req: WorkerRequest) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(WORKER_KIND_REQUEST)
+    match req {
+        .Ping(nonce) => {
+            body.push(1u8)
+            push_u64_le(mut body, nonce)
+        }
+        .Navigate { url, html, css, viewport_w, viewport_h, dpr } => {
+            body.push(2u8)
+            push_str_lp(mut body, url)
+            push_str_lp(mut body, html)
+            push_str_lp(mut body, css)
+            push_u32_le(mut body, viewport_w)
+            push_u32_le(mut body, viewport_h)
+            push_u32_le(mut body, std.f32.to_bits(dpr))
+        }
+        .EvalJs { expr } => {
+            body.push(3u8)
+            push_str_lp(mut body, expr)
+        }
+        .RenderPng { width, height } => {
+            body.push(4u8)
+            push_u32_le(mut body, width)
+            push_u32_le(mut body, height)
+        }
+        .ExtractMarkdown => {
+            body.push(5u8)
+        }
+        .Shutdown => {
+            body.push(6u8)
+        }
+    }
+    body
+}
+
+priv fn encode_worker_response_payload(resp: WorkerResponse) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push(WORKER_KIND_RESPONSE)
+    match resp {
+        .Pong(nonce) => {
+            body.push(1u8)
+            push_u64_le(mut body, nonce)
+        }
+        .Navigated { title, node_count, box_count, elapsed_us } => {
+            body.push(2u8)
+            push_str_lp(mut body, title)
+            push_u32_le(mut body, node_count)
+            push_u32_le(mut body, box_count)
+            push_u64_le(mut body, elapsed_us)
+        }
+        .JsResult { value, is_error } => {
+            body.push(3u8)
+            push_str_lp(mut body, value)
+            body.push(if is_error { 1u8 } else { 0u8 })
+        }
+        .Rendered { width, height, byte_len, hash_hex } => {
+            body.push(4u8)
+            push_u32_le(mut body, width)
+            push_u32_le(mut body, height)
+            push_u64_le(mut body, byte_len)
+            push_str_lp(mut body, hash_hex)
+        }
+        .Markdown { text } => {
+            body.push(5u8)
+            push_str_lp(mut body, text)
+        }
+        .Error { code, message } => {
+            body.push(6u8)
+            push_u32_le(mut body, code)
+            push_str_lp(mut body, message)
+        }
+        .AckShutdown => {
+            body.push(7u8)
+        }
+    }
+    body
+}
+
+priv fn frame_worker_payload(payload: [u8]) -> Vec<u8> {
+    let crc = crc32_ieee(payload)
+    let out: Vec<u8> = Vec.with_capacity<u8>(WORKER_PACKET_HEADER_BYTES + payload.len())
+    push_u32_le(mut out, WORKER_PACKET_MAGIC)
+    push_u32_le(mut out, payload.len().to_u32())
+    push_u32_le(mut out, crc)
+    out.push_bytes(payload)
+    out
+}
+
+/// Encode a `WorkerPacket` into a length-prefixed, CRC32-verified binary frame:
+/// `[magic:u32 LE ("CRW1")][payload_len:u32 LE][crc32:u32 LE][payload...]`.
+pub fn encode_worker_packet(packet: WorkerPacket) -> Vec<u8> {
+    match packet {
+        .Request(req) => encode_worker_request(req)
+        .Response(resp) => encode_worker_response(resp)
+    }
+}
+
+/// Convenience encoder framing `req` as a `WorkerPacket.Request` (zero clone).
+pub fn encode_worker_request(req: WorkerRequest) -> Vec<u8> {
+    let payload = encode_worker_request_payload(req)
+    frame_worker_payload(payload.view_of())
+}
+
+/// Convenience encoder framing `resp` as a `WorkerPacket.Response` (zero clone).
+pub fn encode_worker_response(resp: WorkerResponse) -> Vec<u8> {
+    let payload = encode_worker_response_payload(resp)
+    frame_worker_payload(payload.view_of())
+}
+
+priv fn decode_worker_request_body(payload: [u8], tag: u8, max_str: u64) -> Result<WorkerRequest, str> {
+    let plen = payload.len()
+    let off: u64 = 2u64
+    if tag == 1u8 {
+        if plen != 10u64 {
+            return .Err("invalid Ping payload length")
+        }
+        let .Some(nonce) = read_u64_le(payload, off) else {
+            return .Err("truncated Ping nonce")
+        }
+        return .Ok(.Ping(nonce))
+    }
+    if tag == 2u8 {
+        let .Ok { value: url, next_off: o1 } = read_str_lp(payload, off, max_str) else {
+            return .Err("invalid Navigate url field")
+        }
+        let .Ok { value: html, next_off: o2 } = read_str_lp(payload, o1, max_str) else {
+            return .Err("invalid Navigate html field")
+        }
+        let .Ok { value: css, next_off: o3 } = read_str_lp(payload, o2, max_str) else {
+            return .Err("invalid Navigate css field")
+        }
+        let .Some(vw) = read_u32_le(payload, o3) else {
+            return .Err("truncated Navigate viewport_w")
+        }
+        let .Some(vh) = read_u32_le(payload, o3 + 4u64) else {
+            return .Err("truncated Navigate viewport_h")
+        }
+        let .Some(dpr_bits) = read_u32_le(payload, o3 + 8u64) else {
+            return .Err("truncated Navigate dpr")
+        }
+        if o3 + 12u64 != plen {
+            return .Err("trailing bytes in Navigate request")
+        }
+        let dpr = std.f32.from_bits(dpr_bits)
+        if !std.f32.is_finite(dpr) {
+            return .Err("non-finite Navigate dpr")
+        }
+        return .Ok(.Navigate { url, html, css, viewport_w: vw, viewport_h: vh, dpr })
+    }
+    if tag == 3u8 {
+        let .Ok { value: expr, next_off: o1 } = read_str_lp(payload, off, max_str) else {
+            return .Err("invalid EvalJs expr field")
+        }
+        if o1 != plen {
+            return .Err("trailing bytes in EvalJs request")
+        }
+        return .Ok(.EvalJs { expr })
+    }
+    if tag == 4u8 {
+        if plen != 10u64 {
+            return .Err("invalid RenderPng payload length")
+        }
+        let .Some(width) = read_u32_le(payload, off) else {
+            return .Err("truncated RenderPng width")
+        }
+        let .Some(height) = read_u32_le(payload, off + 4u64) else {
+            return .Err("truncated RenderPng height")
+        }
+        return .Ok(.RenderPng { width, height })
+    }
+    if tag == 5u8 {
+        if plen != 2u64 {
+            return .Err("trailing bytes in ExtractMarkdown request")
+        }
+        return .Ok(.ExtractMarkdown)
+    }
+    if tag == 6u8 {
+        if plen != 2u64 {
+            return .Err("trailing bytes in Shutdown request")
+        }
+        return .Ok(.Shutdown)
+    }
+    .Err("unknown WorkerRequest tag $tag")
+}
+
+priv fn decode_worker_response_body(payload: [u8], tag: u8, max_str: u64) -> Result<WorkerResponse, str> {
+    let plen = payload.len()
+    let off: u64 = 2u64
+    if tag == 1u8 {
+        if plen != 10u64 {
+            return .Err("invalid Pong payload length")
+        }
+        let .Some(nonce) = read_u64_le(payload, off) else {
+            return .Err("truncated Pong nonce")
+        }
+        return .Ok(.Pong(nonce))
+    }
+    if tag == 2u8 {
+        let .Ok { value: title, next_off: o1 } = read_str_lp(payload, off, max_str) else {
+            return .Err("invalid Navigated title field")
+        }
+        let .Some(node_count) = read_u32_le(payload, o1) else {
+            return .Err("truncated Navigated node_count")
+        }
+        let .Some(box_count) = read_u32_le(payload, o1 + 4u64) else {
+            return .Err("truncated Navigated box_count")
+        }
+        let .Some(elapsed_us) = read_u64_le(payload, o1 + 8u64) else {
+            return .Err("truncated Navigated elapsed_us")
+        }
+        if o1 + 16u64 != plen {
+            return .Err("trailing bytes in Navigated response")
+        }
+        return .Ok(.Navigated { title, node_count, box_count, elapsed_us })
+    }
+    if tag == 3u8 {
+        let .Ok { value, next_off: o1 } = read_str_lp(payload, off, max_str) else {
+            return .Err("invalid JsResult value field")
+        }
+        if o1 + 1u64 != plen {
+            return .Err("invalid JsResult trailing byte length")
+        }
+        let flag = payload[o1]
+        if flag != 0u8 && flag != 1u8 {
+            return .Err("invalid JsResult boolean flag")
+        }
+        return .Ok(.JsResult { value, is_error: flag == 1u8 })
+    }
+    if tag == 4u8 {
+        let .Some(width) = read_u32_le(payload, off) else {
+            return .Err("truncated Rendered width")
+        }
+        let .Some(height) = read_u32_le(payload, off + 4u64) else {
+            return .Err("truncated Rendered height")
+        }
+        let .Some(byte_len) = read_u64_le(payload, off + 8u64) else {
+            return .Err("truncated Rendered byte_len")
+        }
+        let .Ok { value: hash_hex, next_off: o1 } = read_str_lp(payload, off + 16u64, max_str) else {
+            return .Err("invalid Rendered hash_hex field")
+        }
+        if o1 != plen {
+            return .Err("trailing bytes in Rendered response")
+        }
+        return .Ok(.Rendered { width, height, byte_len, hash_hex })
+    }
+    if tag == 5u8 {
+        let .Ok { value: text, next_off: o1 } = read_str_lp(payload, off, max_str) else {
+            return .Err("invalid Markdown text field")
+        }
+        if o1 != plen {
+            return .Err("trailing bytes in Markdown response")
+        }
+        return .Ok(.Markdown { text })
+    }
+    if tag == 6u8 {
+        let .Some(code) = read_u32_le(payload, off) else {
+            return .Err("truncated Error code")
+        }
+        let .Ok { value: message, next_off: o1 } = read_str_lp(payload, off + 4u64, max_str) else {
+            return .Err("invalid Error message field")
+        }
+        if o1 != plen {
+            return .Err("trailing bytes in Error response")
+        }
+        return .Ok(.Error { code, message })
+    }
+    if tag == 7u8 {
+        if plen != 2u64 {
+            return .Err("trailing bytes in AckShutdown response")
+        }
+        return .Ok(.AckShutdown)
+    }
+    .Err("unknown WorkerResponse tag $tag")
+}
+
+/// Decode a single length-prefixed, CRC32-verified worker binary packet from the front of `raw`.
+/// Enforces magic `"CRW1"`, 16 MB cap, CRC32 integrity, strict UTF-8, and exact payload sizing.
+pub fn decode_worker_packet(raw: [u8]) -> WorkerDecodeStatus {
+    decode_worker_packet_with_limit(raw, WORKER_MAX_FRAME_BYTES, WORKER_MAX_STRING_BYTES)
+}
+
+/// Decode a single worker packet using custom ceilings clamped strictly below the global 16 MB cap.
+pub fn decode_worker_packet_with_limit(raw: [u8], max_frame: u64, max_str: u64) -> WorkerDecodeStatus {
+    let eff_frame = if max_frame == 0u64 {
+        1u64
+    } else if max_frame > WORKER_MAX_FRAME_BYTES {
+        WORKER_MAX_FRAME_BYTES
+    } else {
+        max_frame
+    }
+    let eff_str = if max_str > eff_frame {
+        eff_frame
+    } else if max_str > WORKER_MAX_STRING_BYTES {
+        WORKER_MAX_STRING_BYTES
+    } else {
+        max_str
+    }
+
+    if raw.len() < WORKER_PACKET_HEADER_BYTES {
+        return .NeedMore
+    }
+    let .Some(magic) = read_u32_le(raw, 0u64) else {
+        return .NeedMore
+    }
+    if magic != WORKER_PACKET_MAGIC {
+        return .Error("invalid worker packet magic")
+    }
+    let .Some(plen32) = read_u32_le(raw, 4u64) else {
+        return .NeedMore
+    }
+    let plen = plen32.to_u64()
+    if plen < 2u64 {
+        return .Error("worker packet payload too short")
+    }
+    if plen > eff_frame {
+        return .Error("worker packet exceeds max frame cap ($plen > $eff_frame)")
+    }
+    let .Some(expected_crc) = read_u32_le(raw, 8u64) else {
+        return .NeedMore
+    }
+    let total = WORKER_PACKET_HEADER_BYTES + plen
+    if raw.len() < total {
+        return .NeedMore
+    }
+
+    let payload = raw[WORKER_PACKET_HEADER_BYTES..total]
+    let actual_crc = crc32_ieee(payload)
+    if actual_crc != expected_crc {
+        return .Error("worker packet CRC32 mismatch (expected $expected_crc, got $actual_crc)")
+    }
+
+    let kind = payload[0u64]
+    let tag = payload[1u64]
+    if kind == WORKER_KIND_REQUEST {
+        return match decode_worker_request_body(payload, tag, eff_str) {
+            .Ok(req) => .Packet { packet: .Request(req), consumed: total }
+            .Err(err) => .Error(err)
+        }
+    }
+    if kind == WORKER_KIND_RESPONSE {
+        return match decode_worker_response_body(payload, tag, eff_str) {
+            .Ok(resp) => .Packet { packet: .Response(resp), consumed: total }
+            .Err(err) => .Error(err)
+        }
+    }
+    .Error("unknown worker packet kind $kind")
+}
+
+/// Decode a complete buffer containing exactly one `WorkerRequest` (verifying Broker privilege).
+pub fn decode_worker_request(raw: [u8]) -> Result<WorkerRequest, str> {
+    match decode_worker_packet(raw) {
+        .NeedMore => .Err("truncated WorkerRequest packet")
+        .Error(e) => .Err(e)
+        .Packet { packet, consumed } => {
+            if consumed != raw.len() {
+                return .Err("trailing bytes after WorkerRequest packet")
+            }
+            if validate_worker_packet_privilege(.Broker, packet) is .Err(pe) {
+                return .Err(pe)
+            }
+            match packet {
+                .Request(req) => .Ok(req)
+                .Response(_) => .Err("expected WorkerRequest, got WorkerResponse")
+            }
+        }
+    }
+}
+
+/// Decode a complete buffer containing exactly one `WorkerResponse` (verifying Worker privilege).
+pub fn decode_worker_response(raw: [u8]) -> Result<WorkerResponse, str> {
+    match decode_worker_packet(raw) {
+        .NeedMore => .Err("truncated WorkerResponse packet")
+        .Error(e) => .Err(e)
+        .Packet { packet, consumed } => {
+            if consumed != raw.len() {
+                return .Err("trailing bytes after WorkerResponse packet")
+            }
+            if validate_worker_packet_privilege(.Worker, packet) is .Err(pe) {
+                return .Err(pe)
+            }
+            match packet {
+                .Response(resp) => .Ok(resp)
+                .Request(_) => .Err("expected WorkerResponse, got WorkerRequest")
+            }
+        }
+    }
+}
+
+/// Incremental sliding-buffer stdin/stdout pipe decoder for framed `WorkerPacket` streams.
+/// Handles arbitrary chunk boundaries, 1-byte trickle reads, coalesced packets, CRC32 validation,
+/// 16 MB frame cap, and role-based privilege checking.
+pub struct WorkerStreamDecoder {
+    priv buf: Vec<u8>
+    priv read_pos: u64
+    pub max_frame_bytes: u64
+    pub max_str_bytes: u64
+    pub max_buffer_bytes: u64
+    priv poison_reason: Option<str>
+    priv packets_decoded: u64
+}
+
+pub fn WorkerStreamDecoder.new() -> WorkerStreamDecoder {
+    WorkerStreamDecoder {
+        buf: []
+        read_pos: 0u64
+        max_frame_bytes: WORKER_MAX_FRAME_BYTES
+        max_str_bytes: WORKER_MAX_STRING_BYTES
+        max_buffer_bytes: (WORKER_MAX_FRAME_BYTES + WORKER_PACKET_HEADER_BYTES) * 2u64
+        poison_reason: .None
+        packets_decoded: 0u64
+    }
+}
+
+pub fn WorkerStreamDecoder.with_limits(max_frame: u64, max_str: u64) -> WorkerStreamDecoder {
+    let eff_frame = if max_frame == 0u64 {
+        1u64
+    } else if max_frame > WORKER_MAX_FRAME_BYTES {
+        WORKER_MAX_FRAME_BYTES
+    } else {
+        max_frame
+    }
+    let eff_str = if max_str > eff_frame {
+        eff_frame
+    } else if max_str > WORKER_MAX_STRING_BYTES {
+        WORKER_MAX_STRING_BYTES
+    } else {
+        max_str
+    }
+    WorkerStreamDecoder {
+        buf: []
+        read_pos: 0u64
+        max_frame_bytes: eff_frame
+        max_str_bytes: eff_str
+        max_buffer_bytes: (eff_frame + WORKER_PACKET_HEADER_BYTES) * 2u64
+        poison_reason: .None
+        packets_decoded: 0u64
+    }
+}
+
+pub fn WorkerStreamDecoder.buffered_bytes(dec: WorkerStreamDecoder) -> u64 {
+    if dec.read_pos >= dec.buf.len() { 0u64 } else { dec.buf.len() - dec.read_pos }
+}
+
+pub fn WorkerStreamDecoder.packets_decoded(dec: WorkerStreamDecoder) -> u64 {
+    dec.packets_decoded
+}
+
+pub fn WorkerStreamDecoder.is_poisoned(dec: WorkerStreamDecoder) -> bool {
+    dec.poison_reason.is_some()
+}
+
+pub fn WorkerStreamDecoder.compact(mut dec: WorkerStreamDecoder) {
+    if dec.read_pos == 0u64 {
+        return
+    }
+    let total = dec.buf.len()
+    if dec.read_pos >= total {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        return
+    }
+    let rem = total - dec.read_pos
+    let fresh: Vec<u8> = Vec.with_capacity<u8>(rem)
+    fresh.push_bytes(dec.buf.view_of()[dec.read_pos..total])
+    dec.buf = move fresh
+    dec.read_pos = 0u64
+}
+
+pub fn WorkerStreamDecoder.push(mut dec: WorkerStreamDecoder, chunk: [u8]) {
+    if dec.poison_reason.is_some() || chunk.is_empty() {
+        return
+    }
+    if dec.read_pos > 0u64 {
+        let unread = dec.buffered_bytes()
+        if dec.buf.len() + chunk.len() > dec.max_buffer_bytes || dec.read_pos >= WORKER_COMPACT_THRESHOLD {
+            dec.compact()
+        }
+        if unread + chunk.len() > dec.max_buffer_bytes {
+            dec.buf.clear()
+            dec.read_pos = 0u64
+            dec.poison_reason = .Some("worker stream buffer limit exceeded")
+            return
+        }
+    } else if dec.buf.len() + chunk.len() > dec.max_buffer_bytes {
+        dec.buf.clear()
+        dec.read_pos = 0u64
+        dec.poison_reason = .Some("worker stream buffer limit exceeded")
+        return
+    }
+    dec.buf.push_bytes(chunk)
+}
+
+/// Decode the next complete `WorkerPacket` from buffered stdin/stdout bytes.
+pub fn WorkerStreamDecoder.next_packet(mut dec: WorkerStreamDecoder) -> WorkerDecodeStatus {
+    if dec.poison_reason is .Some(reason) {
+        return .Error(reason.clone())
+    }
+    let avail = dec.buffered_bytes()
+    if avail < WORKER_PACKET_HEADER_BYTES {
+        if dec.read_pos > 0u64 && avail == 0u64 {
+            dec.compact()
+        }
+        return .NeedMore
+    }
+    let slice = dec.buf.view_of()[dec.read_pos..dec.buf.len()]
+    match decode_worker_packet_with_limit(slice, dec.max_frame_bytes, dec.max_str_bytes) {
+        .NeedMore => .NeedMore
+        .Error(reason) => {
+            dec.buf.clear()
+            dec.read_pos = 0u64
+            dec.poison_reason = .Some(reason.clone())
+            .Error(reason)
+        }
+        .Packet { packet, consumed } => {
+            dec.read_pos += consumed
+            dec.packets_decoded += 1u64
+            if dec.read_pos >= dec.buf.len() {
+                dec.compact()
+            } else if dec.read_pos >= WORKER_COMPACT_THRESHOLD && dec.read_pos * 2u64 >= dec.buf.len() {
+                dec.compact()
+            }
+            .Packet { packet, consumed }
+        }
+    }
+}
+
+/// Decode the next packet AND enforce that `sender` (`Broker` or `Worker`) is privileged to send it.
+pub fn WorkerStreamDecoder.next_packet_for(
+    mut dec: WorkerStreamDecoder
+    sender: WorkerRole
+) -> WorkerDecodeStatus {
+    match dec.next_packet() {
+        .NeedMore => .NeedMore
+        .Error(e) => .Error(e)
+        .Packet { packet, consumed } => {
+            if validate_worker_packet_privilege(sender, packet) is .Err(pe) {
+                dec.buf.clear()
+                dec.read_pos = 0u64
+                dec.poison_reason = .Some(pe.clone())
+                return .Error(pe)
+            }
+            .Packet { packet, consumed }
+        }
+    }
+}

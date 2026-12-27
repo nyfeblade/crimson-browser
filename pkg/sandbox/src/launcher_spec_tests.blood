@@ -1,0 +1,143 @@
+/// Unit tests for `crimson.sandbox` OS launcher specs and `ProcessPool` crash recovery (`launcher_spec.blood`).
+namespace crimson.sandbox
+
+test "macos worker spawn spec builds strict sandbox-exec argv and scrubbed env" {
+    let spec = build_macos_worker_spec("/opt/crimson/crimson-cli", "https://example.com:443")
+    assert spec.target_os == .MacOs
+    assert spec.program == "/usr/bin/sandbox-exec"
+    assert spec.argv.len() == 5u64
+    assert spec.argv[0u64] == "/usr/bin/sandbox-exec"
+    assert spec.argv[1u64] == "-p"
+    assert spec.argv[3u64] == "/opt/crimson/crimson-cli"
+    assert spec.argv[4u64] == "--renderer-worker"
+    assert spec.policy_descriptor.contains("(deny default)")
+    assert spec.policy_descriptor.contains("(deny file-write*)")
+    assert spec.policy_descriptor.contains("(deny network*)")
+    assert spec.policy_descriptor.contains("(deny process-fork)")
+    assert spec.clear_inherited_env
+    assert spec.get_env("CRIMSON_SANDBOX") == .Some("1")
+    assert spec.get_env("CRIMSON_ORIGIN") == .Some("https://example.com:443")
+    assert spec.get_env("PATH").is_none()
+    assert spec.get_env("HOME").is_none()
+    assert validate_spawn_spec(spec) is .Ok(())
+}
+
+test "linux and windows worker spawn specs enforce scrubbed env and least-privilege policies" {
+    let linux_spec = build_linux_worker_spec(.X86_64, "/usr/bin/crimson-cli", "https://docs.python.org")
+    assert linux_spec.program == "/usr/bin/crimson-cli"
+    assert linux_spec.get_env("CRIMSON_SANDBOX") == .Some("1")
+    assert linux_spec.get_env("CRIMSON_ORIGIN") == .Some("https://docs.python.org")
+    assert linux_spec.policy_descriptor.contains("SCMP_ACT_KILL_PROCESS")
+    assert linux_spec.policy_descriptor.contains("\"landlock_enabled\": true")
+    assert linux_spec.policy_descriptor.contains("\"name\": \"socket\"")
+    assert validate_spawn_spec(linux_spec) is .Ok(())
+
+    let linux_arm = build_linux_worker_spec(.Aarch64, "/usr/bin/crimson-cli", "https://example.org")
+    assert linux_arm.policy_descriptor.contains("\"arch\": \"aarch64\"")
+    assert validate_spawn_spec(linux_arm) is .Ok(())
+
+    let win_renderer = build_windows_worker_spec("C:\\Crimson\\crimson-cli.exe", "https://app.example")
+    assert win_renderer.appcontainer_sid.starts_with("S-1-15-2-")
+    assert win_renderer.capability_sids.is_empty()
+    assert win_renderer.get_env("CRIMSON_SANDBOX") == .Some("1")
+    assert win_renderer.get_env("CRIMSON_APPCONTAINER_SID") == .Some(win_renderer.appcontainer_sid.clone())
+    assert validate_spawn_spec(win_renderer) is .Ok(())
+
+    let win_net = build_sandbox_spawn_spec(.Windows, .Network, "C:\\Crimson\\crimson-cli.exe", "https://app.example")
+    assert win_net.capability_sids.len() == 1u64
+    assert win_net.capability_sids[0u64] == WIN_CAP_INTERNET_CLIENT_SID
+    assert validate_spawn_spec(win_net) is .Ok(())
+}
+
+test "validate_spawn_spec rejects inherited env and dangerous loader variables" {
+    let bad_inherit = build_macos_worker_spec("/opt/crimson/crimson-cli", "https://example.com")
+    bad_inherit.clear_inherited_env = false
+    assert validate_spawn_spec(bad_inherit) is .Err(_)
+
+    let bad_dyld = build_macos_worker_spec("/opt/crimson/crimson-cli", "https://example.com")
+    bad_dyld.env.push(SandboxEnvVar { key: "DYLD_INSERT_LIBRARIES", value: "/tmp/evil.dylib" })
+    assert validate_spawn_spec(bad_dyld) is .Err(_)
+
+    let bad_ld = build_linux_worker_spec(.X86_64, "/usr/bin/crimson-cli", "https://example.com")
+    bad_ld.env.push(SandboxEnvVar { key: "LD_PRELOAD", value: "/tmp/evil.so" })
+    assert validate_spawn_spec(bad_ld) is .Err(_)
+
+    let env_strs = build_macos_worker_spec("/opt/crimson/crimson-cli", "https://a.test").env_strings()
+    assert env_strs.contains("CRIMSON_SANDBOX=1")
+    assert env_strs.contains("CRIMSON_ORIGIN=https://a.test")
+}
+
+test "process pool record_worker_crash and should_respawn enforce exponential backoff cap and crash loop breaker" {
+    let cfg = ProcessPoolConfig {
+        max_workers: 4u32
+        base_backoff_ms: 250u64
+        max_backoff_ms: 1000u64
+        max_consecutive_crashes: 3u32
+    }
+    let pool = ProcessPool.new(cfg)
+    let nav = pool.navigate_tab(1u32, "https://app.example.com/home", CrossOriginPolicy.default(), 1000u64)
+    let site = nav.site_key.canonical.clone()
+    assert pool.mark_running(nav.worker_id, 1010u64)
+
+    // Crash #1 at t=2000ms: backoff = 250ms, immediate respawn occurs on first crash.
+    let .Some(c1) = pool.record_worker_crash(nav.worker_id, "segfault", 2000u64) else {
+        assert false
+        return
+    }
+    assert c1.crash_count == 1u32
+    assert c1.backoff_ms == 250u64
+    assert !c1.crash_loop_tripped
+    let .Some(w2) = c1.respawned_worker_id else {
+        assert false
+        return
+    }
+
+    // Within backoff window (t=2100ms < 2250ms): should_respawn is false with 150ms remaining.
+    let d1_early = pool.should_respawn(site, 2100u64)
+    assert !d1_early.should_respawn
+    assert d1_early.retry_after_ms == 150u64
+    assert d1_early.backoff_ms == 250u64
+
+    // After backoff window (t=2250ms): should_respawn is true.
+    let d1_ready = pool.should_respawn(site, 2250u64)
+    assert d1_ready.should_respawn
+    assert d1_ready.retry_after_ms == 0u64
+
+    // Crash #2 at t=2300ms: backoff doubles to 500ms.
+    let .Some(c2) = pool.record_worker_crash(w2, "oom", 2300u64) else {
+        assert false
+        return
+    }
+    assert c2.crash_count == 2u32
+    assert c2.backoff_ms == 500u64
+    let .Some(w3) = c2.respawned_worker_id else {
+        assert false
+        return
+    }
+
+    // Crash #3 at t=3000ms: backoff doubles to 1000ms (at max_backoff_ms cap).
+    let .Some(c3) = pool.record_worker_crash(w3, "trap", 3000u64) else {
+        assert false
+        return
+    }
+    assert c3.crash_count == 3u32
+    assert c3.backoff_ms == 1000u64
+    let .Some(w4) = c3.respawned_worker_id else {
+        assert false
+        return
+    }
+
+    // Crash #4 at t=5000ms: exceeds max_consecutive_crashes (3) -> crash loop tripped, backoff stays capped at 1000ms!
+    let .Some(c4) = pool.record_worker_crash(w4, "loop", 5000u64) else {
+        assert false
+        return
+    }
+    assert c4.crash_loop_tripped
+    assert c4.backoff_ms == 1000u64
+    assert c4.respawned_worker_id.is_none()
+
+    let d_tripped = pool.should_respawn_worker(w4, 999999u64)
+    assert !d_tripped.should_respawn
+    assert d_tripped.crash_loop_tripped
+    assert d_tripped.backoff_ms == 1000u64
+}

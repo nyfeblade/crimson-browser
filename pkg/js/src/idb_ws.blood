@@ -1,0 +1,1417 @@
+/// Pure-Blood in-session `indexedDB` (`IDBFactory`, `IDBOpenDBRequest`, `IDBRequest`,
+/// `IDBDatabase`, `IDBTransaction`, `IDBObjectStore` + JSON persistence export/import)
+/// and `WebSocket` (`new WebSocket(url, protocols?)`, readyState, send, close, EventTarget,
+/// and `JsSession` outbound/inbound transport queue for Wave 9 wiring).
+/// Strictly `caps: []`, zero `unsafe`.
+namespace crimson.js
+
+priv const NAT_IDB_OPEN: u32 = 400u32
+priv const NAT_IDB_DELETE_DB: u32 = 401u32
+priv const NAT_IDB_DATABASES: u32 = 402u32
+priv const NAT_IDB_DB_CREATE_STORE: u32 = 403u32
+priv const NAT_IDB_DB_DELETE_STORE: u32 = 404u32
+priv const NAT_IDB_DB_TRANSACTION: u32 = 405u32
+priv const NAT_IDB_DB_CLOSE: u32 = 406u32
+priv const NAT_IDB_TX_OBJECT_STORE: u32 = 407u32
+priv const NAT_IDB_TX_ABORT: u32 = 408u32
+priv const NAT_IDB_STORE_PUT: u32 = 409u32
+priv const NAT_IDB_STORE_ADD: u32 = 410u32
+priv const NAT_IDB_STORE_GET: u32 = 411u32
+priv const NAT_IDB_STORE_GET_ALL: u32 = 412u32
+priv const NAT_IDB_STORE_GET_ALL_KEYS: u32 = 413u32
+priv const NAT_IDB_STORE_DELETE: u32 = 414u32
+priv const NAT_IDB_STORE_COUNT: u32 = 415u32
+priv const NAT_IDB_STORE_CLEAR: u32 = 416u32
+priv const NAT_IDB_RUN_OPEN: u32 = 417u32
+priv const NAT_IDB_RUN_DELETE_DB: u32 = 418u32
+priv const NAT_IDB_RUN_REQ_FIRE: u32 = 419u32
+priv const NAT_IDB_RUN_TX_COMPLETE: u32 = 420u32
+priv const NAT_IDB_LIST_CONTAINS: u32 = 421u32
+priv const NAT_WS_CTOR: u32 = 430u32
+priv const NAT_WS_SEND: u32 = 431u32
+priv const NAT_WS_CLOSE: u32 = 432u32
+
+// ============================================================================
+// IndexedDB State & Public Persistence Schema
+// ============================================================================
+
+priv struct IdbEntry {
+    key: str
+    key_is_num: bool
+    key_num: f64
+    value_json: str
+}
+
+priv struct IdbStoreState {
+    name: str
+    key_path: Option<str>
+    auto_increment: bool
+    next_key: u64
+    entries: Vec<IdbEntry>
+}
+
+priv struct IdbDatabaseState {
+    name: str
+    version: u64
+    stores: Vec<IdbStoreState>
+}
+
+// ============================================================================
+// WebSocket Public Host-Queue Types (Wave 9 Network Transport Wiring)
+// ============================================================================
+
+/// Outbound WebSocket operations queued by page scripts for the host network layer (`pkg/net`).
+@derive(Eq, Show)
+pub enum WsOutboundOp {
+    Connect { socket_id: u64, url: str, protocols: Vec<str> }
+    SendText { socket_id: u64, data: str }
+    SendBinary { socket_id: u64, data: Vec<u8> }
+    Close { socket_id: u64, code: u16, reason: str }
+}
+
+/// Inbound WebSocket transport events delivered from the host network layer into `JsSession`.
+@derive(Eq, Show)
+pub enum WsInboundEvent {
+    Open { socket_id: u64, protocol: str }
+    MessageText { socket_id: u64, data: str }
+    MessageBinary { socket_id: u64, data: Vec<u8> }
+    Error { socket_id: u64, message: str }
+    Close { socket_id: u64, code: u16, reason: str, was_clean: bool }
+}
+
+priv struct WsSocketState {
+    socket_id: u64
+    ws_oid: crimson.core.ObjId
+    url: str
+    ready_state: u8
+    buffered_amount: u64
+    protocol: str
+}
+
+// ============================================================================
+// Initialization & GC Roots
+// ============================================================================
+
+priv fn idb_ws_init_globals(mut vm: Vm) {
+    let obj_p = vm.object_proto_oid
+    let fn_p = vm.func_proto_oid
+    let et_p = vm.event_target_proto_oid
+
+    let idb_oid = vm.heap.alloc_object_with_proto(false, obj_p)
+    let idb_db_proto = vm.heap.alloc_object_with_proto(false, et_p)
+    let idb_tx_proto = vm.heap.alloc_object_with_proto(false, et_p)
+    let idb_store_proto = vm.heap.alloc_object_with_proto(false, obj_p)
+    let idb_req_proto = vm.heap.alloc_object_with_proto(false, et_p)
+    let ws_proto = vm.heap.alloc_object_with_proto(false, et_p)
+
+    vm.p9.idb_oid = idb_oid
+    vm.p9.idb_db_proto_oid = idb_db_proto
+    vm.p9.idb_tx_proto_oid = idb_tx_proto
+    vm.p9.idb_store_proto_oid = idb_store_proto
+    vm.p9.idb_req_proto_oid = idb_req_proto
+    vm.p9.ws_proto_oid = ws_proto
+
+    let idb_tag = vm.heap.intern_str("IDBFactory")
+    let db_tag = vm.heap.intern_str("IDBDatabase")
+    let tx_tag = vm.heap.intern_str("IDBTransaction")
+    let st_tag = vm.heap.intern_str("IDBObjectStore")
+    let rq_tag = vm.heap.intern_str("IDBRequest")
+    let ws_tag = vm.heap.intern_str("WebSocket")
+    vm.heap.set_sym_prop_non_enum(idb_oid, SYM_TO_STRING_TAG, idb_tag)
+    vm.heap.set_sym_prop_non_enum(idb_db_proto, SYM_TO_STRING_TAG, db_tag)
+    vm.heap.set_sym_prop_non_enum(idb_tx_proto, SYM_TO_STRING_TAG, tx_tag)
+    vm.heap.set_sym_prop_non_enum(idb_store_proto, SYM_TO_STRING_TAG, st_tag)
+    vm.heap.set_sym_prop_non_enum(idb_req_proto, SYM_TO_STRING_TAG, rq_tag)
+    vm.heap.set_sym_prop_non_enum(ws_proto, SYM_TO_STRING_TAG, ws_tag)
+
+    // indexedDB factory methods
+    vm.heap.set_prop_non_enum(idb_oid, "open", .NativeFn { id: NAT_IDB_OPEN })
+    vm.heap.set_prop_non_enum(idb_oid, "deleteDatabase", .NativeFn { id: NAT_IDB_DELETE_DB })
+    vm.heap.set_prop_non_enum(idb_oid, "databases", .NativeFn { id: NAT_IDB_DATABASES })
+
+    // IDBDatabase.prototype
+    vm.heap.set_prop_non_enum(idb_db_proto, "createObjectStore", .NativeFn { id: NAT_IDB_DB_CREATE_STORE })
+    vm.heap.set_prop_non_enum(idb_db_proto, "deleteObjectStore", .NativeFn { id: NAT_IDB_DB_DELETE_STORE })
+    vm.heap.set_prop_non_enum(idb_db_proto, "transaction", .NativeFn { id: NAT_IDB_DB_TRANSACTION })
+    vm.heap.set_prop_non_enum(idb_db_proto, "close", .NativeFn { id: NAT_IDB_DB_CLOSE })
+
+    // IDBTransaction.prototype
+    vm.heap.set_prop_non_enum(idb_tx_proto, "objectStore", .NativeFn { id: NAT_IDB_TX_OBJECT_STORE })
+    vm.heap.set_prop_non_enum(idb_tx_proto, "abort", .NativeFn { id: NAT_IDB_TX_ABORT })
+
+    // IDBObjectStore.prototype
+    vm.heap.set_prop_non_enum(idb_store_proto, "put", .NativeFn { id: NAT_IDB_STORE_PUT })
+    vm.heap.set_prop_non_enum(idb_store_proto, "add", .NativeFn { id: NAT_IDB_STORE_ADD })
+    vm.heap.set_prop_non_enum(idb_store_proto, "get", .NativeFn { id: NAT_IDB_STORE_GET })
+    vm.heap.set_prop_non_enum(idb_store_proto, "getAll", .NativeFn { id: NAT_IDB_STORE_GET_ALL })
+    vm.heap.set_prop_non_enum(idb_store_proto, "getAllKeys", .NativeFn { id: NAT_IDB_STORE_GET_ALL_KEYS })
+    vm.heap.set_prop_non_enum(idb_store_proto, "delete", .NativeFn { id: NAT_IDB_STORE_DELETE })
+    vm.heap.set_prop_non_enum(idb_store_proto, "count", .NativeFn { id: NAT_IDB_STORE_COUNT })
+    vm.heap.set_prop_non_enum(idb_store_proto, "clear", .NativeFn { id: NAT_IDB_STORE_CLEAR })
+
+    // WebSocket constructor & prototype
+    vm.heap.set_prop_non_enum(ws_proto, "send", .NativeFn { id: NAT_WS_SEND })
+    vm.heap.set_prop_non_enum(ws_proto, "close", .NativeFn { id: NAT_WS_CLOSE })
+    vm.heap.set_prop_non_enum(ws_proto, "CONNECTING", .Num { v: 0.0 })
+    vm.heap.set_prop_non_enum(ws_proto, "OPEN", .Num { v: 1.0 })
+    vm.heap.set_prop_non_enum(ws_proto, "CLOSING", .Num { v: 2.0 })
+    vm.heap.set_prop_non_enum(ws_proto, "CLOSED", .Num { v: 3.0 })
+
+    let ws_ctor = vm.heap.alloc_native_fn_object(NAT_WS_CTOR, fn_p)
+    vm.heap.set_prop_non_enum(ws_ctor, "prototype", .Obj { id: ws_proto })
+    vm.heap.set_prop_non_enum(ws_proto, "constructor", .Obj { id: ws_ctor })
+    vm.heap.set_prop_non_enum(ws_ctor, "CONNECTING", .Num { v: 0.0 })
+    vm.heap.set_prop_non_enum(ws_ctor, "OPEN", .Num { v: 1.0 })
+    vm.heap.set_prop_non_enum(ws_ctor, "CLOSING", .Num { v: 2.0 })
+    vm.heap.set_prop_non_enum(ws_ctor, "CLOSED", .Num { v: 3.0 })
+
+    vm.heap.env_define(vm.global_env_id, "indexedDB", .Obj { id: idb_oid })
+    vm.heap.env_define(vm.global_env_id, "WebSocket", .Obj { id: ws_ctor })
+}
+
+priv fn idb_ws_collect_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
+    roots.push(.Obj { id: vm.p9.idb_oid })
+    roots.push(.Obj { id: vm.p9.idb_db_proto_oid })
+    roots.push(.Obj { id: vm.p9.idb_tx_proto_oid })
+    roots.push(.Obj { id: vm.p9.idb_store_proto_oid })
+    roots.push(.Obj { id: vm.p9.idb_req_proto_oid })
+    roots.push(.Obj { id: vm.p9.ws_proto_oid })
+    for ws in vm.p9.ws_sockets {
+        roots.push(.Obj { id: ws.ws_oid })
+    }
+}
+
+// ============================================================================
+// IndexedDB Helpers
+// ============================================================================
+
+priv fn idb_find_db_idx(vm: Vm, name: str) -> Option<u64> {
+    for i in 0..vm.p9.idb_databases.len() {
+        if vm.p9.idb_databases[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn idb_find_store_idx(vm: Vm, db_idx: u64, store_name: str) -> Option<u64> {
+    if db_idx >= vm.p9.idb_databases.len() { return .None }
+    for i in 0..vm.p9.idb_databases[db_idx].stores.len() {
+        if vm.p9.idb_databases[db_idx].stores[i].name == store_name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn idb_make_store_names_list(mut vm: Vm, names: [str]) -> crimson.core.ObjId {
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    for nm in names {
+        let v = vm.heap.intern_str(nm)
+        vm.heap.objects[arr.index()].elements.push(v)
+    }
+    vm.heap.set_prop_non_enum(arr, "contains", .NativeFn { id: NAT_IDB_LIST_CONTAINS })
+    arr
+}
+
+priv fn idb_refresh_db_store_names(mut vm: Vm, db_oid: crimson.core.ObjId, db_name: str) {
+    let names: Vec<str> = []
+    if idb_find_db_idx(vm, db_name) is .Some(di) {
+        for st in vm.p9.idb_databases[di].stores {
+            names.push(st.name.clone())
+        }
+    }
+    let list_oid = idb_make_store_names_list(mut vm, names.view_of())
+    vm.heap.set_prop(db_oid, "objectStoreNames", .Obj { id: list_oid })
+}
+
+priv fn idb_alloc_request(mut vm: Vm) -> crimson.core.ObjId {
+    let oid = vm.heap.alloc_object_with_proto(false, vm.p9.idb_req_proto_oid)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_IDB_REQUEST
+    let pend = vm.heap.intern_str("pending")
+    vm.heap.set_prop(oid, "readyState", pend)
+    vm.heap.set_prop(oid, "result", .Undefined)
+    vm.heap.set_prop(oid, "error", .Null)
+    vm.heap.set_prop(oid, "onsuccess", .Null)
+    vm.heap.set_prop(oid, "onerror", .Null)
+    vm.heap.set_prop(oid, "onupgradeneeded", .Null)
+    oid
+}
+
+priv fn idb_fire_handler_and_event(
+    mut vm: Vm
+    target_oid: crimson.core.ObjId
+    handler_prop: str
+    ev_type: str
+    ev_oid: crimson.core.ObjId
+    depth: u64
+) {
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: target_oid })
+    vm.temp_roots.push(.Obj { id: ev_oid })
+    let handler = vm.heap.get_prop(target_oid, handler_prop)
+    if vm.heap.is_callable(handler) {
+        vm.temp_roots.push(handler)
+        let _ = vm_invoke_val(mut vm, handler, .Obj { id: target_oid }, [.Obj { id: ev_oid }], depth + 1u64)
+    }
+    if !vm.has_exception {
+        let _ = et_dispatch_event_on(mut vm, target_oid, [.Obj { id: ev_oid }], depth + 1u64)
+    }
+    let _ = ev_type
+    vm_truncate_temp_roots(mut vm, saved)
+}
+
+priv fn idb_make_event(mut vm: Vm, ev_type: str, target_oid: crimson.core.ObjId) -> crimson.core.ObjId {
+    let ev_oid = vm.heap.alloc_object_with_proto(false, vm.event_proto_oid)
+    vm.heap.objects[ev_oid.index()].obj_kind = OBJ_EVENT
+    let tv = vm.heap.intern_str(ev_type)
+    vm.heap.set_prop(ev_oid, "type", tv)
+    vm.heap.set_prop(ev_oid, "target", .Obj { id: target_oid })
+    vm.heap.set_prop(ev_oid, "currentTarget", .Obj { id: target_oid })
+    vm.heap.set_prop(ev_oid, "bubbles", .Bool { v: false })
+    vm.heap.set_prop(ev_oid, "cancelable", .Bool { v: false })
+    vm.heap.set_prop(ev_oid, "defaultPrevented", .Bool { v: false })
+    vm.heap.set_prop_non_enum(ev_oid, "__stopped", .Bool { v: false })
+    vm.heap.set_prop_non_enum(ev_oid, "__stoppedImmediate", .Bool { v: false })
+    ev_oid
+}
+
+priv fn idb_encode_key(heap: JsHeap, v: JsVal) -> (str, bool, f64) {
+    match v {
+        .Num { v: nf } => (heap.val_to_string(v), true, nf)
+        _ => (heap.val_to_string(v), false, 0.0)
+    }
+}
+
+priv fn idb_key_to_js(mut vm: Vm, entry: IdbEntry) -> JsVal {
+    if entry.key_is_num {
+        .Num { v: entry.key_num }
+    } else {
+        vm.heap.intern_str(entry.key)
+    }
+}
+
+priv fn idb_serialize_js_val(mut vm: Vm, val: JsVal) -> str {
+    let opts = JsonStringifyOpts {
+        gap: ""
+        replacer_fn: .None
+        has_prop_list: false
+        prop_list: []
+    }
+    let ancestors: Vec<crimson.core.ObjId> = []
+    let out = json_stringify_vm_opts(mut vm, val, opts, mut ancestors, 0u64, 0u64)
+    if vm.has_exception {
+        vm.has_exception = false
+        vm.exception_val = .Undefined
+        return "null"
+    }
+    out
+}
+
+priv fn idb_deserialize_js_val(mut vm: Vm, raw_json: str) -> JsVal {
+    match parse_json_str_val(mut vm, raw_json) {
+        .Ok(v) => v
+        .Err(_) => .Undefined
+    }
+}
+
+priv fn idb_schedule_req_result(
+    mut vm: Vm
+    req_oid: crimson.core.ObjId
+    tx_oid: crimson.core.ObjId
+    result_val: JsVal
+    err_val: JsVal
+    is_err: bool
+) {
+    if tx_oid.is_some() && tx_oid.index() < vm.heap.objects.len() {
+        let cur = vm.heap.val_to_num(vm.heap.get_prop(tx_oid, "__pendingReqs"))
+        vm.heap.set_prop_non_enum(tx_oid, "__pendingReqs", .Num { v: cur + 1.0 })
+    }
+    let cb = vm.heap.alloc_bound_fn_object(
+        .NativeFn { id: NAT_IDB_RUN_REQ_FIRE }
+        .Obj { id: req_oid }
+        [.Obj { id: tx_oid }, result_val, err_val, .Bool { v: is_err }]
+        vm.func_proto_oid
+    )
+    vm_enqueue_callback(mut vm, .Obj { id: cb })
+}
+
+priv fn idb_call_open(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "Failed to execute 'open' on 'IDBFactory': 1 argument required")
+        return .Undefined
+    }
+    let db_name = vm.heap.val_to_string(args[0u64])
+    let has_ver = args.len() >= 2u64 && !(args[1u64] is .Undefined)
+    let req_ver: u64 = if has_ver {
+        let vf = vm.heap.val_to_num(args[1u64])
+        if !std.f64.is_finite(vf) || vf < 1.0 {
+            vm_throw_error(mut vm, "TypeError", "Failed to execute 'open' on 'IDBFactory': version must be a positive integer")
+            return .Undefined
+        }
+        std.f64.trunc(vf).to_u64()
+    } else {
+        0u64
+    }
+    let req_oid = idb_alloc_request(mut vm)
+    let name_v = vm.heap.intern_str(db_name)
+    let cb = vm.heap.alloc_bound_fn_object(
+        .NativeFn { id: NAT_IDB_RUN_OPEN }
+        .Obj { id: req_oid }
+        [name_v, .Bool { v: has_ver }, .Num { v: req_ver.to_f64() }]
+        vm.func_proto_oid
+    )
+    vm_enqueue_callback(mut vm, .Obj { id: cb })
+    .Obj { id: req_oid }
+}
+
+priv fn idb_run_open_task(mut vm: Vm, req_oid: crimson.core.ObjId, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.len() < 3u64 { return .Undefined }
+    let db_name = vm.heap.val_to_string(args[0u64])
+    let has_ver = vm.heap.is_truthy(args[1u64])
+    let req_ver = std.f64.trunc(vm.heap.val_to_num(args[2u64])).to_u64()
+
+    let existed = idb_find_db_idx(vm, db_name)
+    let old_ver: u64 = if existed is .Some(di) { vm.p9.idb_databases[di].version } else { 0u64 }
+    let new_ver: u64 = if has_ver {
+        req_ver
+    } else if existed is .Some(_) {
+        old_ver
+    } else {
+        1u64
+    }
+
+    if existed is .Some(_) && has_ver && req_ver < old_ver {
+        let done_s = vm.heap.intern_str("done")
+        let err = make_error_obj(mut vm, "VersionError", [vm.heap.intern_str("The requested version ($req_ver) is less than the existing version ($old_ver)")])
+        vm.heap.set_prop(req_oid, "readyState", done_s)
+        vm.heap.set_prop(req_oid, "error", err)
+        let ev = idb_make_event(mut vm, "error", req_oid)
+        idb_fire_handler_and_event(mut vm, req_oid, "onerror", "error", ev, depth)
+        return .Undefined
+    }
+
+    let db_idx = if existed is .Some(di) {
+        vm.p9.idb_databases[di].version = new_ver
+        di
+    } else {
+        let idx = vm.p9.idb_databases.len()
+        vm.p9.idb_databases.push(IdbDatabaseState {
+            name: db_name.clone()
+            version: new_ver
+            stores: []
+        })
+        idx
+    }
+
+    let db_oid = vm.heap.alloc_object_with_proto(false, vm.p9.idb_db_proto_oid)
+    vm.heap.objects[db_oid.index()].obj_kind = OBJ_IDB_DATABASE
+    let db_name_v = vm.heap.intern_str(db_name)
+    vm.heap.set_prop(db_oid, "name", db_name_v)
+    vm.heap.set_prop(db_oid, "version", .Num { v: new_ver.to_f64() })
+    vm.heap.set_prop_non_enum(db_oid, "__closed", .Bool { v: false })
+    idb_refresh_db_store_names(mut vm, db_oid, db_name)
+    vm.heap.set_prop(req_oid, "result", .Obj { id: db_oid })
+
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: req_oid })
+    vm.temp_roots.push(.Obj { id: db_oid })
+
+    if new_ver > old_ver {
+        let tx_oid = vm.heap.alloc_object_with_proto(false, vm.p9.idb_tx_proto_oid)
+        vm.heap.objects[tx_oid.index()].obj_kind = OBJ_IDB_TRANSACTION
+        let vc_s = vm.heap.intern_str("versionchange")
+        vm.heap.set_prop(tx_oid, "mode", vc_s)
+        vm.heap.set_prop(tx_oid, "db", .Obj { id: db_oid })
+        vm.heap.set_prop_non_enum(tx_oid, "__dbName", db_name_v)
+        vm.heap.set_prop_non_enum(tx_oid, "__aborted", .Bool { v: false })
+        vm.heap.set_prop_non_enum(tx_oid, "__pendingReqs", .Num { v: 0.0 })
+        vm.heap.set_prop(req_oid, "transaction", .Obj { id: tx_oid })
+
+        let upg_ev = idb_make_event(mut vm, "upgradeneeded", req_oid)
+        vm.heap.set_prop(upg_ev, "oldVersion", .Num { v: old_ver.to_f64() })
+        vm.heap.set_prop(upg_ev, "newVersion", .Num { v: new_ver.to_f64() })
+        idb_fire_handler_and_event(mut vm, req_oid, "onupgradeneeded", "upgradeneeded", upg_ev, depth)
+        idb_refresh_db_store_names(mut vm, db_oid, db_name)
+    }
+
+    if !vm.has_exception {
+        let done_s = vm.heap.intern_str("done")
+        vm.heap.set_prop(req_oid, "readyState", done_s)
+        let ok_ev = idb_make_event(mut vm, "success", req_oid)
+        idb_fire_handler_and_event(mut vm, req_oid, "onsuccess", "success", ok_ev, depth)
+    }
+    let _ = db_idx
+    vm_truncate_temp_roots(mut vm, saved)
+    .Undefined
+}
+
+priv fn idb_db_create_object_store(mut vm: Vm, db_oid: crimson.core.ObjId, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "createObjectStore requires a store name")
+        return .Undefined
+    }
+    let db_name = vm.heap.val_to_string(vm.heap.get_prop(db_oid, "name"))
+    let store_name = vm.heap.val_to_string(args[0u64])
+    let .Some(di) = idb_find_db_idx(vm, db_name) else {
+        vm_throw_error(mut vm, "Error", "Database not found")
+        return .Undefined
+    }
+    if idb_find_store_idx(vm, di, store_name).is_some() {
+        vm_throw_error(mut vm, "Error", "ConstraintError: Object store '$store_name' already exists")
+        return .Undefined
+    }
+    let key_path: Option<str> = .None
+    let auto_inc = false
+    if args.len() >= 2u64 && args[1u64] is .Obj { .. } {
+        let opts = args[1u64]
+        let kp_v = vm_get_property(mut vm, opts, PropKey.from_str("keyPath"), opts, depth + 1u64)
+        if !vm.has_exception && !(kp_v is .Undefined) && !(kp_v is .Null) {
+            key_path = .Some(vm.heap.val_to_string(kp_v))
+        }
+        if !vm.has_exception {
+            let ai_v = vm_get_property(mut vm, opts, PropKey.from_str("autoIncrement"), opts, depth + 1u64)
+            if !vm.has_exception { auto_inc = vm.heap.is_truthy(ai_v) }
+        }
+        if vm.has_exception { return .Undefined }
+    }
+    vm.p9.idb_databases[di].stores.push(IdbStoreState {
+        name: store_name.clone()
+        key_path: if key_path is .Some(kp) { .Some(kp.clone()) } else { .None }
+        auto_increment: auto_inc
+        next_key: 1u64
+        entries: []
+    })
+    idb_refresh_db_store_names(mut vm, db_oid, db_name)
+    idb_make_store_obj(mut vm, db_name, store_name, crimson.core.ObjId.none(), "versionchange", key_path, auto_inc)
+}
+
+priv fn idb_make_store_obj(
+    mut vm: Vm
+    db_name: str
+    store_name: str
+    tx_oid: crimson.core.ObjId
+    mode: str
+    key_path: Option<str>
+    auto_inc: bool
+) -> JsVal {
+    let oid = vm.heap.alloc_object_with_proto(false, vm.p9.idb_store_proto_oid)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_IDB_OBJECT_STORE
+    let sn_v = vm.heap.intern_str(store_name)
+    let dn_v = vm.heap.intern_str(db_name)
+    let md_v = vm.heap.intern_str(mode)
+    vm.heap.set_prop(oid, "name", sn_v)
+    vm.heap.set_prop(oid, "keyPath", if key_path is .Some(kp) { vm.heap.intern_str(kp) } else { .Null })
+    vm.heap.set_prop(oid, "autoIncrement", .Bool { v: auto_inc })
+    vm.heap.set_prop_non_enum(oid, "__dbName", dn_v)
+    vm.heap.set_prop_non_enum(oid, "__mode", md_v)
+    vm.heap.set_prop_non_enum(oid, "__tx", if tx_oid.is_some() { .Obj { id: tx_oid } } else { .Null })
+    .Obj { id: oid }
+}
+
+priv fn idb_db_transaction(mut vm: Vm, db_oid: crimson.core.ObjId, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "transaction requires store name(s)")
+        return .Undefined
+    }
+    let db_name = vm.heap.val_to_string(vm.heap.get_prop(db_oid, "name"))
+    let .Some(di) = idb_find_db_idx(vm, db_name) else {
+        vm_throw_error(mut vm, "Error", "Database not found")
+        return .Undefined
+    }
+    let store_names: Vec<str> = []
+    if args[0u64] is .Str { .. } {
+        store_names.push(vm.heap.val_to_string(args[0u64]))
+    } else if args[0u64] is .Obj { .. } {
+        let items = vm_collect_iterable_full(mut vm, args[0u64], depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        for it in items { store_names.push(vm.heap.val_to_string(it)) }
+    } else {
+        store_names.push(vm.heap.val_to_string(args[0u64]))
+    }
+    if store_names.is_empty() {
+        vm_throw_error(mut vm, "Error", "InvalidAccessError: storeNames cannot be empty")
+        return .Undefined
+    }
+    for sn in store_names {
+        if idb_find_store_idx(vm, di, sn).is_none() {
+            vm_throw_error(mut vm, "Error", "NotFoundError: Object store '$sn' not found")
+            return .Undefined
+        }
+    }
+    let mode = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        vm.heap.val_to_string(args[1u64])
+    } else {
+        "readonly"
+    }
+    let tx_oid = vm.heap.alloc_object_with_proto(false, vm.p9.idb_tx_proto_oid)
+    vm.heap.objects[tx_oid.index()].obj_kind = OBJ_IDB_TRANSACTION
+    let mode_v = vm.heap.intern_str(mode)
+    let dn_v = vm.heap.intern_str(db_name)
+    let list_oid = idb_make_store_names_list(mut vm, store_names.view_of())
+    vm.heap.set_prop(tx_oid, "mode", mode_v)
+    vm.heap.set_prop(tx_oid, "db", .Obj { id: db_oid })
+    vm.heap.set_prop(tx_oid, "objectStoreNames", .Obj { id: list_oid })
+    vm.heap.set_prop(tx_oid, "oncomplete", .Null)
+    vm.heap.set_prop(tx_oid, "onerror", .Null)
+    vm.heap.set_prop(tx_oid, "onabort", .Null)
+    vm.heap.set_prop_non_enum(tx_oid, "__dbName", dn_v)
+    vm.heap.set_prop_non_enum(tx_oid, "__aborted", .Bool { v: false })
+    vm.heap.set_prop_non_enum(tx_oid, "__completed", .Bool { v: false })
+    vm.heap.set_prop_non_enum(tx_oid, "__pendingReqs", .Num { v: 0.0 })
+
+    // Schedule transaction completion check in microtask queue
+    let cb = vm.heap.alloc_bound_fn_object(
+        .NativeFn { id: NAT_IDB_RUN_TX_COMPLETE }
+        .Obj { id: tx_oid }
+        []
+        vm.func_proto_oid
+    )
+    vm_enqueue_callback(mut vm, .Obj { id: cb })
+    .Obj { id: tx_oid }
+}
+
+priv fn idb_store_put_or_add(
+    mut vm: Vm
+    store_oid: crimson.core.ObjId
+    args: Vec<JsVal>
+    is_add: bool
+    depth: u64
+) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "put/add requires a value argument")
+        return .Undefined
+    }
+    let mode = vm.heap.val_to_string(vm.heap.get_prop(store_oid, "__mode"))
+    if mode == "readonly" {
+        vm_throw_error(mut vm, "Error", "ReadOnlyError: Cannot mutate store in a readonly transaction")
+        return .Undefined
+    }
+    let db_name = vm.heap.val_to_string(vm.heap.get_prop(store_oid, "__dbName"))
+    let store_name = vm.heap.val_to_string(vm.heap.get_prop(store_oid, "name"))
+    let tx_oid = match vm.heap.get_prop(store_oid, "__tx") {
+        .Obj { id } => id
+        _ => crimson.core.ObjId.none()
+    }
+    let .Some(di) = idb_find_db_idx(vm, db_name) else { return .Undefined }
+    let .Some(si) = idb_find_store_idx(vm, di, store_name) else { return .Undefined }
+
+    let val = args[0u64]
+    let kp_opt: Option<str> = if vm.p9.idb_databases[di].stores[si].key_path is .Some(kp) { .Some(kp.clone()) } else { .None }
+    let auto_inc = vm.p9.idb_databases[di].stores[si].auto_increment
+
+    let key_v: JsVal = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        args[1u64]
+    } else if kp_opt is .Some(kp) {
+        if val is .Obj { .. } {
+            let kv = vm_get_property(mut vm, val, PropKey.from_str(kp), val, depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            if !(kv is .Undefined) && !(kv is .Null) {
+                kv
+            } else if auto_inc {
+                let nk = vm.p9.idb_databases[di].stores[si].next_key
+                vm.p9.idb_databases[di].stores[si].next_key = nk + 1u64
+                let nkv: JsVal = .Num { v: nk.to_f64() }
+                if val is .Obj { id: void_oid } {
+                    let _ = vm_set_property(mut vm, void_oid, PropKey.from_str(kp), nkv, val, depth + 1u64)
+                }
+                nkv
+            } else {
+                vm_throw_error(mut vm, "Error", "DataError: Evaluating the object store's key path did not yield a value")
+                return .Undefined
+            }
+        } else {
+            vm_throw_error(mut vm, "Error", "DataError: Value must be an object when keyPath is set")
+            return .Undefined
+        }
+    } else if auto_inc {
+        let nk = vm.p9.idb_databases[di].stores[si].next_key
+        vm.p9.idb_databases[di].stores[si].next_key = nk + 1u64
+        .Num { v: nk.to_f64() }
+    } else {
+        vm_throw_error(mut vm, "Error", "DataError: No key provided and store has no keyPath or autoIncrement")
+        return .Undefined
+    }
+
+    let (kstr, is_num, knum) = idb_encode_key(vm.heap, key_v)
+    if is_num && std.f64.is_finite(knum) && knum >= 1.0 {
+        let ku = std.f64.trunc(knum).to_u64()
+        if ku >= vm.p9.idb_databases[di].stores[si].next_key {
+            vm.p9.idb_databases[di].stores[si].next_key = ku + 1u64
+        }
+    }
+
+    let req_oid = idb_alloc_request(mut vm)
+    let existing_idx: Option<u64> = for ei in 0..vm.p9.idb_databases[di].stores[si].entries.len() {
+        if vm.p9.idb_databases[di].stores[si].entries[ei].key == kstr { break .Some(ei) }
+    } else {
+        .None
+    }
+
+    if is_add && existing_idx.is_some() {
+        let err = make_error_obj(mut vm, "ConstraintError", [vm.heap.intern_str("Key '$kstr' already exists in object store")])
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, .Undefined, err, true)
+        return .Obj { id: req_oid }
+    }
+
+    let val_json = idb_serialize_js_val(mut vm, val)
+    if existing_idx is .Some(ei) {
+        vm.p9.idb_databases[di].stores[si].entries[ei].value_json = val_json
+    } else {
+        vm.p9.idb_databases[di].stores[si].entries.push(IdbEntry {
+            key: kstr
+            key_is_num: is_num
+            key_num: knum
+            value_json: val_json
+        })
+    }
+    idb_schedule_req_result(mut vm, req_oid, tx_oid, key_v, .Null, false)
+    .Obj { id: req_oid }
+}
+
+priv fn idb_store_read_or_delete(mut vm: Vm, store_oid: crimson.core.ObjId, op_id: u32, args: Vec<JsVal>) -> JsVal {
+    let db_name = vm.heap.val_to_string(vm.heap.get_prop(store_oid, "__dbName"))
+    let store_name = vm.heap.val_to_string(vm.heap.get_prop(store_oid, "name"))
+    let tx_oid = match vm.heap.get_prop(store_oid, "__tx") {
+        .Obj { id } => id
+        _ => crimson.core.ObjId.none()
+    }
+    let .Some(di) = idb_find_db_idx(vm, db_name) else { return .Undefined }
+    let .Some(si) = idb_find_store_idx(vm, di, store_name) else { return .Undefined }
+    let req_oid = idb_alloc_request(mut vm)
+
+    if op_id == NAT_IDB_STORE_GET {
+        let res_v: JsVal = if !args.is_empty() {
+            let (kstr, _, _) = idb_encode_key(vm.heap, args[0u64])
+            let found: Option<str> = for e in vm.p9.idb_databases[di].stores[si].entries {
+                if e.key == kstr { break .Some(e.value_json.clone()) }
+            } else {
+                .None
+            }
+            if found is .Some(j) { idb_deserialize_js_val(mut vm, j) } else { .Undefined }
+        } else {
+            .Undefined
+        }
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, res_v, .Null, false)
+        return .Obj { id: req_oid }
+    }
+    if op_id == NAT_IDB_STORE_GET_ALL {
+        let limit: Option<u64> = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+            let lf = vm.heap.val_to_num(args[1u64])
+            if std.f64.is_finite(lf) && lf >= 0.0 { .Some(std.f64.trunc(lf).to_u64()) } else { .None }
+        } else {
+            .None
+        }
+        let filter_key: Option<str> = if !args.is_empty() && !(args[0u64] is .Undefined) && !(args[0u64] is .Null) {
+            let (ks, _, _) = idb_encode_key(vm.heap, args[0u64])
+            .Some(ks)
+        } else {
+            .None
+        }
+        let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: arr })
+        let raw_jsons: Vec<str> = []
+        for e in vm.p9.idb_databases[di].stores[si].entries {
+            if filter_key is .Some(fk) {
+                if e.key != fk { continue }
+            }
+            if limit is .Some(mx) {
+                if raw_jsons.len() >= mx { break }
+            }
+            raw_jsons.push(e.value_json.clone())
+        }
+        for j in raw_jsons {
+            let dv = idb_deserialize_js_val(mut vm, j)
+            vm.heap.objects[arr.index()].elements.push(dv)
+        }
+        vm_truncate_temp_roots(mut vm, saved)
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, .Obj { id: arr }, .Null, false)
+        return .Obj { id: req_oid }
+    }
+    if op_id == NAT_IDB_STORE_GET_ALL_KEYS {
+        let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: arr })
+        let copy_entries: Vec<IdbEntry> = []
+        for e in vm.p9.idb_databases[di].stores[si].entries {
+            copy_entries.push(IdbEntry { key: e.key.clone(), key_is_num: e.key_is_num, key_num: e.key_num, value_json: "" })
+        }
+        for e in copy_entries {
+            let kv = idb_key_to_js(mut vm, e)
+            vm.heap.objects[arr.index()].elements.push(kv)
+        }
+        vm_truncate_temp_roots(mut vm, saved)
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, .Obj { id: arr }, .Null, false)
+        return .Obj { id: req_oid }
+    }
+    if op_id == NAT_IDB_STORE_COUNT {
+        let cnt: u64 = if !args.is_empty() && !(args[0u64] is .Undefined) && !(args[0u64] is .Null) {
+            let (ks, _, _) = idb_encode_key(vm.heap, args[0u64])
+            let n: u64 = 0u64
+            for e in vm.p9.idb_databases[di].stores[si].entries {
+                if e.key == ks { n += 1u64 }
+            }
+            n
+        } else {
+            vm.p9.idb_databases[di].stores[si].entries.len()
+        }
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, .Num { v: cnt.to_f64() }, .Null, false)
+        return .Obj { id: req_oid }
+    }
+    let mode = vm.heap.val_to_string(vm.heap.get_prop(store_oid, "__mode"))
+    if mode == "readonly" {
+        vm_throw_error(mut vm, "Error", "ReadOnlyError: Cannot mutate store in a readonly transaction")
+        return .Undefined
+    }
+    if op_id == NAT_IDB_STORE_DELETE {
+        if !args.is_empty() {
+            let (ks, _, _) = idb_encode_key(vm.heap, args[0u64])
+            let next: Vec<IdbEntry> = []
+            for e in vm.p9.idb_databases[di].stores[si].entries {
+                if e.key != ks {
+                    next.push(IdbEntry {
+                        key: e.key.clone()
+                        key_is_num: e.key_is_num
+                        key_num: e.key_num
+                        value_json: e.value_json.clone()
+                    })
+                }
+            }
+            vm.p9.idb_databases[di].stores[si].entries = move next
+        }
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, .Undefined, .Null, false)
+        return .Obj { id: req_oid }
+    }
+    if op_id == NAT_IDB_STORE_CLEAR {
+        vm.p9.idb_databases[di].stores[si].entries.clear()
+        idb_schedule_req_result(mut vm, req_oid, tx_oid, .Undefined, .Null, false)
+        return .Obj { id: req_oid }
+    }
+    .Obj { id: req_oid }
+}
+
+// ============================================================================
+// Public `JsSession` IndexedDB Persistence Helpers (Wave 9 Disk Persistence)
+// ============================================================================
+
+/// Export all IndexedDB databases, object stores, schemas, and JSON-encoded entries
+/// in this session as a canonical JSON document for host disk persistence.
+pub fn JsSession.export_idb_json(sess: JsSession) -> str {
+    let out = "{\"databases\":["
+    for di in 0..sess.vm.p9.idb_databases.len() {
+        if di > 0u64 { out.push(",") }
+        let db = sess.vm.p9.idb_databases[di]
+        out.push("{\"name\":")
+        out.push(json_escape_str(db.name))
+        out.push(",\"version\":${db.version},\"stores\":[")
+        for si in 0..db.stores.len() {
+            if si > 0u64 { out.push(",") }
+            let st = db.stores[si]
+            out.push("{\"name\":")
+            out.push(json_escape_str(st.name))
+            out.push(",\"keyPath\":")
+            if st.key_path is .Some(kp) {
+                out.push(json_escape_str(kp))
+            } else {
+                out.push("null")
+            }
+            let ai_s = if st.auto_increment { "true" } else { "false" }
+            out.push(",\"autoIncrement\":$ai_s,\"nextKey\":${st.next_key},\"entries\":[")
+            for ei in 0..st.entries.len() {
+                if ei > 0u64 { out.push(",") }
+                let e = st.entries[ei]
+                let kn_s = if e.key_is_num { "true" } else { "false" }
+                out.push("[")
+                out.push(json_escape_str(e.key))
+                out.push(",$kn_s,")
+                out.push(json_escape_str(e.value_json))
+                out.push("]")
+            }
+            out.push("]}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Restore IndexedDB databases, object stores, and records from JSON previously produced
+/// by `JsSession.export_idb_json`.
+pub fn JsSession.import_idb_json(mut sess: JsSession, json_str: str) -> Result<(), str> {
+    let root_val = parse_json_str_val(mut sess.vm, json_str)?
+    let .Obj { id: root_oid } = root_val else {
+        return .Err("idb json root must be an object")
+    }
+    let dbs_v = sess.vm.heap.get_prop(root_oid, "databases")
+    let .Obj { id: dbs_oid } = dbs_v else {
+        return .Err("idb json missing 'databases' array")
+    }
+    if !sess.vm.heap.objects[dbs_oid.index()].is_array {
+        return .Err("idb json 'databases' must be an array")
+    }
+
+    let imported_dbs: Vec<IdbDatabaseState> = []
+    let db_count = sess.vm.heap.objects[dbs_oid.index()].elements.len()
+    for di in 0..db_count {
+        let db_v = sess.vm.heap.objects[dbs_oid.index()].elements[di]
+        let .Obj { id: db_oid } = db_v else { continue }
+        let name = sess.vm.heap.val_to_string(sess.vm.heap.get_prop(db_oid, "name"))
+        let ver_f = sess.vm.heap.val_to_num(sess.vm.heap.get_prop(db_oid, "version"))
+        let version = if std.f64.is_finite(ver_f) && ver_f >= 1.0 { std.f64.trunc(ver_f).to_u64() } else { 1u64 }
+        let stores: Vec<IdbStoreState> = []
+
+        if sess.vm.heap.get_prop(db_oid, "stores") is .Obj { id: sts_oid }
+            && sess.vm.heap.objects[sts_oid.index()].is_array {
+            let st_count = sess.vm.heap.objects[sts_oid.index()].elements.len()
+            for si in 0..st_count {
+                let st_v = sess.vm.heap.objects[sts_oid.index()].elements[si]
+                let .Obj { id: st_oid } = st_v else { continue }
+                let sname = sess.vm.heap.val_to_string(sess.vm.heap.get_prop(st_oid, "name"))
+                let kp_v = sess.vm.heap.get_prop(st_oid, "keyPath")
+                let key_path: Option<str> = if kp_v is .Str { .. } {
+                    .Some(sess.vm.heap.val_to_string(kp_v))
+                } else {
+                    .None
+                }
+                let auto_increment = sess.vm.heap.is_truthy(sess.vm.heap.get_prop(st_oid, "autoIncrement"))
+                let nk_f = sess.vm.heap.val_to_num(sess.vm.heap.get_prop(st_oid, "nextKey"))
+                let next_key = if std.f64.is_finite(nk_f) && nk_f >= 1.0 { std.f64.trunc(nk_f).to_u64() } else { 1u64 }
+                let entries: Vec<IdbEntry> = []
+
+                if sess.vm.heap.get_prop(st_oid, "entries") is .Obj { id: ents_oid }
+                    && sess.vm.heap.objects[ents_oid.index()].is_array {
+                    let e_count = sess.vm.heap.objects[ents_oid.index()].elements.len()
+                    for ei in 0..e_count {
+                        let ev = sess.vm.heap.objects[ents_oid.index()].elements[ei]
+                        let .Obj { id: e_oid } = ev else { continue }
+                        if !sess.vm.heap.objects[e_oid.index()].is_array || sess.vm.heap.objects[e_oid.index()].elements.len() < 3u64 {
+                            continue
+                        }
+                        let k = sess.vm.heap.val_to_string(sess.vm.heap.objects[e_oid.index()].elements[0u64])
+                        let is_num = sess.vm.heap.is_truthy(sess.vm.heap.objects[e_oid.index()].elements[1u64])
+                        let knum = if is_num { parse_js_num_str(k) } else { 0.0 }
+                        let vj = sess.vm.heap.val_to_string(sess.vm.heap.objects[e_oid.index()].elements[2u64])
+                        entries.push(IdbEntry {
+                            key: k
+                            key_is_num: is_num
+                            key_num: knum
+                            value_json: vj
+                        })
+                    }
+                }
+                stores.push(IdbStoreState {
+                    name: sname
+                    key_path: move key_path
+                    auto_increment
+                    next_key
+                    entries: move entries
+                })
+            }
+        }
+        imported_dbs.push(IdbDatabaseState {
+            name
+            version
+            stores: move stores
+        })
+    }
+    sess.vm.p9.idb_databases = move imported_dbs
+    .Ok(())
+}
+
+// ============================================================================
+// Live JS `WebSocket` API & Host-Queue Integration
+// ============================================================================
+
+priv fn ws_find_socket_idx(vm: Vm, socket_id: u64) -> Option<u64> {
+    for i in 0..vm.p9.ws_sockets.len() {
+        if vm.p9.ws_sockets[i].socket_id == socket_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ws_normalize_url(raw: str) -> Result<str, str> {
+    let lower = crimson.core.ascii_lower(raw)
+    if lower.starts_with("ws://") || lower.starts_with("wss://") {
+        return .Ok(raw.clone())
+    }
+    if lower.starts_with("http://") {
+        let rest = raw[7..raw.len()]
+        return .Ok("ws://$rest")
+    }
+    if lower.starts_with("https://") {
+        let rest = raw[8..raw.len()]
+        return .Ok("wss://$rest")
+    }
+    .Err("The URL '$raw' is invalid: WebSocket scheme must be 'ws:' or 'wss:'")
+}
+
+priv fn ws_construct(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "Failed to construct 'WebSocket': 1 argument required")
+        return .Undefined
+    }
+    let raw_url = vm.heap.val_to_string(args[0u64])
+    let url = match ws_normalize_url(raw_url) {
+        .Ok(u) => u
+        .Err(msg) => {
+            vm_throw_error(mut vm, "SyntaxError", msg)
+            return .Undefined
+        }
+    }
+    let protocols: Vec<str> = []
+    if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        if args[1u64] is .Str { .. } {
+            protocols.push(vm.heap.val_to_string(args[1u64]))
+        } else if args[1u64] is .Obj { .. } {
+            let items = vm_collect_iterable_full(mut vm, args[1u64], depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            for it in items { protocols.push(vm.heap.val_to_string(it)) }
+        }
+    }
+
+    let sid = vm.p9.next_ws_id
+    vm.p9.next_ws_id += 1u64
+    let oid = vm.heap.alloc_object_with_proto(false, vm.p9.ws_proto_oid)
+    vm.heap.objects[oid.index()].obj_kind = OBJ_WEBSOCKET
+    vm.heap.objects[oid.index()].aux_id = sid.to_u32()
+
+    let url_v = vm.heap.intern_str(url)
+    let empty_s = vm.heap.intern_str("")
+    let blob_s = vm.heap.intern_str("blob")
+    vm.heap.set_prop(oid, "url", url_v)
+    vm.heap.set_prop(oid, "readyState", .Num { v: 0.0 })
+    vm.heap.set_prop(oid, "bufferedAmount", .Num { v: 0.0 })
+    vm.heap.set_prop(oid, "protocol", empty_s)
+    vm.heap.set_prop(oid, "extensions", empty_s)
+    vm.heap.set_prop(oid, "binaryType", blob_s)
+    vm.heap.set_prop(oid, "onopen", .Null)
+    vm.heap.set_prop(oid, "onmessage", .Null)
+    vm.heap.set_prop(oid, "onclose", .Null)
+    vm.heap.set_prop(oid, "onerror", .Null)
+
+    vm.p9.ws_sockets.push(WsSocketState {
+        socket_id: sid
+        ws_oid: oid
+        url: url.clone()
+        ready_state: 0u8
+        buffered_amount: 0u64
+        protocol: ""
+    })
+    vm.p9.ws_outbound.push(.Connect {
+        socket_id: sid
+        url
+        protocols: move protocols
+    })
+    .Obj { id: oid }
+}
+
+priv fn ws_call_send(mut vm: Vm, this_val: JsVal, args: Vec<JsVal>) -> JsVal {
+    let ws_oid = match this_val {
+        .Obj { id } => id
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "WebSocket.prototype.send called on incompatible receiver")
+            return .Undefined
+        }
+    }
+    if ws_oid.is_none() || ws_oid.index() >= vm.heap.objects.len()
+        || vm.heap.objects[ws_oid.index()].obj_kind != OBJ_WEBSOCKET {
+        vm_throw_error(mut vm, "TypeError", "WebSocket.prototype.send called on incompatible receiver")
+        return .Undefined
+    }
+    let sid = vm.heap.objects[ws_oid.index()].aux_id.to_u64()
+    let .Some(idx) = ws_find_socket_idx(vm, sid) else { return .Undefined }
+    if vm.p9.ws_sockets[idx].ready_state == 0u8 {
+        vm_throw_error(mut vm, "Error", "InvalidStateError: Still in CONNECTING state")
+        return .Undefined
+    }
+    if vm.p9.ws_sockets[idx].ready_state != 1u8 {
+        return .Undefined
+    }
+    let payload: JsVal = if args.is_empty() { vm.heap.intern_str("") } else { args[0u64] }
+    if payload is .Obj { id: poid } && poid.is_some() && poid.index() < vm.heap.objects.len() {
+        let pk = vm.heap.objects[poid.index()].obj_kind
+        if pk == OBJ_ARRAY_BUFFER || pk == OBJ_TYPED_ARRAY || pk == OBJ_DATA_VIEW {
+            if wasm_extract_bytes(vm, payload) is .Ok(raw) {
+                let blen = raw.len()
+                vm.p9.ws_sockets[idx].buffered_amount += blen
+                vm.heap.set_prop(ws_oid, "bufferedAmount", .Num { v: vm.p9.ws_sockets[idx].buffered_amount.to_f64() })
+                vm.p9.ws_outbound.push(.SendBinary { socket_id: sid, data: move raw })
+                return .Undefined
+            }
+        }
+    }
+    let text = vm.heap.val_to_string(payload)
+    vm.p9.ws_sockets[idx].buffered_amount += text.len()
+    vm.heap.set_prop(ws_oid, "bufferedAmount", .Num { v: vm.p9.ws_sockets[idx].buffered_amount.to_f64() })
+    vm.p9.ws_outbound.push(.SendText { socket_id: sid, data: text })
+    .Undefined
+}
+
+priv fn ws_call_close(mut vm: Vm, this_val: JsVal, args: Vec<JsVal>) -> JsVal {
+    let ws_oid = match this_val {
+        .Obj { id } => id
+        _ => {
+            vm_throw_error(mut vm, "TypeError", "WebSocket.prototype.close called on incompatible receiver")
+            return .Undefined
+        }
+    }
+    if ws_oid.is_none() || ws_oid.index() >= vm.heap.objects.len()
+        || vm.heap.objects[ws_oid.index()].obj_kind != OBJ_WEBSOCKET {
+        vm_throw_error(mut vm, "TypeError", "WebSocket.prototype.close called on incompatible receiver")
+        return .Undefined
+    }
+    let code: u16 = if args.is_empty() || (args[0u64] is .Undefined) {
+        1000u16
+    } else {
+        let cf = vm.heap.val_to_num(args[0u64])
+        let ci = if std.f64.is_finite(cf) { std.f64.trunc(cf).to_i64() } else { -1 }
+        if ci != 1000 && (ci < 3000 || ci > 4999) {
+            vm_throw_error(mut vm, "RangeError", "WebSocket.close(): code must be 1000 or in 3000..4999")
+            return .Undefined
+        }
+        ci.to_u16()
+    }
+    let reason = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        vm.heap.val_to_string(args[1u64])
+    } else {
+        ""
+    }
+    let sid = vm.heap.objects[ws_oid.index()].aux_id.to_u64()
+    if ws_find_socket_idx(vm, sid) is .Some(idx) {
+        if vm.p9.ws_sockets[idx].ready_state < 2u8 {
+            vm.p9.ws_sockets[idx].ready_state = 2u8
+            vm.heap.set_prop(ws_oid, "readyState", .Num { v: 2.0 })
+            vm.p9.ws_outbound.push(.Close { socket_id: sid, code, reason })
+        }
+    }
+    .Undefined
+}
+
+/// Drain all outbound WebSocket operations (`Connect`, `SendText`, `SendBinary`, `Close`)
+/// queued by page scripts so the host (`pkg/net`) can transmit them over `ws://`/`wss://`.
+pub fn JsSession.drain_ws_outbound(mut sess: JsSession) -> Vec<WsOutboundOp> {
+    let out: Vec<WsOutboundOp> = []
+    for op in sess.vm.p9.ws_outbound {
+        match op {
+            .Connect { socket_id, url, protocols } => {
+                let pc: Vec<str> = []
+                for p in protocols { pc.push(p.clone()) }
+                out.push(.Connect { socket_id, url: url.clone(), protocols: move pc })
+            }
+            .SendText { socket_id, data } => {
+                out.push(.SendText { socket_id, data: data.clone() })
+            }
+            .SendBinary { socket_id, data } => {
+                out.push(.SendBinary { socket_id, data: data.clone() })
+            }
+            .Close { socket_id, code, reason } => {
+                out.push(.Close { socket_id, code, reason: reason.clone() })
+            }
+        }
+    }
+    sess.vm.p9.ws_outbound.clear()
+    out
+}
+
+/// Deliver an inbound WebSocket transport event (`Open`, `MessageText`, `MessageBinary`,
+/// `Error`, `Close`) from the host network layer into this session, firing `on*` handlers,
+/// `EventTarget` listeners, and microtasks.
+pub fn JsSession.deliver_ws_event(mut sess: JsSession, ev: WsInboundEvent) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.turn_canvas_batches.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    let gc_runs_before = sess.vm.heap.gc_runs
+    let gc_reclaimed_before = sess.vm.heap.gc_reclaimed
+
+    let sid: u64 = match ev {
+        .Open { socket_id, .. } => socket_id
+        .MessageText { socket_id, .. } => socket_id
+        .MessageBinary { socket_id, .. } => socket_id
+        .Error { socket_id, .. } => socket_id
+        .Close { socket_id, .. } => socket_id
+    }
+    if ws_find_socket_idx(sess.vm, sid) is .Some(idx) {
+        let ws_oid = sess.vm.p9.ws_sockets[idx].ws_oid
+        let url_s = sess.vm.p9.ws_sockets[idx].url.clone()
+        match ev {
+            .Open { socket_id: _, protocol } => {
+                sess.vm.p9.ws_sockets[idx].ready_state = 1u8
+                sess.vm.p9.ws_sockets[idx].protocol = protocol.clone()
+                sess.vm.heap.set_prop(ws_oid, "readyState", .Num { v: 1.0 })
+                let pv = sess.vm.heap.intern_str(protocol)
+                sess.vm.heap.set_prop(ws_oid, "protocol", pv)
+                let ev_oid = idb_make_event(mut sess.vm, "open", ws_oid)
+                idb_fire_handler_and_event(mut sess.vm, ws_oid, "onopen", "open", ev_oid, 0u64)
+            }
+            .MessageText { socket_id: _, data } => {
+                let ev_oid = idb_make_event(mut sess.vm, "message", ws_oid)
+                let dv = sess.vm.heap.intern_str(data)
+                let ov = sess.vm.heap.intern_str(url_s)
+                sess.vm.heap.set_prop(ev_oid, "data", dv)
+                sess.vm.heap.set_prop(ev_oid, "origin", ov)
+                idb_fire_handler_and_event(mut sess.vm, ws_oid, "onmessage", "message", ev_oid, 0u64)
+            }
+            .MessageBinary { socket_id: _, data } => {
+                let ev_oid = idb_make_event(mut sess.vm, "message", ws_oid)
+                let ab_oid = alloc_array_buffer_obj(mut sess.vm, data.len())
+                sess.vm.heap.objects[ab_oid.index()].buf_data = data.clone()
+                let ov = sess.vm.heap.intern_str(url_s)
+                sess.vm.heap.set_prop(ev_oid, "data", .Obj { id: ab_oid })
+                sess.vm.heap.set_prop(ev_oid, "origin", ov)
+                idb_fire_handler_and_event(mut sess.vm, ws_oid, "onmessage", "message", ev_oid, 0u64)
+            }
+            .Error { socket_id: _, message } => {
+                let ev_oid = idb_make_event(mut sess.vm, "error", ws_oid)
+                let mv = sess.vm.heap.intern_str(message)
+                sess.vm.heap.set_prop(ev_oid, "message", mv)
+                idb_fire_handler_and_event(mut sess.vm, ws_oid, "onerror", "error", ev_oid, 0u64)
+            }
+            .Close { socket_id: _, code, reason, was_clean } => {
+                sess.vm.p9.ws_sockets[idx].ready_state = 3u8
+                sess.vm.p9.ws_sockets[idx].buffered_amount = 0u64
+                sess.vm.heap.set_prop(ws_oid, "readyState", .Num { v: 3.0 })
+                sess.vm.heap.set_prop(ws_oid, "bufferedAmount", .Num { v: 0.0 })
+                let ev_oid = idb_make_event(mut sess.vm, "close", ws_oid)
+                let rv = sess.vm.heap.intern_str(reason)
+                sess.vm.heap.set_prop(ev_oid, "code", .Num { v: code.to_f64() })
+                sess.vm.heap.set_prop(ev_oid, "reason", rv)
+                sess.vm.heap.set_prop(ev_oid, "wasClean", .Bool { v: was_clean })
+                idb_fire_handler_and_event(mut sess.vm, ws_oid, "onclose", "close", ev_oid, 0u64)
+            }
+        }
+    }
+    if !sess.vm.has_exception {
+        vm_drain_microtasks(mut sess.vm)
+    }
+    finish_turn_result(mut sess.vm, .Undefined, .None, gc_runs_before, gc_reclaimed_before)
+}
+
+// ============================================================================
+// Unified Native Dispatcher for IndexedDB & WebSocket
+// ============================================================================
+
+priv fn call_idb_ws_native_fn(
+    mut vm: Vm
+    id: u32
+    this_val: JsVal
+    args: Vec<JsVal>
+    depth: u64
+) -> JsVal {
+    if id == NAT_IDB_OPEN { return idb_call_open(mut vm, args) }
+    if id == NAT_IDB_DELETE_DB {
+        let db_name = if args.is_empty() { "" } else { vm.heap.val_to_string(args[0u64]) }
+        let req_oid = idb_alloc_request(mut vm)
+        let nv = vm.heap.intern_str(db_name)
+        let cb = vm.heap.alloc_bound_fn_object(
+            .NativeFn { id: NAT_IDB_RUN_DELETE_DB }
+            .Obj { id: req_oid }
+            [nv]
+            vm.func_proto_oid
+        )
+        vm_enqueue_callback(mut vm, .Obj { id: cb })
+        return .Obj { id: req_oid }
+    }
+    if id == NAT_IDB_DATABASES {
+        let p_oid = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+        let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(.Obj { id: p_oid })
+        vm.temp_roots.push(.Obj { id: arr })
+        let items: Vec<(str, u64)> = []
+        for db in vm.p9.idb_databases { items.push((db.name.clone(), db.version)) }
+        for pair in items {
+            let (nm, ver) = pair
+            let info = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+            let nv = vm.heap.intern_str(nm)
+            vm.heap.set_prop(info, "name", nv)
+            vm.heap.set_prop(info, "version", .Num { v: ver.to_f64() })
+            vm.heap.objects[arr.index()].elements.push(.Obj { id: info })
+        }
+        vm_resolve_promise(mut vm, p_oid, .Obj { id: arr })
+        vm_truncate_temp_roots(mut vm, saved)
+        return .Obj { id: p_oid }
+    }
+    if id == NAT_IDB_RUN_OPEN {
+        if this_val is .Obj { id: roid } {
+            return idb_run_open_task(mut vm, roid, args, depth)
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_RUN_DELETE_DB {
+        if this_val is .Obj { id: roid } && !args.is_empty() {
+            let db_name = vm.heap.val_to_string(args[0u64])
+            let next: Vec<IdbDatabaseState> = []
+            for db in vm.p9.idb_databases {
+                if db.name != db_name {
+                    let sts: Vec<IdbStoreState> = []
+                    for st in db.stores {
+                        let ents: Vec<IdbEntry> = []
+                        for e in st.entries {
+                            ents.push(IdbEntry { key: e.key.clone(), key_is_num: e.key_is_num, key_num: e.key_num, value_json: e.value_json.clone() })
+                        }
+                        sts.push(IdbStoreState {
+                            name: st.name.clone()
+                            key_path: if st.key_path is .Some(kp) { .Some(kp.clone()) } else { .None }
+                            auto_increment: st.auto_increment
+                            next_key: st.next_key
+                            entries: move ents
+                        })
+                    }
+                    next.push(IdbDatabaseState { name: db.name.clone(), version: db.version, stores: move sts })
+                }
+            }
+            vm.p9.idb_databases = move next
+            let done_s = vm.heap.intern_str("done")
+            vm.heap.set_prop(roid, "readyState", done_s)
+            vm.heap.set_prop(roid, "result", .Undefined)
+            let ev = idb_make_event(mut vm, "success", roid)
+            idb_fire_handler_and_event(mut vm, roid, "onsuccess", "success", ev, depth)
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_RUN_REQ_FIRE {
+        if this_val is .Obj { id: roid } && args.len() >= 4u64 {
+            let tx_v = args[0u64]
+            let res_v = args[1u64]
+            let err_v = args[2u64]
+            let is_err = vm.heap.is_truthy(args[3u64])
+            let done_s = vm.heap.intern_str("done")
+            vm.heap.set_prop(roid, "readyState", done_s)
+            if is_err {
+                vm.heap.set_prop(roid, "error", err_v)
+                let ev = idb_make_event(mut vm, "error", roid)
+                idb_fire_handler_and_event(mut vm, roid, "onerror", "error", ev, depth)
+            } else {
+                vm.heap.set_prop(roid, "result", res_v)
+                let ev = idb_make_event(mut vm, "success", roid)
+                idb_fire_handler_and_event(mut vm, roid, "onsuccess", "success", ev, depth)
+            }
+            if tx_v is .Obj { id: tx_oid } && tx_oid.is_some() && tx_oid.index() < vm.heap.objects.len() {
+                let rem = vm.heap.val_to_num(vm.heap.get_prop(tx_oid, "__pendingReqs")) - 1.0
+                let next_rem = if rem < 0.0 { 0.0 } else { rem }
+                vm.heap.set_prop_non_enum(tx_oid, "__pendingReqs", .Num { v: next_rem })
+                if next_rem <= 0.0 && !vm.heap.is_truthy(vm.heap.get_prop(tx_oid, "__aborted"))
+                    && !vm.heap.is_truthy(vm.heap.get_prop(tx_oid, "__completed")) {
+                    let cb = vm.heap.alloc_bound_fn_object(
+                        .NativeFn { id: NAT_IDB_RUN_TX_COMPLETE }
+                        .Obj { id: tx_oid }
+                        []
+                        vm.func_proto_oid
+                    )
+                    vm_enqueue_callback(mut vm, .Obj { id: cb })
+                }
+            }
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_RUN_TX_COMPLETE {
+        if this_val is .Obj { id: tx_oid } && tx_oid.is_some() && tx_oid.index() < vm.heap.objects.len() {
+            if vm.heap.is_truthy(vm.heap.get_prop(tx_oid, "__aborted"))
+                || vm.heap.is_truthy(vm.heap.get_prop(tx_oid, "__completed")) {
+                return .Undefined
+            }
+            let rem = vm.heap.val_to_num(vm.heap.get_prop(tx_oid, "__pendingReqs"))
+            if rem > 0.0 {
+                return .Undefined
+            }
+            vm.heap.set_prop_non_enum(tx_oid, "__completed", .Bool { v: true })
+            let ev = idb_make_event(mut vm, "complete", tx_oid)
+            idb_fire_handler_and_event(mut vm, tx_oid, "oncomplete", "complete", ev, depth)
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_LIST_CONTAINS {
+        if this_val is .Obj { id: loid } && !args.is_empty() && loid.is_some() && loid.index() < vm.heap.objects.len() {
+            let needle = vm.heap.val_to_string(args[0u64])
+            for el in vm.heap.objects[loid.index()].elements {
+                if vm.heap.val_to_string(el) == needle { return .Bool { v: true } }
+            }
+        }
+        return .Bool { v: false }
+    }
+    if id == NAT_IDB_DB_CREATE_STORE {
+        if this_val is .Obj { id: db_oid } {
+            return idb_db_create_object_store(mut vm, db_oid, args, depth)
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_DB_DELETE_STORE {
+        if this_val is .Obj { id: db_oid } && !args.is_empty() {
+            let db_name = vm.heap.val_to_string(vm.heap.get_prop(db_oid, "name"))
+            let sname = vm.heap.val_to_string(args[0u64])
+            if idb_find_db_idx(vm, db_name) is .Some(di) {
+                let next: Vec<IdbStoreState> = []
+                for st in vm.p9.idb_databases[di].stores {
+                    if st.name != sname {
+                        let ents: Vec<IdbEntry> = []
+                        for e in st.entries {
+                            ents.push(IdbEntry { key: e.key.clone(), key_is_num: e.key_is_num, key_num: e.key_num, value_json: e.value_json.clone() })
+                        }
+                        next.push(IdbStoreState {
+                            name: st.name.clone()
+                            key_path: if st.key_path is .Some(kp) { .Some(kp.clone()) } else { .None }
+                            auto_increment: st.auto_increment
+                            next_key: st.next_key
+                            entries: move ents
+                        })
+                    }
+                }
+                vm.p9.idb_databases[di].stores = move next
+                idb_refresh_db_store_names(mut vm, db_oid, db_name)
+            }
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_DB_TRANSACTION {
+        if this_val is .Obj { id: db_oid } {
+            return idb_db_transaction(mut vm, db_oid, args, depth)
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_DB_CLOSE {
+        if this_val is .Obj { id: db_oid } {
+            vm.heap.set_prop_non_enum(db_oid, "__closed", .Bool { v: true })
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_TX_OBJECT_STORE {
+        if this_val is .Obj { id: tx_oid } && !args.is_empty() {
+            let db_name = vm.heap.val_to_string(vm.heap.get_prop(tx_oid, "__dbName"))
+            let mode = vm.heap.val_to_string(vm.heap.get_prop(tx_oid, "mode"))
+            let sname = vm.heap.val_to_string(args[0u64])
+            if idb_find_db_idx(vm, db_name) is .Some(di) {
+                if idb_find_store_idx(vm, di, sname) is .Some(si) {
+                    let kp: Option<str> = if vm.p9.idb_databases[di].stores[si].key_path is .Some(k) { .Some(k.clone()) } else { .None }
+                    let ai = vm.p9.idb_databases[di].stores[si].auto_increment
+                    return idb_make_store_obj(mut vm, db_name, sname, tx_oid, mode, kp, ai)
+                }
+            }
+            vm_throw_error(mut vm, "Error", "NotFoundError: Object store '$sname' not found in transaction")
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_TX_ABORT {
+        if this_val is .Obj { id: tx_oid } {
+            vm.heap.set_prop_non_enum(tx_oid, "__aborted", .Bool { v: true })
+            let ev = idb_make_event(mut vm, "abort", tx_oid)
+            idb_fire_handler_and_event(mut vm, tx_oid, "onabort", "abort", ev, depth)
+        }
+        return .Undefined
+    }
+    if id == NAT_IDB_STORE_PUT || id == NAT_IDB_STORE_ADD {
+        if this_val is .Obj { id: soid } {
+            return idb_store_put_or_add(mut vm, soid, args, id == NAT_IDB_STORE_ADD, depth)
+        }
+        return .Undefined
+    }
+    if id >= NAT_IDB_STORE_GET && id <= NAT_IDB_STORE_CLEAR {
+        if this_val is .Obj { id: soid } {
+            return idb_store_read_or_delete(mut vm, soid, id, args)
+        }
+        return .Undefined
+    }
+    if id == NAT_WS_CTOR { return ws_construct(mut vm, args, depth) }
+    if id == NAT_WS_SEND { return ws_call_send(mut vm, this_val, args) }
+    if id == NAT_WS_CLOSE { return ws_call_close(mut vm, this_val, args) }
+    .Undefined
+}

@@ -1,0 +1,484 @@
+/// OS-Specific Sandboxed Child Process Launcher Specs & Crash-Recovery Helpers (`crimson.sandbox`).
+/// Builds hardened argv + scrubbed environment specs (`SandboxSpawnSpec`) for:
+/// - macOS: `/usr/bin/sandbox-exec -p <strict SBPL denying filesystem writes & network> <bin> --renderer-worker`
+/// - Linux: minimal scrubbed env (`CRIMSON_SANDBOX=1`, `CRIMSON_ORIGIN=<origin>`, seccomp/Landlock descriptor)
+/// - Windows: AppContainer capability SID descriptor + minimal scrubbed env
+/// Plus `ProcessPool.record_worker_crash` / `ProcessPool.should_respawn` exponential-backoff crash recovery.
+/// Strictly `caps: []`, zero `unsafe`, zero `std.SecureMap`.
+namespace crimson.sandbox
+
+pub const MACOS_SANDBOX_EXEC_BIN: str = "/usr/bin/sandbox-exec"
+pub const WORKER_FLAG_RENDERER: str = "--renderer-worker"
+pub const WORKER_FLAG_NETWORK: str = "--network-worker"
+pub const WORKER_FLAG_GPU: str = "--gpu-worker"
+pub const WORKER_FLAG_IMAGE: str = "--image-decoder-worker"
+
+pub const WIN_CAP_INTERNET_CLIENT_SID: str = "S-1-15-3-1"
+pub const WIN_APPCONTAINER_RENDERER_SID: str = "S-1-15-2-3624051433-2125758914-1423191267-1740899205-1073925389-3782572162-737981194"
+pub const WIN_APPCONTAINER_NETWORK_SID: str = "S-1-15-2-3624051433-2125758914-1423191267-1740899205-1073925389-3782572162-737981195"
+pub const WIN_APPCONTAINER_GPU_SID: str = "S-1-15-2-3624051433-2125758914-1423191267-1740899205-1073925389-3782572162-737981196"
+pub const WIN_APPCONTAINER_IMAGE_SID: str = "S-1-15-2-3624051433-2125758914-1423191267-1740899205-1073925389-3782572162-737981197"
+
+@derive(Eq, Show)
+pub struct SandboxEnvVar {
+    pub key: str
+    pub value: str
+}
+
+/// Complete OS-specific child process launch specification with scrubbed environment and sandbox policy.
+@derive(Eq, Show)
+pub struct SandboxSpawnSpec {
+    pub target_os: TargetOs
+    pub role: SandboxRole
+    pub origin: str
+    pub program: str
+    pub args: Vec<str>
+    pub argv: Vec<str>
+    pub env: Vec<SandboxEnvVar>
+    pub policy_descriptor: str
+    pub capability_sids: Vec<str>
+    pub appcontainer_sid: str
+    pub clear_inherited_env: bool = true
+}
+
+/// Crash-recovery respawn decision returned by `ProcessPool.should_respawn`.
+@derive(Copy, Eq, Show)
+pub struct RespawnDecision {
+    pub should_respawn: bool
+    pub backoff_ms: u64
+    pub crash_count: u32
+    pub crash_loop_tripped: bool
+    pub retry_after_ms: u64
+}
+
+priv fn worker_role_flag(role: SandboxRole) -> str {
+    match role {
+        .Renderer => WORKER_FLAG_RENDERER
+        .Network => WORKER_FLAG_NETWORK
+        .Gpu => WORKER_FLAG_GPU
+        .ImageDecoder => WORKER_FLAG_IMAGE
+    }
+}
+
+priv fn worker_role_env_name(role: SandboxRole) -> str {
+    match role {
+        .Renderer => "renderer"
+        .Network => "network"
+        .Gpu => "gpu"
+        .ImageDecoder => "image_decoder"
+    }
+}
+
+priv fn target_os_env_name(os: TargetOs) -> str {
+    match os {
+        .MacOs => "macos"
+        .LinuxX86_64 => "linux-x86_64"
+        .LinuxAarch64 => "linux-aarch64"
+        .Windows => "windows"
+    }
+}
+
+/// Sanitize an origin string for safe inclusion in child environment variables (strips control/NUL).
+priv fn sanitize_env_origin(origin: str) -> str {
+    let trimmed = origin.trim()
+    if trimmed.is_empty() {
+        return "opaque://null"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 {
+            continue
+        }
+        out.push_byte(b)
+    }
+    let clean = out.to_str() ?? ""
+    if clean.is_empty() { "opaque://null" } else { clean }
+}
+
+/// Escape double-quotes and backslashes for safe SBPL string literals.
+priv fn escape_sbpl_literal(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            continue
+        }
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// Generate a strict deny-by-default macOS Seatbelt SBPL profile suitable for
+/// `/usr/bin/sandbox-exec -p <sbpl> <worker_bin> --renderer-worker`.
+/// Strictly denies all filesystem writes (`file-write*`), all network access (`network*`) for
+/// Renderer/ImageDecoder/Gpu, process spawning (`process-fork`), and user home reads while
+/// allowing dyld + reading/executing `worker_bin` itself so `sandbox-exec` can exec the worker.
+pub fn build_macos_sandbox_sbpl(role: SandboxRole, worker_bin: str) -> str {
+    let base = generate_macos_seatbelt(role)
+    let clean_bin = escape_sbpl_literal(worker_bin.trim())
+    let extra = std.bytes.Bytes.with_capacity(base.len() + clean_bin.len() + 256u64)
+    extra.push_str(base)
+    if !base.ends_with("\n") {
+        extra.push_byte(10u8)
+    }
+    extra.push_str("(allow file-read-metadata)\n")
+    extra.push_str("(allow file-read* (subpath \"/usr/lib\") (subpath \"/System/Library\") (literal \"/dev/null\") (literal \"/dev/urandom\"))\n")
+    if !clean_bin.is_empty() {
+        extra.push_str("(allow process-exec (literal \"")
+        extra.push_str(clean_bin)
+        extra.push_str("\"))\n")
+        extra.push_str("(allow file-read* (literal \"")
+        extra.push_str(clean_bin)
+        extra.push_str("\"))\n")
+    }
+    extra.to_str() ?? base
+}
+
+priv fn windows_appcontainer_sid_for(role: SandboxRole) -> str {
+    match role {
+        .Renderer => WIN_APPCONTAINER_RENDERER_SID
+        .Network => WIN_APPCONTAINER_NETWORK_SID
+        .Gpu => WIN_APPCONTAINER_GPU_SID
+        .ImageDecoder => WIN_APPCONTAINER_IMAGE_SID
+    }
+}
+
+priv fn windows_capability_sids_for(role: SandboxRole) -> Vec<str> {
+    match role {
+        .Network => [WIN_CAP_INTERNET_CLIENT_SID]
+        .Renderer | .Gpu | .ImageDecoder => []
+    }
+}
+
+priv fn base_scrubbed_env(os: TargetOs, role: SandboxRole, origin: str) -> Vec<SandboxEnvVar> {
+    [
+        SandboxEnvVar { key: "CRIMSON_SANDBOX", value: "1" }
+        SandboxEnvVar { key: "CRIMSON_ROLE", value: worker_role_env_name(role) }
+        SandboxEnvVar { key: "CRIMSON_ORIGIN", value: sanitize_env_origin(origin) }
+        SandboxEnvVar { key: "CRIMSON_SANDBOX_OS", value: target_os_env_name(os) }
+    ]
+}
+
+/// Build an OS-specific hardened `SandboxSpawnSpec` for launching a sandboxed Crimson worker.
+pub fn build_sandbox_spawn_spec(
+    target_os: TargetOs
+    role: SandboxRole
+    worker_bin: str
+    origin: str
+) -> SandboxSpawnSpec {
+    let bin = worker_bin.trim()
+    let eff_bin = if bin.is_empty() { "crimson-cli" } else { bin }
+    let clean_origin = sanitize_env_origin(origin)
+    let role_flag = worker_role_flag(role)
+    let env = base_scrubbed_env(target_os, role, clean_origin)
+
+    match target_os {
+        .MacOs => {
+            let sbpl = build_macos_sandbox_sbpl(role, eff_bin)
+            env.push(SandboxEnvVar { key: "CRIMSON_SANDBOX_BACKEND", value: "macos-seatbelt" })
+            let args: Vec<str> = ["-p", sbpl.clone(), eff_bin.clone(), role_flag.clone()]
+            let argv: Vec<str> = [MACOS_SANDBOX_EXEC_BIN, "-p", sbpl.clone(), eff_bin, role_flag]
+            SandboxSpawnSpec {
+                target_os
+                role
+                origin: clean_origin
+                program: MACOS_SANDBOX_EXEC_BIN
+                args: move args
+                argv: move argv
+                env: move env
+                policy_descriptor: sbpl
+                capability_sids: []
+                appcontainer_sid: ""
+                clear_inherited_env: true
+            }
+        }
+        .LinuxX86_64 => {
+            let pol = linux_sandbox_policy(role, .X86_64)
+            let pol_json = serialize_linux_policy_json(pol)
+            env.push(SandboxEnvVar { key: "CRIMSON_SANDBOX_BACKEND", value: "linux-seccomp-landlock" })
+            env.push(SandboxEnvVar { key: "CRIMSON_SECCOMP_DEFAULT", value: "SCMP_ACT_KILL_PROCESS" })
+            env.push(SandboxEnvVar { key: "CRIMSON_LANDLOCK_ABI", value: "4" })
+            let args: Vec<str> = [role_flag.clone(), "--sandbox=seccomp-landlock"]
+            let argv: Vec<str> = [eff_bin.clone(), role_flag, "--sandbox=seccomp-landlock"]
+            SandboxSpawnSpec {
+                target_os
+                role
+                origin: clean_origin
+                program: eff_bin
+                args: move args
+                argv: move argv
+                env: move env
+                policy_descriptor: pol_json
+                capability_sids: []
+                appcontainer_sid: ""
+                clear_inherited_env: true
+            }
+        }
+        .LinuxAarch64 => {
+            let pol = linux_sandbox_policy(role, .Aarch64)
+            let pol_json = serialize_linux_policy_json(pol)
+            env.push(SandboxEnvVar { key: "CRIMSON_SANDBOX_BACKEND", value: "linux-seccomp-landlock" })
+            env.push(SandboxEnvVar { key: "CRIMSON_SECCOMP_DEFAULT", value: "SCMP_ACT_KILL_PROCESS" })
+            env.push(SandboxEnvVar { key: "CRIMSON_LANDLOCK_ABI", value: "4" })
+            let args: Vec<str> = [role_flag.clone(), "--sandbox=seccomp-landlock"]
+            let argv: Vec<str> = [eff_bin.clone(), role_flag, "--sandbox=seccomp-landlock"]
+            SandboxSpawnSpec {
+                target_os
+                role
+                origin: clean_origin
+                program: eff_bin
+                args: move args
+                argv: move argv
+                env: move env
+                policy_descriptor: pol_json
+                capability_sids: []
+                appcontainer_sid: ""
+                clear_inherited_env: true
+            }
+        }
+        .Windows => {
+            let pol = windows_appcontainer_policy(role)
+            let pol_json = serialize_windows_policy_json(pol)
+            let ac_sid = windows_appcontainer_sid_for(role)
+            let cap_sids = windows_capability_sids_for(role)
+            env.push(SandboxEnvVar { key: "CRIMSON_SANDBOX_BACKEND", value: "windows-appcontainer" })
+            env.push(SandboxEnvVar { key: "CRIMSON_APPCONTAINER_SID", value: ac_sid.clone() })
+            env.push(SandboxEnvVar { key: "CRIMSON_APPCONTAINER_NAME", value: pol.appcontainer_name.clone() })
+            let args: Vec<str> = [role_flag.clone(), "--sandbox=appcontainer"]
+            let argv: Vec<str> = [eff_bin.clone(), role_flag, "--sandbox=appcontainer"]
+            SandboxSpawnSpec {
+                target_os
+                role
+                origin: clean_origin
+                program: eff_bin
+                args: move args
+                argv: move argv
+                env: move env
+                policy_descriptor: pol_json
+                capability_sids: move cap_sids
+                appcontainer_sid: ac_sid
+                clear_inherited_env: true
+            }
+        }
+    }
+}
+
+/// Convenience builder for a macOS Seatbelt-sandboxed renderer worker.
+pub fn build_macos_worker_spec(worker_bin: str, origin: str) -> SandboxSpawnSpec {
+    build_sandbox_spawn_spec(.MacOs, .Renderer, worker_bin, origin)
+}
+
+/// Convenience builder for a Linux seccomp-bpf + Landlock renderer worker.
+pub fn build_linux_worker_spec(arch: LinuxArch, worker_bin: str, origin: str) -> SandboxSpawnSpec {
+    let os = match arch {
+        .X86_64 => TargetOs.LinuxX86_64
+        .Aarch64 => TargetOs.LinuxAarch64
+    }
+    build_sandbox_spawn_spec(os, .Renderer, worker_bin, origin)
+}
+
+/// Convenience builder for a Windows AppContainer renderer worker.
+pub fn build_windows_worker_spec(worker_bin: str, origin: str) -> SandboxSpawnSpec {
+    build_sandbox_spawn_spec(.Windows, .Renderer, worker_bin, origin)
+}
+
+/// Format `spec.env` into `KEY=VALUE` strings ready for `std.sys.Command.env = .Some(...)`.
+pub fn SandboxSpawnSpec.env_strings(spec: SandboxSpawnSpec) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(spec.env.len())
+    for e in spec.env {
+        out.push("${e.key}=${e.value}")
+    }
+    out
+}
+
+/// Look up an environment variable value inside `spec.env`.
+pub fn SandboxSpawnSpec.get_env(spec: SandboxSpawnSpec, key: str) -> Option<str> {
+    for e in spec.env {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_forbidden_worker_env_key(key: str) -> bool {
+    let up = crimson.core.ascii_lower(key.trim())
+    up == "ld_preload"
+        || up == "ld_library_path"
+        || up == "dyld_insert_libraries"
+        || up == "dyld_library_path"
+        || up == "dyld_framework_path"
+        || up == "ssh_auth_sock"
+        || up == "aws_secret_access_key"
+        || up == "aws_access_key_id"
+        || up == "github_token"
+        || up == "openai_api_key"
+        || up == "path"
+        || up == "home"
+}
+
+/// Security-audit a `SandboxSpawnSpec` before launching a child worker process.
+pub fn validate_spawn_spec(spec: SandboxSpawnSpec) -> Result<(), str> {
+    if !spec.clear_inherited_env {
+        return .Err("sandbox spawn spec must clear inherited parent environment")
+    }
+    if spec.program.trim().is_empty() || spec.argv.is_empty() {
+        return .Err("sandbox spawn spec has empty program/argv")
+    }
+    if spec.argv[0u64] != spec.program {
+        return .Err("sandbox spawn spec argv[0] does not match program")
+    }
+    let has_sandbox_flag = false
+    let has_origin = false
+    for e in spec.env {
+        if e.key.trim().is_empty() || e.key.contains("=") {
+            return .Err("invalid env variable key in spawn spec")
+        }
+        if is_forbidden_worker_env_key(e.key) {
+            return .Err("forbidden/sensitive env variable in worker spawn spec: ${e.key}")
+        }
+        if e.key == "CRIMSON_SANDBOX" && e.value == "1" {
+            has_sandbox_flag = true
+        }
+        if e.key == "CRIMSON_ORIGIN" && !e.value.is_empty() {
+            has_origin = true
+        }
+    }
+    if !has_sandbox_flag {
+        return .Err("worker spawn spec missing CRIMSON_SANDBOX=1")
+    }
+    if !has_origin {
+        return .Err("worker spawn spec missing CRIMSON_ORIGIN")
+    }
+
+    match spec.target_os {
+        .MacOs => {
+            if spec.program != MACOS_SANDBOX_EXEC_BIN {
+                return .Err("macOS worker must launch via /usr/bin/sandbox-exec")
+            }
+            if spec.args.len() < 4u64 || spec.args[0u64] != "-p" {
+                return .Err("macOS sandbox-exec args must start with -p <profile> <bin> <flag>")
+            }
+            if !spec.policy_descriptor.contains("(deny default)")
+                || !spec.policy_descriptor.contains("(deny file-write*)")
+            {
+                return .Err("macOS SBPL profile must deny default and file-write*")
+            }
+            if spec.role == .Renderer && !spec.policy_descriptor.contains("(deny network*)") {
+                return .Err("macOS Renderer SBPL profile must deny network*")
+            }
+        }
+        .LinuxX86_64 | .LinuxAarch64 => {
+            if !spec.policy_descriptor.contains("SCMP_ACT_KILL_PROCESS")
+                || !spec.policy_descriptor.contains("\"landlock_enabled\": true")
+            {
+                return .Err("Linux spawn spec missing seccomp/Landlock policy descriptor")
+            }
+        }
+        .Windows => {
+            if !spec.appcontainer_sid.starts_with("S-1-15-2-") {
+                return .Err("Windows spawn spec missing valid AppContainer SID")
+            }
+            if spec.role == .Renderer && !spec.capability_sids.is_empty() {
+                return .Err("Windows Renderer AppContainer must have zero capability SIDs")
+            }
+        }
+    }
+
+    let role_flag = worker_role_flag(spec.role)
+    let has_role_flag = for a in spec.args {
+        if a == role_flag {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_role_flag {
+        return .Err("worker spawn spec missing role flag $role_flag")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// ProcessPool Crash-Recovery Helpers (`record_worker_crash` / `should_respawn`)
+// ============================================================================
+
+/// Record a renderer worker crash at `now_ms`, updating per-site exponential crash backoff
+/// (capped at `pool.config.max_backoff_ms`) and tripping crash-loop protection once
+/// `max_consecutive_crashes` is exceeded.
+pub fn ProcessPool.record_worker_crash(
+    mut pool: ProcessPool
+    worker_id: u32
+    reason: str
+    now_ms: u64
+) -> Option<WorkerCrashOutcome> {
+    pool.handle_worker_crash(worker_id, reason, now_ms)
+}
+
+/// Evaluate whether a crashed site (`canonical_site`) is eligible to respawn at `now_ms`,
+/// honoring exponential backoff capped at `max_backoff_ms` and `max_consecutive_crashes`.
+pub fn ProcessPool.should_respawn(
+    pool: ProcessPool
+    canonical_site: str
+    now_ms: u64
+) -> RespawnDecision {
+    if find_crash_record_idx(pool, canonical_site) is .Some(ci) {
+        let rec = pool.crash_records[ci]
+        let tripped = rec.crash_count > pool.config.max_consecutive_crashes
+        if tripped {
+            return RespawnDecision {
+                should_respawn: false
+                backoff_ms: rec.backoff_ms
+                crash_count: rec.crash_count
+                crash_loop_tripped: true
+                retry_after_ms: 0u64
+            }
+        }
+        if now_ms < rec.next_restart_allowed_ms {
+            return RespawnDecision {
+                should_respawn: false
+                backoff_ms: rec.backoff_ms
+                crash_count: rec.crash_count
+                crash_loop_tripped: false
+                retry_after_ms: rec.next_restart_allowed_ms - now_ms
+            }
+        }
+        return RespawnDecision {
+            should_respawn: true
+            backoff_ms: rec.backoff_ms
+            crash_count: rec.crash_count
+            crash_loop_tripped: false
+            retry_after_ms: 0u64
+        }
+    }
+    RespawnDecision {
+        should_respawn: true
+        backoff_ms: 0u64
+        crash_count: 0u32
+        crash_loop_tripped: false
+        retry_after_ms: 0u64
+    }
+}
+
+/// Evaluate whether the site belonging to `worker_id` should be respawned at `now_ms`.
+pub fn ProcessPool.should_respawn_worker(
+    pool: ProcessPool
+    worker_id: u32
+    now_ms: u64
+) -> RespawnDecision {
+    let .Some(idx) = find_pool_worker_idx(pool, worker_id) else {
+        return RespawnDecision {
+            should_respawn: false
+            backoff_ms: 0u64
+            crash_count: 0u32
+            crash_loop_tripped: false
+            retry_after_ms: 0u64
+        }
+    }
+    let canonical = pool.workers[idx].site_key.canonical.clone()
+    pool.should_respawn(canonical, now_ms)
+}
