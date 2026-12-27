@@ -338,6 +338,14 @@ priv fn page_canvas_bg(page: Page) -> crimson.core.Color {
     crimson.core.Color.white()
 }
 
+/// Result of a live user pointer click inside a rendered `Page`.
+@derive(Eq, Show)
+pub enum ClickAction {
+    None
+    Navigate { url: str }
+    Mutated
+}
+
 /// Zero-allocation render straight into reusable `fb` (RGBA8 or native BGRA8) + overlay scrollbar.
 pub fn Page.render_into(
     page: Page
@@ -349,7 +357,7 @@ pub fn Page.render_into(
     let w = crimson.core.max_f32(1.0, page.viewport_w).to_u32()
     let h = crimson.core.max_f32(1.0, page.viewport_h).to_u32()
     let bg = page_canvas_bg(page)
-    let dl = crimson.paint.build_display_list(page.layout, page.scroll_y)
+    let dl = crimson.paint.build_display_list_with_doc(page.layout, page.doc, page.styles, page.scroll_y)
     crimson.paint.rasterize_into_with_images(dl, w, h, scale, bg, bgra, mut fonts, page.images, mut fb)
     crimson.paint.draw_scrollbar(mut fb, page.viewport_w, page.viewport_h, page.layout.content_height, page.scroll_y, scale, bgra)
 }
@@ -381,6 +389,129 @@ pub fn Page.hit_link_at(page: Page, vx: f32, vy: f32) -> Option<str> {
         }
     }
     .Some(href)
+}
+
+priv fn relayout_after_dom_change(mut page: Page, fonts: crimson.font.FontSet) {
+    page.styles = crimson.css.compute_styles_vp(page.doc, page.sheets, page.viewport_w, page.viewport_h)
+    page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, page.viewport_w, page.viewport_h)
+    rasterize_inline_svgs(page.layout, mut page.images)
+}
+
+priv fn find_enclosing_label_target(doc: crimson.dom.Document, start: crimson.core.NodeId) -> Option<crimson.core.NodeId> {
+    let cur = start
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 16u64 {
+        let idx = cur.index()
+        if doc.nodes[idx].kind is .Element && doc.nodes[idx].tag == "label" {
+            if doc.get_attr(cur, "for") is .Some(fid) {
+                if doc.find_by_id(fid.trim()) is .Some(target) {
+                    return .Some(target)
+                }
+            }
+            for k in doc.children(cur) {
+                if doc.is_valid(k) && doc.nodes[k.index()].kind is .Element {
+                    let kt = doc.nodes[k.index()].tag
+                    if kt == "input" || kt == "textarea" || kt == "select" {
+                        return .Some(k)
+                    }
+                }
+            }
+            return .None
+        }
+        cur = doc.nodes[idx].parent
+        steps += 1u64
+    }
+    .None
+}
+
+/// Interactive click handler for human browsing: navigates links, toggles checkboxes/radios,
+/// forwards `<label for>` clicks, and focuses `<input>`/`<textarea>` text controls.
+pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font.FontSet) -> ClickAction {
+    if page.hit_link_at(vx, vy) is .Some(href) {
+        return .Navigate { url: href }
+    }
+    let doc_y = vy + page.scroll_y
+    let ctrl_opt: Option<crimson.core.NodeId> = if page.layout.hit_form_control(vx, doc_y) is .Some(c) {
+        .Some(c)
+    } else if page.layout.hit_test(vx, doc_y) is .Some(hit) {
+        find_enclosing_label_target(page.doc, hit)
+    } else {
+        .None
+    }
+    let .Some(ctrl) = ctrl_opt else {
+        if page.doc.focused_node.is_some() {
+            page.doc.set_focused(crimson.core.NodeId.none())
+            relayout_after_dom_change(mut page, fonts)
+            return .Mutated
+        }
+        return .None
+    }
+    if !page.doc.is_valid(ctrl) || page.doc.is_disabled(ctrl) {
+        return .None
+    }
+    let tag = page.doc.nodes[ctrl.index()].tag
+    if tag == "input" {
+        let itype = crimson.core.ascii_lower((page.doc.get_attr(ctrl, "type") ?? "text").trim())
+        if itype == "checkbox" {
+            page.doc.toggle_checked(ctrl)
+            page.doc.set_focused(ctrl)
+            relayout_after_dom_change(mut page, fonts)
+            return .Mutated
+        }
+        if itype == "radio" {
+            page.doc.set_checked(ctrl, true)
+            page.doc.set_focused(ctrl)
+            relayout_after_dom_change(mut page, fonts)
+            return .Mutated
+        }
+        page.doc.set_focused(ctrl)
+        relayout_after_dom_change(mut page, fonts)
+        return .Mutated
+    }
+    if tag == "textarea" || tag == "select" || tag == "button" {
+        page.doc.set_focused(ctrl)
+        relayout_after_dom_change(mut page, fonts)
+        return .Mutated
+    }
+    .None
+}
+
+/// Insert a typed printable character into the currently focused `<input>` or `<textarea>`.
+pub fn Page.type_char(mut page: Page, ch: u32, fonts: crimson.font.FontSet) -> bool {
+    let f = page.doc.focused_node
+    if !page.doc.is_valid(f) || page.doc.is_disabled(f) { return false }
+    let tag = page.doc.nodes[f.index()].tag
+    if tag != "input" && tag != "textarea" { return false }
+    if tag == "input" {
+        let itype = crimson.core.ascii_lower((page.doc.get_attr(f, "type") ?? "text").trim())
+        if itype == "checkbox" || itype == "radio" || itype == "submit" || itype == "button" {
+            return false
+        }
+    }
+    if ch < 32u32 || ch > 126u32 { return false }
+    let cur = page.doc.input_value(f)
+    let buf = std.bytes.of_str(cur)
+    buf.push_byte(ch.to_u8())
+    page.doc.set_input_value(f, buf.to_str() ?? cur)
+    relayout_after_dom_change(mut page, fonts)
+    true
+}
+
+/// Delete the last UTF-8 character from the currently focused `<input>` or `<textarea>`.
+pub fn Page.backspace_focused(mut page: Page, fonts: crimson.font.FontSet) -> bool {
+    let f = page.doc.focused_node
+    if !page.doc.is_valid(f) || page.doc.is_disabled(f) { return false }
+    let tag = page.doc.nodes[f.index()].tag
+    if tag != "input" && tag != "textarea" { return false }
+    let cur = page.doc.input_value(f)
+    if cur.is_empty() { return false }
+    let cut = cur.len() - 1u64
+    while cut > 0u64 && (cur.byte(cut) & 0xC0u8) == 0x80u8 {
+        cut -= 1u64
+    }
+    page.doc.set_input_value(f, cur[0..cut].clone())
+    relayout_after_dom_change(mut page, fonts)
+    true
 }
 
 pub fn Page.devtools_summary(page: Page) -> str {
