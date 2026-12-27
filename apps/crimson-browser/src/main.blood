@@ -1,24 +1,94 @@
-/// `crimson-browser`: Cross-platform multi-tab native desktop web browser over Blood `pkg/ui`.
-/// Uses a single reusable zero-allocation BGRA8 GPU framebuffer (`Page.render_into`), bounded 32 MiB
-/// LRU ResourceCache, pure-Blood TrueType 2x Retina fonts, live window resize, and DevTools drawer.
+/// `crimson-browser`: Cross-platform multi-tab daily-driver native desktop web browser over Blood `pkg/ui`.
+/// Features: Smart Omnibox, Bookmarks Bar & Star Toggle, Find-in-Page (`Cmd/Ctrl+F`), Page Zoom (`0.5x-2.5x`),
+/// One-Click Reader Mode, System `.ttc` Fallback & Live `@font-face` WOFF2/WOFF/TTF Web Fonts,
+/// Tabbed Visual DevTools (`Elements` | `Styles` | `Console` | `Network` | `History`),
+/// and live `std.sys.Clock` frame paint timing telemetry over a 0-alloc BGRA8 framebuffer.
 namespace crimson.browser
 
-pub const INIT_W: f32 = 1160.0
-pub const INIT_H: f32 = 780.0
+pub const INIT_W: f32 = 1220.0
+pub const INIT_H: f32 = 820.0
 pub const TABBAR_H: f32 = 34.0
 pub const TOOLBAR_H: f32 = 46.0
+pub const BOOKMARKS_H: f32 = 30.0
+pub const FIND_H: f32 = 38.0
 pub const STATUS_H: f32 = 26.0
-pub const DEVTOOLS_H: f32 = 180.0
+pub const DEVTOOLS_H: f32 = 224.0
+pub const ZOOM_MIN: f32 = 0.5
+pub const ZOOM_MAX: f32 = 2.5
+pub const ZOOM_STEP: f32 = 0.1
+
+@derive(Copy, Eq, Show)
+pub enum DevToolsTab {
+    Elements
+    Styles
+    Console
+    Network
+    History
+}
+
+@derive(Copy, Eq, Show)
+pub enum ActiveInput {
+    UrlBar
+    FindBar
+    ConsoleInput
+    DomFilter
+    HistoryFilter
+}
+
+@derive(Copy, Eq, Show)
+priv enum FontSlot {
+    Regular
+    Bold
+    Italic
+    Mono
+    Fallback
+}
+
+@derive(Copy, Eq, Show)
+priv struct ChromeVisibility {
+    show_bookmarks: bool
+    show_find: bool
+    show_devtools: bool
+}
 
 @derive(Eq, Show)
 pub enum Msg {
     UrlEdited { text: str }
     NavigateSubmit
+    NavigateDirect { url: str }
+    EnterPressed
+    EscapePressed
     Back
     Forward
     Reload
     Home
     ToggleDevTools
+    SelectDevToolsTab { tab: DevToolsTab }
+    ToggleBookmarks
+    ToggleBookmarkStar
+    ToggleFind
+    FindEdited { text: str }
+    FindNext
+    FindPrev
+    CloseFind
+    ZoomIn
+    ZoomOut
+    ZoomReset
+    ToggleReaderMode
+    DomFilterEdited { text: str }
+    SelectDomNode { node_id: crimson.core.NodeId }
+    DomScrollUp
+    DomScrollDown
+    StylesScrollUp
+    StylesScrollDown
+    ConsoleEdited { text: str }
+    ConsoleEval
+    ConsoleClear
+    NetworkClear
+    HistoryScrollUp
+    HistoryScrollDown
+    HistoryFilterEdited { text: str }
+    HistoryClear
     NewTab
     SelectTab { idx: u64 }
     CloseTab { idx: u64 }
@@ -32,11 +102,18 @@ pub enum Msg {
 
 pub struct Tab {
     pub page: crimson.engine.Page
+    pub saved_page: Option<crimson.engine.Page>
+    pub reader_mode: bool
     pub url_input: str
     pub history: Vec<str>
     pub history_idx: u64
     pub hover_url: str
     pub status_msg: str
+    pub selected_node: crimson.core.NodeId
+    pub console: crimson.devtools.DevToolsConsole
+    pub has_web_fonts: bool
+    pub web_fonts: crimson.font.FontSet
+    pub web_font_count: u64
 }
 
 pub struct BrowserState {
@@ -46,7 +123,25 @@ pub struct BrowserState {
     pub cache: crimson.net.ResourceCache
     pub jar: crimson.net.CookieJar
     pub fb: crimson.paint.Framebuffer
+    pub bookmarks: crimson.devtools.BookmarkBar
+    pub history_log: crimson.devtools.HistoryLog
+    pub net_log: crimson.devtools.NetworkLog
+    pub perf: crimson.devtools.FramePerfStats
+    pub show_bookmarks: bool
+    pub show_find: bool
+    pub find_query: str
+    pub find_matches: Vec<crimson.devtools.FindMatch>
+    pub find_idx: u64
+    pub zoom: f32
     pub show_devtools: bool
+    pub devtools_tab: DevToolsTab
+    pub dom_filter: str
+    pub dom_scroll: u64
+    pub styles_scroll: u64
+    pub history_filter: str
+    pub history_scroll: u64
+    pub console_input: str
+    pub active_input: ActiveInput
     pub pending_nav: Option<str>
     pub frame_dirty: bool
     pub win_w: f32
@@ -59,11 +154,41 @@ pub struct BrowserState {
     pub ext_slot: ui.ExternalSlot
 }
 
-priv fn viewport_size(win_w: f32, win_h: f32, show_devtools: bool) -> (f32, f32) {
-    let chrome_h = TABBAR_H + TOOLBAR_H + STATUS_H + (if show_devtools { DEVTOOLS_H } else { 0.0 })
+priv struct LoadedPageResult {
+    page: crimson.engine.Page
+    has_web_fonts: bool
+    web_fonts: crimson.font.FontSet
+    web_font_count: u64
+}
+
+priv struct CssSourcePair {
+    base_url: str
+    css_text: str
+}
+
+priv fn viewport_size(win_w: f32, win_h: f32, chrome: ChromeVisibility) -> (f32, f32) {
+    let chrome_h = TABBAR_H
+        + TOOLBAR_H
+        + STATUS_H
+        + (if chrome.show_bookmarks { BOOKMARKS_H } else { 0.0 })
+        + (if chrome.show_find { FIND_H } else { 0.0 })
+        + (if chrome.show_devtools { DEVTOOLS_H } else { 0.0 })
     let w = crimson.core.max_f32(320.0, win_w)
-    let h = crimson.core.max_f32(200.0, win_h - chrome_h)
+    let h = crimson.core.max_f32(180.0, win_h - chrome_h)
     (w, h)
+}
+
+priv fn css_viewport_size(vp_w: f32, vp_h: f32, zoom: f32) -> (f32, f32) {
+    let z = crimson.core.clamp_f32(zoom, ZOOM_MIN, ZOOM_MAX)
+    (crimson.core.max_f32(200.0, vp_w / z), crimson.core.max_f32(140.0, vp_h / z))
+}
+
+priv fn current_chrome(s: BrowserState) -> ChromeVisibility {
+    ChromeVisibility {
+        show_bookmarks: s.show_bookmarks
+        show_find: s.show_find
+        show_devtools: s.show_devtools
+    }
 }
 
 priv fn try_load_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
@@ -75,50 +200,98 @@ priv fn try_load_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     }
 }
 
-priv fn load_first_font(paths: [str], mut fs: crimson.font.FontSet, slot: u8) -> bool needs { std.sys.Fs } {
+priv fn load_font_bytes_into_slot(bytes: [u8], mut fs: crimson.font.FontSet, slot: FontSlot) -> bool {
+    let faces = crimson.font.FontFace.ttc_face_count(bytes)
+    if faces > 1u64 {
+        // Validate TrueType Collection face 0 explicitly via `FontFace.parse_ttc`
+        if crimson.font.FontFace.parse_ttc(bytes, 0u64).is_none() { return false }
+        return match slot {
+            .Regular => fs.load_regular_ttc(bytes, 0u64)
+            .Bold => fs.load_bold_ttc(bytes, 0u64)
+            .Italic => fs.load_italic_ttc(bytes, 0u64)
+            .Mono => fs.load_mono_ttc(bytes, 0u64)
+            .Fallback => fs.load_fallback_ttc(bytes, 0u64)
+        }
+    }
+    match slot {
+        .Regular => fs.load_regular(bytes)
+        .Bold => fs.load_bold(bytes)
+        .Italic => fs.load_italic(bytes)
+        .Mono => fs.load_mono(bytes)
+        .Fallback => fs.load_fallback(bytes)
+    }
+}
+
+priv fn load_first_font(paths: [str], mut fs: crimson.font.FontSet, slot: FontSlot) -> bool needs { std.sys.Fs } {
     for p in paths {
         if try_load_file(p) is .Some(b) {
-            let ok = if slot == 0u8 {
-                fs.load_regular(b.view_of())
-            } else if slot == 1u8 {
-                fs.load_bold(b.view_of())
-            } else if slot == 2u8 {
-                fs.load_italic(b.view_of())
-            } else {
-                fs.load_mono(b.view_of())
+            if load_font_bytes_into_slot(b.view_of(), mut fs, slot) {
+                return true
             }
-            if ok { return true }
         }
     }
     false
+}
+
+priv fn load_system_fallback_into(mut fs: crimson.font.FontSet) needs { std.sys.Fs } {
+    let os = std.os.target_os()
+    if os == 1u8 {
+        let _ = load_first_font([
+            "./fonts/fallback.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/System/Library/Fonts/LucidaGrande.ttc",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ], mut fs, .Fallback)
+    } else if os == 2u8 {
+        let _ = load_first_font([
+            "./fonts/fallback.ttf",
+            "C:/Windows/Fonts/seguisym.ttf",
+            "C:/Windows/Fonts/arialuni.ttf",
+            "C:/Windows/Fonts/malgun.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+        ], mut fs, .Fallback)
+    } else {
+        let _ = load_first_font([
+            "./fonts/fallback.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ], mut fs, .Fallback)
+    }
 }
 
 priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
     let fs = crimson.font.FontSet.empty()
     let os = std.os.target_os()
     if os == 1u8 {
-        // macOS
+        // macOS (including TrueType Collections `.ttc` via `FontFace.parse_ttc`)
         let _ = load_first_font([
             "./fonts/regular.ttf",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/HelveticaNeue.ttc",
+            "/System/Library/Fonts/Helvetica.ttc",
             "/Library/Fonts/Arial.ttf",
-        ], mut fs, 0u8)
+        ], mut fs, .Regular)
         let _ = load_first_font([
             "./fonts/bold.ttf",
             "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
             "/Library/Fonts/Arial Bold.ttf",
-        ], mut fs, 1u8)
+        ], mut fs, .Bold)
         let _ = load_first_font([
             "./fonts/italic.ttf",
             "/System/Library/Fonts/Supplemental/Arial Italic.ttf",
             "/Library/Fonts/Arial Italic.ttf",
-        ], mut fs, 2u8)
+        ], mut fs, .Italic)
         let _ = load_first_font([
             "./fonts/mono.ttf",
             "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/Courier.ttc",
             "/System/Library/Fonts/Supplemental/Courier New.ttf",
-        ], mut fs, 3u8)
+        ], mut fs, .Mono)
     } else if os == 2u8 {
         // Windows
         let _ = load_first_font([
@@ -126,26 +299,26 @@ priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
             "C:/Windows/Fonts/segoeui.ttf",
             "C:/Windows/Fonts/arial.ttf",
             "C:/Windows/Fonts/calibri.ttf",
-        ], mut fs, 0u8)
+        ], mut fs, .Regular)
         let _ = load_first_font([
             "./fonts/bold.ttf",
             "C:/Windows/Fonts/segoeuib.ttf",
             "C:/Windows/Fonts/arialbd.ttf",
             "C:/Windows/Fonts/calibrib.ttf",
-        ], mut fs, 1u8)
+        ], mut fs, .Bold)
         let _ = load_first_font([
             "./fonts/italic.ttf",
             "C:/Windows/Fonts/segoeuii.ttf",
             "C:/Windows/Fonts/ariali.ttf",
             "C:/Windows/Fonts/calibrii.ttf",
-        ], mut fs, 2u8)
+        ], mut fs, .Italic)
         let _ = load_first_font([
             "./fonts/mono.ttf",
             "C:/Windows/Fonts/consola.ttf",
             "C:/Windows/Fonts/cour.ttf",
-        ], mut fs, 3u8)
+        ], mut fs, .Mono)
     } else {
-        // Linux (Debian, Ubuntu, Fedora, RHEL, Arch, Alpine, NixOS) & BSD
+        // Linux & BSD
         let _ = load_first_font([
             "./fonts/regular.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -162,7 +335,7 @@ priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
             "/usr/share/fonts/gnu-free/FreeSans.ttf",
             "/usr/local/share/fonts/dejavu/DejaVuSans.ttf",
             "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
-        ], mut fs, 0u8)
+        ], mut fs, .Regular)
         let _ = load_first_font([
             "./fonts/bold.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -173,7 +346,7 @@ priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
             "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Bold.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
-        ], mut fs, 1u8)
+        ], mut fs, .Bold)
         let _ = load_first_font([
             "./fonts/italic.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
@@ -182,7 +355,7 @@ priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
             "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
             "/usr/share/fonts/liberation-sans-fonts/LiberationSans-Italic.ttf",
             "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
-        ], mut fs, 2u8)
+        ], mut fs, .Italic)
         let _ = load_first_font([
             "./fonts/mono.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -192,88 +365,489 @@ priv fn load_system_fonts() -> crimson.font.FontSet needs { std.sys.Fs } {
             "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
             "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        ], mut fs, 3u8)
+        ], mut fs, .Mono)
     }
+    load_system_fallback_into(mut fs)
     fs
 }
 
-priv fn fetch_human_cached(target: str, mut cache: crimson.net.ResourceCache, mut jar: crimson.net.CookieJar) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client } {
-    if target.starts_with("file://") || target.starts_with("/") || target.starts_with("data:") {
-        return crimson.net.fetch_cached(target, mut cache)
-    }
-    if cache.get(target) is .Some(hit) {
-        return hit
-    }
-    let etag = cache.get_etag(target) ?? ""
-    let opts = crimson.net.RequestOptions {
-        if_none_match: etag
-        block_private: false
-    }
-    let resp = crimson.net.fetch_with_options(target, opts, mut jar)
-    if resp.status == 304u16 {
-        if cache.get(target) is .Some(cached) {
-            return cached
+priv fn fetch_human_cached(
+    target: str
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+    mut net_log: crimson.devtools.NetworkLog
+) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let resp = if target.starts_with("file://") || target.starts_with("/") || target.starts_with("data:") {
+        crimson.net.fetch_cached(target, mut cache)
+    } else if cache.get(target) is .Some(hit) {
+        hit
+    } else {
+        let etag = cache.get_etag(target) ?? ""
+        let opts = crimson.net.RequestOptions {
+            if_none_match: etag
+            block_private: false
+        }
+        let fetched = crimson.net.fetch_with_options(target, opts, mut jar)
+        if fetched.status == 304u16 {
+            if cache.get(target) is .Some(cached) {
+                cached
+            } else {
+                fetched
+            }
+        } else {
+            if fetched.error.is_none() && fetched.status >= 200u16 && fetched.status < 400u16 {
+                cache.put(target, fetched)
+                if fetched.url != target {
+                    cache.put(fetched.url, fetched)
+                }
+            }
+            fetched
         }
     }
-    if resp.error.is_none() && resp.status >= 200u16 && resp.status < 400u16 {
-        cache.put(target, resp)
-        if resp.url != target {
-            cache.put(resp.url, resp)
-        }
-    }
+    let t1 = std.sys.Clock.now()
+    let dur_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    net_log.record(crimson.devtools.NetworkLogEntry {
+        url: target.clone()
+        status: resp.status
+        bytes: resp.body.len()
+        from_cache: resp.from_cache
+        duration_us: dur_us
+    })
     resp
 }
 
-priv fn load_url_into_page(target: str, fonts: crimson.font.FontSet, mut cache: crimson.net.ResourceCache, mut jar: crimson.net.CookieJar, w: f32, h: f32) -> crimson.engine.Page needs { std.sys.Fs, http.Client } {
-    if target.starts_with("about:") {
-        return crimson.engine.Page.load_about_with_fonts(target, fonts, w, h)
+priv fn resolve_resource_url(base_url: str, raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:") || trimmed.starts_with("file://")
+    {
+        return trimmed
     }
-    let resp = fetch_human_cached(target, mut cache, mut jar)
+    if crimson.core.Url.parse(base_url) is .Some(base) {
+        if crimson.core.Url.resolve(base, trimmed) is .Some(resolved) {
+            return crimson.core.Url.to_string(resolved)
+        }
+    }
+    trimmed
+}
+
+/// Extract `@font-face` rules from stylesheets, fetch `.woff2`/`.woff`/`.ttf`/`.otf` payloads,
+/// decode them via `crimson.woff2.decode_web_font`, and build a page `FontSet` with system fallback.
+priv fn load_web_fonts_from_css(
+    css_sources: Vec<CssSourcePair>
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+    mut net_log: crimson.devtools.NetworkLog
+) -> (bool, crimson.font.FontSet, u64) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let wf = crimson.font.FontSet.empty()
+    let loaded_count: u64 = 0u64
+    let seen_urls: Vec<str> = []
+
+    for src_pair in css_sources {
+        if loaded_count >= 4u64 { break }
+        let faces = crimson.cssom.extract_font_faces(src_pair.css_text)
+        for face in faces {
+            if loaded_count >= 4u64 { break }
+            let resolved_url = resolve_resource_url(src_pair.base_url, face.src_url)
+            if resolved_url.is_empty() { continue }
+            let already_seen = for u in seen_urls {
+                if u == resolved_url { break true }
+            } else {
+                false
+            }
+            if already_seen { continue }
+            seen_urls.push(resolved_url.clone())
+
+            let fr = fetch_human_cached(resolved_url, mut cache, mut jar, mut net_log)
+            if fr.error.is_some() || fr.status < 200u16 || fr.status >= 400u16 || fr.body.is_empty() {
+                continue
+            }
+            if crimson.woff2.decode_web_font(fr.body.view_of()) is .Some(sfnt) {
+                let slot = if face.bold {
+                    FontSlot.Bold
+                } else if face.italic {
+                    FontSlot.Italic
+                } else {
+                    FontSlot.Regular
+                }
+                if load_font_bytes_into_slot(sfnt.view_of(), mut wf, slot) {
+                    loaded_count += 1u64
+                }
+            }
+        }
+    }
+
+    if loaded_count > 0u64 {
+        load_system_fallback_into(mut wf)
+        (true, move wf, loaded_count)
+    } else {
+        (false, move wf, 0u64)
+    }
+}
+
+priv fn load_url_into_page(
+    target: str
+    sys_fonts: crimson.font.FontSet
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+    mut net_log: crimson.devtools.NetworkLog
+    w: f32
+    h: f32
+) -> LoadedPageResult needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if target.starts_with("about:") {
+        let p = crimson.engine.Page.load_about_with_fonts(target, sys_fonts, w, h)
+        return LoadedPageResult {
+            page: move p
+            has_web_fonts: false
+            web_fonts: crimson.font.FontSet.empty()
+            web_font_count: 0u64
+        }
+    }
+    let resp = fetch_human_cached(target, mut cache, mut jar, mut net_log)
     if resp.error is .Some(err) {
         let html_src = "<!DOCTYPE html><html><head><title>Error</title><style>body{padding:32px;background:#fff;color:#111;}h1{color:#dc143c;}</style></head><body><h1>Unable to load page</h1><p><strong>URL:</strong> $target</p><p>$err</p><p><a href=\"about:crimson\">Return to about:crimson</a></p></body></html>"
-        return crimson.engine.Page.load_full(target, html_src, [], [], fonts, w, h)
+        let p = crimson.engine.Page.load_full(target, html_src, [], [], sys_fonts, w, h)
+        return LoadedPageResult {
+            page: move p
+            has_web_fonts: false
+            web_fonts: crimson.font.FontSet.empty()
+            web_font_count: 0u64
+        }
     }
     let html_src = resp.body_text()
-    let page = crimson.engine.Page.load_full(resp.url, html_src, [], [], fonts, w, h)
+    let page = crimson.engine.Page.load_full(resp.url, html_src, [], [], sys_fonts, w, h)
     let css_urls = page.stylesheet_urls()
     let js_urls = page.script_urls()
+    let css_sources: Vec<CssSourcePair> = []
+
     if !css_urls.is_empty() || !js_urls.is_empty() {
         let ext_css: Vec<str> = []
         let css_limit = if css_urls.len() > 8u64 { 8u64 } else { css_urls.len() }
         for i in 0..css_limit {
-            let cr = fetch_human_cached(css_urls[i], mut cache, mut jar)
+            let cr = fetch_human_cached(css_urls[i], mut cache, mut jar, mut net_log)
             if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
-                ext_css.push(cr.body_text())
+                let body_css = cr.body_text()
+                css_sources.push(CssSourcePair { base_url: css_urls[i].clone(), css_text: body_css.clone() })
+                ext_css.push(body_css)
             }
         }
         let ext_js: Vec<str> = []
         let js_limit = if js_urls.len() > 4u64 { 4u64 } else { js_urls.len() }
         for i in 0..js_limit {
-            let jr = fetch_human_cached(js_urls[i], mut cache, mut jar)
+            let jr = fetch_human_cached(js_urls[i], mut cache, mut jar, mut net_log)
             if jr.error.is_none() && jr.status >= 200u16 && jr.status < 400u16 {
                 ext_js.push(jr.body_text())
             }
         }
-        page = crimson.engine.Page.load_full(resp.url, html_src, ext_css, ext_js, fonts, w, h)
+        page = crimson.engine.Page.load_full(resp.url, html_src, ext_css, ext_js, sys_fonts, w, h)
     }
+
+    for inline_css in page.doc.extract_style_sheets() {
+        css_sources.push(CssSourcePair { base_url: resp.url.clone(), css_text: inline_css.clone() })
+    }
+
+    let (has_wf, web_fonts, wf_count) = load_web_fonts_from_css(css_sources, mut cache, mut jar, mut net_log)
+    if has_wf {
+        page.resize_with_fonts(w, h, web_fonts)
+    }
+
     let img_reqs = page.image_requests()
     let img_limit = if img_reqs.len() > 16u64 { 16u64 } else { img_reqs.len() }
     for i in 0..img_limit {
         let (raw_key, img_url) = img_reqs[i]
-        let ir = fetch_human_cached(img_url, mut cache, mut jar)
+        let ir = fetch_human_cached(img_url, mut cache, mut jar, mut net_log)
         if ir.error.is_none() && ir.status >= 200u16 && ir.status < 400u16 && !ir.body.is_empty() {
             let _ = page.add_image_bytes(raw_key, ir.body.view_of())
         }
     }
-    page
+
+    LoadedPageResult {
+        page: move page
+        has_web_fonts: has_wf
+        web_fonts: move web_fonts
+        web_font_count: wf_count
+    }
 }
 
-priv fn short_tab_label(title: str) -> str {
-    let t = title.trim()
+priv fn seed_tab_console(page: crimson.engine.Page) -> crimson.devtools.DevToolsConsole {
+    let con = crimson.devtools.DevToolsConsole.new()
+    for line in page.console_logs {
+        con.push_log(line)
+    }
+    for err in page.js_errors {
+        con.push_error(err)
+    }
+    con
+}
+
+priv fn default_selected_node(doc: crimson.dom.Document) -> crimson.core.NodeId {
+    doc.find_first_tag("body") ?? doc.root
+}
+
+priv fn make_tab(move loaded: LoadedPageResult, url_input: str, status_msg: str) -> Tab {
+    let hist: Vec<str> = []
+    hist.push(loaded.page.url.clone())
+    let con = seed_tab_console(loaded.page)
+    let sel = default_selected_node(loaded.page.doc)
+    Tab {
+        page: move loaded.page
+        saved_page: .None
+        reader_mode: false
+        url_input: url_input.clone()
+        history: move hist
+        history_idx: 0u64
+        hover_url: ""
+        status_msg: status_msg.clone()
+        selected_node: sel
+        console: move con
+        has_web_fonts: loaded.has_web_fonts
+        web_fonts: move loaded.web_fonts
+        web_font_count: loaded.web_font_count
+    }
+}
+
+priv fn short_label(text: str, max_len: u64) -> str {
+    let t = text.trim()
     if t.is_empty() { return "New Tab" }
-    if t.len() <= 20u64 { return t }
-    let cut = t.floor_char_boundary(18u64)
+    if t.len() <= max_len { return t }
+    let cut = t.floor_char_boundary(if max_len > 2u64 { max_len - 2u64 } else { max_len })
     "${t[0..cut]}.."
+}
+
+priv fn jump_to_current_find_match(mut s: BrowserState) {
+    if s.find_matches.is_empty() { return }
+    if s.find_idx >= s.find_matches.len() {
+        s.find_idx = 0u64
+    }
+    let m = s.find_matches[s.find_idx]
+    let ti = s.active_tab
+    let (_, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
+    let target_y = crimson.core.max_f32(0.0, m.y_px - css_h * 0.25)
+    let max_scroll = crimson.core.max_f32(0.0, s.tabs[ti].page.layout.content_height - s.tabs[ti].page.viewport_h)
+    s.tabs[ti].page.scroll_y = crimson.core.clamp_f32(target_y, 0.0, max_scroll)
+    s.frame_dirty = true
+}
+
+priv fn refresh_find_matches(mut s: BrowserState) {
+    let ti = s.active_tab
+    if s.find_query.trim().is_empty() {
+        s.find_matches = []
+        s.find_idx = 0u64
+        return
+    }
+    s.find_matches = crimson.devtools.find_text_matches(s.tabs[ti].page.doc, s.tabs[ti].page.layout, s.find_query)
+    if s.find_idx >= s.find_matches.len() {
+        s.find_idx = 0u64
+    }
+}
+
+priv fn reflow_active_tab(mut s: BrowserState) {
+    let (nw, nh) = viewport_size(s.win_w, s.win_h, current_chrome(s))
+    s.vp_w = nw
+    s.vp_h = nh
+    let (css_w, css_h) = css_viewport_size(nw, nh, s.zoom)
+    let ti = s.active_tab
+    if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
+        let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
+        s.tabs[ti].page.resize_with_fonts(css_w, css_h, wf)
+        s.tabs[ti].web_fonts = move wf
+    } else {
+        s.tabs[ti].page.resize_with_fonts(css_w, css_h, s.fonts)
+    }
+    if s.show_find {
+        refresh_find_matches(mut s)
+    }
+    s.frame_dirty = true
+}
+
+priv fn draw_devtools_drawer(
+    s: BrowserState
+    cur_tab: Tab
+    mut v: ui.View<Msg>
+    t: ui.Theme
+) {
+    let devtools_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(15u8, 15u8, 20u8, 1.0))
+        pad: ui.Insets.xy(10.0, 6.0)
+        border_w: 1.0
+        border: .Some(t.border)
+        clip_children: true
+    })
+    let tab_on = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
+        pad: ui.Insets.xy(10.0, 3.0)
+        radius: 5.0
+    })
+    let tab_off = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 40u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(48u8, 48u8, 58u8, 1.0))
+        pad: ui.Insets.xy(10.0, 3.0)
+        radius: 5.0
+    })
+    let small_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(38u8, 38u8, 48u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(56u8, 56u8, 70u8, 1.0))
+        pad: ui.Insets.xy(8.0, 3.0)
+        radius: 4.0
+    })
+    let row_idle = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(22u8, 22u8, 28u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(38u8, 38u8, 48u8, 1.0))
+        pad: ui.Insets.xy(8.0, 2.0)
+        radius: 4.0
+    })
+    let row_sel = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(68u8, 24u8, 36u8, 1.0))
+        border_w: 1.0
+        border: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
+        pad: ui.Insets.xy(8.0, 2.0)
+        radius: 4.0
+    })
+    let mono = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(212u8, 212u8, 220u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let muted = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(161u8, 161u8, 170u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    let accent = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(253u8, 164u8, 175u8, 1.0))
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+
+    v.col("devtools_panel", ui.Box { w: .Fill, h: .Fixed(DEVTOOLS_H), gap: 5.0, style: devtools_style }) { mut v =>
+        // DevTools Tab Header
+        v.row("dev_tabs", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
+            v.button_box("dt_elements", "Elements", .Fixed(78.0), .Fixed(24.0), if s.devtools_tab is .Elements { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .Elements })
+            v.button_box("dt_styles", "Styles", .Fixed(66.0), .Fixed(24.0), if s.devtools_tab is .Styles { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .Styles })
+            v.button_box("dt_console", "Console", .Fixed(72.0), .Fixed(24.0), if s.devtools_tab is .Console { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .Console })
+            v.button_box("dt_network", "Network", .Fixed(72.0), .Fixed(24.0), if s.devtools_tab is .Network { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .Network })
+            v.button_box("dt_history", "History", .Fixed(72.0), .Fixed(24.0), if s.devtools_tab is .History { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .History })
+            let sel_desc = crimson.devtools.describe_node(cur_tab.page.doc, cur_tab.selected_node)
+            v.text("dt_sel_node", "  Selected: $sel_desc  |  Nodes: ${cur_tab.page.doc.node_count()}  Boxes: ${cur_tab.page.layout.boxes.len()}", accent)
+        }
+
+        // Active Tab Body
+        match s.devtools_tab {
+            .Elements => {
+                let all_rows = crimson.devtools.build_dom_tree_rows(cur_tab.page.doc)
+                let shown = crimson.devtools.filter_dom_tree_rows(all_rows, s.dom_filter)
+                v.row("dom_controls", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.field("dom_filter", "Filter", s.dom_filter, ui.FieldSpec { w: .Fixed(280.0), h: .Fixed(26.0) }, { move txt => Msg.DomFilterEdited { text: txt } })
+                    v.button_box("dom_up", "^", .Fixed(28.0), .Fixed(24.0), small_btn, Msg.DomScrollUp)
+                    v.button_box("dom_dn", "v", .Fixed(28.0), .Fixed(24.0), small_btn, Msg.DomScrollDown)
+                    v.text("dom_count", "Showing ${shown.len()} / ${all_rows.len()} elements (click page or row to inspect)", muted)
+                }
+                let start_i = if s.dom_scroll < shown.len() { s.dom_scroll } else { 0u64 }
+                let limit = if start_i + 6u64 < shown.len() { start_i + 6u64 } else { shown.len() }
+                for i in start_i..limit {
+                    let row = shown[i]
+                    let is_sel = row.node_id == cur_tab.selected_node
+                    let row_lbl = short_label(crimson.devtools.format_dom_tree_row(row), 110u64)
+                    v.button_box("dom_row_$i", row_lbl, .Fill, .Fixed(21.0), if is_sel { row_sel } else { row_idle }, Msg.SelectDomNode { node_id: row.node_id })
+                }
+            }
+            .Styles => {
+                let props = crimson.devtools.inspect_computed_styles(cur_tab.page.doc, cur_tab.page.styles, cur_tab.selected_node)
+                let bm_txt = if crimson.devtools.inspect_box_model(cur_tab.page.layout, cur_tab.selected_node) is .Some(bm) {
+                    crimson.devtools.format_box_model_ascii(bm)
+                } else {
+                    "Box model unavailable for this node\n(click any visible element on the page)"
+                }
+                v.row("styles_split", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+                    v.col("styles_left", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                        v.row("styles_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                            v.button_box("st_up", "^", .Fixed(26.0), .Fixed(22.0), small_btn, Msg.StylesScrollUp)
+                            v.button_box("st_dn", "v", .Fixed(26.0), .Fixed(22.0), small_btn, Msg.StylesScrollDown)
+                            v.text("st_title", "Computed Styles (${props.len()} properties)", accent)
+                        }
+                        let st_start = if s.styles_scroll < props.len() { s.styles_scroll } else { 0u64 }
+                        let st_end = if st_start + 7u64 < props.len() { st_start + 7u64 } else { props.len() }
+                        let lines_txt = ""
+                        for i in st_start..st_end {
+                            if i > st_start { lines_txt.push("\n") }
+                            lines_txt.push("${props[i].name}: ${props[i].value}")
+                        }
+                        v.text("st_body", lines_txt, mono)
+                    }
+                    v.col("styles_right", ui.Box { w: .Fixed(380.0), h: .Fill, gap: 4.0 }) { mut v =>
+                        v.text("bm_hdr", "Box Model", accent)
+                        v.text("bm_ascii", bm_txt, mono)
+                    }
+                }
+            }
+            .Console => {
+                let lines = cur_tab.console.format_lines()
+                let total = lines.len()
+                let start_c = if total > 6u64 { total - 6u64 } else { 0u64 }
+                let log_buf = ""
+                if total == 0u64 {
+                    log_buf = "ES2025 Console REPL ready — try: class A { x() { return 42n * 2n } } new A().x()"
+                } else {
+                    for i in start_c..total {
+                        if i > start_c { log_buf.push("\n") }
+                        log_buf.push(short_label(lines[i], 130u64))
+                    }
+                }
+                v.text("con_out", log_buf, mono)
+                v.row("con_bar", ui.Box { w: .Fill, h: .Fixed(28.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.field("console_input", "JS", s.console_input, ui.FieldSpec { w: .Fill, h: .Fixed(26.0) }, { move txt => Msg.ConsoleEdited { text: txt } })
+                    v.button_box("con_run", "Run", .Fixed(52.0), .Fixed(26.0), tab_on, Msg.ConsoleEval)
+                    v.button_box("con_clr", "Clear", .Fixed(56.0), .Fixed(26.0), small_btn, Msg.ConsoleClear)
+                }
+            }
+            .Network => {
+                let fps_i = (s.perf.fps() + 0.5).to_u64()
+                let last_ms = crimson.devtools.format_duration_ms(s.perf.last_us)
+                let avg_ms = crimson.devtools.format_duration_ms(s.perf.avg_us())
+                let min_ms = crimson.devtools.format_duration_ms(s.perf.min_us)
+                let max_ms = crimson.devtools.format_duration_ms(s.perf.max_us)
+                let total_sz = crimson.devtools.format_bytes_human(s.net_log.total_bytes())
+                let wf_info = if cur_tab.has_web_fonts { "WebFonts: ${cur_tab.web_font_count}" } else { "System TTF" }
+                v.row("net_hdr", ui.Box { w: .Fill, h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                    v.text("net_stats", "Cache: ${s.cache.hits}H/${s.cache.misses}M | Cookies: ${s.jar.len()} | Total: $total_sz | Paint: $last_ms (avg $avg_ms, min $min_ms, max $max_ms, ~${fps_i} FPS) | $wf_info", accent)
+                    v.button_box("net_clr", "Clear", .Fixed(54.0), .Fixed(22.0), small_btn, Msg.NetworkClear)
+                }
+                let nlines = s.net_log.format_lines()
+                let ntotal = nlines.len()
+                let nstart = if ntotal > 7u64 { ntotal - 7u64 } else { 0u64 }
+                let net_txt = ""
+                if ntotal == 0u64 {
+                    net_txt = "No network requests recorded yet (navigate to an HTTP/HTTPS page to inspect live requests)."
+                } else {
+                    for i in nstart..ntotal {
+                        if i > nstart { net_txt.push("\n") }
+                        net_txt.push(short_label(nlines[i], 136u64))
+                    }
+                }
+                v.text("net_body", net_txt, mono)
+            }
+            .History => {
+                let entries = s.history_log.search(s.history_filter)
+                v.row("hist_hdr", ui.Box { w: .Fill, h: .Fixed(26.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.field("hist_filter", "Search", s.history_filter, ui.FieldSpec { w: .Fixed(220.0), h: .Fixed(24.0) }, { move txt => Msg.HistoryFilterEdited { text: txt } })
+                    v.button_box("hist_up", "^", .Fixed(26.0), .Fixed(22.0), small_btn, Msg.HistoryScrollUp)
+                    v.button_box("hist_dn", "v", .Fixed(26.0), .Fixed(22.0), small_btn, Msg.HistoryScrollDown)
+                    v.button_box("hist_clr", "Clear", .Fixed(54.0), .Fixed(22.0), small_btn, Msg.HistoryClear)
+                    v.text("hist_cnt", "Session History (${entries.len()} / ${s.history_log.entries.len()} — click to reopen)", muted)
+                }
+                if entries.is_empty() {
+                    v.text("hist_empty", "No matching history entries.", muted)
+                } else {
+                    let hstart = if s.history_scroll < entries.len() { s.history_scroll } else { 0u64 }
+                    let hend = if hstart + 6u64 < entries.len() { hstart + 6u64 } else { entries.len() }
+                    for i in hstart..hend {
+                        let e = entries[i]
+                        let hlbl = short_label("[${e.visit_count}x] ${e.title}  --  ${e.url}", 120u64)
+                        v.button_box("hist_row_$i", hlbl, .Fill, .Fixed(21.0), row_idle, Msg.NavigateDirect { url: e.url.clone() })
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
@@ -302,17 +876,41 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         border_w: 1.0
         border: .Some(t.border)
     })
+    let subbar_style = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(20u8, 20u8, 25u8, 1.0))
+        pad: ui.Insets.xy(10.0, 3.0)
+        border_w: 1.0
+        border: .Some(t.border)
+    })
     let btn_style = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(42u8, 42u8, 50u8, 1.0))
         hover_bg: .Some(ui.Color.srgb(60u8, 60u8, 72u8, 1.0))
         pressed_bg: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
-        pad: ui.Insets.xy(10.0, 5.0)
+        pad: ui.Insets.xy(8.0, 5.0)
         radius: 6.0
+    })
+    let btn_active = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(5u8, 150u8, 105u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(16u8, 185u8, 129u8, 1.0))
+        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 6.0
+    })
+    let star_on = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(217u8, 119u8, 6u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(245u8, 158u8, 11u8, 1.0))
+        pad: ui.Insets.xy(8.0, 5.0)
+        radius: 6.0
+    })
+    let bm_pill = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(32u8, 32u8, 40u8, 1.0))
+        hover_bg: .Some(ui.Color.srgb(52u8, 52u8, 66u8, 1.0))
+        pad: ui.Insets.xy(10.0, 2.0)
+        radius: 5.0
     })
     let go_style = v.style(ui.Style {
         bg: .Some(ui.Color.srgb(220u8, 20u8, 60u8, 1.0))
         hover_bg: .Some(ui.Color.srgb(238u8, 38u8, 78u8, 1.0))
-        pad: ui.Insets.xy(12.0, 5.0)
+        pad: ui.Insets.xy(10.0, 5.0)
         radius: 6.0
     })
     let status_style = v.style(ui.Style {
@@ -323,28 +921,41 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         color: .Some(ui.Color.srgb(161u8, 161u8, 170u8, 1.0))
         font: ui.Font.sized(12.0, ui.FACE_MONO)
     })
-    let devtools_style = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(15u8, 15u8, 20u8, 1.0))
-        pad: ui.Insets.all(10.0)
-        border_w: 1.0
-        border: .Some(t.border)
-        clip_children: true
-    })
 
     let cur_tab = s.tabs[s.active_tab]
+    let is_starred = s.bookmarks.contains_url(cur_tab.page.url)
+    let zoom_pct = (s.zoom * 100.0 + 0.5).to_u32()
 
     v.col("browser_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.Quit)
-        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.NavigateSubmit)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.EnterPressed)
         // Cross-platform shortcuts: Cmd on macOS, Ctrl on Linux/Windows
         v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true }, Msg.NewTab)
         v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { cmd: true }, Msg.CloseActiveTab)
         v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, Msg.Reload)
         v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.Quit)
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { cmd: true }, Msg.ToggleFind)
+        v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { cmd: true }, Msg.ToggleBookmarks)
+        v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { cmd: true }, Msg.ToggleBookmarkStar)
+        v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods { cmd: true }, Msg.ToggleDevTools)
+        v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { cmd: true }, Msg.ZoomIn)
+        v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { cmd: true }, Msg.ZoomIn)
+        v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { cmd: true }, Msg.ZoomOut)
+        v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { cmd: true }, Msg.ZoomReset)
+
         v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { ctrl: true }, Msg.NewTab)
         v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { ctrl: true }, Msg.CloseActiveTab)
         v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { ctrl: true }, Msg.Reload)
         v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { ctrl: true }, Msg.Quit)
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods { ctrl: true }, Msg.ToggleFind)
+        v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { ctrl: true }, Msg.ToggleBookmarks)
+        v.key(ui.KeyIn.Char { ch: 100u32 }, ui.Mods { ctrl: true }, Msg.ToggleBookmarkStar)
+        v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods { ctrl: true }, Msg.ToggleDevTools)
+        v.key(ui.KeyIn.Char { ch: 43u32 }, ui.Mods { ctrl: true }, Msg.ZoomIn)
+        v.key(ui.KeyIn.Char { ch: 61u32 }, ui.Mods { ctrl: true }, Msg.ZoomIn)
+        v.key(ui.KeyIn.Char { ch: 45u32 }, ui.Mods { ctrl: true }, Msg.ZoomOut)
+        v.key(ui.KeyIn.Char { ch: 48u32 }, ui.Mods { ctrl: true }, Msg.ZoomReset)
+
         v.key(ui.KeyIn.PageDown, ui.Mods {}, Msg.ScrollPage { dy: 420.0 })
         v.key(ui.KeyIn.PageUp, ui.Mods {}, Msg.ScrollPage { dy: -420.0 })
 
@@ -353,7 +964,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             let tn = s.tabs.len()
             for ti in 0..tn {
                 let is_cur = ti == s.active_tab
-                let label = short_tab_label(s.tabs[ti].page.title)
+                let label = short_label(s.tabs[ti].page.title, 20u64)
                 v.button_box("tab_$ti", label, .Fixed(156.0), .Fixed(26.0), if is_cur { tab_active } else { tab_idle }, Msg.SelectTab { idx: ti })
                 if tn > 1u64 {
                     v.button_box("xtab_$ti", "x", .Fixed(22.0), .Fixed(26.0), tab_idle, Msg.CloseTab { idx: ti })
@@ -363,17 +974,56 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         }
 
         // Top Navigation Chrome
-        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 6.0, align: .Center, style: toolbar_style }) { mut v =>
-            v.button_box("back", "<", .Fixed(30.0), .Fixed(32.0), btn_style, Msg.Back)
-            v.button_box("fwd", ">", .Fixed(30.0), .Fixed(32.0), btn_style, Msg.Forward)
-            v.button_box("reload", "R", .Fixed(30.0), .Fixed(32.0), btn_style, Msg.Reload)
-            v.button_box("home", "Home", .Fixed(60.0), .Fixed(32.0), btn_style, Msg.Home)
+        v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 5.0, align: .Center, style: toolbar_style }) { mut v =>
+            v.button_box("back", "<", .Fixed(28.0), .Fixed(32.0), btn_style, Msg.Back)
+            v.button_box("fwd", ">", .Fixed(28.0), .Fixed(32.0), btn_style, Msg.Forward)
+            v.button_box("reload", "R", .Fixed(28.0), .Fixed(32.0), btn_style, Msg.Reload)
+            v.button_box("home", "Home", .Fixed(54.0), .Fixed(32.0), btn_style, Msg.Home)
             v.field("url_bar", "URL", cur_tab.url_input, ui.FieldSpec { w: .Fill, h: .Fixed(32.0) }, { move txt => Msg.UrlEdited { text: txt } })
-            v.button_box("go", "Go", .Fixed(46.0), .Fixed(32.0), go_style, Msg.NavigateSubmit)
-            v.button_box("devtools", if s.show_devtools { "Hide Dev" } else { "DevTools" }, .Fixed(82.0), .Fixed(32.0), btn_style, Msg.ToggleDevTools)
+            v.button_box("go", "Go", .Fixed(40.0), .Fixed(32.0), go_style, Msg.NavigateSubmit)
+            v.button_box("star", if is_starred { "★" } else { "☆" }, .Fixed(32.0), .Fixed(32.0), if is_starred { star_on } else { btn_style }, Msg.ToggleBookmarkStar)
+            v.button_box("reader", if cur_tab.reader_mode { "Full" } else { "Reader" }, .Fixed(64.0), .Fixed(32.0), if cur_tab.reader_mode { btn_active } else { btn_style }, Msg.ToggleReaderMode)
+            v.button_box("zoom_out", "-", .Fixed(24.0), .Fixed(32.0), btn_style, Msg.ZoomOut)
+            v.button_box("zoom_reset", "${zoom_pct}%", .Fixed(50.0), .Fixed(32.0), btn_style, Msg.ZoomReset)
+            v.button_box("zoom_in", "+", .Fixed(24.0), .Fixed(32.0), btn_style, Msg.ZoomIn)
+            v.button_box("find_btn", "Find", .Fixed(48.0), .Fixed(32.0), if s.show_find { btn_active } else { btn_style }, Msg.ToggleFind)
+            v.button_box("bm_toggle", "BM", .Fixed(38.0), .Fixed(32.0), if s.show_bookmarks { tab_active } else { btn_style }, Msg.ToggleBookmarks)
+            v.button_box("devtools", if s.show_devtools { "Dev ON" } else { "DevTools" }, .Fixed(76.0), .Fixed(32.0), if s.show_devtools { go_style } else { btn_style }, Msg.ToggleDevTools)
         }
 
-        // Live Rendered Webpage Viewport (2x Retina HiDPI zero-alloc BGRA8 GPU texture)
+        // Slim Bookmarks Strip (toggleable via Cmd/Ctrl+B or BM button)
+        if s.show_bookmarks {
+            v.row("bookmarks_bar", ui.Box { w: .Fill, h: .Fixed(BOOKMARKS_H), gap: 6.0, align: .Center, style: subbar_style }) { mut v =>
+                let bn = if s.bookmarks.items.len() > 10u64 { 10u64 } else { s.bookmarks.items.len() }
+                for bi in 0..bn {
+                    let bm = s.bookmarks.items[bi]
+                    let blbl = short_label(bm.title, 18u64)
+                    v.button_box("bm_$bi", blbl, .Fixed(104.0), .Fixed(22.0), bm_pill, Msg.NavigateDirect { url: bm.url.clone() })
+                }
+            }
+        }
+
+        // Inline Find-in-Page Bar (Cmd/Ctrl+F; Esc closes Find bar before quitting)
+        if s.show_find {
+            v.row("find_row", ui.Box { w: .Fill, h: .Fixed(FIND_H), gap: 6.0, align: .Center, style: subbar_style }) { mut v =>
+                v.field("find_bar", "Find", s.find_query, ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(28.0) }, { move txt => Msg.FindEdited { text: txt } })
+                v.button_box("find_prev", "<", .Fixed(28.0), .Fixed(26.0), btn_style, Msg.FindPrev)
+                v.button_box("find_next", ">", .Fixed(28.0), .Fixed(26.0), btn_style, Msg.FindNext)
+                let match_lbl = if s.find_query.trim().is_empty() {
+                    "Find in page (Enter = next, Esc = close)"
+                } else if s.find_matches.is_empty() {
+                    "Match 0/0"
+                } else {
+                    let safe_fi = if s.find_idx < s.find_matches.len() { s.find_idx } else { 0u64 }
+                    let cur_m = s.find_matches[safe_fi]
+                    "Match ${safe_fi + 1u64}/${s.find_matches.len()}  |  ${short_label(cur_m.snippet, 64u64)}"
+                }
+                v.text("find_status", match_lbl, muted)
+                v.button_box("find_close", "x", .Fixed(26.0), .Fixed(26.0), btn_style, Msg.CloseFind)
+            }
+        }
+
+        // Live Rendered Webpage Viewport (HiDPI * Zoom zero-alloc BGRA8 GPU texture)
         v.image("viewport", ui.Size { w: s.vp_w, h: s.vp_h }, s.vp_image)
         v.on_input({ move e =>
             match e.kind {
@@ -381,7 +1031,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
                 .Move => .Send(Msg.ViewportHover { x: e.x, y: e.y })
                 .Wheel { dy, .. } => .Send(Msg.ViewportScroll { dy: dy * 3.0 })
                 .Key { key, .. } => {
-                    if key is .Enter { .Send(Msg.NavigateSubmit) }
+                    if key is .Enter { .Send(Msg.EnterPressed) }
                     else if key is .Down { .Send(Msg.ScrollPage { dy: 48.0 }) }
                     else if key is .Up { .Send(Msg.ScrollPage { dy: -48.0 }) }
                     else if key is .PageDown { .Send(Msg.ScrollPage { dy: 420.0 }) }
@@ -392,21 +1042,27 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             }
         })
 
-        // Optional DevTools Panel
+        // Tabbed Visual DevTools Drawer
         if s.show_devtools {
-            v.col("devtools_panel", ui.Box { w: .Fill, h: .Fixed(DEVTOOLS_H), style: devtools_style }) { mut v =>
-                v.text("dev_summary", cur_tab.page.devtools_summary(), muted)
-            }
+            draw_devtools_drawer(s, cur_tab, mut v, t)
         }
 
-        // Bottom Status Bar
+        // Bottom Status Bar with Live Paint Latency Telemetry
         v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, style: status_style }) { mut v =>
             let dpi_pct = (s.dpi_scale * 100.0 + 0.5).to_u32()
-            let font_tag = if s.fonts.has_fonts() { "TTF ${dpi_pct}%" } else { "Fallback ${dpi_pct}%" }
+            let font_tag = if cur_tab.has_web_fonts && !cur_tab.reader_mode {
+                "WebFont(${cur_tab.web_font_count}) ${dpi_pct}%"
+            } else if s.fonts.has_fonts() {
+                "TTF ${dpi_pct}%"
+            } else {
+                "Fallback ${dpi_pct}%"
+            }
+            let paint_ms = crimson.devtools.format_duration_ms(s.perf.last_us)
+            let mode_tag = if cur_tab.reader_mode { " [Reader]" } else { "" }
             let msg_txt = if !cur_tab.hover_url.is_empty() {
                 "Link: ${cur_tab.hover_url}"
             } else {
-                "${cur_tab.page.title}  |  ${cur_tab.status_msg}  |  $font_tag  |  Cache: ${s.cache.hits}H/${s.cache.misses}M  |  Nodes: ${cur_tab.page.doc.node_count()}  Boxes: ${cur_tab.page.layout.boxes.len()}"
+                "${short_label(cur_tab.page.title, 34u64)}$mode_tag  |  ${cur_tab.status_msg}  |  Paint: $paint_ms  |  Zoom: ${zoom_pct}%  |  $font_tag  |  Cache: ${s.cache.hits}H/${s.cache.misses}M  |  Nodes: ${cur_tab.page.doc.node_count()}"
             }
             v.text("status_text", msg_txt, muted)
         }
@@ -418,11 +1074,51 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
     match move msg {
         .UrlEdited { text } => {
             s.tabs[ti].url_input = text
+            s.active_input = .UrlBar
         }
         .NavigateSubmit => {
-            let target = s.tabs[ti].url_input.trim()
-            if !target.is_empty() {
-                s.pending_nav = .Some(target)
+            let raw = s.tabs[ti].url_input.trim()
+            if !raw.is_empty() {
+                let resolved = crimson.devtools.resolve_omnibox_input(raw)
+                s.tabs[ti].url_input = resolved.clone()
+                s.pending_nav = .Some(resolved)
+            }
+        }
+        .NavigateDirect { url } => {
+            let trimmed = url.trim()
+            if !trimmed.is_empty() {
+                s.tabs[ti].url_input = trimmed.clone()
+                s.pending_nav = .Some(trimmed)
+            }
+        }
+        .EnterPressed => {
+            if s.active_input is .FindBar && s.show_find {
+                if !s.find_matches.is_empty() {
+                    s.find_idx = (s.find_idx + 1u64) % s.find_matches.len()
+                    jump_to_current_find_match(mut s)
+                }
+            } else if s.active_input is .ConsoleInput && s.show_devtools && (s.devtools_tab is .Console) {
+                let expr = s.console_input.trim()
+                if !expr.is_empty() {
+                    let _ = s.tabs[ti].console.eval_expr(expr)
+                    s.console_input = ""
+                }
+            } else if !(s.active_input is .DomFilter) && !(s.active_input is .HistoryFilter) {
+                let raw = s.tabs[ti].url_input.trim()
+                if !raw.is_empty() {
+                    let resolved = crimson.devtools.resolve_omnibox_input(raw)
+                    s.tabs[ti].url_input = resolved.clone()
+                    s.pending_nav = .Some(resolved)
+                }
+            }
+        }
+        .EscapePressed => {
+            if s.show_find {
+                s.show_find = false
+                s.active_input = .UrlBar
+                reflow_active_tab(mut s)
+            } else {
+                cmds.quit()
             }
         }
         .Back => {
@@ -451,55 +1147,209 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .ToggleDevTools => {
             s.show_devtools = !s.show_devtools
-            let (nw, nh) = viewport_size(s.win_w, s.win_h, s.show_devtools)
-            s.vp_w = nw
-            s.vp_h = nh
-            s.tabs[ti].page.resize_with_fonts(nw, nh, s.fonts)
-            s.frame_dirty = true
+            reflow_active_tab(mut s)
+        }
+        .SelectDevToolsTab { tab } => {
+            s.devtools_tab = tab
+            if tab is .Console {
+                s.active_input = .ConsoleInput
+            } else if tab is .Elements {
+                s.active_input = .DomFilter
+            } else if tab is .History {
+                s.active_input = .HistoryFilter
+            }
+        }
+        .ToggleBookmarks => {
+            s.show_bookmarks = !s.show_bookmarks
+            reflow_active_tab(mut s)
+        }
+        .ToggleBookmarkStar => {
+            let now_saved = s.bookmarks.toggle(s.tabs[ti].page.title, s.tabs[ti].page.url)
+            s.tabs[ti].status_msg = if now_saved { "Bookmarked" } else { "Bookmark removed" }
+        }
+        .ToggleFind => {
+            s.show_find = !s.show_find
+            if s.show_find {
+                s.active_input = .FindBar
+                refresh_find_matches(mut s)
+            } else {
+                s.active_input = .UrlBar
+            }
+            reflow_active_tab(mut s)
+        }
+        .FindEdited { text } => {
+            s.find_query = text
+            s.active_input = .FindBar
+            s.find_idx = 0u64
+            refresh_find_matches(mut s)
+            if !s.find_matches.is_empty() {
+                jump_to_current_find_match(mut s)
+            }
+        }
+        .FindNext => {
+            if !s.find_matches.is_empty() {
+                s.find_idx = (s.find_idx + 1u64) % s.find_matches.len()
+                jump_to_current_find_match(mut s)
+            }
+        }
+        .FindPrev => {
+            if !s.find_matches.is_empty() {
+                s.find_idx = if s.find_idx == 0u64 { s.find_matches.len() - 1u64 } else { s.find_idx - 1u64 }
+                jump_to_current_find_match(mut s)
+            }
+        }
+        .CloseFind => {
+            if s.show_find {
+                s.show_find = false
+                s.active_input = .UrlBar
+                reflow_active_tab(mut s)
+            }
+        }
+        .ZoomIn => {
+            s.zoom = crimson.core.clamp_f32(s.zoom + ZOOM_STEP, ZOOM_MIN, ZOOM_MAX)
+            reflow_active_tab(mut s)
+        }
+        .ZoomOut => {
+            s.zoom = crimson.core.clamp_f32(s.zoom - ZOOM_STEP, ZOOM_MIN, ZOOM_MAX)
+            reflow_active_tab(mut s)
+        }
+        .ZoomReset => {
+            s.zoom = 1.0
+            reflow_active_tab(mut s)
+        }
+        .ToggleReaderMode => {
+            let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
+            if s.tabs[ti].reader_mode {
+                let orig_opt: Option<crimson.engine.Page> = std.mem.replace(mut s.tabs[ti].saved_page, .None)
+                if orig_opt is .Some(orig_page) {
+                    s.tabs[ti].page = move orig_page
+                }
+                s.tabs[ti].reader_mode = false
+                s.tabs[ti].selected_node = default_selected_node(s.tabs[ti].page.doc)
+                s.tabs[ti].status_msg = "Full Page"
+                reflow_active_tab(mut s)
+            } else {
+                let article = crimson.extract.extract_article(s.tabs[ti].page.doc, s.tabs[ti].page.url)
+                let src_url = s.tabs[ti].page.url.clone()
+                let reader_html = render_reader_html(article, src_url)
+                let reader_page = crimson.engine.Page.load_full(src_url, reader_html, [], [], s.fonts, css_w, css_h)
+                let prev_page = std.mem.replace(mut s.tabs[ti].page, move reader_page)
+                s.tabs[ti].saved_page = .Some(move prev_page)
+                s.tabs[ti].reader_mode = true
+                s.tabs[ti].selected_node = default_selected_node(s.tabs[ti].page.doc)
+                s.tabs[ti].status_msg = "Reader (${article.word_count}w)"
+                if s.show_find { refresh_find_matches(mut s) }
+                s.frame_dirty = true
+            }
+        }
+        .DomFilterEdited { text } => {
+            s.dom_filter = text
+            s.dom_scroll = 0u64
+            s.active_input = .DomFilter
+        }
+        .SelectDomNode { node_id } => {
+            s.tabs[ti].selected_node = node_id
+            s.styles_scroll = 0u64
+        }
+        .DomScrollUp => {
+            if s.dom_scroll >= 4u64 { s.dom_scroll -= 4u64 } else { s.dom_scroll = 0u64 }
+        }
+        .DomScrollDown => {
+            s.dom_scroll += 4u64
+        }
+        .StylesScrollUp => {
+            if s.styles_scroll >= 5u64 { s.styles_scroll -= 5u64 } else { s.styles_scroll = 0u64 }
+        }
+        .StylesScrollDown => {
+            s.styles_scroll += 5u64
+        }
+        .ConsoleEdited { text } => {
+            s.console_input = text
+            s.active_input = .ConsoleInput
+        }
+        .ConsoleEval => {
+            let expr = s.console_input.trim()
+            if !expr.is_empty() {
+                let _ = s.tabs[ti].console.eval_expr(expr)
+                s.console_input = ""
+            }
+        }
+        .ConsoleClear => {
+            s.tabs[ti].console.clear()
+        }
+        .NetworkClear => {
+            s.net_log.clear()
+            s.perf.reset()
+        }
+        .HistoryScrollUp => {
+            if s.history_scroll >= 4u64 { s.history_scroll -= 4u64 } else { s.history_scroll = 0u64 }
+        }
+        .HistoryScrollDown => {
+            s.history_scroll += 4u64
+        }
+        .HistoryFilterEdited { text } => {
+            s.history_filter = text
+            s.history_scroll = 0u64
+            s.active_input = .HistoryFilter
+        }
+        .HistoryClear => {
+            s.history_log.clear()
+            s.history_filter = ""
+            s.history_scroll = 0u64
         }
         .NewTab => {
             if s.tabs.len() < 8u64 {
-                let page = crimson.engine.Page.load_about_with_fonts("about:crimson", s.fonts, s.vp_w, s.vp_h)
-                let hist: Vec<str> = []
-                hist.push("about:crimson")
-                s.tabs.push(Tab {
+                let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
+                let page = crimson.engine.Page.load_about_with_fonts("about:crimson", s.fonts, css_w, css_h)
+                let loaded = LoadedPageResult {
                     page: move page
-                    url_input: "about:crimson"
-                    history: move hist
-                    history_idx: 0u64
-                    hover_url: ""
-                    status_msg: "Ready"
-                })
+                    has_web_fonts: false
+                    web_fonts: crimson.font.FontSet.empty()
+                    web_font_count: 0u64
+                }
+                s.tabs.push(make_tab(move loaded, "about:crimson", "Ready"))
                 s.active_tab = s.tabs.len() - 1u64
+                s.dom_scroll = 0u64
+                s.styles_scroll = 0u64
+                if s.show_find { refresh_find_matches(mut s) }
                 s.frame_dirty = true
             }
         }
         .SelectTab { idx } => {
             if idx < s.tabs.len() && idx != s.active_tab {
                 s.active_tab = idx
-                s.tabs[idx].page.resize_with_fonts(s.vp_w, s.vp_h, s.fonts)
-                s.frame_dirty = true
+                s.dom_scroll = 0u64
+                s.styles_scroll = 0u64
+                reflow_active_tab(mut s)
             }
         }
         .CloseTab { idx } => {
             if s.tabs.len() > 1u64 && idx < s.tabs.len() {
+                let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
                 let next_tabs: Vec<Tab> = []
                 let old_tabs: Vec<Tab> = std.mem.replace(mut s.tabs, [])
                 let i: u64 = 0u64
                 for tab in old_tabs {
                     if i != idx {
-                        // Rebuild tab cleanly using its current URL to avoid moving borrowed elements
                         let cur_u = tab.page.url.clone()
-                        let p = crimson.engine.Page.load_about_with_fonts("about:blank", s.fonts, s.vp_w, s.vp_h)
+                        let p = crimson.engine.Page.load_about_with_fonts("about:blank", s.fonts, css_w, css_h)
                         let h: Vec<str> = []
                         for hu in tab.history { h.push(hu.clone()) }
+                        let sel = default_selected_node(p.doc)
                         next_tabs.push(Tab {
                             page: move p
+                            saved_page: .None
+                            reader_mode: false
                             url_input: cur_u
                             history: move h
                             history_idx: tab.history_idx
                             hover_url: ""
                             status_msg: "Reloading"
+                            selected_node: sel
+                            console: crimson.devtools.DevToolsConsole.new()
+                            has_web_fonts: false
+                            web_fonts: crimson.font.FontSet.empty()
+                            web_font_count: 0u64
                         })
                     }
                     i += 1u64
@@ -518,24 +1368,35 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             } else {
                 s.active_tab = if s.active_tab > 0u64 { s.active_tab - 1u64 } else { 0u64 }
                 let _ = try { s.tabs.pop()? } catch { std.NotFound { .. } => return move cmds }
-                s.frame_dirty = true
+                reflow_active_tab(mut s)
             }
         }
         .ViewportClick { x, y } => {
-            if s.tabs[ti].page.hit_link_at(x, y) is .Some(href) {
+            let z = crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
+            let vx = x / z
+            let vy = y / z
+            let doc_y = vy + s.tabs[ti].page.scroll_y
+            if crimson.devtools.select_node_at(s.tabs[ti].page.layout, vx, doc_y) is .Some(hit_node) {
+                s.tabs[ti].selected_node = crimson.devtools.resolve_element_node(s.tabs[ti].page.doc, hit_node) ?? hit_node
+                s.styles_scroll = 0u64
+            }
+            if s.tabs[ti].page.hit_link_at(vx, vy) is .Some(href) {
                 s.tabs[ti].url_input = href.clone()
                 s.pending_nav = .Some(href)
             }
         }
         .ViewportHover { x, y } => {
-            s.tabs[ti].hover_url = s.tabs[ti].page.hit_link_at(x, y) ?? ""
+            let z = crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
+            s.tabs[ti].hover_url = s.tabs[ti].page.hit_link_at(x / z, y / z) ?? ""
         }
         .ViewportScroll { dy } => {
-            s.tabs[ti].page.scroll_by(dy)
+            let z = crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
+            s.tabs[ti].page.scroll_by(dy / z)
             s.frame_dirty = true
         }
         .ScrollPage { dy } => {
-            s.tabs[ti].page.scroll_by(dy)
+            let z = crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
+            s.tabs[ti].page.scroll_by(dy / z)
             s.frame_dirty = true
         }
         .Quit => cmds.quit()
@@ -543,11 +1404,23 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
     move cmds
 }
 
-priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost } {
+priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Clock } {
     let ti = s.active_tab
     let want_bgra = s.use_external_tex
-    // Zero-allocation in-place BGRA8/RGBA8 render into persistent `s.fb`!
-    s.tabs[ti].page.render_into(s.dpi_scale, want_bgra, mut s.fonts, mut s.fb)
+    let eff_scale = s.dpi_scale * crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
+    // Measure actual zero-allocation BGRA8/RGBA8 render latency in microseconds
+    let t0 = std.sys.Clock.now()
+    if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
+        let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
+        s.tabs[ti].page.render_into(eff_scale, want_bgra, mut wf, mut s.fb)
+        s.tabs[ti].web_fonts = move wf
+    } else {
+        s.tabs[ti].page.render_into(eff_scale, want_bgra, mut s.fonts, mut s.fb)
+    }
+    let t1 = std.sys.Clock.now()
+    let paint_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
+    s.perf.record(paint_us)
+
     if want_bgra {
         let ok = sh.upload_external(s.ext_slot, s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64(), ui.PixelOrder.Bgra8)
         if ok {
@@ -563,26 +1436,25 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
     s.frame_dirty = false
 }
 
-pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client } {
+pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock } {
     let sh = ui.Window.open(INIT_W, INIT_H, "Crimson Browser", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
 
     let fonts = load_system_fonts()
     let cache = crimson.net.ResourceCache.default()
     let jar = crimson.net.CookieJar.new()
-    let (vp_w, vp_h) = viewport_size(INIT_W, INIT_H, false)
-    let page = load_url_into_page(start_url, fonts, mut cache, mut jar, vp_w, vp_h)
-    let hist: Vec<str> = []
-    hist.push(page.url.clone())
+    let bookmarks = crimson.devtools.BookmarkBar.default()
+    let history_log = crimson.devtools.HistoryLog.new()
+    let net_log = crimson.devtools.NetworkLog.new()
+    let perf = crimson.devtools.FramePerfStats.new()
+
+    let init_chrome = ChromeVisibility { show_bookmarks: true, show_find: false, show_devtools: false }
+    let (vp_w, vp_h) = viewport_size(INIT_W, INIT_H, init_chrome)
+    let resolved_start = crimson.devtools.resolve_omnibox_input(start_url)
+    let init_loaded = load_url_into_page(resolved_start, fonts, mut cache, mut jar, mut net_log, vp_w, vp_h)
+    history_log.record(init_loaded.page.title, init_loaded.page.url)
     let tabs: Vec<Tab> = []
-    tabs.push(Tab {
-        page: move page
-        url_input: start_url.clone()
-        history: move hist
-        history_idx: 0u64
-        hover_url: ""
-        status_msg: "Ready"
-    })
+    tabs.push(make_tab(move init_loaded, resolved_start, "Ready"))
 
     // Auto-detect display DPI scale across macOS Retina (2x), Windows HiDPI (1.25x-2x), and Linux (1x-2x)
     let init_px = sh.pixel_size()
@@ -601,7 +1473,25 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
         cache: move cache
         jar: move jar
         fb: crimson.paint.Framebuffer.empty()
+        bookmarks: move bookmarks
+        history_log: move history_log
+        net_log: move net_log
+        perf
+        show_bookmarks: true
+        show_find: false
+        find_query: ""
+        find_matches: []
+        find_idx: 0u64
+        zoom: 1.0
         show_devtools: false
+        devtools_tab: .Elements
+        dom_filter: ""
+        dom_scroll: 0u64
+        styles_scroll: 0u64
+        history_filter: ""
+        history_scroll: 0u64
+        console_input: ""
+        active_input: .UrlBar
         pending_nav: .None
         frame_dirty: true
         win_w: INIT_W
@@ -638,11 +1528,7 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             if dw > 2.0 || dw < -2.0 || dh > 2.0 || dh < -2.0 {
                 state.win_w = cur_w
                 state.win_h = cur_h
-                let (nw, nh) = viewport_size(cur_w, cur_h, state.show_devtools)
-                state.vp_w = nw
-                state.vp_h = nh
-                state.tabs[state.active_tab].page.resize_with_fonts(nw, nh, state.fonts)
-                state.frame_dirty = true
+                reflow_active_tab(mut state)
             }
         }
 
@@ -650,18 +1536,33 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
         if nav_opt is .Some(next_url) {
             let ti = state.active_tab
             state.tabs[ti].status_msg = "Loading $next_url..."
-            let loaded = load_url_into_page(next_url, state.fonts, mut state.cache, mut state.jar, state.vp_w, state.vp_h)
-            let final_url = loaded.url.clone()
-            state.tabs[ti].page = move loaded
+            let (css_w, css_h) = css_viewport_size(state.vp_w, state.vp_h, state.zoom)
+            let loaded = load_url_into_page(next_url, state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h)
+            let final_url = loaded.page.url.clone()
+            let final_title = loaded.page.title.clone()
+            state.history_log.record(final_title, final_url)
+            state.tabs[ti].console = seed_tab_console(loaded.page)
+            state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
+            state.tabs[ti].page = move loaded.page
+            state.tabs[ti].saved_page = .None
+            state.tabs[ti].reader_mode = false
+            state.tabs[ti].has_web_fonts = loaded.has_web_fonts
+            state.tabs[ti].web_fonts = move loaded.web_fonts
+            state.tabs[ti].web_font_count = loaded.web_font_count
             state.tabs[ti].url_input = final_url.clone()
             state.tabs[ti].hover_url = ""
             state.tabs[ti].status_msg = "Loaded"
+            state.dom_scroll = 0u64
+            state.styles_scroll = 0u64
             if state.tabs[ti].history[state.tabs[ti].history_idx] != final_url {
                 while state.tabs[ti].history.len() > state.tabs[ti].history_idx + 1u64 {
                     let _ = state.tabs[ti].history.pop() ?? ""
                 }
                 state.tabs[ti].history.push(final_url)
                 state.tabs[ti].history_idx = state.tabs[ti].history.len() - 1u64
+            }
+            if state.show_find {
+                refresh_find_matches(mut state)
             }
             state.frame_dirty = true
             scene.invalidate()

@@ -1,0 +1,419 @@
+/// Visual DevTools Inspector (`crimson.devtools`): Elements DOM tree & filter,
+/// viewport node hit-testing, Computed Styles via `crimson.cssom`, ASCII Box Model,
+/// and Find-in-Page layout text matching. Pure `caps: []`.
+namespace crimson.devtools
+
+@derive(Eq, Show)
+pub struct DomTreeRow {
+    pub node_id: crimson.core.NodeId
+    pub depth: u32
+    pub label: str
+    pub text_preview: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct BoxModelSnapshot {
+    pub x: f32
+    pub y: f32
+    pub content_w: f32
+    pub content_h: f32
+    pub pad_top: f32
+    pub pad_right: f32
+    pub pad_bottom: f32
+    pub pad_left: f32
+    pub margin_top: f32
+    pub margin_right: f32
+    pub margin_bottom: f32
+    pub margin_left: f32
+}
+
+@derive(Eq, Show)
+pub struct StylePropRow {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct FindMatch {
+    pub box_id: crimson.core.BoxId
+    pub y_px: f32
+    pub snippet: str
+}
+
+priv fn truncate_preview(s: str, max_bytes: u64) -> str {
+    let trimmed = crimson.core.collapse_whitespace(s).trim()
+    if trimmed.len() <= max_bytes { return trimmed }
+    let cut = trimmed.floor_char_boundary(max_bytes)
+    "${trimmed[0..cut]}..."
+}
+
+priv fn direct_text_preview(doc: crimson.dom.Document, id: crimson.core.NodeId) -> str {
+    let buf = std.bytes.Bytes.new()
+    for child in doc.children(id) {
+        if doc.is_valid(child) && (doc.nodes[child.index()].kind is .Text) {
+            let chunk = crimson.core.collapse_whitespace(doc.nodes[child.index()].text).trim()
+            if !chunk.is_empty() {
+                if !buf.is_empty() { buf.push_byte(32u8) }
+                buf.push_str(chunk)
+            }
+        }
+    }
+    let raw = buf.to_str() ?? ""
+    truncate_preview(raw, 64u64)
+}
+
+priv fn walk_dom_rows(doc: crimson.dom.Document, id: crimson.core.NodeId, depth: u32, mut out: Vec<DomTreeRow>) {
+    if !doc.is_valid(id) || out.len() >= 512u64 || depth > 32u32 { return }
+    let idx = id.index()
+    match doc.nodes[idx].kind {
+        .Element => {
+            let lbl = "<${doc.nodes[idx].tag}"
+            if doc.get_attr(id, "id") is .Some(eid) { lbl.push(" id=\"$eid\"") }
+            if doc.get_attr(id, "class") is .Some(cls) { lbl.push(" class=\"$cls\"") }
+            lbl.push(">")
+            let preview = direct_text_preview(doc, id)
+            out.push(DomTreeRow { node_id: id, depth, label: lbl, text_preview: preview })
+        }
+        _ => ()
+    }
+    for child in doc.children(id) {
+        walk_dom_rows(doc, child, depth + 1u32, mut out)
+    }
+}
+
+/// Build an indented list of Element rows for the DevTools Elements panel.
+pub fn build_dom_tree_rows(doc: crimson.dom.Document) -> Vec<DomTreeRow> {
+    let rows: Vec<DomTreeRow> = []
+    walk_dom_rows(doc, doc.root, 0u32, mut rows)
+    rows
+}
+
+/// Format a `DomTreeRow` with indentation and optional inline text snippet.
+pub fn format_dom_tree_row(row: DomTreeRow) -> str {
+    let out = ""
+    let cap_depth = if row.depth > 16u32 { 16u32 } else { row.depth }
+    for _ in 0..cap_depth.to_u64() {
+        out.push("  ")
+    }
+    out.push(row.label)
+    if !row.text_preview.is_empty() {
+        out.push("  \"${row.text_preview}\"")
+    }
+    out
+}
+
+priv fn extract_attr_value_lower(label_lower: str, attr_prefix: str) -> str {
+    let found = try { label_lower.find(attr_prefix)? }
+    let .Ok(start) = found else { return "" }
+    let val_start = start + attr_prefix.len()
+    let end_q = try { label_lower.find_from("\"", val_start)? }
+    let .Ok(end_idx) = end_q else { return "" }
+    label_lower[val_start..end_idx].clone()
+}
+
+priv fn extract_tag_lower(label_lower: str) -> str {
+    if !label_lower.starts_with("<") { return "" }
+    let n = label_lower.len()
+    let i: u64 = 1u64
+    while i < n {
+        let b = label_lower.byte(i)
+        if b == 32u8 || b == 62u8 { break }
+        i += 1u64
+    }
+    label_lower[1..i].clone()
+}
+
+priv fn row_matches_query(row: DomTreeRow, q_lower: str) -> bool {
+    let lbl = crimson.core.ascii_lower(row.label)
+    let txt = crimson.core.ascii_lower(row.text_preview)
+
+    if q_lower.starts_with("#") && q_lower.len() > 1u64 {
+        let want_id = q_lower[1..q_lower.len()].clone()
+        let actual_id = extract_attr_value_lower(lbl, " id=\"")
+        return !actual_id.is_empty() && actual_id.contains(want_id)
+    }
+
+    if q_lower.starts_with(".") && q_lower.len() > 1u64 {
+        let want_cls = q_lower[1..q_lower.len()].clone()
+        let actual_cls = extract_attr_value_lower(lbl, " class=\"")
+        if actual_cls.is_empty() { return false }
+        for tok in actual_cls.split(" ") {
+            if !tok.is_empty() && tok.contains(want_cls) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // Compound selector like `div#app`
+    if try { q_lower.find("#")? } is .Ok(hi) {
+        if hi > 0u64 && hi + 1u64 < q_lower.len() {
+            let want_tag = q_lower[0..hi].clone()
+            let want_id = q_lower[hi + 1..q_lower.len()].clone()
+            let actual_tag = extract_tag_lower(lbl)
+            let actual_id = extract_attr_value_lower(lbl, " id=\"")
+            return actual_tag == want_tag && !actual_id.is_empty() && actual_id.contains(want_id)
+        }
+    }
+
+    // Compound selector like `div.shell`
+    if try { q_lower.find(".")? } is .Ok(di) {
+        if di > 0u64 && di + 1u64 < q_lower.len() {
+            let want_tag = q_lower[0..di].clone()
+            let want_cls = q_lower[di + 1..q_lower.len()].clone()
+            let actual_tag = extract_tag_lower(lbl)
+            let actual_cls = extract_attr_value_lower(lbl, " class=\"")
+            if actual_tag != want_tag || actual_cls.is_empty() { return false }
+            for tok in actual_cls.split(" ") {
+                if !tok.is_empty() && tok.contains(want_cls) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    lbl.contains(q_lower) || txt.contains(q_lower)
+}
+
+/// Filter `DomTreeRow` entries by tag name, `#id`, `.class`, compound `tag#id`/`tag.class`, or text content.
+pub fn filter_dom_tree_rows(rows: Vec<DomTreeRow>, query: str) -> Vec<DomTreeRow> {
+    let trimmed = query.trim()
+    let out: Vec<DomTreeRow> = []
+    if trimmed.is_empty() {
+        for r in rows {
+            out.push(DomTreeRow {
+                node_id: r.node_id
+                depth: r.depth
+                label: r.label.clone()
+                text_preview: r.text_preview.clone()
+            })
+        }
+        return out
+    }
+    let q_lower = crimson.core.ascii_lower(trimmed)
+    for r in rows {
+        if row_matches_query(r, q_lower) {
+            out.push(DomTreeRow {
+                node_id: r.node_id
+                depth: r.depth
+                label: r.label.clone()
+                text_preview: r.text_preview.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Hit-test document coordinates `(x, y)` in `layout` and return the deepest matching `NodeId`.
+pub fn select_node_at(layout: crimson.layout.LayoutTree, x: f32, y: f32) -> Option<crimson.core.NodeId> {
+    layout.hit_test(x, y)
+}
+
+/// Resolve `node` to itself if it is an Element, or walk upward to its enclosing Element ancestor.
+pub fn resolve_element_node(doc: crimson.dom.Document, node: crimson.core.NodeId) -> Option<crimson.core.NodeId> {
+    if !doc.is_valid(node) { return .None }
+    let cur = node
+    let steps: u64 = 0u64
+    while cur.is_some() && doc.is_valid(cur) && steps < 128u64 {
+        if doc.nodes[cur.index()].kind is .Element {
+            return .Some(cur)
+        }
+        cur = doc.nodes[cur.index()].parent
+        steps += 1u64
+    }
+    .None
+}
+
+/// Build a concise single-line inspector header for `node` (e.g. `<div id="app" class="shell">`).
+pub fn describe_node(doc: crimson.dom.Document, node: crimson.core.NodeId) -> str {
+    let .Some(el) = resolve_element_node(doc, node) else { return "(no node selected)" }
+    let idx = el.index()
+    let out = "<${doc.nodes[idx].tag}"
+    if doc.get_attr(el, "id") is .Some(eid) { out.push(" id=\"$eid\"") }
+    if doc.get_attr(el, "class") is .Some(cls) { out.push(" class=\"$cls\"") }
+    out.push(">")
+    out
+}
+
+priv fn snapshot_from_box(b: crimson.layout.LayoutBox) -> BoxModelSnapshot {
+    BoxModelSnapshot {
+        x: b.border_rect.x
+        y: b.border_rect.y
+        content_w: b.content_rect.w
+        content_h: b.content_rect.h
+        pad_top: b.style.padding_top
+        pad_right: b.style.padding_right
+        pad_bottom: b.style.padding_bottom
+        pad_left: b.style.padding_left
+        margin_top: b.style.margin_top
+        margin_right: b.style.margin_right
+        margin_bottom: b.style.margin_bottom
+        margin_left: b.style.margin_left
+    }
+}
+
+/// Inspect the resolved CSS box-model dimensions of `node` (or its enclosing text-run box) in `tree`.
+pub fn inspect_box_model(tree: crimson.layout.LayoutTree, node: crimson.core.NodeId) -> Option<BoxModelSnapshot> {
+    for b in tree.boxes {
+        if b.node == node {
+            return .Some(snapshot_from_box(b))
+        }
+    }
+    for b in tree.boxes {
+        for run in b.text_runs {
+            if run.node == node {
+                return .Some(snapshot_from_box(b))
+            }
+        }
+    }
+    .None
+}
+
+/// Inspect resolved computed CSS properties of `node` via `crimson.cssom.get_computed_property`
+/// across layout, position, box/border, color, typography, flex, and grid categories.
+pub fn inspect_computed_styles(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    node: crimson.core.NodeId
+) -> Vec<StylePropRow> {
+    let .Some(target) = resolve_element_node(doc, node) else { return [] }
+    let props: Vec<str> = [
+        "display", "position", "box-sizing", "width", "height", "overflow",
+        "top", "right", "bottom", "left", "z-index",
+        "margin", "padding",
+        "border-width", "border-style", "border-color", "border-radius",
+        "color", "background-color", "opacity",
+        "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "text-decoration",
+        "flex-direction", "flex-wrap", "justify-content", "align-items", "gap",
+        "grid-template-columns", "grid-template-rows"
+    ]
+    let rows: Vec<StylePropRow> = []
+    for prop in props {
+        let val = crimson.cssom.get_computed_property(styles, target, prop)
+        if !val.is_empty() {
+            rows.push(StylePropRow { name: prop.clone(), value: val })
+        }
+    }
+    rows
+}
+
+/// Format a `BoxModelSnapshot` as a readable ASCII diagram showing margin, padding, content, and position.
+pub fn format_box_model_ascii(bm: BoxModelSnapshot) -> str {
+    let mt = crimson.cssom.format_css_f32(bm.margin_top)
+    let mr = crimson.cssom.format_css_f32(bm.margin_right)
+    let mb = crimson.cssom.format_css_f32(bm.margin_bottom)
+    let ml = crimson.cssom.format_css_f32(bm.margin_left)
+    let pt = crimson.cssom.format_css_f32(bm.pad_top)
+    let pr = crimson.cssom.format_css_f32(bm.pad_right)
+    let pb = crimson.cssom.format_css_f32(bm.pad_bottom)
+    let pl = crimson.cssom.format_css_f32(bm.pad_left)
+    let cw = crimson.cssom.format_css_f32(bm.content_w)
+    let ch = crimson.cssom.format_css_f32(bm.content_h)
+    let px = crimson.cssom.format_css_f32(bm.x)
+    let py = crimson.cssom.format_css_f32(bm.y)
+    let out = "+-------- margin T:$mt --------+\n"
+    out.push("|   +---- padding T:$pt ----+   |\n")
+    out.push("|M:$ml | P:$pl [${cw}x${ch}] P:$pr | M:$mr|\n")
+    out.push("|   +---- padding B:$pb ----+   |\n")
+    out.push("+-------- margin B:$mb --------+\n")
+    out.push("origin: ($px, $py)")
+    out
+}
+
+priv fn make_match_snippet(text: str, hit_pos: u64, match_len: u64) -> str {
+    let n = text.len()
+    if n <= 72u64 { return text.trim() }
+    let start_raw = if hit_pos > 24u64 { hit_pos - 24u64 } else { 0u64 }
+    let start = text.floor_char_boundary(start_raw)
+    let end_raw = hit_pos + match_len + 32u64
+    let end_clamped = if end_raw > n { n } else { end_raw }
+    let end_idx = text.floor_char_boundary(end_clamped)
+    let body = text[start..end_idx].trim()
+    let out = ""
+    if start > 0u64 { out.push("...") }
+    out.push(body)
+    if end_idx < n { out.push("...") }
+    out
+}
+
+priv fn is_non_visual_tag(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    if !doc.is_valid(node) { return false }
+    if !(doc.nodes[node.index()].kind is .Element) { return false }
+    let t = doc.nodes[node.index()].tag
+    t == "script" || t == "style" || t == "noscript"
+}
+
+/// Case-insensitive Find-in-Page search across all laid-out text runs in `layout`.
+/// Returns every match with its `(box_id, y_px, snippet)` for smooth scroll-to-match navigation.
+pub fn find_text_matches(
+    doc: crimson.dom.Document
+    layout: crimson.layout.LayoutTree
+    query: str
+) -> Vec<FindMatch> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return [] }
+    let q_low = crimson.core.ascii_lower(trimmed)
+    let q_len = q_low.len()
+    if q_len == 0u64 { return [] }
+
+    let matches: Vec<FindMatch> = []
+    for b in layout.boxes {
+        if b.node.is_some() && is_non_visual_tag(doc, b.node) { continue }
+        let rn = b.text_runs.len()
+        if rn == 0u64 { continue }
+
+        let box_found = false
+        for ri in 0..rn {
+            let run = b.text_runs[ri]
+            if run.text.is_empty() { continue }
+            let low = crimson.core.ascii_lower(run.text)
+            let pos: u64 = 0u64
+            while pos < low.len() {
+                let hit = try { low.find_from(q_low, pos)? }
+                let .Ok(idx) = hit else { break }
+                let snip = make_match_snippet(run.text, idx, q_len)
+                matches.push(FindMatch { box_id: b.id, y_px: run.y, snippet: snip })
+                box_found = true
+                pos = idx + q_len
+                if matches.len() >= 1024u64 { return matches }
+            }
+        }
+
+        // Also match phrases split across sibling inline runs on the same visual line
+        if !box_found && rn > 1u64 {
+            let line_buf = std.bytes.Bytes.new()
+            let line_y = b.text_runs[0u64].y
+            for ri in 0..rn {
+                let run = b.text_runs[ri]
+                let dy = run.y - line_y
+                if dy > 2.0 || dy < -2.0 {
+                    let line_str = line_buf.to_str() ?? ""
+                    let low_line = crimson.core.ascii_lower(line_str)
+                    if try { low_line.find(q_low)? } is .Ok(idx) {
+                        let snip = make_match_snippet(line_str, idx, q_len)
+                        matches.push(FindMatch { box_id: b.id, y_px: line_y, snippet: snip })
+                        if matches.len() >= 1024u64 { return matches }
+                    }
+                    line_buf.clear()
+                    line_y = run.y
+                }
+                if !run.text.is_empty() {
+                    if !line_buf.is_empty() && !run.text.starts_with(" ") {
+                        line_buf.push_byte(32u8)
+                    }
+                    line_buf.push_str(run.text)
+                }
+            }
+            if !line_buf.is_empty() {
+                let line_str = line_buf.to_str() ?? ""
+                let low_line = crimson.core.ascii_lower(line_str)
+                if try { low_line.find(q_low)? } is .Ok(idx) {
+                    let snip = make_match_snippet(line_str, idx, q_len)
+                    matches.push(FindMatch { box_id: b.id, y_px: line_y, snippet: snip })
+                }
+            }
+        }
+    }
+    matches
+}
