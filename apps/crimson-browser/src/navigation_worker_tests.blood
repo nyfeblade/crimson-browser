@@ -1,0 +1,108 @@
+namespace crimson.browser
+
+test "desktop navigation worker keeps input responsive and routes a completed page to its original tab" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let s = selection_fixture("<div style='height:1200px'>Original</div>")
+        let jobs = std.sync.Channel.new<NavigationJob>(1u64)
+        let replies = std.sync.Channel.new<NavigationReply>(1u64)
+        viewport_send(mut s, .NavigateDirect { url: "about:crimson" })
+        assert pump_navigation(mut s, jobs, replies)
+        assert s.loading && s.tabs[0u64].navigation_id != 0u64
+        // No worker is running yet. Neither a poll nor a scroll waits for it.
+        assert !pump_navigation(mut s, jobs, replies)
+        viewport_send(mut s, .ScrollPage { dy: 105.0 })
+        assert s.tabs[0u64].page.scroll_y == 105.0
+        viewport_send(mut s, .NewTab)
+        assert s.active_tab == 1u64
+        let _ = scope {
+            let worker = fork { navigation_worker(jobs, replies) }
+            let response = replies.recv_timeout(5000000000u64)
+            assert response.is_ok()
+            if move response is .Ok(reply) {
+                assert replies.try_send(move reply).is_ok()
+                assert pump_navigation(mut s, jobs, replies)
+            }
+            jobs.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert !s.loading && s.tabs[0u64].page.url == "about:crimson"
+        assert s.tabs[0u64].navigation_id == 0u64
+        assert s.active_tab == 1u64 && is_start(s.tabs[1u64])
+        jobs.release()
+        replies.close()
+        replies.release()
+    }
+}
+
+test "desktop same-frame replacement, Escape and tab closure ignore stale navigation" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        for action in ["replace","stop","close","edit"] {
+            let s = selection_fixture("<p>Keep this page</p>")
+            let jobs = std.sync.Channel.new<NavigationJob>(1u64)
+            let replies = std.sync.Channel.new<NavigationReply>(1u64)
+            viewport_send(mut s, .NavigateDirect { url: "about:crimson" })
+            assert pump_navigation(mut s, jobs, replies)
+            let .Ok(job) = move jobs.try_recv() else { assert false; return }
+            job.jar.store_set_cookie("https://example.org/", "obsolete=1; Path=/")
+            assert replies.try_send(load_navigation(move job, mut s.fonts)).is_ok()
+            if action == "replace" {
+                viewport_send(mut s, .NavigateDirect { url: "about:test" })
+            } else if action == "close" {
+                viewport_send(mut s, .NewTab)
+                viewport_send(mut s, .CloseTab { idx: 0u64 })
+            } else if action == "edit" {
+                viewport_send(mut s, .UrlEdited { text: "another" })
+            } else {
+                viewport_send(mut s, .EscapePressed)
+            }
+            assert pump_navigation(mut s, jobs, replies)
+            assert s.jar.len() == 0u64
+            assert s.tabs[0u64].page.url != "about:crimson"
+            if action == "replace" {
+                let .Ok(next) = move jobs.try_recv() else { assert false; return }
+                assert replies.try_send(load_navigation(move next, mut s.fonts)).is_ok()
+                assert pump_navigation(mut s, jobs, replies)
+                assert s.tabs[0u64].page.url == "about:test"
+            }
+            if action == "edit" { assert s.tabs[0u64].url_input == "another" }
+            assert !s.loading
+            jobs.close()
+            replies.close()
+            jobs.release()
+            replies.release()
+        }
+    }
+}
+
+test "desktop an address submitted in the same event batch as switching tabs cannot cross tabs" {
+    let s = selection_fixture("<p>Origin</p>")
+    viewport_send(mut s, .NavigateDirect { url: "about:crimson" })
+    viewport_send(mut s, .NewTab)
+    assert s.pending_nav.is_none() && s.active_tab == 1u64 && is_start(s.tabs[1u64])
+}
+
+test "desktop receives cache and cookies once and reflows at the latest viewport" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let s = selection_fixture("<p>Origin</p>")
+        let jobs = std.sync.Channel.new<NavigationJob>(1u64)
+        let replies = std.sync.Channel.new<NavigationReply>(1u64)
+        queue_browser_navigation(mut s, "about:crimson")
+        assert pump_navigation(mut s, jobs, replies)
+        let .Ok(job) = move jobs.try_recv() else { assert false; return }
+        job.jar.store_set_cookie("https://example.org/", "committed=1; Path=/")
+        let old = "https://example.org/prior"
+        let new_url = "https://example.org/image"
+        job.cache.put(old, crimson.net.FetchResponse { url: old.clone(), status: 200u16, content_type: "text/plain", body: [1u8], error: .None })
+        s.cache.put(new_url, crimson.net.FetchResponse { url: new_url.clone(), status: 200u16, content_type: "text/plain", body: [2u8], error: .None })
+        s.vp_w = 724.0
+        assert replies.try_send(load_navigation(move job, mut s.fonts)).is_ok()
+        assert pump_navigation(mut s, jobs, replies)
+        assert s.tabs[0u64].page.viewport_w == 724.0 && s.jar.len() == 1u64
+        assert s.cache.get(old).is_some() && s.cache.get(new_url).is_some()
+        assert !pump_navigation(mut s, jobs, replies)
+        jobs.close()
+        replies.close()
+        jobs.release()
+        replies.release()
+    }
+}

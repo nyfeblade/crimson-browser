@@ -4,7 +4,7 @@
 
 **A cross-platform browser engine written from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**201,476 lines of Blood** across **336 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
+**201,779 lines of Blood** across **338 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
 
 The engine and its optional [extension host](docs/extensions.md) are written in Blood. The native browser and headless CLI are reference applications. **For development only.** See [security limits](SECURITY.md) before browsing.
 
@@ -13,9 +13,9 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 [Generated rendering cases](docs/phase-10.md#generated-rendering-cases) matched Chromium on **192/240** pages at tolerance 8. The focused scroll suite matched **140/140** captures and the broader scroll suite matched **0/66**. General browsing readiness remains unmeasured.
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-201.5K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-201.8K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C739%2F1%2C739-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C745%2F1%2C745-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![Built-in checks](https://img.shields.io/badge/built--in%20checks-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(24%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
@@ -121,8 +121,8 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 
 The desktop browser and headless CLI share the same engine. The following sections describe the subsystems under development.
 
-- **Multi-Tab Desktop Browser (`crimson-browser` — 8.29 MiB):**
-  - Native GPU presentation on **macOS (Metal)**, **Linux (Vulkan/wgpu + Wayland/XCB)**, and **Windows (Direct3D 12)** with auto-detected `1x`–`3x` HiDPI scaling, stateful 256×256 tiled `FrameCompositor`, live **60 FPS CSS `@keyframes` animation loop** (zero idle CPU on static pages), recursive CSS `@import` stylesheet resolution, `Cmd`/`Ctrl` shortcuts, and multi-distro + `.ttc` + `./fonts/*.ttf` font discovery.
+- **Multi-Tab Desktop Browser (`crimson-browser` — 8.34 MiB):**
+  - Native GPU presentation on **macOS (Metal)**, **Linux (Vulkan/wgpu + Wayland/XCB)**, and **Windows (Direct3D 12)** with auto-detected `1x`–`3x` HiDPI scaling, stateful 256×256 tiled `FrameCompositor`, CSS `@keyframes` sampled at intervals of at least 16 ms while active, background navigation and image loading, recursive CSS `@import` stylesheet resolution, `Cmd`/`Ctrl` shortcuts, and multi-distro + `.ttc` + `./fonts/*.ttf` font discovery.
   - **Find-in-Page (`Cmd/Ctrl+F`)**, **Smooth Page Zoom (`Cmd/Ctrl++`/`-`/`0`)**, **Bookmarks bar & star toggle (`Cmd/Ctrl+D`/`B`)**, **One-Click Reader Mode**, **Smart Omnibox**, **live `[HTTPS|HSTS|CSP]` security indicator**, **live `<form>` GET/POST + `multipart/form-data` submission, `<details>`/`<summary>` toggling, `<select>` option cycling, `Tab` focus navigation, persistent `JsSession` (native `WebAssembly.instantiate`, `attachShadow`, `customElements`, `indexedDB`, `WebSocket`, `<canvas>` 2D, `<script type="module">`, `fetch()`, `addEventListener`, `setTimeout`, `localStorage`, live DevTools Console DOM mutations)**, live **`@font-face` WOFF2/WOFF/TTF** web fonts, **`gzip`/`deflate`/`br`** HTTP decompression, `data:` URI & `srcset` Retina images, RFC 6265 cookies, `Cache-Control`/`ETag`/`304`, and **Tabbed Visual DevTools** (`Elements | Styles + Box Model | Live Console ES2025 REPL | Network + Tiled Compositor & JS IC/Shape Profiler & Transport Security | Audit (A11y) | History`).
 - **Engine (24 core packages with `caps: []`):**
   - **ES2025 Persistent Bytecode VM + Native JS↔Wasm + Inline Caches & ES Modules (`pkg/js`, 46.3K LOC):** Native `WebAssembly.validate`/`Module`/`compile`/`Instance`/`instantiate`/`Memory`/`Global`/`Table` + `i64`↔`BigInt` over `pkg/wasm`, `attachShadow`/`ShadowRoot`, `HTMLElement`/`customElements`, `indexedDB`, `new WebSocket(url)`, Hidden Classes/Shapes, Monomorphic/Polymorphic Inline Caches, Bytecode Optimizer, ES Modules, ES2025 `Promise.try`/`Iterator` helpers/`RegExp.escape`/`Error.isError`/`Math.sumPrecise`/`Float16Array`, plus SPA Web Platform Globals (`EventTarget`, `AbortController`, `TextEncoder`/`TextDecoder`, `Headers`/`FormData`/`Request`/`Response`, `crypto.randomUUID`, `location`/`history`, `MutationObserver`, `Canvas2D`, `fetch()`).
@@ -142,14 +142,16 @@ Apple Silicon release build. The table shows the median run by total time across
 
 | Pipeline stage | Mean per operation |
 |---|---:|
-| HTML parse | 63 µs |
+| HTML parse | 61 µs |
 | Markdown extraction | 11 µs |
-| Parse, JavaScript, CSS and layout | 739 µs |
-| Software paint 1× (1024 × 680) | 1,150 µs |
-| Software paint 2× (2048 × 1360) | 3,776 µs |
-| Layout pipeline and 1× paint | 1,889 µs |
+| Parse, JavaScript, CSS and layout | 1,995 µs |
+| Software paint 1× (1024 × 680) | 3,142 µs |
+| Software paint 2× (2048 × 1360) | 10,892 µs |
+| Layout pipeline and 1× paint | 5,137 µs |
 
-Reproduce locally anytime:
+The five batches above ranged from 4,067 to 5,439 µs for the layout pipeline and 1× paint. A follow-up with six alternating pairs of 100 iterations on the same machine measured a median of 1,903.5 µs on `cc16267` and 1,898 µs on the new build. The median paired change was −0.5%. The slower batch times did not recur in the paired run. We have not isolated the cause of the variation.
+
+To repeat one batch locally, run the following commands.
 
 ```sh
 ./bin/crimson-cli bench about:crimson 100
@@ -169,7 +171,7 @@ cd crimson-browser
 # For this development checkpoint
 git switch phase10/integration
 
-# Verify typecheck, 1,739 memory-scrubbed tests, and zero-finding lint
+# Verify typecheck, 1,745 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
 git diff --exit-code -- package.lock
 blood pkg fetch --frozen
@@ -177,7 +179,7 @@ blood check
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood lint
 
-# Build release binaries (7.37 MiB CLI + 8.29 MiB native desktop browser)
+# Build release binaries (7.37 MiB CLI + 8.34 MiB native desktop browser)
 mkdir -p bin
 blood build apps/crimson-cli --release -o bin/crimson-cli
 blood build apps/crimson-browser --release -o bin/crimson-browser
@@ -238,7 +240,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [SWARM_PLAYB
 - [x] **Phase 6 (`v0.6.0`) — Live HTML5 `<canvas>` 2D, Host `fetch()`, Real-Web Layout Parity & A11y Audit (117,791 LOC, 858 scrubbed tests, 138/138 conformance):** Live JS `<canvas>` 2D, queued `fetch()`, HTTP `POST`/`PUT`/`DELETE` + `multipart/form-data`, `display: contents` + named Grid lines + Flexbox §4.5 + Media Queries L4, Windows-1252 transcoder, DevTools Box Model & Accessibility Auditor — visually verified across 10 production websites.
 - [x] **Phase 7 (`v0.7.0`) — All 6 Chromium-75% Core Pillars (154,073 LOC, 26 packages, 1,194 scrubbed tests):** Pure-Blood **WebAssembly 1.0 VM (`pkg/wasm`)**, **GPU Compositor & WebGPU IR (`pkg/gpu`)**, **JS Hidden Classes / Inline Caches / Bytecode Optimizer / ES Modules (`pkg/js`)**, **OpenType `GSUB`/`GPOS` + `COLR`/`CPAL` + Arabic/Devanagari/BiDi (`pkg/font`, `pkg/shaper`)**, **Shadow DOM + IndexedDB + WebSocket + Streams (`pkg/webapi`)**, **WebAudio DSP + FLAC/H.264/VP9/AV1 (`pkg/media`)**, **CSS `filter`/`backdrop-filter`/`mix-blend-mode` (`pkg/paint`)**, and **Site isolation primitives + CRC32 Framed IPC v2 + HSTS/CSP L3 (`pkg/ipc`, `pkg/sandbox`)**.
 - [x] **Phase 8 (`v0.8.0`) — Codebase Modularity, Live Engine Wiring & 337/337 Conformance (164,573 LOC across 193 modular files, 1,372 scrubbed tests, 337/337 conformance):** Refactored `pkg/js`, `pkg/css`, `pkg/layout`, and `pkg/html` into crisp modular files (<92 KB each); wired live UAX #9 BiDi / Arabic / Devanagari / CJK Kinsoku shaping directly into inline layout; wired pixel-exact dirty-rect incremental paint (`Page.render_incremental`), 2D `rotate`/`scale` rasterization, and `COLR`/`CPAL` color emoji blitting; added full SPA Web Globals + `<script type="module">` execution; fixed MDN top-nav flex/grid overlap; wired live HSTS/CSP/JS IC profiler telemetry into `crimson-browser`; scaled conformance to `337/337` (including 33 real `.wasm` binary tests) with green Linux & macOS CI.
-- [x] **Phase 9 (`v0.9.0`) — Live JS↔Wasm, CSS `@import`, Shadow DOM Layout, 60 FPS `@keyframes` & OS-Sandboxed Worker (183,451 LOC across 229 files, 1,453 scrubbed tests, 515/515 built-in checks):** Native JS `WebAssembly.validate`/`compile`/`instantiate`/`Memory` over `pkg/wasm`, JS `attachShadow`/`customElements`/`indexedDB`/`WebSocket` + ES2025 `Promise.try`/`Iterator`/`Math.sumPrecise`/`Float16Array`, recursive CSS `@import` fetching (fixing `docs.python.org/3/`), Shadow DOM `<slot>` flat-tree layout & `:host` scoped CSS, live 60 FPS CSS `@keyframes` ticker + stateful 256×256 tiled `FrameCompositor` in `crimson-browser`, bilinear image scaling & arbitrary-angle/conic gradients, 1000-UPM AA Unicode fallback glyphs (`ziglang.org` `⚡`), arXiv inline-block fix, live RFC 6455 `ws://`/`wss://` TCP/TLS client, atomic disk-backed `OriginStorageStore`, and verified macOS Seatbelt `(deny default)` multi-process `--renderer-worker` over CRC32 binary IPC.
+- [x] **Phase 9 (`v0.9.0`) — Live JS↔Wasm, CSS `@import`, Shadow DOM Layout, CSS `@keyframes` & OS-Sandboxed Worker (183,451 LOC across 229 files, 1,453 scrubbed tests, 515/515 built-in checks):** Native JS `WebAssembly.validate`/`compile`/`instantiate`/`Memory` over `pkg/wasm`, JS `attachShadow`/`customElements`/`indexedDB`/`WebSocket` + ES2025 `Promise.try`/`Iterator`/`Math.sumPrecise`/`Float16Array`, recursive CSS `@import` fetching (fixing `docs.python.org/3/`), Shadow DOM `<slot>` flat-tree layout & `:host` scoped CSS, live CSS `@keyframes` ticker + stateful 256×256 tiled `FrameCompositor` in `crimson-browser`, bilinear image scaling & arbitrary-angle/conic gradients, 1000-UPM AA Unicode fallback glyphs (`ziglang.org` `⚡`), arXiv inline-block fix, live RFC 6455 `ws://`/`wss://` TCP/TLS client, atomic disk-backed `OriginStorageStore`, and verified macOS Seatbelt `(deny default)` multi-process `--renderer-worker` over CRC32 binary IPC.
 - [x] **[Phase 10 development milestone](docs/phase-10.md)** covers nested browsing contexts, worker messaging, observers, dynamic script loading, XHR, CSSOM, desktop selection and clipboard, and upstream regression gates.
 
 ---

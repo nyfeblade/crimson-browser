@@ -94,11 +94,21 @@ To profile a single case with Blood 0.0.25, run the command below. It measures t
 blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render out/replay/plain-grid-class-wide/case.html out/profile.png 960 480 1
 ```
 
+## Desktop navigation and rendering
+
+The native window keeps the current document interactive while a Blood worker loads the next document. The worker handles stylesheets, fonts, initial layout and the first batch of queued scripts. A tab switch preserves the target tab. Escape, editing the address, replacing a request or closing its tab invalidates its pending reply. The worker handles one navigation at a time. Stopping a load does not abort its network I/O. Launching with an explicit URL, dispatching later script tasks and painting can still block the UI.
+
+An instrumented offscreen release build loaded a public page twice at 1,220 × 704 CSS pixels with same-host GET requests only. The harness waited up to 16 ms for each worker reply and scrolled the existing synthetic page one pixel after each timeout. It recorded 153/153 and 152/152 scroll offsets advancing during loads of 2.731 s and 2.762 s. Each run logged 27 requests and ten JavaScript errors. This checks event processing during loading. No frames were presented, so these measurements cannot establish frame rate or input-to-display latency.
+
+Nested flex columns now position their children after resolving their own width. A two-child example at 320, 900 and 1,220 px with automatic height, fixed height or a minimum width matched all 18 horizontal positions from Chromium. At 900 px, the two left edges moved from 740 and 770 px to 370 and 400 px. The regression cases use only local HTML and CSS.
+
+The animation test at `cc16267` used one animated element and 500 static cards. Across 40 alternating pairs of 60 steps, the opacity change avoided all 60 layout passes. A width animation still needed all 60. The measurements exclude rasterization, presentation and network time.
+
 ## Image loading
 
 The CLI and desktop load ordinary images and CSS backgrounds eagerly. For `<img loading="lazy">`, Crimson looks ahead one viewport beyond each edge. The desktop checks again after scrolling, resizing and live layout changes. The 48-attempt limit covers the whole document, including blocked and failed requests. The CLI processes requests synchronously before capturing the initial viewport.
 
-The desktop fetches and decodes images on two Blood workers. The event loop can paint and handle input while both slots are busy. Switching tabs preserves work for the original document. Closing or reloading a tab drops late results, including cookie and cache updates. Those jobs can still occupy their slots until they finish. The initial document, stylesheets, fonts and scripts can still block the UI.
+The desktop fetches and decodes images on two Blood workers. The event loop can paint and handle input while both slots are busy. Switching tabs preserves work for the original document. Closing or reloading a tab drops late results, including cookie and cache updates. Those jobs can still occupy their slots until they finish.
 
 Run the offline regressions with `BLOOD_RT_SCRUB=1 blood test pkg/net/ pkg/engine/ apps/crimson-host/ apps/crimson-browser/`. They check both directions of scrolling, fixed ancestors, shared sources, `srcset`, changes to page styles and sources, the request limit, policy denial, stale replies, the cache byte budget and the pixels painted after a late decode. These checks cover native images. They do not measure script-driven galleries or lazy iframes.
 
@@ -119,7 +129,7 @@ An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing 
 
 ## Local verification
 
-All 1,739 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 across those 11 images. The latest changes reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged. The reference images in the upstream sample exercise different cases.
+All 1,745 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 across those 11 images. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

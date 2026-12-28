@@ -123,6 +123,8 @@ pub enum Msg {
 }
 
 pub struct Tab {
+    priv navigation_id: u64 = 0u64
+    priv waiting: Option<Navigation> = .None
     priv image_document: u64 = 0u64
     priv extension_doc: crimson.host.ExtensionDocument = crimson.host.ExtensionDocument.new()
     priv extension_action: bool = false
@@ -147,6 +149,10 @@ pub struct Tab {
 }
 
 pub struct BrowserState {
+    priv navigation_serial: u64 = 0u64
+    priv loading: bool = false
+    priv cache_cleared: bool = false
+    priv log_cleared: bool = false
     priv image_serial: u64 = 0u64
     priv image_count: u64 = 0u64
     priv word: ui.ImageId = ui.ImageId.none()
@@ -530,7 +536,7 @@ priv fn load_response_into_page(
 
     let (has_wf, web_fonts, wf_count) = load_web_fonts_from_css(policy, css_sources, mut cache, mut jar, mut net_log)
     if has_wf {
-        page.resize_with_fonts(w, h, web_fonts)
+        page.reflow_with_fonts(web_fonts)
         let _ = page.rerender_canvases(mut web_fonts)
     } else {
         let _ = page.rerender_canvases(mut sys_fonts)
@@ -694,12 +700,9 @@ priv fn reflow_active_tab(mut s: BrowserState) {
     s.vp_h = nh
     let (css_w, css_h) = css_viewport_size(nw, nh, s.zoom)
     let ti = s.active_tab
-    if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
-        let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
-        s.tabs[ti].page.resize_with_fonts(css_w, css_h, wf)
-        s.tabs[ti].web_fonts = move wf
-    } else {
-        s.tabs[ti].page.resize_with_fonts(css_w, css_h, s.fonts)
+    if css_w != s.tabs[ti].page.viewport_w || css_h != s.tabs[ti].page.viewport_h {
+        let fonts = if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode { s.tabs[ti].web_fonts } else { s.fonts }
+        s.tabs[ti].page.resize_with_fonts(css_w, css_h, fonts)
     }
     if s.show_find {
         refresh_find_matches(mut s)
@@ -1138,7 +1141,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             }
             let paint_ms = crimson.devtools.format_duration_ms(s.perf.last_us)
             let mode_tag = if cur_tab.reader_mode { " [Reader]" } else { "" }
-            let sec_tag = if cur_tab.page.url.starts_with("https://") {
+            let sec_tag = if cur_tab.navigation_id == 0u64 && cur_tab.page.url.starts_with("https://") {
                 if cur_tab.hsts_active && cur_tab.csp_active { " [HTTPS|HSTS|CSP]" }
                 else if cur_tab.hsts_active { " [HTTPS|HSTS]" }
                 else if cur_tab.csp_active { " [HTTPS|CSP]" }
@@ -1181,12 +1184,16 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
     match move msg {
         .UrlEdited { text } => {
             discard_page_request(mut s)
+            cancel_navigation(mut s.tabs[ti])
             s.tabs[ti].url_input = text
             s.active_input = .UrlBar
         }
         .FocusSearch => focus_search(s, mut cmds)
         .SearchEdited { text } => {
-            if is_start(s.tabs[ti]) { s.tabs[ti].start_query = text }
+            if is_start(s.tabs[ti]) {
+                cancel_navigation(mut s.tabs[ti])
+                s.tabs[ti].start_query = text
+            }
         }
         .SearchSubmit => {
             if is_start(s.tabs[ti]) {
@@ -1281,6 +1288,8 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 s.show_find = false
                 s.active_input = .UrlBar
                 reflow_active_tab(mut s)
+            } else if s.tabs[ti].navigation_id != 0u64 {
+                cancel_navigation(mut s.tabs[ti])
             } else {
                 cmds.quit()
             }
@@ -1301,6 +1310,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .Reload => {
             s.cache.clear()
+            s.cache_cleared = s.loading
             let url = s.tabs[ti].page.url.clone()
             queue_browser_navigation(mut s, url)
         }
@@ -1460,6 +1470,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .NetworkClear => {
             s.net_log.clear()
+            s.log_cleared = s.loading
             s.perf.reset()
         }
         .HistoryScrollUp => {
@@ -1703,7 +1714,7 @@ priv fn install_document(mut state: BrowserState, ti: u64, move loaded: LoadedPa
     state.history_log.record(final_title, final_url)
     state.tabs[ti].console = seed_tab_console(loaded.page)
     state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
-    reset_viewport_input(mut state)
+    if state.active_tab == ti { reset_viewport_input(mut state) }
     state.tabs[ti].extension_doc = crimson.host.ExtensionDocument.new()
     state.tabs[ti].extension_action = false
     state.tabs[ti].page = move loaded.page
@@ -1720,8 +1731,10 @@ priv fn install_document(mut state: BrowserState, ti: u64, move loaded: LoadedPa
     state.tabs[ti].start_query = ""
     state.tabs[ti].hover_url = ""
     state.tabs[ti].status_msg = if final_url == "about:neterror" { "Load failed" } else { "Loaded" }
-    state.dom_scroll = 0u64
-    state.styles_scroll = 0u64
+    if state.active_tab == ti {
+        state.dom_scroll = 0u64
+        state.styles_scroll = 0u64
+    }
 }
 
 pub fn run_browser(
@@ -1733,16 +1746,24 @@ pub fn run_browser(
 ) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
     let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+    let loads = std.sync.Channel.new<NavigationJob>(1u64)
+    let pages = std.sync.Channel.new<NavigationReply>(1u64)
     let result = scope {
+        let loader = fork { navigation_worker(loads, pages) }
         let first = fork { crimson.host.image_worker(jobs, replies) }
         let second = fork { crimson.host.image_worker(jobs, replies) }
-        let code = browser_loop(jobs, replies, start_url, max_frames, extension_dir, extension_key, profile)
+        let code = browser_loop(jobs, replies, loads, pages, start_url, max_frames, extension_dir, extension_key, profile)
+        loads.close()
+        pages.close()
+        std.tasks.Task.cancel(move loader)
         jobs.close()
         replies.close()
         std.tasks.Task.cancel(move first)
         std.tasks.Task.cancel(move second)
         code
     }
+    loads.release()
+    pages.release()
     jobs.release()
     replies.release()
     result
@@ -1751,6 +1772,8 @@ pub fn run_browser(
 priv fn browser_loop(
     jobs: std.sync.Channel<crimson.host.ImageJob>
     replies: std.sync.Channel<crimson.host.ImageReply>
+    loads: std.sync.Channel<NavigationJob>
+    pages: std.sync.Channel<NavigationReply>
     start_url: str
     max_frames: u64
     extension_dir: str
@@ -1883,47 +1906,7 @@ priv fn browser_loop(
             }
         }
 
-        let nav_opt: Option<str> = std.mem.replace(mut state.pending_nav, .None)
-        if nav_opt is .Some(next_url) {
-            let ti = state.active_tab
-            state.tabs[ti].status_msg = "Loading $next_url..."
-            let (css_w, css_h) = css_viewport_size(state.vp_w, state.vp_h, state.zoom)
-            let source = std.mem.replace(mut state.pending_request, .None)
-            let loaded = load_url_into_page(next_url, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h, source)
-            let final_url = loaded.page.url.clone()
-            install_document(mut state, ti, move loaded, final_url)
-            if state.tabs[ti].history[state.tabs[ti].history_idx] != final_url {
-                while state.tabs[ti].history.len() > state.tabs[ti].history_idx + 1u64 {
-                    let _ = state.tabs[ti].history.pop() ?? ""
-                }
-                state.tabs[ti].history.push(final_url)
-                state.tabs[ti].history_idx = state.tabs[ti].history.len() - 1u64
-            }
-            if state.show_find {
-                refresh_find_matches(mut state)
-            }
-            state.compositor.invalidate()
-            state.anim_start_ns = std.sys.Clock.now()
-            state.last_anim_tick_ns = 0u64
-            state.frame_dirty = true
-            scene.invalidate()
-        }
-
-        let post_opt: Option<PendingPost> = std.mem.replace(mut state.pending_post, .None)
-        if post_opt is .Some(post_req) {
-            let ti = state.active_tab
-            state.tabs[ti].status_msg = "Submitting ${post_req.method} ${post_req.url}..."
-            let (css_w, css_h) = css_viewport_size(state.vp_w, state.vp_h, state.zoom)
-            let source = std.mem.replace(mut state.pending_request, .None)
-            let loaded = post_form_into_page(post_req, source, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h)
-            let final_url = loaded.page.url.clone()
-            install_document(mut state, ti, move loaded, final_url)
-            state.compositor.invalidate()
-            state.anim_start_ns = std.sys.Clock.now()
-            state.last_anim_tick_ns = 0u64
-            state.frame_dirty = true
-            scene.invalidate()
-        }
+        if pump_navigation(mut state, loads, pages) { scene.invalidate() }
 
         let script_tab = state.active_tab
         if !state.tabs[script_tab].reader_mode && run_pending_scripts(

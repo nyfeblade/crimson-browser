@@ -1,0 +1,152 @@
+/// At most one navigation runs at a time. Each tab keeps only its newest
+/// waiting request. The serial, not the current tab index, owns a reply.
+namespace crimson.browser
+
+priv struct Navigation {
+    priv id: u64
+    priv target: str
+    priv post: Option<PendingPost>
+    priv source: Option<PageRequest>
+}
+
+priv struct NavigationJob {
+    priv request: Navigation
+    priv w: f32
+    priv h: f32
+    priv jar: crimson.net.CookieJar
+    priv cache: crimson.net.ResourceCache
+}
+
+priv struct NavigationReply {
+    priv id: u64
+    priv submitted: bool
+    priv loaded: LoadedPageResult
+    priv log: crimson.devtools.NetworkLog
+    priv updates: crimson.net.CookieUpdates
+    priv cache: crimson.net.ResourceCache
+}
+
+priv fn load_navigation(move job: NavigationJob, mut fonts: crimson.font.FontSet) -> NavigationReply needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let log = crimson.devtools.NetworkLog.new()
+    let submitted = job.request.post.is_some()
+    let loaded = if job.request.post is .Some(post) {
+        post_form_into_page(post, job.request.source, mut fonts, mut job.cache, mut job.jar, mut log, job.w, job.h)
+    } else {
+        load_url_into_page(job.request.target, mut fonts, mut job.cache, mut job.jar, mut log, job.w, job.h, job.request.source)
+    }
+    // Keep the parser's initial deferred script batch off the event thread.
+    // Later DOM insertions are still dispatched by their owning tab.
+    if loaded.script_policy is .Some(policy) {
+        let faces = if loaded.has_web_fonts { loaded.web_fonts } else { fonts }
+        let _ = dispatch_tab_tasks(mut loaded.page, policy, mut job.cache, mut job.jar, mut log, faces)
+    }
+    NavigationReply {
+        id: job.request.id, submitted, loaded: move loaded, log: move log
+        updates: crimson.net.CookieJar.finish_request(move job.jar), cache: move job.cache
+    }
+}
+
+priv fn navigation_worker(
+    jobs: std.sync.Channel<NavigationJob>, replies: std.sync.Channel<NavigationReply>
+) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let fonts = load_system_fonts()
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let reply = load_navigation(move job, mut fonts)
+        if move replies.send(move reply) is .Err(_) { break }
+    }
+}
+
+priv fn receive_navigation(mut s: BrowserState, move reply: NavigationReply) needs { std.sys.Clock } {
+    s.loading = false
+    for ti in 0..s.tabs.len() {
+        if s.tabs[ti].navigation_id != reply.id { continue }
+        s.tabs[ti].navigation_id = 0u64
+        // A cancelled or superseded result must not commit page, history,
+        // cookies, network log or cache. Keep UI updates made during a load.
+        if !s.cache_cleared {
+            let recent = std.mem.replace(mut s.cache, move reply.cache)
+            s.cache.absorb(move recent)
+        }
+        s.jar.apply_updates(reply.updates)
+        if !s.log_cleared {
+            for entry in move reply.log.entries { s.net_log.record(move entry) }
+        }
+        let url = reply.loaded.page.url.clone()
+        let (w, h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
+        if w != reply.loaded.page.viewport_w || h != reply.loaded.page.viewport_h {
+            let faces = if reply.loaded.has_web_fonts { reply.loaded.web_fonts } else { s.fonts }
+            reply.loaded.page.resize_with_fonts(w, h, faces)
+        }
+        install_document(mut s, ti, move reply.loaded, url)
+        if !reply.submitted && s.tabs[ti].history[s.tabs[ti].history_idx] != url {
+            while s.tabs[ti].history.len() > s.tabs[ti].history_idx + 1u64 {
+                let _ = s.tabs[ti].history.pop() ?? ""
+            }
+            s.tabs[ti].history.push(url)
+            s.tabs[ti].history_idx = s.tabs[ti].history.len() - 1u64
+        }
+        if ti == s.active_tab {
+            if s.show_find { refresh_find_matches(mut s) }
+            s.compositor.invalidate()
+            s.anim_start_ns = std.sys.Clock.now()
+            s.last_anim_tick_ns = 0u64
+            s.frame_dirty = true
+        }
+        return
+    }
+}
+
+priv fn cancel_navigation(mut tab: Tab) {
+    if tab.navigation_id == 0u64 { return }
+    tab.navigation_id = 0u64
+    tab.waiting = .None
+    tab.status_msg = "Stopped"
+    tab.url_input = displayed_address(tab.page.url)
+}
+
+priv fn pump_navigation(
+    mut s: BrowserState, jobs: std.sync.Channel<NavigationJob>, replies: std.sync.Channel<NavigationReply>
+) -> bool needs { std.sys.Clock } {
+    let changed = false
+    // Stage input first so a newer request wins even on the completion frame.
+    if s.pending_nav.is_some() || s.pending_post.is_some() {
+        let i = s.active_tab
+        let url = std.mem.replace(mut s.pending_nav, .None) ?? ""
+        s.navigation_serial += 1u64
+        s.tabs[i].navigation_id = s.navigation_serial
+        // The old document remains interactive until the new one commits.
+        s.tabs[i].url_input = displayed_address(s.tabs[i].page.url)
+        s.tabs[i].status_msg = if s.pending_post.is_some() { "Submitting…" } else { "Loading…" }
+        s.tabs[i].waiting = .Some(Navigation {
+            id: s.navigation_serial, target: move url
+            post: std.mem.replace(mut s.pending_post, .None)
+            source: std.mem.replace(mut s.pending_request, .None)
+        })
+        changed = true
+    }
+    if s.loading {
+        let .Ok(reply) = move replies.try_recv() else { return changed }
+        receive_navigation(mut s, move reply)
+        changed = true
+    }
+    for offset in 0..s.tabs.len() {
+        let i = (s.active_tab + offset) % s.tabs.len()
+        if s.tabs[i].waiting.is_none() { continue }
+        let .Some(request) = move std.mem.replace(mut s.tabs[i].waiting, .None) else { continue }
+        let (w, h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
+        let job = NavigationJob {
+            request: move request, w, h, jar: s.jar.request_copy()
+            cache: std.mem.replace(mut s.cache, crimson.net.ResourceCache.default())
+        }
+        s.cache_cleared = false
+        s.log_cleared = false
+        s.loading = jobs.try_send(move job).is_ok()
+        if !s.loading {
+            cancel_navigation(mut s.tabs[i])
+            s.tabs[i].status_msg = "Navigation unavailable"
+        }
+        break
+    }
+    changed
+}
