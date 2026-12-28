@@ -284,7 +284,9 @@ An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing 
 
 ## Isolated desktop documents
 
-Run `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./bin/crimson-browser --renderer-check` after a release build. The offscreen check runs a synthetic stylesheet through the broker, opens two simultaneous document processes, and checks JavaScript, a link click, editing, form submission, viewport resize, Reader mode, scrolling, idle output, a rejected load and recovery. It neither opens a native window nor submits a real form.
+Run `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./bin/crimson-browser --renderer-check` after a release build. The offscreen check checks eight synthetic stylesheets across two groups, including a failed request, a redirect and a nested import, opens two simultaneous document processes, and checks JavaScript, a link click, editing, form submission, viewport resize, Reader mode, scrolling, idle output, a rejected load and recovery. It neither opens a native window nor submits a real form.
+
+Compare two release desktop executables with `python3 tools/oracle/stylesheet_loading.py OLD NEW --sheets 12 --delay-ms 10 --pairs 20 --out timings.json`. The test launches real renderer workers with a simulated broker. It times immediate and delayed replies, verifies request order and the winning background color, and requires identical frames. The test uses no network. Run the broker check above separately to exercise the host transport.
 
 In the macOS check, a 16 px scroll at 480 × 260 sent 30,720 pixel bytes instead of a full 499,200. An idle turn sent zero pixel bytes. A separate comparison at 592 × 344 checked 16 scrolls in each combination of 1× or 2× scale, RGBA or BGRA and ordinary or fixed-header content. All 128 reconstructions matched a full transfer of the same Crimson framebuffer. The test covers transport fidelity. The broader Chromium comparisons below measure page rendering.
 
