@@ -1,0 +1,239 @@
+namespace crimson.engine
+
+test "live context srcdoc postMessage checks origin, mutates both DOMs and paints a child viewport" {
+    let page = Page.load_html("https://site.test/doc", """
+      <style>body { margin:0 } iframe { display:block }</style>
+      <iframe id="box" name="child" width="80" height="40" srcdoc="<body style='background:#ff0000'>
+        <p id='msg'></p>
+        <script>window.onmessage = function(e) {
+          document.getElementById('msg').textContent = e.data.word;
+          parent.postMessage(e.data.word + '!', e.origin);
+        };</script></body>"></iframe>
+      <script>
+        const frame = document.getElementById('box').contentWindow;
+        window.addEventListener('message', e => {
+          if (e.source === frame) { document.title = e.origin + '/' + e.data; }
+          console.log(e.data);
+        });
+        frame.postMessage({word:'ignored'}, 'https://wrong.test');
+        window.frames[0].postMessage({word:'delivered'}, 'https://site.test');
+      </script>
+    """, [], 240.0, 130.0)
+    assert page.js_errors.is_empty()
+    assert page.console_logs.len() == 1u64
+    assert page.title == "https://site.test/delivered!"
+    let id = page.realms.tree.children(FrameId.root())[0u64]
+    assert page.realms.tree.child_text(FrameId.root(), id, "#msg") == .Some("delivered")
+    assert page.image_requests().is_empty()
+    let fb = page.render()
+    let inside = fb.get_pixel(70u32, 37u32)
+    assert inside.r == 255u8 && inside.g == 0u8 && inside.b == 0u8
+    let outside = fb.get_pixel(120u32, 37u32)
+    assert outside.r == 255u8 && outside.g == 255u8 && outside.b == 255u8
+    let fonts = crimson.font.FontSet.empty()
+    assert !page.pump_contexts(fonts)
+}
+
+test "live context host commits nested documents with final origin, same-origin subloads and no replay" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = Page.load_html("https://site.test/doc", """
+       <iframe src="/entry"></iframe>
+       <script>window.onmessage = e => { document.title = e.origin + ' ' + e.data; };</script>
+    """, [], 320.0, 200.0)
+    let first = page.take_context_requests()
+    assert first.len() == 1u64 && first[0u64].kind == .Frame
+    assert first[0u64].url == "https://site.test/entry" && first[0u64].origin == "https://site.test"
+    assert page.take_context_requests().is_empty()
+    let html = """
+        <iframe src="inner"></iframe>
+        <iframe src="https://another.test/offsite"></iframe>
+        <script>onmessage = e => parent.postMessage(e.data, 'https://site.test');</script>
+    """
+    assert page.resolve_context_request(first[0u64].id, "https://widget.test/dir/page", html, fonts)
+    assert !page.reject_context_request(first[0u64].id, fonts)
+    let nested = page.take_context_requests()
+    assert nested.len() == 1u64 && nested[0u64].url == "https://widget.test/dir/inner"
+    assert nested[0u64].origin == "https://widget.test"
+    assert page.resolve_context_request(nested[0u64].id, nested[0u64].url, """
+        <script>parent.postMessage('nest', '/');</script>
+    """, fonts)
+    assert page.title == "https://widget.test nest"
+    assert page.contexts_json().contains("https://widget.test/dir/inner")
+    assert page.take_context_requests().is_empty()
+}
+
+test "live context sandbox blocks scripts by default and opaque scripts can explicitly post" {
+    let page = Page.load_html("https://site.test/", """
+        <iframe sandbox srcdoc="<script>parent.postMessage('blocked','*');</script>"></iframe>
+        <iframe sandbox="allow-scripts" srcdoc="<script>
+            parent.postMessage('wrong','/');
+            parent.postMessage('ran','*');
+        </script>"></iframe>
+        <script>window.onmessage = e => console.log(e.data, e.origin);</script>
+    """, [], 380.0, 180.0)
+    assert page.js_errors.is_empty()
+    assert page.console_logs.len() == 1u64
+    assert page.console_logs[0u64] == "ran null"
+}
+
+test "live context classic worker loads once, clones messages, owns a persistent heap and terminates" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = Page.load_html("https://site.test/doc", """
+        <base href="/scripts/">
+        <script>
+          const outside = 'not shared';
+          const w = new Worker('adder.js');
+          w.onmessage = e => {
+            console.log(e.data);
+            if (e.data === 7) { w.terminate(); }
+          };
+          const first = {n:3};
+          w.postMessage(first);
+          first.n = 80;
+        </script>
+    """, [], 300.0, 200.0)
+    assert page.js_errors.is_empty()
+    let loads = page.take_context_requests()
+    assert loads.len() == 1u64 && loads[0u64].kind == .Worker
+    assert loads[0u64].url == "https://site.test/scripts/adder.js"
+    assert page.take_context_requests().is_empty()
+    let js = """
+        let sum = 0;
+        postMessage(typeof outside + '/' + typeof document);
+        self.onmessage = e => { sum += e.data.n; postMessage(sum); };
+    """
+    assert page.resolve_context_request(loads[0u64].id, loads[0u64].url, js, fonts)
+    assert page.console_logs.len() == 2u64
+    assert page.console_logs[0u64] == "undefined/undefined"
+    assert page.console_logs[1u64] == "3"
+    let _ = page.eval_in_session("w.postMessage({n:4});", fonts)
+    assert page.pump_contexts(fonts)
+    assert page.console_logs.len() == 3u64 && page.console_logs[2u64] == "7"
+    let _ = page.eval_in_session("w.postMessage({n:5});", fonts)
+    assert !page.pump_contexts(fonts)
+    assert page.console_logs.len() == 3u64
+}
+
+test "live context worker denial rejects cross-origin URLs and redirects and drops cancelled loads" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = Page.load_html("https://site.test/", """
+        <script>
+          const cancelled = new Worker('idle.js');
+          cancelled.terminate();
+          const offsite = new Worker('https://offsite.test/worker.js');
+          offsite.onerror = () => console.log('offsite');
+          const redirected = new Worker('redirect.js');
+          redirected.onerror = () => console.log('redirect');
+          const rejected = new Worker('blocked.js');
+          rejected.addEventListener('error', () => console.log('blocked'));
+        </script>
+    """, [], 300.0, 200.0)
+    let requests = page.take_context_requests()
+    assert requests.len() == 2u64
+    assert !page.resolve_context_request(requests[0u64].id, "https://offsite.test/x", "postMessage(1)", fonts)
+    assert page.reject_context_request(requests[1u64].id, fonts)
+    assert !page.reject_context_request(requests[1u64].id, fonts)
+    assert page.console_logs.len() == 3u64
+    assert page.console_logs[0u64] == "offsite"
+    assert page.console_logs[1u64] == "redirect"
+    assert page.console_logs[2u64] == "blocked"
+    assert page.take_context_requests().is_empty()
+}
+
+test "live context nested iframe pixels and timers cross document and worker boundaries" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = Page.load_html("https://site.test/", """
+        <style>body { margin:0 } iframe { display:block }</style>
+        <iframe width="120" height="60" srcdoc="<body style='margin:0'>
+            <iframe src='grandchild' width='80' height='40' style='display:block'></iframe>
+            <script>setTimeout(() => parent.postMessage('child','/'), 50);</script>
+        </body>"></iframe>
+        <script>
+            const w = new Worker('/delayed');
+            w.onmessage = e => console.log(e.data);
+            window.onmessage = e => console.log(e.data);
+        </script>
+    """, [], 240.0, 120.0)
+    let loads = page.take_context_requests()
+    assert loads.len() == 2u64 && loads[0u64].kind == .Frame && loads[1u64].kind == .Worker
+    assert page.resolve_context_request(loads[0u64].id, loads[0u64].url, "<body style='background:#0000ff'></body>", fonts)
+    assert page.resolve_context_request(loads[1u64].id, loads[1u64].url, """
+        setTimeout(() => { postMessage('delayed'); close(); }, 80);
+    """, fonts)
+    let pixel = page.render().get_pixel(35u32, 30u32)
+    assert pixel.b == 255u8 && pixel.r == 0u8 && pixel.g == 0u8
+    assert page.has_context_timers()
+    assert !page.tick_context_timers(20u64, fonts)
+    assert page.tick_context_timers(50u64, fonts)
+    assert page.console_logs.len() == 1u64 && page.console_logs[0u64] == "child"
+    assert page.tick_context_timers(80u64, fonts)
+    assert page.console_logs.len() == 2u64 && page.console_logs[1u64] == "delayed"
+    assert !page.has_context_timers()
+}
+
+test "live context navigation invalidates prior loads, messages and worker ports" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = Page.load_html("https://site.test/", """
+        <iframe id="slot" src="/first"></iframe>
+        <script>
+          const oldWindow = document.getElementById('slot').contentWindow;
+          window.onmessage = e => console.log(e.data);
+        </script>
+    """, [], 320.0, 180.0)
+    let stale = page.take_context_requests()
+    assert stale.len() == 1u64
+    let change = page.eval_in_session("document.getElementById('slot').src = '/second';", fonts)
+    assert change.error.is_none()
+    let _ = page.pump_contexts(fonts)
+    let current = page.take_context_requests()
+    assert current.len() == 1u64 && current[0u64].url == "https://site.test/second"
+    assert !page.resolve_context_request(stale[0u64].id, stale[0u64].url, "<script>parent.postMessage(0,'*')</script>", fonts)
+    assert page.resolve_context_request(current[0u64].id, current[0u64].url, """
+        <script>
+            const w = new Worker('/child.js');
+            onmessage = e => parent.postMessage(e.data, '/');
+        </script>
+    """, fonts)
+    let child_request = page.take_context_requests()
+    assert child_request.len() == 1u64 && child_request[0u64].kind == .Worker
+    let posts = page.eval_in_session("""
+        oldWindow.postMessage('stale','*');
+        document.getElementById('slot').contentWindow.postMessage('live','/');
+    """, fonts)
+    assert posts.error.is_none()
+    assert page.pump_contexts(fonts)
+    assert page.console_logs.len() == 1u64 && page.console_logs[0u64] == "live"
+    let _ = page.eval_in_session("document.getElementById('slot').srcdoc = '<p>replacement</p>';", fonts)
+    let _ = page.pump_contexts(fonts)
+    assert !page.resolve_context_request(child_request[0u64].id, child_request[0u64].url, "postMessage(1)", fonts)
+    let id = page.realms.tree.children(FrameId.root())[0u64]
+    assert page.realms.tree.child_text(FrameId.root(), id, "p") == .Some("replacement")
+}
+
+test "live context worker errors report the script and uncaught message and preserve subsequent turns" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = Page.load_html("https://site.test/", """
+        <script>
+            const init = new Worker('/bad.js');
+            const handler = new Worker('/handler.js');
+            init.onerror = e => console.log(e.filename, e.message);
+            handler.onerror = e => console.log(e.filename, e.message);
+            handler.onmessage = e => console.log(e.data);
+            handler.postMessage('fail');
+            handler.postMessage('ok');
+        </script>
+    """, [], 320.0, 200.0)
+    let loads = page.take_context_requests()
+    assert loads.len() == 2u64
+    assert !page.resolve_context_request(loads[0u64].id, loads[0u64].url, "throw new Error('startup');", fonts)
+    assert page.resolve_context_request(loads[1u64].id, loads[1u64].url, """
+        self.onmessage = e => {
+            if (e.data === 'fail') throw new Error('handler fault');
+            postMessage(e.data);
+        };
+    """, fonts)
+    assert page.console_logs.len() == 3u64
+    assert page.console_logs[0u64].contains("https://site.test/bad.js") && page.console_logs[0u64].contains("startup")
+    assert page.console_logs[1u64].contains("https://site.test/handler.js") && page.console_logs[1u64].contains("handler fault")
+    assert page.console_logs[2u64] == "ok"
+}

@@ -1,0 +1,375 @@
+/// Native message endpoints. IDs and queues are host-owned, never derived from
+/// writable JS properties. No JS values or references leave the owning heap.
+namespace crimson.js
+
+priv const NAT_REALM_FIRST: u32 = 4800u32
+priv const NAT_REALM_POST: u32 = 4800u32
+priv const NAT_REALM_WORKER: u32 = 4801u32
+priv const NAT_REALM_STOP: u32 = 4802u32
+priv const NAT_REALM_ADD: u32 = 4803u32
+priv const NAT_REALM_REMOVE: u32 = 4804u32
+priv const NAT_REALM_LAST: u32 = 4804u32
+priv const MAX_REALM_PAYLOAD: u64 = 65536u64
+
+pub enum RealmTask {
+    WindowPost { target: u64, expected: str, payload: str }
+    StartWorker { worker: u64, url: str }
+    WorkerPost { worker: u64, payload: str }
+    StopWorker { worker: u64 }
+}
+
+pub struct ChildWindow {
+    pub id: u64
+    pub element: str
+    pub name: str
+}
+
+priv struct WindowEndpoint {
+    priv id: u64
+    priv oid: crimson.core.ObjId
+    priv element: str = ""
+    priv name: str = ""
+}
+
+@derive(Copy)
+priv struct WorkerEndpoint {
+    priv oid: crimson.core.ObjId
+    priv stopped: bool = false
+}
+
+priv struct RealmBindings {
+    priv global: crimson.core.ObjId = crimson.core.ObjId.none()
+    priv dedicated: bool = false
+    priv closed: bool = false
+    priv windows: Vec<WindowEndpoint> = []
+    priv workers: Vec<WorkerEndpoint> = []
+    priv tasks: Vec<RealmTask> = []
+    priv bytes: u64 = 0u64
+}
+
+priv fn realm_collect_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
+    if vm.p9.realm.global.is_some() { roots.push(.Obj { id: vm.p9.realm.global }) }
+    for w in vm.p9.realm.windows { roots.push(.Obj { id: w.oid }) }
+    for w in vm.p9.realm.workers { roots.push(.Obj { id: w.oid }) }
+}
+
+priv fn realm_content_window(vm: Vm, key: str) -> Option<JsVal> {
+    if key.is_empty() { return .None }
+    for w in vm.p9.realm.windows {
+        if w.element == key { return .Some(.Obj { id: w.oid }) }
+    }
+    .None
+}
+
+priv fn realm_define(mut vm: Vm, name: str, val: JsVal) {
+    vm.heap.env_define(vm.global_env_id, name, val)
+    vm.heap.set_prop_non_enum(vm.p9.realm.global, name, val)
+}
+
+priv fn realm_initialize(mut vm: Vm, dedicated: bool) {
+    let global = if !dedicated && vm.heap.env_get(vm.global_env_id, "window") is .Some(.Obj { id }) {
+        id
+    } else {
+        vm.heap.alloc_object_with_proto(false, vm.event_target_proto_oid)
+    }
+    vm.p9.realm.global = global
+    vm.p9.realm.dedicated = dedicated
+    vm.heap.env_define(vm.global_env_id, "this", .Obj { id: global })
+    realm_define(mut vm, "self", .Obj { id: global })
+    realm_define(mut vm, "globalThis", .Obj { id: global })
+    realm_define(mut vm, "postMessage", .NativeFn { id: NAT_REALM_POST })
+    realm_define(mut vm, "addEventListener", .NativeFn { id: NAT_REALM_ADD })
+    realm_define(mut vm, "removeEventListener", .NativeFn { id: NAT_REALM_REMOVE })
+    for name in ["location", "console", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask"] {
+        let value = vm.heap.env_get(vm.global_env_id, name) ?? .Undefined
+        vm.heap.set_prop_non_enum(global, name, value)
+    }
+    if dedicated {
+        for name in ["window", "document", "history", "localStorage", "sessionStorage", "HTMLElement", "customElements", "Worker"] {
+            vm.heap.env_define(vm.global_env_id, name, .Undefined)
+        }
+        realm_define(mut vm, "close", .NativeFn { id: NAT_REALM_STOP })
+    } else {
+        realm_define(mut vm, "window", .Obj { id: global })
+        vm.heap.set_prop_non_enum(global, "document", .Obj { id: vm.doc_oid })
+        let ctor = vm.heap.alloc_native_fn_object(NAT_REALM_WORKER, vm.func_proto_oid)
+        let proto = vm.heap.alloc_object_with_proto(false, vm.event_target_proto_oid)
+        vm.heap.set_prop_non_enum(proto, "postMessage", .NativeFn { id: NAT_REALM_POST })
+        vm.heap.set_prop_non_enum(proto, "terminate", .NativeFn { id: NAT_REALM_STOP })
+        vm.heap.set_prop_non_enum(ctor, "prototype", .Obj { id: proto })
+        vm.heap.set_prop_non_enum(proto, "constructor", .Obj { id: ctor })
+        realm_define(mut vm, "Worker", .Obj { id: ctor })
+    }
+}
+
+priv fn realm_proxy(mut vm: Vm, id: u64, element: str) -> JsVal {
+    for w in vm.p9.realm.windows {
+        if w.id == id { return .Obj { id: w.oid } }
+    }
+    if vm.p9.realm.windows.len() >= 64u64 { return .Null }
+    let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop_non_enum(oid, "postMessage", .NativeFn { id: NAT_REALM_POST })
+    vm.p9.realm.windows.push(WindowEndpoint { id, oid, element: element.clone() })
+    .Obj { id: oid }
+}
+
+pub fn JsSession.init_window_realm(mut sess: JsSession, id: u64, parent_id: u64, origin: str, children: Vec<ChildWindow>) {
+    realm_initialize(mut sess.vm, false)
+    let global = sess.vm.p9.realm.global
+    sess.vm.p9.realm.windows.push(WindowEndpoint { id, oid: global })
+    let parent = realm_proxy(mut sess.vm, parent_id, "")
+    let top = realm_proxy(mut sess.vm, 1u64, "")
+    let serialized = sess.vm.heap.intern_str(origin)
+    realm_define(mut sess.vm, "origin", serialized)
+    realm_define(mut sess.vm, "parent", parent)
+    realm_define(mut sess.vm, "top", top)
+    realm_define(mut sess.vm, "frames", .Obj { id: global })
+    sess.sync_child_windows(children)
+}
+
+/// Retain the proxy object for unchanged documents. Removed and navigated
+/// frames lose their endpoint so a retained JS reference cannot send again.
+pub fn JsSession.sync_child_windows(mut sess: JsSession, children: Vec<ChildWindow>) {
+    let global = sess.vm.p9.realm.global
+    let old = std.mem.take(mut sess.vm.p9.realm.windows)
+    let number = 0u64
+    for proxy in old {
+        if proxy.element.is_empty() {
+            sess.vm.p9.realm.windows.push(WindowEndpoint { id: proxy.id, oid: proxy.oid })
+            continue
+        }
+        let _ = sess.vm.heap.delete_own_prop(global, "$number")
+        number += 1u64
+        if !proxy.name.is_empty() && sess.vm.heap.get_prop(global, proxy.name) is .Obj { id: named } {
+            if named == proxy.oid { let _ = sess.vm.heap.delete_own_prop(global, proxy.name) }
+        }
+        for child in children {
+            if child.id == proxy.id {
+                sess.vm.p9.realm.windows.push(WindowEndpoint { id: proxy.id, oid: proxy.oid, element: child.element.clone() })
+                break
+            }
+        }
+    }
+    for i in 0..children.len() {
+        let child = children[i]
+        let value = realm_proxy(mut sess.vm, child.id, child.element)
+        sess.vm.heap.set_prop_non_enum(global, "$i", value)
+        if !child.name.is_empty() && (sess.vm.heap.get_prop(global, child.name) is .Undefined) {
+            sess.vm.heap.set_prop_non_enum(global, child.name, value)
+            for j in 0u64..sess.vm.p9.realm.windows.len() {
+                if sess.vm.p9.realm.windows[j].id == child.id {
+                    sess.vm.p9.realm.windows[j].name = child.name.clone()
+                    break
+                }
+            }
+        }
+    }
+    sess.vm.heap.set_prop_non_enum(global, "length", .Num { v: children.len().to_f64() })
+}
+
+pub fn JsSession.new_dedicated_worker(url: str) -> JsSession {
+    let sess = JsSession.new()
+    sess.set_location(url)
+    realm_initialize(mut sess.vm, true)
+    sess
+}
+
+pub fn JsSession.has_realm_tasks(sess: JsSession) -> bool {
+    !sess.vm.p9.realm.tasks.is_empty()
+}
+
+pub fn JsSession.take_realm_tasks(mut sess: JsSession) -> Vec<RealmTask> {
+    sess.vm.p9.realm.bytes = 0u64
+    std.mem.take(mut sess.vm.p9.realm.tasks)
+}
+
+// A bounded JSON-compatible data clone. Check the byte budget during descent
+// so repeated references cannot expand without limit. Do not run user getters.
+priv fn realm_encode(heap: JsHeap, value: JsVal, mut buf: std.bytes.Bytes, depth: u64) -> bool {
+    if depth > 32u64 || buf.len() >= MAX_REALM_PAYLOAD { return false }
+    match value {
+        .Null | .Undefined => buf.push_str("null")
+        .Bool { v } => buf.push_str(if v { "true" } else { "false" })
+        .Num { v } => {
+            if !std.f64.is_finite(v) { return false }
+            buf.push_str(heap.val_to_string(value))
+        }
+        .Str { id } => {
+            let s = heap.get_str(id)
+            if s.len() > MAX_REALM_PAYLOAD { return false }
+            std.json.push_str(mut buf, s)
+        }
+        .Obj { id } => {
+            if id.is_none() || id.index() >= heap.objects.len() || heap.is_callable(value) { return false }
+            let obj = heap.objects[id.index()]
+            if obj.dom_kind != 0u8 || obj.obj_kind == OBJ_PROXY { return false }
+            if obj.is_array {
+                buf.push_str("[")
+                for i in 0..obj.elements.len() {
+                    if i > 0u64 { buf.push_str(",") }
+                    if !realm_encode(heap, obj.elements[i], mut buf, depth + 1u64) { return false }
+                }
+                buf.push_str("]")
+            } else {
+                buf.push_str("{")
+                let first = true
+                for prop in obj.props {
+                    if !prop.enumerable || prop.is_symbol { continue }
+                    if prop.is_accessor || prop.key.len() > MAX_REALM_PAYLOAD { return false }
+                    if !first { buf.push_str(",") }
+                    first = false
+                    std.json.push_str(mut buf, prop.key)
+                    buf.push_str(":")
+                    if !realm_encode(heap, prop.val, mut buf, depth + 1u64) { return false }
+                }
+                buf.push_str("}")
+            }
+        }
+        _ => { return false }
+    }
+    buf.len() <= MAX_REALM_PAYLOAD
+}
+
+priv fn realm_start_worker(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() || vm.p9.realm.dedicated {
+        vm_throw_error(mut vm, "TypeError", "Worker requires a script URL")
+        return .Undefined
+    }
+    let url = vm.heap.val_to_string(args[0u64])
+    if url.is_empty() || url.len() > 8192u64 || vm.p9.realm.workers.len() >= 8u64 {
+        vm_throw_error(mut vm, "RangeError", "Worker URL or count outside bounds")
+        return .Undefined
+    }
+    if args.len() > 1u64 && args[1u64] is .Obj { id: options } {
+        if vm.heap.val_to_string(vm.heap.get_prop(options, "type")) == "module" {
+            vm_throw_error(mut vm, "TypeError", "Module workers are unsupported")
+            return .Undefined
+        }
+    }
+    let .Some(.Obj { id: ctor }) = vm.heap.env_get(vm.global_env_id, "Worker") else { return .Undefined }
+    let .Obj { id: proto } = vm.heap.get_prop(ctor, "prototype") else { return .Undefined }
+    let oid = vm.heap.alloc_object_with_proto(false, proto)
+    vm.p9.realm.workers.push(WorkerEndpoint { oid })
+    let worker = vm.p9.realm.workers.len()
+    vm.p9.realm.tasks.push(.StartWorker { worker, url })
+    .Obj { id: oid }
+}
+
+priv fn call_realm_native_fn(mut vm: Vm, id: u32, this_val: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let global = vm.p9.realm.global
+    if global.is_none() || vm.p9.realm.closed { return .Undefined }
+    if id == NAT_REALM_ADD || id == NAT_REALM_REMOVE {
+        let op = if id == NAT_REALM_ADD { NAT_ET_ADD_LISTENER } else { NAT_ET_REMOVE_LISTENER }
+        return call_spa_native_fn(mut vm, op, .Obj { id: global }, args, depth)
+    }
+    if id == NAT_REALM_WORKER { return realm_start_worker(mut vm, args) }
+    let endpoint = if this_val is .Obj { id: oid } { oid } else { global }
+    let worker = for i in 0..vm.p9.realm.workers.len() {
+        if vm.p9.realm.workers[i].oid == endpoint {
+            if vm.p9.realm.workers[i].stopped { return .Undefined }
+            break i + 1u64
+        }
+    } else { 0u64 }
+    if id == NAT_REALM_STOP {
+        if worker > 0u64 {
+            vm.p9.realm.workers[worker - 1u64].stopped = true
+        } else if vm.p9.realm.dedicated {
+            vm.p9.realm.closed = true
+        } else { return .Undefined }
+        vm.p9.realm.tasks.push(.StopWorker { worker })
+        return .Undefined
+    }
+    if args.is_empty() || vm.p9.realm.tasks.len() >= 128u64 { return .Undefined }
+    let buffer = std.bytes.Bytes.new()
+    if !realm_encode(vm.heap, args[0u64], mut buffer, 0u64) {
+        vm_throw_error(mut vm, "DataCloneError", "Unsupported or oversized message")
+        return .Undefined
+    }
+    if vm.p9.realm.bytes + buffer.len() > 1048576u64 { return .Undefined }
+    vm.p9.realm.bytes += buffer.len()
+    let payload = buffer.to_str() ?? "null"
+    if worker != 0u64 || vm.p9.realm.dedicated {
+        vm.p9.realm.tasks.push(.WorkerPost { worker, payload })
+    } else {
+        let target = for w in vm.p9.realm.windows {
+            if w.oid == endpoint { break w.id }
+        } else { return .Undefined }
+        let expected = if args.len() < 2u64 || args[1u64] is .Undefined { "/" } else {
+            if args[1u64] is .Obj { id: opts } {
+                let field = vm.heap.get_prop(opts, "targetOrigin")
+                if field is .Undefined { "/" } else { vm.heap.val_to_string(field) }
+            } else { vm.heap.val_to_string(args[1u64]) }
+        }
+        if expected.len() <= 8192u64 {
+            vm.p9.realm.tasks.push(.WindowPost { target, expected, payload })
+        }
+    }
+    .Undefined
+}
+
+/// Deliver a host-routed message on a new VM turn. Zero worker denotes the
+/// global endpoint. Zero source denotes a dedicated worker channel. For error
+/// events the host passes the failed worker script URL in place of an origin.
+pub fn JsSession.deliver_realm_event(
+    mut sess: JsSession
+    worker: u64
+    source: u64
+    origin: str
+    payload: str
+    failed: bool
+) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.turn_canvas_batches.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    let before = sess.vm.heap.gc_runs
+    let reclaimed = sess.vm.heap.gc_reclaimed
+    let receiver = sess.vm.p9.realm.global
+    if worker > 0u64 {
+        if worker > sess.vm.p9.realm.workers.len() || sess.vm.p9.realm.workers[worker - 1u64].stopped {
+            return finish_turn_result(mut sess.vm, .Undefined, .None, before, reclaimed)
+        }
+        receiver = sess.vm.p9.realm.workers[worker - 1u64].oid
+    }
+    if receiver.is_none() || sess.vm.p9.realm.closed || payload.len() > MAX_REALM_PAYLOAD {
+        return finish_turn_result(mut sess.vm, .Undefined, .None, before, reclaimed)
+    }
+    let ty = if failed { "error" } else { "message" }
+    let handler = if failed { "onerror" } else { "onmessage" }
+    let ev = idb_make_event(mut sess.vm, ty, receiver)
+    if failed {
+        let msg = sess.vm.heap.intern_str(payload)
+        let filename = sess.vm.heap.intern_str(origin)
+        sess.vm.heap.set_prop(ev, "message", msg)
+        sess.vm.heap.set_prop(ev, "filename", filename)
+        sess.vm.heap.set_prop(ev, "lineno", .Num { v: 0.0 })
+        sess.vm.heap.set_prop(ev, "colno", .Num { v: 0.0 })
+    } else {
+        let origin_value = sess.vm.heap.intern_str(origin)
+        sess.vm.heap.set_prop(ev, "origin", origin_value)
+        let sender: JsVal = if source > 0u64 { realm_proxy(mut sess.vm, source, "") } else { .Null }
+        sess.vm.heap.set_prop(ev, "source", sender)
+        let value: JsVal = match parse_json_str_val(mut sess.vm, payload) {
+            .Ok(v) => v
+            .Err(_) => .Null
+        }
+        sess.vm.heap.set_prop(ev, "data", value)
+    }
+    let saved = sess.vm.temp_roots.len()
+    sess.vm.temp_roots.push(.Obj { id: ev })
+    let own_handler = sess.vm.heap.get_prop(receiver, handler)
+    if worker == 0u64 && own_handler is .Undefined {
+        let global_handler = sess.vm.heap.env_get(sess.vm.global_env_id, handler) ?? .Undefined
+        if sess.vm.heap.is_callable(global_handler) {
+            let _ = vm_invoke_val(mut sess.vm, global_handler, .Obj { id: receiver }, [.Obj { id: ev }], 0u64)
+        }
+    }
+    if !sess.vm.has_exception {
+        idb_fire_handler_and_event(mut sess.vm, receiver, handler, ty, ev, 0u64)
+    }
+    vm_truncate_temp_roots(mut sess.vm, saved)
+    if !sess.vm.has_exception { vm_drain_microtasks(mut sess.vm) }
+    finish_turn_result(mut sess.vm, .Undefined, .None, before, reclaimed)
+}

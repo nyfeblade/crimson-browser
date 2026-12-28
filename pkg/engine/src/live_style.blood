@@ -1,0 +1,99 @@
+/// Connect browser rendering checkpoints to the persistent VM. All geometry
+/// here comes from the same layout tree that paint and hit testing consume.
+namespace crimson.engine
+
+priv fn watched_node(doc: crimson.dom.Document, key: str, index: u64) -> crimson.core.NodeId {
+    if index != 0u64 && index < doc.nodes.len() { return crimson.core.NodeId.from_index(index) }
+    if key == "body" || key == "html" || key == "head" {
+        return doc.find_first_tag(key) ?? crimson.core.NodeId.none()
+    }
+    doc.find_by_id(key) ?? crimson.core.NodeId.none()
+}
+
+priv fn measure_target(page: Page, boxes: Vec<crimson.core.BoxId>, watch: crimson.js.LayoutWatch) -> crimson.js.LayoutSample {
+    let sample = crimson.js.LayoutSample {
+        observer: watch.observer
+        target: watch.target
+        root: crimson.core.Rect.new(0.0, 0.0, page.viewport_w, page.viewport_h)
+    }
+    let node = watched_node(page.doc, watch.key, watch.node)
+    if !page.doc.is_valid(node) { return sample }
+    let box_id = boxes[node.index()]
+    if box_id.is_none() { return sample }
+    let b = page.layout.boxes[box_id.index()]
+    let root = if watch.root_key.is_empty() {
+        page.doc.root
+    } else {
+        watched_node(page.doc, watch.root_key, watch.root_node)
+    }
+    let fixed = b.style.position is .Fixed
+    let clipped = b.border_rect
+    let visible = true
+    let parent = page.doc.nodes[node.index()].parent
+    let depth: u64 = 0u64
+    while page.doc.is_valid(parent) && parent != root && depth < page.doc.nodes.len() {
+        let bid = boxes[parent.index()]
+        if bid.is_some() {
+            let ancestor = page.layout.boxes[bid.index()]
+            if ancestor.style.position is .Fixed { fixed = true }
+            if !(ancestor.style.overflow is .Visible) {
+                clipped = clipped.intersect(ancestor.padding_rect)
+                if clipped.is_empty() { visible = false }
+            }
+        }
+        parent = page.doc.nodes[parent.index()].parent
+        depth += 1u64
+    }
+    if !page.doc.is_valid(root) || parent != root {
+        visible = false
+    } else if root != page.doc.root {
+        let root_box = boxes[root.index()]
+        if root_box.is_none() {
+            visible = false
+        } else {
+            let rb = page.layout.boxes[root_box.index()]
+            if rb.style.position is .Fixed { fixed = true }
+            let root_scroll: f32 = if rb.style.position is .Fixed { 0.0 } else { page.scroll_y }
+            sample.root = rb.padding_rect.offset(0.0, -root_scroll)
+        }
+    }
+    let offset: f32 = if fixed { 0.0 } else { -page.scroll_y }
+    sample.bounds = b.border_rect.offset(0.0, offset)
+    sample.content = b.content_rect.offset(-b.padding_rect.x, -b.padding_rect.y)
+    sample.clipped = clipped.offset(0.0, offset)
+    sample.rendered = visible
+    sample
+}
+
+priv fn measure_watches(page: Page, watches: Vec<crimson.js.LayoutWatch>) -> Vec<crimson.js.LayoutSample> {
+    let boxes: Vec<crimson.core.BoxId> = []
+    for _ in 0..page.doc.nodes.len() { boxes.push(crimson.core.BoxId.none()) }
+    for b in page.layout.boxes {
+        if b.tag == "::before" || b.tag == "::after" || !page.doc.is_valid(b.node) { continue }
+        if boxes[b.node.index()].is_none() { boxes[b.node.index()] = b.id }
+    }
+    let samples: Vec<crimson.js.LayoutSample> = []
+    for watch in watches { samples.push(measure_target(page, boxes, watch)) }
+    samples
+}
+
+/// Callbacks may themselves mutate layout. Bound the feedback loop and report
+/// undelivered notifications instead of letting one page stall the host.
+priv fn deliver_layout_changes(mut page: Page, fonts: crimson.font.FontSet) -> bool {
+    let changed = false
+    for _ in 0..8u64 {
+        let watches = page.js_session.layout_watches()
+        if watches.is_empty() { return changed }
+        let samples = measure_watches(page, watches)
+        let .Some(res) = page.js_session.deliver_layout_observers(samples) else { return changed }
+        let relayout = !res.mutations.is_empty() || page.js_session.sheets_changed()
+        if apply_eval_result_to_page(mut page, move res) { changed = true }
+        if relayout {
+            relayout_tree(mut page, fonts)
+        } else if !page.js_session.needs_layout_delivery() {
+            return changed
+        }
+    }
+    page.js_errors.push("ResizeObserver loop completed with undelivered notifications.")
+    changed
+}

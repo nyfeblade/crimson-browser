@@ -1,0 +1,111 @@
+/// External-script host hooks. The host handles fetching and execution and
+/// reports one completion to the original, still-connected script element.
+namespace crimson.js
+
+priv fn script_flag(vm: Vm, key: str, name: str) -> bool {
+    if dom_find_node_idx(vm, key) is .Some(idx) && vm.dom_nodes[idx].tag == "script" {
+        if name == "async" && vm.dom_nodes[idx].force_async { return true }
+        return vm_dom_get_attr(vm, key, name).is_some()
+    }
+    false
+}
+
+/// A dynamically created script starts with force-async set. Explicitly assigning
+/// false must suppress that default without manufacturing a content attribute.
+pub fn JsSession.script_async(sess: JsSession, target_key: str) -> bool {
+    script_flag(sess.vm, target_key, "async")
+}
+
+pub fn JsSession.script_defer(sess: JsSession, target_key: str) -> bool {
+    script_flag(sess.vm, target_key, "defer")
+}
+
+priv fn script_set_flag(mut vm: Vm, key: str, name: str, enabled: bool) {
+    let idx = match dom_find_node_idx(vm, key) {
+        .Some(i) => i
+        .None => return
+    }
+    if name == "async" { vm.dom_nodes[idx].force_async = false }
+    let previous = vm_dom_get_attr(vm, key, name)
+    if !enabled && previous.is_none() { return }
+    let connected = vm.dom_nodes[idx].attached && !vm.dom_nodes[idx].removed
+    if enabled {
+        vm_dom_set_attr(mut vm, key, name, "")
+        if connected { vm.mutations.push(.SetAttrById { element_id: key.clone(), name: name.clone(), value: "" }) }
+    } else {
+        vm_dom_remove_attr(mut vm, key, name)
+        if connected { vm.mutations.push(.RemoveAttrById { element_id: key.clone(), name: name.clone() }) }
+    }
+    vm_notify_mutation_observers(mut vm, DomMutationNotice {
+        kind: .Attributes
+        target_id: key.clone()
+        attr_name: .Some(name.clone())
+        old_value: move previous
+        added_ids: []
+        removed_ids: []
+    })
+}
+
+priv fn script_get_handler(vm: Vm, key: str, event_type: str) -> JsVal {
+    for listener in vm.event_listeners {
+        if listener.is_handler && listener.target_id == key && listener.event_type == event_type {
+            return listener.callback
+        }
+    }
+    .Null
+}
+
+/// Handler properties occupy one listener position each. Replacing a handler
+/// keeps its position. Clearing then assigning it creates a new registration.
+priv fn script_set_handler(mut vm: Vm, key: str, event_type: str, callback: JsVal) {
+    let active = vm.heap.is_callable(callback)
+    for i in 0..vm.event_listeners.len() {
+        if vm.event_listeners[i].is_handler && vm.event_listeners[i].target_id == key
+            && vm.event_listeners[i].event_type == event_type {
+            if active {
+                vm.event_listeners[i].callback = callback
+            } else {
+                let serial = vm.event_listeners[i].serial
+                remove_listener_serial(mut vm, serial)
+            }
+            return
+        }
+    }
+    if !active { return }
+    vm.listener_serial += 1u64
+    vm.event_listeners.push(EventListenerEntry {
+        target_id: key.clone()
+        event_type: event_type.clone()
+        callback
+        once: false
+        is_handler: true
+        serial: vm.listener_serial
+    })
+}
+
+/// Dispatch load/error to a currently connected script. The exact wrapper is
+/// preserved across document reseeds and transient host-side attribute updates.
+/// Missing, detached, removed and non-script targets never receive completion.
+pub fn JsSession.dispatch_script_result(mut sess: JsSession, target_key: str, success: bool) -> EvalResult {
+    sess.vm.logs.clear()
+    sess.vm.mutations.clear()
+    sess.vm.turn_canvas_batches.clear()
+    sess.vm.has_exception = false
+    sess.vm.exception_val = .Undefined
+    sess.vm.steps = 0u64
+    sess.vm.turn_ic_hits_start = sess.vm.ic_table.total_hits()
+    sess.vm.turn_ic_misses_start = sess.vm.ic_table.total_misses()
+    let previous_runs = sess.vm.heap.gc_runs
+    let previous_reclaimed = sess.vm.heap.gc_reclaimed
+    let result: JsVal = .Undefined
+    if dom_find_node_idx(sess.vm, target_key) is .Some(idx)
+        && sess.vm.dom_nodes[idx].tag == "script"
+        && sess.vm.dom_nodes[idx].attached && !sess.vm.dom_nodes[idx].removed {
+        let target = dom_make_element_handle(mut sess.vm, target_key)
+        let name = sess.vm.heap.intern_str(if success { "load" } else { "error" })
+        let event = construct_event(mut sess.vm, .PlainEvent, [name], 0u64)
+        result = dom_dispatch_event_obj(mut sess.vm, target, target_key, [event], 0u64)
+        if !sess.vm.has_exception { vm_drain_microtasks(mut sess.vm) }
+    }
+    finish_turn_result(mut sess.vm, result, .None, previous_runs, previous_reclaimed)
+}

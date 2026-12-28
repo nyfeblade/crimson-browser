@@ -8,6 +8,7 @@ pub enum DomMutation {
     SetTitle { title: str }
     SetTextById { element_id: str, text: str }
     SetAttrById { element_id: str, name: str, value: str }
+    RemoveAttrById { element_id: str, name: str }
     SetHtmlById { element_id: str, html: str }
     AddClassById { element_id: str, class_name: str }
     RemoveClassById { element_id: str, class_name: str }
@@ -143,6 +144,7 @@ priv struct Vm {
     dom_styles: Map<str, Vec<(str, str)>>
     doc_title: str
     event_listeners: Vec<EventListenerEntry>
+    listener_serial: u64 = 0u64
     timers: Vec<TimerEntry>
     next_timer_id: u64
     current_time_ms: u64
@@ -172,6 +174,7 @@ priv struct Vm {
     history_index: u64
     mutation_observers: Vec<MutationObserverState>
     next_mo_id: u32
+    style_surface: StyleSurface = StyleSurface {}
     p9: Phase9State
 }
 
@@ -255,6 +258,10 @@ priv fn vm_exec_chunk_entry(
             }
             vm.heap.env_define(fn_env, rname, .Obj { id: r_arr })
         }
+    }
+    for name_id in vm.chunks[chunk_id].lexical_entry {
+        let name = vm.heap.get_str(name_id)
+        env_bind(mut vm.heap, fn_env, name, .Undefined, true)
     }
     // Declaration instantiation precedes execution and preserves function identity.
     for i in 0..vm.chunks[chunk_id].var_names.len() {
@@ -448,6 +455,11 @@ priv fn vm_exec_chunk_loop_inner(
     let code_len = vm.chunks[chunk_id].code.len()
 
     let edges: Vec<BackEdge> = []
+    let optimize_loops = vm.enable_optimizer && vm.enable_numeric_loops
+    // A for-loop normally has two backedges. Avoid repeated profile lookups
+    // after either one proved unsuitable within this activation.
+    let last_edge = code_len
+    let previous_edge = code_len
     while pc < code_len && vm.steps < 2000000u64 {
         vm.steps += 1u64
         let op_pc = pc
@@ -521,20 +533,23 @@ priv fn vm_exec_chunk_loop_inner(
                 let val = vm.stack.pop() ?? .Undefined
                 vm.heap.env_define(fn_env, name, val)
             }
-            .StoreVar { name_id } => {
+            .StoreVar { name_id } | .StorePopVar { name_id } => {
                 let name = vm.heap.get_str(name_id)
                 let val = vm.stack.pop() ?? .Undefined
-                if !vm.heap.env_set(cur_env, name, val) {
-                    vm.heap.env_define(vm.global_env_id, name, val)
+                let stored = vm.heap.env_set(cur_env, name, val)
+                if !stored && env_pending(vm.heap, cur_env, name) {
+                    vm_throw_error(mut vm, "ReferenceError", "Cannot access '$name' before initialization")
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm_unwind_exception(mut vm, base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    }
+                    return vm_finish_uncaught_in_frame(mut vm, err, async_promise, gen_oid, bp, base_try, base_env_len)
                 }
-                vm.stack.push(val)
-            }
-            .StorePopVar { name_id } => {
-                let name = vm.heap.get_str(name_id)
-                let val = vm.stack.pop() ?? .Undefined
-                if !vm.heap.env_set(cur_env, name, val) {
-                    vm.heap.env_define(vm.global_env_id, name, val)
-                }
+                if !stored { vm.heap.env_define(vm.global_env_id, name, val) }
+                if op is .StoreVar { .. } { vm.stack.push(val) }
             }
             .LoadGetProp { var_id, prop_id } => {
                 let var_name = vm.heap.get_str(var_id)
@@ -569,8 +584,14 @@ priv fn vm_exec_chunk_loop_inner(
                     vm.stack.push(res)
                 }
             }
-            .PushScope => {
+            .PushScope | .PushLexicalScope { .. } => {
                 cur_env = vm.heap.alloc_env(cur_env)
+                if op is .PushLexicalScope { group } && group.to_u64() < vm.chunks[chunk_id].lexical_groups.len() {
+                    for nid in vm.chunks[chunk_id].lexical_groups[group.to_u64()] {
+                        let name = vm.heap.get_str(nid)
+                        env_bind(mut vm.heap, cur_env, name, .Undefined, true)
+                    }
+                }
                 vm.active_envs[cur_env_slot] = cur_env
                 vm_maybe_gc(mut vm)
             }
@@ -682,8 +703,19 @@ priv fn vm_exec_chunk_loop_inner(
             }
             .TypeOfVar { name_id } => {
                 let name = vm.heap.get_str(name_id)
-                let v = vm.heap.env_get(cur_env, name) ?? .Undefined
-                vm.stack.push(vm.heap.intern_str(vm.heap.typeof_of(v)))
+                let value = vm.heap.env_get(cur_env, name)
+                if value.is_none() && env_pending(vm.heap, cur_env, name) {
+                    vm_throw_error(mut vm, "ReferenceError", "Cannot access '$name' before initialization")
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm_unwind_exception(mut vm, base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    }
+                    return vm_finish_uncaught_in_frame(mut vm, err, async_promise, gen_oid, bp, base_try, base_env_len)
+                }
+                vm.stack.push(vm.heap.intern_str(vm.heap.typeof_of(value ?? .Undefined)))
             }
             .BitNot => {
                 let raw = vm.stack.pop() ?? .Undefined
@@ -871,7 +903,10 @@ priv fn vm_exec_chunk_loop_inner(
             }
             .Jump { target } => {
                 pc = target.to_u64()
-                if vm.enable_optimizer && vm.enable_numeric_loops && pc < op_pc && vm.stack.len() == bp && edge_is_hot(mut edges, op_pc) {
+                if pc < op_pc && optimize_loops && op_pc != last_edge && op_pc != previous_edge
+                    && vm.stack.len() == bp && edge_is_hot(mut edges, op_pc) {
+                    previous_edge = last_edge
+                    last_edge = op_pc
                     pc = run_number_loop(mut vm, chunk_id, pc, cur_env)
                 }
             }

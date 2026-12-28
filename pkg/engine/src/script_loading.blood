@@ -10,6 +10,7 @@ pub struct PreparedDocument {
     priv url: str
     pub stylesheets: Vec<str>
     pub scripts: Vec<str>
+    priv host_tasks: bool = false
 }
 
 pub fn PreparedDocument.parse(url: str, html_src: str) -> PreparedDocument {
@@ -114,6 +115,8 @@ priv fn script_schedule(doc: crimson.dom.Document, urls: Vec<str>) -> Vec<Script
 /// Only JS-created script elements are eligible. Never activate markup parsed
 /// through innerHTML. Each element gets at most one host request per page.
 priv struct ScriptQueue {
+    priv scheduled: Vec<ScriptTask> = []
+    priv modules: Vec<str> = []
     priv candidates: Vec<crimson.core.NodeId> = []
     priv issued: u64 = 0u64
     priv last_checked: Option<u64> = .None
@@ -126,10 +129,58 @@ priv fn track_script(mut queue: ScriptQueue, tag: str, node: crimson.core.NodeId
     }
 }
 
-pub fn Page.take_script_requests(mut page: Page) -> Vec<str> {
-    let urls: Vec<str> = []
+/// The host completes deferred, asynchronous and dynamically inserted scripts
+/// after the parser's blocking work. Duplicate classic tags retain identity.
+pub struct ScriptTask {
+    priv node: crimson.core.NodeId
+    pub url: str
+    pub is_module: bool
+    pub is_inline: bool
+    pub source: str
+    pub asynchronous: bool
+}
+
+/// Opt in only for hosts which drain Page.take_script_tasks. The standalone
+/// in-memory API continues to accept a fully prepared array of responses.
+pub fn PreparedDocument.use_host_tasks(mut source: PreparedDocument) {
+    source.host_tasks = true
+    let blocking: Vec<str> = []
+    for node in source.doc.find_all_tag("script") {
+        if !executable_script(source.doc, node) || late_script(source.doc, node) { continue }
+        let .Some(src) = source.doc.get_attr(node, "src") else { continue }
+        let url = resolve_href_against(source.doc.base_url, src)
+        if resource_slot(source.scripts, url).is_some() && resource_slot(blocking, url).is_none() { blocking.push(url) }
+    }
+    source.scripts = move blocking
+}
+
+priv fn late_script(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    if crimson.core.ascii_lower((doc.get_attr(node, "type") ?? "").trim()) == "module" { return true }
+    doc.has_attribute(node, "src") && (doc.has_attribute(node, "async") || doc.has_attribute(node, "defer"))
+}
+
+priv fn schedule_host_scripts(doc: crimson.dom.Document, mut queue: ScriptQueue) {
+    let urls = document_script_urls(doc)
+    for node in doc.find_all_tag("script") {
+        if queue.scheduled.len() >= 64u64 { break }
+        if !executable_script(doc, node) || !late_script(doc, node) { continue }
+        let module = crimson.core.ascii_lower((doc.get_attr(node, "type") ?? "").trim()) == "module"
+        let inline = !doc.has_attribute(node, "src")
+        let src = doc.get_attr(node, "src") ?? ""
+        let url = if inline { doc.base_url.clone() } else { resolve_href_against(doc.base_url, src) }
+        if !inline && (src.trim().is_empty() || resource_slot(urls, url).is_none()) { continue }
+        queue.scheduled.push(ScriptTask {
+            node, url, is_module: module, is_inline: inline
+            source: if inline { doc.text_content(node) } else { "" }
+            asynchronous: doc.has_attribute(node, "async")
+        })
+    }
+}
+
+pub fn Page.take_script_tasks(mut page: Page) -> Vec<ScriptTask> {
+    let ordered = std.mem.replace(mut page.script_queue.scheduled, [])
     if page.script_queue.candidates.is_empty() || page.script_queue.last_checked == .Some(page.doc.revision) {
-        return urls
+        return move ordered
     }
     page.script_queue.last_checked = .Some(page.doc.revision)
     let waiting: Vec<crimson.core.NodeId> = []
@@ -141,13 +192,75 @@ pub fn Page.take_script_requests(mut page: Page) -> Vec<str> {
             waiting.push(node)
             continue
         }
-        if crimson.core.ascii_lower((page.doc.get_attr(node, "type") ?? "").trim()) == "module" { continue }
         let url = resolve_href_against(effective_base_url(page), src)
         if !url.is_empty() {
-            urls.push(url)
+            let key = page.js_session.created_node_key(node.index()) ?? node_js_key(page.doc, node)
+            ordered.push(ScriptTask {
+                node, url
+                is_module: crimson.core.ascii_lower((page.doc.get_attr(node, "type") ?? "").trim()) == "module"
+                is_inline: false, source: ""
+                asynchronous: page.js_session.script_async(key)
+            })
             page.script_queue.issued += 1u64
         }
     }
     page.script_queue.candidates = move waiting
+    move ordered
+}
+
+/// Compatibility path for an embedder supporting only classic dynamic scripts.
+pub fn Page.take_script_requests(mut page: Page) -> Vec<str> {
+    let urls: Vec<str> = []
+    let tasks = page.take_script_tasks()
+    for task in tasks {
+        if !task.is_module { urls.push(task.url.clone()) }
+    }
     urls
+}
+
+pub fn Page.current_script_task(page: Page, task: ScriptTask) -> bool {
+    if !page.doc.is_valid(task.node) || !executable_script(page.doc, task.node) { return false }
+    if task.is_inline { return !page.doc.has_attribute(task.node, "src") }
+    let .Some(src) = page.doc.get_attr(task.node, "src") else { return false }
+    if resolve_href_against(effective_base_url(page), src) != task.url { return false }
+    let module = crimson.core.ascii_lower((page.doc.get_attr(task.node, "type") ?? "").trim()) == "module"
+    module == task.is_module
+}
+
+priv fn apply_script_turn(mut page: Page, move result: crimson.js.EvalResult, fonts: crimson.font.FontSet) {
+    let relayout = !result.mutations.is_empty() || page.js_session.sheets_changed()
+    let _ = apply_eval_result_to_page(mut page, move result)
+    if relayout { relayout_after_dom_change(mut page, fonts) }
+    else if page.js_session.needs_layout_delivery() { let _ = deliver_layout_changes(mut page, fonts) }
+}
+
+pub fn Page.complete_script(
+    mut page: Page
+    task: ScriptTask
+    fetched: bool
+    code: str
+    sources: Vec<crimson.js.ModuleSource>
+    entry: str
+    fonts: crimson.font.FontSet
+) {
+    if !page.current_script_task(task) { return }
+    let success = fetched
+    let seen = task.is_module && !task.is_inline && resource_slot(page.script_queue.modules, task.url).is_some()
+    if fetched && !seen {
+        let result = if task.is_module {
+            page.js_session.eval_module_graph(sources, entry)
+        } else {
+            page.js_session.eval(code)
+        }
+        if task.is_module {
+            if result.error.is_some() { success = false }
+            else if !task.is_inline { page.script_queue.modules.push(task.url.clone()) }
+        }
+        apply_script_turn(mut page, move result, fonts)
+    }
+    if !page.current_script_task(task) { return }
+    let key = page.js_session.created_node_key(task.node.index()) ?? node_js_key(page.doc, task.node)
+    if page.doc.get_attr(task.node, "id") is .Some(id) && !id.is_empty() && page.doc.find_by_id(id) != .Some(task.node) { return }
+    let event = page.js_session.dispatch_script_result(key, success)
+    apply_script_turn(mut page, move event, fonts)
 }

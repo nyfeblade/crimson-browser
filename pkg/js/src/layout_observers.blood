@@ -1,0 +1,405 @@
+/// ResizeObserver and IntersectionObserver registrations are persistent heap roots.
+/// The engine resolves watched DOM handles into geometry at a rendering checkpoint.
+namespace crimson.js
+
+priv const NAT_RESIZE_OBSERVER: u32 = 4910u32
+priv const NAT_INTERSECTION_OBSERVER: u32 = 4911u32
+priv const NAT_LAYOUT_OBSERVE: u32 = 4912u32
+priv const NAT_LAYOUT_UNOBSERVE: u32 = 4913u32
+priv const NAT_LAYOUT_DISCONNECT: u32 = 4914u32
+priv const NAT_LAYOUT_TAKE_RECORDS: u32 = 4915u32
+
+priv struct ObservedElement {
+    oid: crimson.core.ObjId
+    key: str
+    border_box: bool = false
+    previous_w: f32 = -1.0
+    previous_h: f32 = -1.0
+    previous_ratio: f64 = -1.0
+    intersecting: bool = false
+}
+
+@derive(Copy)
+priv struct MarginValue {
+    value: f32 = 0.0
+    percent: bool = false
+}
+
+priv struct LayoutObserver {
+    oid: crimson.core.ObjId
+    callback: JsVal
+    targets: Vec<ObservedElement> = []
+    records: Vec<JsVal> = []
+    intersection: bool
+    root_key: str = ""
+    thresholds: Vec<f64> = []
+    margins: Vec<MarginValue> = []
+}
+
+pub struct LayoutWatch {
+    pub observer: u64
+    pub target: u64
+    pub key: str
+    pub node: u64
+    pub root_key: str
+    pub root_node: u64
+}
+
+pub struct LayoutSample {
+    pub observer: u64
+    pub target: u64
+    pub rendered: bool = false
+    pub bounds: crimson.core.Rect = crimson.core.Rect {}
+    pub content: crimson.core.Rect = crimson.core.Rect {}
+    pub clipped: crimson.core.Rect = crimson.core.Rect {}
+    pub root: crimson.core.Rect = crimson.core.Rect {}
+}
+
+priv fn install_observer_proto(mut vm: Vm, name: str, ctor: u32) -> crimson.core.ObjId {
+    let proto = style_constructor(mut vm, name, ctor)
+    vm.heap.set_prop_non_enum(proto, "observe", .NativeFn { id: NAT_LAYOUT_OBSERVE })
+    vm.heap.set_prop_non_enum(proto, "unobserve", .NativeFn { id: NAT_LAYOUT_UNOBSERVE })
+    vm.heap.set_prop_non_enum(proto, "disconnect", .NativeFn { id: NAT_LAYOUT_DISCONNECT })
+    if ctor == NAT_INTERSECTION_OBSERVER {
+        vm.heap.set_prop_non_enum(proto, "takeRecords", .NativeFn { id: NAT_LAYOUT_TAKE_RECORDS })
+    }
+    proto
+}
+
+priv fn install_layout_observers(mut vm: Vm) {
+    let resize = install_observer_proto(mut vm, "ResizeObserver", NAT_RESIZE_OBSERVER)
+    let intersection = install_observer_proto(mut vm, "IntersectionObserver", NAT_INTERSECTION_OBSERVER)
+    vm.style_surface.resize_proto = resize
+    vm.style_surface.intersection_proto = intersection
+}
+
+priv fn read_margin_values(raw: str) -> Option<Vec<MarginValue>> {
+    let out: Vec<MarginValue> = []
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        while pos < raw.len() && crimson.core.is_ascii_whitespace(raw.byte(pos)) { pos += 1u64 }
+        if pos == raw.len() { break }
+        let start = pos
+        while pos < raw.len() && !crimson.core.is_ascii_whitespace(raw.byte(pos)) { pos += 1u64 }
+        let token = raw[start..pos]
+        let pct = token.ends_with("%")
+        if !pct && !token.ends_with("px") { return .None }
+        let end = if pct { pos - 1u64 } else { pos - 2u64 }
+        let .Ok(value) = try { std.num.parse_f64(raw[start..end])? } else { return .None }
+        if !std.f64.is_finite(value) || out.len() >= 4u64 { return .None }
+        out.push(MarginValue { value: value.to_f32(), percent: pct })
+    }
+    if out.is_empty() { out.push(MarginValue {}) }
+    if out.len() == 1u64 { out.push(out[0u64]) }
+    if out.len() == 2u64 { out.push(out[0u64]) }
+    if out.len() == 3u64 { out.push(out[1u64]) }
+    .Some(move out)
+}
+
+priv fn observer_option(vm: Vm, options: JsVal, key: str) -> JsVal {
+    if options is .Obj { id } { return vm.heap.get_prop(id, key) }
+    .Undefined
+}
+
+priv fn configure_intersection(mut vm: Vm, mut observer: LayoutObserver, options: JsVal) -> bool {
+    let root = observer_option(vm, options, "root")
+    let margin = observer_option(vm, options, "rootMargin")
+    let threshold = observer_option(vm, options, "threshold")
+    if root != .Null && root != .Undefined {
+        if root is .Obj { id } && (id == vm.doc_oid || vm.heap.objects[id.index()].dom_kind == 1u8) {
+            if id != vm.doc_oid { observer.root_key = dom_effective_id(vm, id) }
+        } else {
+            vm_throw_error(mut vm, "TypeError", "IntersectionObserver root must be an Element or Document")
+            return false
+        }
+    }
+    let raw = if margin == .Undefined { "0px" } else { vm.heap.val_to_string(margin) }
+    let .Some(margins) = read_margin_values(raw) else {
+        vm_throw_error(mut vm, "SyntaxError", "rootMargin requires one to four px or % values")
+        return false
+    }
+    let serialized = ""
+    for m in margins {
+        if !serialized.is_empty() { serialized.push(" ") }
+        serialized.push(crimson.cssom.format_css_f32(m.value))
+        if m.percent { serialized.push("%") } else { serialized.push("px") }
+    }
+    observer.margins = move margins
+    if threshold is .Obj { id } && vm.heap.objects[id.index()].is_array {
+        for val in vm.heap.objects[id.index()].elements { observer.thresholds.push(vm.heap.val_to_num(val)) }
+    } else if threshold != .Undefined {
+        observer.thresholds.push(vm.heap.val_to_num(threshold))
+    }
+    if observer.thresholds.is_empty() { observer.thresholds.push(0.0) }
+    for i in 0..observer.thresholds.len() {
+        let t = observer.thresholds[i]
+        if !std.f64.is_finite(t) || t < 0.0 || t > 1.0 {
+            vm_throw_error(mut vm, "RangeError", "IntersectionObserver threshold must be between 0 and 1")
+            return false
+        }
+        let j = i
+        while j > 0u64 && observer.thresholds[j - 1u64] > t {
+            observer.thresholds[j] = observer.thresholds[j - 1u64]
+            j -= 1u64
+        }
+        observer.thresholds[j] = t
+    }
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    for t in observer.thresholds { vm.heap.objects[arr.index()].elements.push(.Num { v: t }) }
+    let margin_str = vm.heap.intern_str(serialized)
+    vm.heap.set_prop(observer.oid, "thresholds", .Obj { id: arr })
+    vm.heap.set_prop(observer.oid, "rootMargin", margin_str)
+    vm.heap.set_prop(observer.oid, "root", if root == .Undefined { .Null } else { root })
+    true
+}
+
+priv fn new_layout_observer(mut vm: Vm, intersection: bool, args: Vec<JsVal>) -> JsVal {
+    if args.is_empty() || !vm.heap.is_callable(args[0u64]) {
+        vm_throw_error(mut vm, "TypeError", "Observer callback must be callable")
+        return .Undefined
+    }
+    let proto = if intersection { vm.style_surface.intersection_proto } else { vm.style_surface.resize_proto }
+    let oid = vm.heap.alloc_object_with_proto(false, proto)
+    let observer = LayoutObserver { oid, callback: args[0u64], intersection }
+    let options: JsVal = if args.len() > 1u64 { args[1u64] } else { .Undefined }
+    if intersection && !configure_intersection(mut vm, mut observer, options) { return .Undefined }
+    // A disconnected observer survives only while its wrapper is reachable.
+    vm.heap.define_priv_field(oid, 0u32, "layoutCallback", args[0u64], false)
+    for i in 0..vm.style_surface.observers.len() {
+        if vm.style_surface.observers[i].oid.is_none() {
+            vm.style_surface.observers[i] = move observer
+            return .Obj { id: oid }
+        }
+    }
+    vm.style_surface.observers.push(move observer)
+    .Obj { id: oid }
+}
+
+priv fn take_observation_records(mut vm: Vm, idx: u64) -> JsVal {
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    for record in vm.style_surface.observers[idx].records { vm.heap.objects[arr.index()].elements.push(record) }
+    vm.style_surface.observers[idx].records.clear()
+    .Obj { id: arr }
+}
+
+priv fn call_layout_observer(mut vm: Vm, id: u32, receiver: JsVal, args: Vec<JsVal>) -> JsVal {
+    if id == NAT_RESIZE_OBSERVER || id == NAT_INTERSECTION_OBSERVER {
+        return new_layout_observer(mut vm, id == NAT_INTERSECTION_OBSERVER, args)
+    }
+    let found: Option<u64> = for i in 0..vm.style_surface.observers.len() {
+        if receiver == (.Obj { id: vm.style_surface.observers[i].oid }) { break .Some(i) }
+    } else { .None }
+    let .Some(idx) = found else {
+        vm_throw_error(mut vm, "TypeError", "Invalid observer receiver")
+        return .Undefined
+    }
+    if id == NAT_LAYOUT_TAKE_RECORDS { return take_observation_records(mut vm, idx) }
+    if id == NAT_LAYOUT_DISCONNECT {
+        vm.style_surface.observers[idx].targets.clear()
+        vm.style_surface.observers[idx].records.clear()
+        return .Undefined
+    }
+    if args.is_empty() || !(args[0u64] is .Obj { .. }) {
+        vm_throw_error(mut vm, "TypeError", "Observation requires an Element")
+        return .Undefined
+    }
+    let .Obj { id: target } = args[0u64] else { return .Undefined }
+    if vm.heap.objects[target.index()].dom_kind != 1u8 {
+        vm_throw_error(mut vm, "TypeError", "Observation requires an Element")
+        return .Undefined
+    }
+    let key = dom_effective_id(vm, target)
+    let border_box = false
+    if id == NAT_LAYOUT_OBSERVE && !vm.style_surface.observers[idx].intersection && args.len() > 1u64 {
+        let box = observer_option(vm, args[1u64], "box")
+        if box != .Undefined {
+            let label = vm.heap.val_to_string(box)
+            if label != "content-box" && label != "border-box" && label != "device-pixel-content-box" {
+                vm_throw_error(mut vm, "TypeError", "Invalid ResizeObserver box")
+                return .Undefined
+            }
+            border_box = label == "border-box"
+        }
+    }
+    for i in 0..vm.style_surface.observers[idx].targets.len() {
+        if vm.style_surface.observers[idx].targets[i].key != key { continue }
+        if id == NAT_LAYOUT_UNOBSERVE {
+            if try { vm.style_surface.observers[idx].targets.remove(i)? } is .Err(_) {
+                vm_throw_error(mut vm, "TypeError", "Unknown observation target")
+            }
+        } else if vm.style_surface.observers[idx].targets[i].border_box != border_box {
+            vm.style_surface.observers[idx].targets[i] = ObservedElement { oid: target, key, border_box }
+            vm.style_surface.needs_delivery = true
+        }
+        return .Undefined
+    }
+    if id == NAT_LAYOUT_OBSERVE {
+        vm.style_surface.observers[idx].targets.push(ObservedElement { oid: target, key, border_box })
+        vm.style_surface.needs_delivery = true
+    }
+    .Undefined
+}
+
+priv fn layout_node_id(vm: Vm, key: str) -> u64 {
+    if dom_find_node_idx(vm, key) is .Some(idx) { return vm.dom_nodes[idx].node_id }
+    0u64
+}
+
+pub fn JsSession.layout_watches(sess: JsSession) -> Vec<LayoutWatch> {
+    let out: Vec<LayoutWatch> = []
+    for i in 0..sess.vm.style_surface.observers.len() {
+        let observer = sess.vm.style_surface.observers[i]
+        let root_node = layout_node_id(sess.vm, observer.root_key)
+        for j in 0..observer.targets.len() {
+            let target = observer.targets[j]
+            out.push(LayoutWatch {
+                observer: i, target: j, key: target.key.clone(), node: layout_node_id(sess.vm, target.key)
+                root_key: observer.root_key.clone(), root_node
+            })
+        }
+    }
+    out
+}
+
+pub fn JsSession.needs_layout_delivery(sess: JsSession) -> bool {
+    sess.vm.style_surface.needs_delivery
+}
+
+priv fn rect_value(mut vm: Vm, r: crimson.core.Rect) -> JsVal {
+    let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop(oid, "x", .Num { v: r.x.to_f64() })
+    vm.heap.set_prop(oid, "y", .Num { v: r.y.to_f64() })
+    vm.heap.set_prop(oid, "width", .Num { v: r.w.to_f64() })
+    vm.heap.set_prop(oid, "height", .Num { v: r.h.to_f64() })
+    vm.heap.set_prop(oid, "left", .Num { v: r.x.to_f64() })
+    vm.heap.set_prop(oid, "top", .Num { v: r.y.to_f64() })
+    vm.heap.set_prop(oid, "right", .Num { v: r.right().to_f64() })
+    vm.heap.set_prop(oid, "bottom", .Num { v: r.bottom().to_f64() })
+    .Obj { id: oid }
+}
+
+priv fn box_size_value(mut vm: Vm, r: crimson.core.Rect) -> JsVal {
+    let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop(oid, "inlineSize", .Num { v: r.w.to_f64() })
+    vm.heap.set_prop(oid, "blockSize", .Num { v: r.h.to_f64() })
+    let array = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    vm.heap.objects[array.index()].elements.push(.Obj { id: oid })
+    .Obj { id: array }
+}
+
+priv fn queue_resize_entry(mut vm: Vm, sample: LayoutSample) {
+    let i = sample.observer
+    let j = sample.target
+    let target = vm.style_surface.observers[i].targets[j]
+    let size = if target.border_box { sample.bounds } else { sample.content }
+    if size.w == target.previous_w && size.h == target.previous_h { return }
+    if target.previous_w < 0.0 && size.w == 0.0 && size.h == 0.0 { return }
+    let oid = target.oid
+    vm.style_surface.observers[i].targets[j].previous_w = size.w
+    vm.style_surface.observers[i].targets[j].previous_h = size.h
+    let entry = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    let rect = rect_value(mut vm, sample.content)
+    let content_size = box_size_value(mut vm, sample.content)
+    let border_size = box_size_value(mut vm, sample.bounds)
+    vm.heap.set_prop(entry, "target", .Obj { id: oid })
+    vm.heap.set_prop(entry, "contentRect", rect)
+    vm.heap.set_prop(entry, "contentBoxSize", content_size)
+    vm.heap.set_prop(entry, "borderBoxSize", border_size)
+    vm.style_surface.observers[i].records.push(.Obj { id: entry })
+}
+
+priv fn margin_length(m: MarginValue, width: f32) -> f32 {
+    if m.percent { m.value * width / 100.0 } else { m.value }
+}
+
+priv fn queue_intersection_entry(mut vm: Vm, sample: LayoutSample) {
+    let i = sample.observer
+    let j = sample.target
+    let observer = vm.style_surface.observers[i]
+    let target = observer.targets[j]
+    let margins = observer.margins
+    let root = sample.root.expanded_by(crimson.core.Edges {
+        top: margin_length(margins[0u64], sample.root.w)
+        right: margin_length(margins[1u64], sample.root.w)
+        bottom: margin_length(margins[2u64], sample.root.w)
+        left: margin_length(margins[3u64], sample.root.w)
+    })
+    let clipped = sample.clipped
+    let intersects = sample.rendered && clipped.right() >= root.x && clipped.bottom() >= root.y
+        && clipped.x <= root.right() && clipped.y <= root.bottom()
+    let visible = if intersects { clipped.intersect(root) } else { crimson.core.Rect.zero() }
+    let area = sample.bounds.w.to_f64() * sample.bounds.h.to_f64()
+    let ratio: f64 = if area > 0.0 {
+        visible.w.to_f64() * visible.h.to_f64() / area
+    } else if intersects { 1.0 } else { 0.0 }
+    let notify = target.previous_ratio < 0.0 || target.intersecting != intersects
+    for t in observer.thresholds {
+        if (target.previous_ratio < t) != (ratio < t) { notify = true; break }
+    }
+    if !notify { return }
+    let oid = target.oid
+    vm.style_surface.observers[i].targets[j].previous_ratio = ratio
+    vm.style_surface.observers[i].targets[j].intersecting = intersects
+    let entry = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    let bounds = rect_value(mut vm, sample.bounds)
+    let root_bounds = rect_value(mut vm, root)
+    let intersection = rect_value(mut vm, visible)
+    vm.heap.set_prop(entry, "target", .Obj { id: oid })
+    vm.heap.set_prop(entry, "time", .Num { v: vm.current_time_ms.to_f64() })
+    vm.heap.set_prop(entry, "rootBounds", root_bounds)
+    vm.heap.set_prop(entry, "boundingClientRect", bounds)
+    vm.heap.set_prop(entry, "intersectionRect", intersection)
+    vm.heap.set_prop(entry, "isIntersecting", .Bool { v: intersects })
+    vm.heap.set_prop(entry, "intersectionRatio", .Num { v: ratio })
+    vm.style_surface.observers[i].records.push(.Obj { id: entry })
+}
+
+/// Batch all entries collected from the same layout before invoking user code.
+/// Reentrant observe/unobserve calls affect the next delivery checkpoint.
+pub fn JsSession.deliver_layout_observers(mut sess: JsSession, samples: Vec<LayoutSample>) -> Option<EvalResult> {
+    sess.vm.style_surface.needs_delivery = false
+    let runs = sess.vm.heap.gc_runs
+    let reclaimed = sess.vm.heap.gc_reclaimed
+    let count = sess.vm.style_surface.observers.len()
+    for sample in samples {
+        if sample.observer >= count || sample.target >= sess.vm.style_surface.observers[sample.observer].targets.len() { continue }
+        if sess.vm.style_surface.observers[sample.observer].intersection {
+            queue_intersection_entry(mut sess.vm, sample)
+        } else {
+            queue_resize_entry(mut sess.vm, sample)
+        }
+    }
+    let delivered = false
+    let error: Option<str> = .None
+    for i in 0..count {
+        if sess.vm.style_surface.observers[i].records.is_empty() { continue }
+        if !delivered { sess.vm.steps = 0u64 }
+        delivered = true
+        let records = take_observation_records(mut sess.vm, i)
+        let observer: JsVal = .Obj { id: sess.vm.style_surface.observers[i].oid }
+        let callback = sess.vm.style_surface.observers[i].callback
+        let saved = sess.vm.temp_roots.len()
+        sess.vm.temp_roots.push(records)
+        let _ = vm_invoke_val(mut sess.vm, callback, observer, [records, observer], 0u64)
+        vm_truncate_temp_roots(mut sess.vm, saved)
+        if sess.vm.has_exception {
+            if error.is_none() { error = .Some("Uncaught ${vm_format_exception(sess.vm, sess.vm.exception_val)}") }
+            sess.vm.has_exception = false
+            sess.vm.exception_val = .Undefined
+        }
+    }
+    if !delivered { return .None }
+    vm_drain_microtasks(mut sess.vm)
+    .Some(finish_turn_result(mut sess.vm, .Undefined, move error, runs, reclaimed))
+}
+
+priv fn retire_layout_observers(mut vm: Vm) {
+    for i in 0..vm.style_surface.observers.len() {
+        let oid = vm.style_surface.observers[i].oid
+        if oid.is_some() && !vm.heap.objects[oid.index()].alive {
+            vm.style_surface.observers[i] = LayoutObserver {
+                oid: crimson.core.ObjId.none(), callback: .Undefined, intersection: false
+            }
+        }
+    }
+}

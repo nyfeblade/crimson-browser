@@ -64,6 +64,7 @@ pub enum Op {
     MakeClosure { fn_id: u32 }
     NewCall { argc: u32 }
     PushScope
+    PushLexicalScope { group: u32 }
     PopScope
     PushTry { catch_target: u32, finally_target: u32 }
     PopTry
@@ -139,6 +140,9 @@ pub struct FnChunk {
     pub arity: Option<u64> = .None
     pub declarations: Vec<u32> = []
     pub var_names: Vec<str> = []
+    priv lexical_entry: Vec<u32> = []
+    priv lexical_groups: Vec<Vec<u32>> = []
+    priv lexical_scope_pc: u32 = NO_TARGET
     pub is_named_expr: bool = false
     pub is_async: bool = false
     pub is_generator: bool = false
@@ -150,6 +154,7 @@ priv const NO_TARGET: u32 = 0xFFFF_FFFFu32
 priv const BIND_LET: u8 = 0u8
 priv const BIND_VAR: u8 = 1u8
 priv const BIND_ASSIGN: u8 = 2u8
+priv const BIND_LEXICAL: u8 = 3u8
 
 priv struct LoopInfo {
     is_switch: bool
@@ -418,16 +423,45 @@ priv fn comp_parse_block_raw(mut c: Compiler) {
     if comp_peek_kind(c) is .RBrace { let _ = comp_advance(mut c) }
 }
 
+/// Record names while parsing the declarations themselves, including patterns.
+/// Replacing the scope entry in place keeps all jump and exception targets stable.
+priv fn comp_record_lexical(mut c: Compiler, name: u32) {
+    let ci = c.cur_chunk
+    let pc = c.chunks[ci].lexical_scope_pc
+    if pc == NO_TARGET {
+        c.chunks[ci].lexical_entry.push(name)
+        return
+    }
+    let pos = pc.to_u64()
+    if pos >= c.chunks[ci].code.len() { return }
+    if c.chunks[ci].code[pos] is .PushLexicalScope { group } {
+        c.chunks[ci].lexical_groups[group.to_u64()].push(name)
+    } else {
+        let group = c.chunks[ci].lexical_groups.len().to_u32()
+        c.chunks[ci].lexical_groups.push([name])
+        c.chunks[ci].code[pos] = .PushLexicalScope { group }
+    }
+}
+
+priv fn comp_begin_lexical_scope(mut c: Compiler) -> u32 {
+    let previous = c.chunks[c.cur_chunk].lexical_scope_pc
+    let entry = comp_emit(mut c, .PushScope)
+    c.chunks[c.cur_chunk].lexical_scope_pc = entry
+    previous
+}
+
 priv fn comp_parse_block_scoped(mut c: Compiler) {
-    let _ = comp_emit(mut c, .PushScope)
+    let previous = comp_begin_lexical_scope(mut c)
     c.scope_depth += 1u64
     comp_parse_block_raw(mut c)
     let _ = comp_emit(mut c, .PopScope)
     c.scope_depth -= 1u64
+    c.chunks[c.cur_chunk].lexical_scope_pc = previous
 }
 
 /// Emit variable binding for `nid` consuming top of stack.
 priv fn comp_emit_bind_ident(mut c: Compiler, nid: u32, bind_mode: u8) {
+    if bind_mode == BIND_LEXICAL { comp_record_lexical(mut c, nid) }
     if bind_mode == BIND_VAR {
         let _ = comp_emit(mut c, .DefineVarHoist { name_id: nid })
     } else if bind_mode == BIND_ASSIGN {
@@ -1285,6 +1319,7 @@ priv fn comp_compile_class(mut c: Compiler, is_expr: bool) {
 
     if !is_expr && !cname.is_empty() {
         let nid = comp_intern_name(mut c, cname)
+        comp_record_lexical(mut c, nid)
         let _ = comp_emit(mut c, .DefineVar { name_id: nid })
     }
 }
@@ -1345,7 +1380,9 @@ priv fn comp_parse_for_stmt(mut c: Compiler) {
             let _ = comp_advance(mut c)
         }
         let _ = comp_advance(mut c) // `of` or `in`
+        let head = if is_decl && !is_var { comp_emit(mut c, .PushScope) } else { NO_TARGET }
         comp_parse_expr(mut c)
+        if head != NO_TARGET { let _ = comp_emit(mut c, .PopScope) }
         if comp_peek_kind(c) is .RParen { let _ = comp_advance(mut c) }
         let body_start = c.pos
 
@@ -1372,12 +1409,17 @@ priv fn comp_parse_for_stmt(mut c: Compiler) {
                 iter_var_id: .Some(iter_id)
             })
 
-            let _ = comp_emit(mut c, .PushScope)
+            let parent_entry = comp_begin_lexical_scope(mut c)
             c.scope_depth += 1u64
 
-            let bind_mode: u8 = if !is_decl { BIND_ASSIGN } else if is_var { BIND_VAR } else { BIND_LET }
+            let bind_mode: u8 = if !is_decl { BIND_ASSIGN } else if is_var { BIND_VAR } else { BIND_LEXICAL }
             c.pos = pat_start
             comp_compile_binding_pattern(mut c, bind_mode)
+            if head != NO_TARGET {
+                let inner = c.chunks[c.cur_chunk].lexical_scope_pc.to_u64()
+                c.chunks[c.cur_chunk].code[head.to_u64()] = c.chunks[c.cur_chunk].code[inner]
+            }
+            c.chunks[c.cur_chunk].lexical_scope_pc = parent_entry
             c.pos = body_start
 
             let pb = comp_parse_stmt(mut c)
@@ -1436,15 +1478,20 @@ priv fn comp_parse_for_stmt(mut c: Compiler) {
             try_depth: c.try_depth
         })
 
-        let _ = comp_emit(mut c, .PushScope)
+        let parent_entry = comp_begin_lexical_scope(mut c)
         c.scope_depth += 1u64
 
         let _ = comp_emit(mut c, .LoadVar { name_id: iter_id })
         let _ = comp_emit(mut c, .LoadVar { name_id: idx_id })
         let _ = comp_emit(mut c, .GetIterItem)
-        let bind_mode: u8 = if !is_decl { BIND_ASSIGN } else if is_var { BIND_VAR } else { BIND_LET }
+        let bind_mode: u8 = if !is_decl { BIND_ASSIGN } else if is_var { BIND_VAR } else { BIND_LEXICAL }
         c.pos = pat_start
         comp_compile_binding_pattern(mut c, bind_mode)
+        if head != NO_TARGET {
+            let inner = c.chunks[c.cur_chunk].lexical_scope_pc.to_u64()
+            c.chunks[c.cur_chunk].code[head.to_u64()] = c.chunks[c.cur_chunk].code[inner]
+        }
+        c.chunks[c.cur_chunk].lexical_scope_pc = parent_entry
         c.pos = body_start
 
         let pb = comp_parse_stmt(mut c)
@@ -1480,7 +1527,7 @@ priv fn comp_parse_for_stmt(mut c: Compiler) {
     }
 
     // Standard C-style `for (init; cond; update) body`
-    let _ = comp_emit(mut c, .PushScope)
+    let previous = comp_begin_lexical_scope(mut c)
     c.scope_depth += 1u64
     let outer_scope = c.scope_depth
     let let_vars: Vec<u32> = []
@@ -1493,7 +1540,10 @@ priv fn comp_parse_for_stmt(mut c: Compiler) {
         while true {
             let vname = comp_advance(mut c).text
             let nid = comp_intern_name(mut c, vname)
-            if !is_var { let_vars.push(nid) }
+            if !is_var {
+                let_vars.push(nid)
+                comp_record_lexical(mut c, nid)
+            }
             if comp_peek_kind(c) is .Eq {
                 let _ = comp_advance(mut c)
                 comp_parse_assignment(mut c)
@@ -1602,6 +1652,7 @@ priv fn comp_parse_for_stmt(mut c: Compiler) {
 
     let _ = comp_emit(mut c, .PopScope)
     c.scope_depth -= 1u64
+    c.chunks[c.cur_chunk].lexical_scope_pc = previous
 }
 
 priv fn comp_parse_switch_stmt(mut c: Compiler) {
@@ -1611,7 +1662,7 @@ priv fn comp_parse_switch_stmt(mut c: Compiler) {
     if comp_peek_kind(c) is .RParen { let _ = comp_advance(mut c) }
     if comp_peek_kind(c) is .LBrace { let _ = comp_advance(mut c) }
 
-    let _ = comp_emit(mut c, .PushScope)
+    let previous = comp_begin_lexical_scope(mut c)
     c.scope_depth += 1u64
     let sw_scope = c.scope_depth
     let sw_id = comp_fresh_tmp(mut c, "sw")
@@ -1700,6 +1751,7 @@ priv fn comp_parse_switch_stmt(mut c: Compiler) {
 
     let _ = comp_emit(mut c, .PopScope)
     c.scope_depth -= 1u64
+    c.chunks[c.cur_chunk].lexical_scope_pc = previous
 }
 
 priv fn comp_parse_try_stmt(mut c: Compiler) {
@@ -1727,7 +1779,7 @@ priv fn comp_parse_try_stmt(mut c: Compiler) {
             if comp_peek_kind(c) is .RParen { let _ = comp_advance(mut c) }
         }
 
-        let _ = comp_emit(mut c, .PushScope)
+        let previous = comp_begin_lexical_scope(mut c)
         c.scope_depth += 1u64
         if catch_var is .Some(cid) {
             let _ = comp_emit(mut c, .DefineVar { name_id: cid })
@@ -1735,6 +1787,7 @@ priv fn comp_parse_try_stmt(mut c: Compiler) {
             let _ = comp_emit(mut c, .Pop)
         }
         comp_parse_block_raw(mut c)
+        c.chunks[c.cur_chunk].lexical_scope_pc = previous
         let _ = comp_emit(mut c, .PopScope)
         c.scope_depth -= 1u64
     }
@@ -1784,7 +1837,7 @@ priv fn comp_parse_stmt(mut c: Compiler) -> bool {
         let kw = comp_peek_text(c)
         if kw == "let" || kw == "const" || kw == "var" {
             let _ = comp_advance(mut c)
-            let bind_mode: u8 = if kw == "var" { BIND_VAR } else { BIND_LET }
+            let bind_mode: u8 = if kw == "var" { BIND_VAR } else { BIND_LEXICAL }
             while true {
                 if comp_peek_kind(c) is .LBracket || comp_peek_kind(c) is .LBrace {
                     let pat_start = c.pos

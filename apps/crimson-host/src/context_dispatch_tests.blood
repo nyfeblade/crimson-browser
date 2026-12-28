@@ -1,0 +1,270 @@
+/// Network-free integration tests for frame document, child script and worker
+/// dispatch. Inspect actual requests, VM events and the composited viewport.
+namespace crimson.host
+
+priv fn context_route(path: str, mime: str, html: str, csp: str, options: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    let _ = try { headers.append("Content-Type", mime)? }
+    if !csp.is_empty() { let _ = try { headers.append("Content-Security-Policy", csp)? } }
+    if !options.is_empty() { let _ = try { headers.append("X-Frame-Options", options)? } }
+    http.StubRoute {
+        method: .Some(http.Method.Get)
+        matcher: http.StubMatch.Exact { path: path.clone() }
+        reply: http.StubReply.Ok { status: 200u16, headers: move headers, body: std.bytes.of_str(html) }
+    }
+}
+
+test "context dispatch renders HTTP child pixels and delivers origin-checked messages exactly once" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(context_route("/card", "text/html; charset=utf-8", """
+            <body style="margin:0;background:#123456">
+            <script>parent.postMessage('ready', 'https://docs.example.org');</script></body>
+        """, "frame-ancestors https://docs.example.org; script-src 'unsafe-inline'", ""))
+        let jar = crimson.net.CookieJar.new()
+        let fonts = crimson.font.FontSet.empty()
+        let ctx = crimson.net.SecurityContext.new("https://docs.example.org/start")
+        let page = crimson.engine.Page.load_html(ctx.page_url, """
+            <body style="margin:0">
+            <iframe width="100" height="70" style="display:block" src="https://embed.example.org/card"></iframe>
+            <script>window.onmessage = e => { document.title = e.origin + '/' + e.data; };</script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert page.title == "https://embed.example.org/ready"
+        assert page.js_errors.is_empty()
+        assert page.image_requests().is_empty()
+        let fb = page.render()
+        let inside = (20u64 * fb.width.to_u64() + 20u64) * 4u64
+        let outside = (20u64 * fb.width.to_u64() + 150u64) * 4u64
+        assert fb.rgba[inside] == 18u8 && fb.rgba[inside + 1u64] == 52u8 && fb.rgba[inside + 2u64] == 86u8
+        assert fb.rgba[outside] == 255u8 && fb.rgba[outside + 1u64] == 255u8 && fb.rgba[outside + 2u64] == 255u8
+        assert !dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "context dispatch loads a classic worker and relays a queued message from an isolated global" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(context_route("/sum.js", "application/javascript; charset=utf-8", """
+            self.onmessage = e => postMessage({sum:e.data.a + e.data.b, dom:typeof document});
+        """, "", ""))
+        let jar = crimson.net.CookieJar.new()
+        let fonts = crimson.font.FontSet.empty()
+        let ctx = crimson.net.SecurityContext.new("https://docs.example.org/index")
+        let page = crimson.engine.Page.load_html(ctx.page_url, """
+            <script>
+                const w = new Worker('/sum.js');
+                w.onmessage = e => { console.log(e.data.sum, e.data.dom); w.terminate(); };
+                w.postMessage({a:17, b:25});
+            </script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert page.console_logs.len() == 1u64 && page.console_logs[0u64] == "42 undefined"
+        assert page.js_errors.is_empty()
+        assert !dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "context dispatch schedules a cross-origin frame's own scripts and enforces its response CSP" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(context_route("/panel", "text/html", """
+            <script>parent.postMessage('blocked-inline', '*');</script>
+            <script src="https://foreign.example.org/blocked.js"></script>
+            <script src="/panel.js"></script>
+        """, "script-src 'self'", ""))
+        http.ClientStubCtrl.add_route(context_route("/panel.js", "text/javascript", """
+            parent.postMessage('panel-script', 'https://docs.example.org');
+        """, "", ""))
+        let jar = crimson.net.CookieJar.new()
+        let fonts = crimson.font.FontSet.empty()
+        let ctx = crimson.net.SecurityContext.new("https://docs.example.org/start")
+        let page = crimson.engine.Page.load_html(ctx.page_url, """
+            <iframe src="https://embed.example.org/panel"></iframe>
+            <script>onmessage = e => console.log(e.origin, e.data);</script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert page.console_logs.is_empty()
+        assert dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert page.console_logs.len() == 1u64
+        assert page.console_logs[0u64] == "https://embed.example.org panel-script"
+        assert !dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "context dispatch blocks frame ancestors, X-Frame-Options and worker MIME mismatches" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let forbidden = "<script>parent.postMessage('unexpected', '*');</script>"
+        http.ClientStubCtrl.add_route(context_route("/deny", "text/html", forbidden, "", "DENY"))
+        http.ClientStubCtrl.add_route(context_route("/csp", "text/html", forbidden, "frame-ancestors 'none'", ""))
+        http.ClientStubCtrl.add_route(context_route("/worker", "text/html", "postMessage('wrong MIME')", "", ""))
+        let jar = crimson.net.CookieJar.new()
+        let fonts = crimson.font.FontSet.empty()
+        let ctx = crimson.net.SecurityContext.new("https://docs.example.org/index")
+        let page = crimson.engine.Page.load_html(ctx.page_url, """
+            <iframe src="/deny"></iframe><iframe src="/csp"></iframe>
+            <script>
+                window.onmessage = e => console.log(e.data);
+                const w = new Worker('/worker');
+                w.onmessage = e => console.log(e.data);
+                w.onerror = () => console.log('worker-rejected');
+            </script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert page.console_logs.len() == 1u64 && page.console_logs[0u64] == "worker-rejected"
+        assert !dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "context dispatch stops document CSP violations before making HTTP requests" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = crimson.net.SecurityContext.for_response(crimson.net.FetchResponse {
+            url: "https://docs.example.org/index"
+            status: 200u16
+            content_type: "text/html"
+            body: []
+            error: .None
+            csp_header: "frame-src 'none'; worker-src 'none'"
+        })
+        let jar = crimson.net.CookieJar.new()
+        let fonts = crimson.font.FontSet.empty()
+        let page = crimson.engine.Page.load_html(ctx.page_url, """
+            <iframe src="/blocked"></iframe>
+            <script>
+                const w = new Worker('/blocked.js');
+                w.onerror = () => console.log('denied');
+            </script>
+        """, [], 320.0, 200.0)
+        let _ = dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert page.console_logs.len() == 1u64 && page.console_logs[0u64] == "denied"
+        assert page.contexts_json().contains("blocked")
+        assert !dispatch_contexts(mut page, ctx, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "context dispatch refuses executable plain text and reports opaque owner rejection without I/O" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(context_route("/plain", "text/plain", "<script>parent.postMessage('unsafe','*')</script>", "", ""))
+        let fonts = crimson.font.FontSet.empty()
+        let jar = crimson.net.CookieJar.new()
+        let policy = crimson.net.SecurityContext.new("https://docs.example.org/")
+        let page = crimson.engine.Page.load_html(policy.page_url, """
+           <iframe src="/plain"></iframe>
+           <script>window.onmessage = e => console.log(e.data);</script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert page.console_logs.is_empty() && page.contexts_json().contains("blocked")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let opaque = crimson.engine.Page.load_html("about:blank", "<iframe src='https://docs.example.org/plain'></iframe>", [], 320.0, 200.0)
+        assert dispatch_contexts(mut opaque, crimson.net.SecurityContext.empty("about:blank"), mut jar, fonts)
+        assert opaque.contexts_json().contains("blocked")
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "context dispatch uses child worker-src with child-src fallback and preserves root policy for srcdoc" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let child = """
+            <script>
+                const w = new Worker('/work.js');
+                w.onmessage = e => parent.postMessage(e.data, '*');
+            </script>
+        """
+        http.ClientStubCtrl.add_route(context_route("/worker-src", "text/html", child, "script-src 'unsafe-inline'; child-src 'none'; worker-src 'self'", ""))
+        http.ClientStubCtrl.add_route(context_route("/fallback", "text/html", child, "script-src 'unsafe-inline'; child-src 'self'", ""))
+        http.ClientStubCtrl.add_route(context_route("/work.js", "text/javascript", "postMessage('worker-ok');", "", ""))
+        let fonts = crimson.font.FontSet.empty()
+        let jar = crimson.net.CookieJar.new()
+        let policy = crimson.net.SecurityContext.for_child("https://docs.example.org", "worker-src 'none'")
+        let page = crimson.engine.Page.load_html(policy.page_url, """
+            <iframe src="https://embed.example.org/worker-src"></iframe>
+            <iframe src="https://embed.example.org/fallback"></iframe>
+            <iframe srcdoc="<script>const w = new Worker('/blocked.js');</script>"></iframe>
+            <script>window.onmessage = e => console.log(e.origin, e.data);</script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert page.console_logs.len() == 2u64
+        assert page.console_logs[0u64] == "https://embed.example.org worker-ok"
+        assert page.console_logs[1u64] == "https://embed.example.org worker-ok"
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "context dispatch defers over-budget scripts to the next batch without losing order" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let child = ""
+        for i in 0u64..9u64 {
+            child.push("<script src='/part$i.js'></script>")
+            http.ClientStubCtrl.add_route(context_route("/part$i.js", "text/javascript", "parent.postMessage($i, '*');", "", ""))
+        }
+        http.ClientStubCtrl.add_route(context_route("/bundle", "text/html", child, "script-src 'self'", ""))
+        let fonts = crimson.font.FontSet.empty()
+        let jar = crimson.net.CookieJar.new()
+        let policy = crimson.net.SecurityContext.new("https://docs.example.org/")
+        let page = crimson.engine.Page.load_html(policy.page_url, """
+            <iframe src="/bundle"></iframe><script>window.onmessage = e => console.log(e.data);</script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 9u64 && page.console_logs.is_empty()
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 10u64
+        assert page.console_logs.len() == 9u64
+        for i in 0u64..9u64 { assert page.console_logs[i] == "$i" }
+        assert !dispatch_contexts(mut page, policy, mut jar, fonts)
+    }
+}
+
+priv fn context_redirect(path: str, location: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    let _ = try { headers.append("Location", location)? }
+    http.StubRoute {
+        method: .Some(http.Method.Get)
+        matcher: http.StubMatch.Exact { path: path.clone() }
+        reply: http.StubReply.Ok { status: 302u16, headers: move headers, body: [] }
+    }
+}
+
+test "context dispatch checks nested origin and path CSP before each redirect request" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(context_route("/first", "text/html", "<iframe src='/bounce'></iframe>", "", ""))
+        http.ClientStubCtrl.add_route(context_route("/second", "text/html", "<iframe src='/allowed/start'></iframe>", "frame-src https://embed.example.org/allowed/", ""))
+        http.ClientStubCtrl.add_route(context_redirect("/bounce", "https://foreign.example.org/end"))
+        http.ClientStubCtrl.add_route(context_redirect("/allowed/start", "https://embed.example.org/outside"))
+        let fonts = crimson.font.FontSet.empty()
+        let jar = crimson.net.CookieJar.new()
+        let policy = crimson.net.SecurityContext.new("https://docs.example.org/")
+        let page = crimson.engine.Page.load_html(policy.page_url, """
+            <iframe src="https://embed.example.org/first"></iframe>
+            <iframe src="https://embed.example.org/second"></iframe>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 2u64
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert http.ClientStubCtrl.request_count() == 4u64
+        assert page.contexts_json().contains("blocked")
+        assert !dispatch_contexts(mut page, policy, mut jar, fonts)
+    }
+}
+
+test "context dispatch skips a request revoked by a preceding response in the same batch" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.add_route(context_route("/first", "text/html", "<script>parent.postMessage('ready', '*');</script>", "", ""))
+        let fonts = crimson.font.FontSet.empty()
+        let jar = crimson.net.CookieJar.new()
+        let policy = crimson.net.SecurityContext.new("https://docs.example.org/")
+        let page = crimson.engine.Page.load_html(policy.page_url, """
+            <iframe src="/first"></iframe><iframe id="remove" src="/stale"></iframe>
+            <script>onmessage = () => { document.getElementById('remove').srcdoc = '<title>replaced</title>'; };</script>
+        """, [], 320.0, 200.0)
+        assert dispatch_contexts(mut page, policy, mut jar, fonts)
+        assert page.contexts_json().contains("replaced")
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert !dispatch_contexts(mut page, policy, mut jar, fonts)
+    }
+}

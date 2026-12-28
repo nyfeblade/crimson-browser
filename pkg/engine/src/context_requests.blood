@@ -1,0 +1,184 @@
+/// Single-use host request handles. The host applies its CSP, redirect and
+/// response policies before returning either a body or a rejection.
+namespace crimson.engine
+
+@derive(Copy, Eq, Show)
+pub enum ContextRequestKind {
+    Frame
+    FrameScript
+    Worker
+}
+
+@derive(Eq, Show)
+pub struct ContextRequest {
+    pub id: u64
+    pub url: str
+    pub kind: ContextRequestKind
+    pub origin: str
+    pub csp_header: str = ""
+    pub uses_root_policy: bool = true
+    pub ancestors: Vec<str> = []
+}
+
+// A srcdoc or about:blank inherits its creator's policy. A network document
+// receives its own response policy, even when its origin matches the root.
+priv fn make_context_request(
+    tree: BrowsingContexts
+    owner: FrameId
+    id: u64
+    kind: ContextRequestKind
+    url: str
+) -> ContextRequest {
+    let request = ContextRequest { id, kind, url: url.clone(), origin: tree.origin(owner) ?? "null" }
+    let current = owner
+    while current.raw != 0u64 {
+        let .Some(i) = frame_index(tree, current) else { break }
+        let slot = tree.frames[i]
+        if current == owner { request.csp_header = slot.csp.clone() }
+        request.ancestors.push(slot.origin.clone())
+        if current != FrameId.root() && !slot.url.starts_with("about:") {
+            request.uses_root_policy = false
+        }
+        current = slot.parent
+    }
+    request
+}
+
+priv fn nested_frame_allowed(tree: BrowsingContexts, parent: FrameId, url: str) -> bool {
+    if parent == FrameId.root() { return true }
+    let .Some(parsed) = frame_http_url(url) else { return false }
+    let .Some(origin) = tree.origin(parent) else { return false }
+    let .Some(i) = frame_index(tree, parent) else { return false }
+    parsed.origin() == origin && frame_policy_allows(tree.frames[i], .FrameSrc, url, "")
+}
+
+/// Discover HTTP(S) documents and classic worker scripts once. A nested
+/// document without its own host policy may request only same-origin frames.
+pub fn Page.take_context_requests(mut page: Page) -> Vec<ContextRequest> {
+    page.take_context_request_batch(FRAME_COUNT_LIMIT * (1u64 + MAX_EXTERNAL_SCRIPTS) + MAX_DEDICATED_WORKERS)
+}
+
+/// Leave unissued work queued when a host turn reaches its request budget.
+pub fn Page.take_context_request_batch(mut page: Page, limit: u64) -> Vec<ContextRequest> {
+    let requests: Vec<ContextRequest> = []
+    for i in 1u64..page.realms.tree.frames.len() {
+        if requests.len() >= limit { return requests }
+        if page.realms.tree.frames[i].state != .Pending || page.realms.tree.frames[i].request_id != 0u64 { continue }
+        let parent = page.realms.tree.frames[i].parent
+        let url = page.realms.tree.frames[i].url.clone()
+        if !nested_frame_allowed(page.realms.tree, parent, url) {
+            page.realms.tree.frames[i].state = .Blocked
+            continue
+        }
+        let id = page.realms.next_request
+        page.realms.next_request += 1u64
+        page.realms.tree.frames[i].request_id = id
+        requests.push(make_context_request(page.realms.tree, parent, id, .Frame, url))
+    }
+    frame_script_requests(mut page.realms, mut requests, limit)
+    for i in 0u64..page.realms.workers.len() {
+        if requests.len() >= limit { return requests }
+        let w = page.realms.workers[i]
+        if w.stopped || !w.failure.is_empty() || w.request_id != 0u64 || !w.sessions.is_empty() { continue }
+        let id = page.realms.next_request
+        page.realms.next_request += 1u64
+        requests.push(make_context_request(page.realms.tree, w.owner, id, .Worker, w.url))
+        page.realms.workers[i].request_id = id
+    }
+    requests
+}
+
+/// An earlier response in this same host batch can replace a later owner.
+pub fn Page.context_request_pending(page: Page, id: u64) -> bool {
+    if id == 0u64 { return false }
+    for slot in page.realms.tree.frames {
+        if slot.request_id == id && slot.state == .Pending { return true }
+        for script in slot.scripts {
+            if script.request_id == id && !script.done { return true }
+        }
+    }
+    for worker in page.realms.workers {
+        if worker.request_id == id && !worker.stopped { return true }
+    }
+    false
+}
+
+priv fn complete_context_request(
+    mut rt: RealmRuntime
+    id: u64
+    final_url: str
+    body: str
+    csp_header: str
+    rejected: bool
+) -> bool {
+    if id == 0u64 { return false }
+    for i in 1u64..rt.tree.frames.len() {
+        if rt.tree.frames[i].request_id != id || rt.tree.frames[i].state != .Pending { continue }
+        rt.tree.frames[i].request_id = 0u64
+        let slot = rt.tree.frames[i]
+        let load = FrameLoad { id: slot.id, parent: slot.parent, url: slot.url.clone() }
+        if rejected { return rt.tree.reject_load(load) }
+        if !nested_frame_allowed(rt.tree, load.parent, final_url)
+            || !accept_frame_policy(mut rt.tree, i, final_url, csp_header)
+            || !rt.tree.commit_load(load, final_url, body) {
+            let _ = rt.tree.reject_load(load)
+            return false
+        }
+        rt.dirty = true
+        return true
+    }
+    if !csp_header.is_empty() { return false }
+    if finish_frame_script(mut rt, id, final_url, body, rejected) is .Some(done) { return done }
+    for i in 0u64..rt.workers.len() {
+        if rt.workers[i].request_id != id || rt.workers[i].stopped { continue }
+        rt.workers[i].request_id = 0u64
+        if rejected || body.len() > FRAME_DOCUMENT_LIMIT || !valid_worker_url(rt, rt.workers[i].owner, final_url) {
+            rt.workers[i].failure = if rejected {
+                "Worker script request rejected"
+            } else if body.len() > FRAME_DOCUMENT_LIMIT {
+                "Worker script exceeds size limit"
+            } else { "Worker redirect blocked by security policy" }
+            return rejected
+        }
+        rt.workers[i].url = final_url.clone()
+        let sess = crimson.js.JsSession.new_dedicated_worker(final_url)
+        let result = sess.eval(body)
+        if result.error is .Some(message) {
+            rt.workers[i].failure = worker_error(message)
+            return false
+        }
+        rt.workers[i].sessions.push(move sess)
+        return true
+    }
+    false
+}
+
+pub fn Page.resolve_context_request(mut page: Page, id: u64, final_url: str, body: str, fonts: crimson.font.FontSet) -> bool {
+    let accepted = complete_context_request(mut page.realms, id, final_url, body, "", false)
+    let _ = page.pump_contexts(fonts)
+    accepted
+}
+
+pub fn Page.reject_context_request(mut page: Page, id: u64, fonts: crimson.font.FontSet) -> bool {
+    let rejected = complete_context_request(mut page.realms, id, "", "", "", true)
+    let _ = page.pump_contexts(fonts)
+    rejected
+}
+
+/// Resolve an HTTP document with its final response Content-Security-Policy.
+pub fn Page.resolve_frame_response(
+    mut page: Page
+    id: u64
+    final_url: str
+    html: str
+    csp_header: str
+    fonts: crimson.font.FontSet
+) -> bool {
+    let pending = for slot in page.realms.tree.frames {
+        if id != 0u64 && slot.request_id == id && slot.state == .Pending { break true }
+    } else { false }
+    if !pending { return false }
+    let accepted = complete_context_request(mut page.realms, id, final_url, html, csp_header, false)
+    let _ = page.pump_contexts(fonts)
+    accepted
+}

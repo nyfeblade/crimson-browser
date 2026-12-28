@@ -25,16 +25,23 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 return proxy_get(mut vm, id, k, receiver, depth + 1u64)
             }
             if !k.is_sym {
+                if vm.heap.objects[oi].obj_kind == OBJ_COMPUTED_STYLE {
+                    return read_computed_property(mut vm, id, k.name)
+                }
+                if id == vm.doc_oid && k.name == "styleSheets" && vm.style_surface.enabled {
+                    return live_stylesheet_list(mut vm)
+                }
                 if id == vm.doc_oid && k.name == "title" {
                     return vm.heap.intern_str(vm.doc_title.clone())
                 }
+                if id == vm.doc_oid && k.name == "head" && vm.style_surface.enabled {
+                    return document_element_by_tag(mut vm, "head")
+                }
                 if id == vm.doc_oid && k.name == "body" {
-                    let _ = dom_ensure_node(mut vm, "body", "body", "body", .AttachedExisting)
-                    return .Obj { id: dom_make_element_handle(mut vm, "body") }
+                    return document_element_by_tag(mut vm, "body")
                 }
                 if id == vm.doc_oid && k.name == "documentElement" {
-                    let _ = dom_ensure_node(mut vm, "html", "html", "html", .AttachedExisting)
-                    return .Obj { id: dom_make_element_handle(mut vm, "html") }
+                    return document_element_by_tag(mut vm, "html")
                 }
                 if id == vm.doc_oid && k.name == "location" {
                     return .Obj { id: vm.location_oid }
@@ -78,6 +85,12 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 }
                 let has_dom = dkind == 1u8 || !dom_id.is_empty()
                 if has_dom && dkind != 2u8 && dkind != 3u8 && dkind != 4u8 {
+                    if k.name == "sheet" && vm.style_surface.enabled {
+                        return element_stylesheet(mut vm, dom_id)
+                    }
+                    if k.name == "contentWindow" && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "iframe" {
+                        if realm_content_window(vm, dom_id) is .Some(proxy) { return proxy }
+                    }
                     if k.name == "classList" {
                         return vm_get_dom_proxy(mut vm, id, "__classList", 2u8)
                     }
@@ -108,11 +121,22 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                             return vm.heap.intern_str(ascii_upper_str(t))
                         }
                     }
+                    if (k.name == "async" || k.name == "defer" || k.name == "onload" || k.name == "onerror")
+                        && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "script" {
+                        if k.name == "onload" { return script_get_handler(vm, dom_id, "load") }
+                        if k.name == "onerror" { return script_get_handler(vm, dom_id, "error") }
+                        return .Bool { v: script_flag(vm, dom_id, k.name) }
+                    }
                     if k.name == "type" && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "script" {
                         let kind = vm_dom_get_attr(vm, dom_id, "type") ?? ""
                         return vm.heap.intern_str(kind)
                     }
-                    if k.name == "src" && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "script" {
+                    if k.name == "srcdoc" && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "iframe" {
+                        let html = vm_dom_get_attr(vm, dom_id, "srcdoc") ?? ""
+                        return vm.heap.intern_str(html)
+                    }
+                    if k.name == "src" && (crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "script"
+                        || crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "iframe") {
                         if vm_dom_get_attr(vm, dom_id, "src") is .Some(raw) {
                             let resolved = resolve_url_against_location(vm, raw)
                             return vm.heap.intern_str(resolved)
@@ -362,8 +386,20 @@ priv fn vm_set_property(
     if vm.heap.objects[idx].obj_kind == OBJ_PROXY {
         return proxy_set(mut vm, id, k, val, receiver, depth + 1u64)
     }
-    if !k.is_sym && (k.name == "src" || k.name == "type") && vm.heap.objects[idx].dom_kind == 1u8
-        && crimson.core.ascii_lower(vm.heap.objects[idx].dom_tag) == "script" {
+    if !k.is_sym && (k.name == "async" || k.name == "defer" || k.name == "onload" || k.name == "onerror")
+        && vm.heap.objects[idx].dom_kind == 1u8 && crimson.core.ascii_lower(vm.heap.objects[idx].dom_tag) == "script" {
+        let key = vm.heap.objects[idx].dom_id.clone()
+        if k.name == "onload" || k.name == "onerror" {
+            script_set_handler(mut vm, key, if k.name == "onload" { "load" } else { "error" }, val)
+        } else {
+            let enabled = vm.heap.is_truthy(val)
+            script_set_flag(mut vm, key, k.name, enabled)
+        }
+        return true
+    }
+    if !k.is_sym && vm.heap.objects[idx].dom_kind == 1u8
+        && (((k.name == "src" || k.name == "type") && crimson.core.ascii_lower(vm.heap.objects[idx].dom_tag) == "script")
+            || ((k.name == "src" || k.name == "srcdoc") && crimson.core.ascii_lower(vm.heap.objects[idx].dom_tag) == "iframe")) {
         let key = vm.heap.objects[idx].dom_id.clone()
         let saved = vm.temp_roots.len()
         vm.temp_roots.push(receiver)
@@ -372,7 +408,7 @@ priv fn vm_set_property(
         if vm.has_exception { return false }
         let previous = vm_dom_get_attr(vm, key, k.name)
         vm_dom_set_attr(mut vm, key, k.name, raw)
-        // An attached script emits a live mutation. Detached scripts send their
+        // An attached element emits a live mutation. Detached elements send their
         // attributes with CreateElement when their subtree is first appended.
         if dom_find_node_idx(vm, key) is .Some(ni) && vm.dom_nodes[ni].attached {
             vm.mutations.push(.SetAttrById { element_id: key.clone(), name: k.name.clone(), value: raw })
@@ -794,6 +830,10 @@ priv fn vm_set_obj_prop_dom_hook(mut vm: Vm, id: crimson.core.ObjId, key: str, v
     if id.is_none() || id.index() >= vm.heap.objects.len() { return }
     let idx = id.index()
     let dkind = vm.heap.objects[idx].dom_kind
+    if id == vm.doc_oid && key == "adoptedStyleSheets" && vm.style_surface.enabled {
+        adopt_style_sheets(mut vm, val)
+        return
+    }
     if dkind == 3u8 {
         let css_prop = camel_to_kebab(key)
         let val_s = vm.heap.val_to_string(val)

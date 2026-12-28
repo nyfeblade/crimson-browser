@@ -1,0 +1,272 @@
+/// Window and worker ports are local to a Page. Only serialized values cross
+/// this boundary. Each document and worker has a separate heap and event queue.
+namespace crimson.engine
+
+priv struct RealmRuntime {
+    priv tree: BrowsingContexts = BrowsingContexts {}
+    priv workers: Vec<DedicatedWorker> = []
+    priv layouts: Vec<ChildLayout> = []
+    priv focused: FrameId = FrameId {}
+    priv next_request: u64 = 1u64
+    priv dirty: bool = false
+}
+
+priv fn realm_children(tree: BrowsingContexts, parent: FrameId, doc: crimson.dom.Document) -> Vec<crimson.js.ChildWindow> {
+    let children: Vec<crimson.js.ChildWindow> = []
+    if tree.frames.len() <= 1u64 { return children }
+    for owner in doc.find_all_tag("iframe") {
+        let .Some(child) = tree.child_for(parent, owner) else { continue }
+        children.push(crimson.js.ChildWindow {
+            id: child.raw
+            element: node_js_key(doc, owner)
+            name: doc.get_attr(owner, "name") ?? ""
+        })
+    }
+    children
+}
+
+priv fn start_window_runtime(
+    doc: crimson.dom.Document
+    url: str
+    title: str
+    mut sess: crimson.js.JsSession
+) -> RealmRuntime {
+    let tree = new_context_tree(doc, url, title)
+    let children = realm_children(tree, FrameId.root(), doc)
+    sess.init_window_realm(1u64, 1u64, tree.frames[0u64].origin, children)
+    let dirty = tree.len() > 1u64
+    RealmRuntime { tree: move tree, dirty }
+}
+
+// A session is stored in a zero-or-one element vector so the VM is allocated
+// only when a script actually runs. Taking the DOM out keeps its references
+// local while the VM and the child document both process mutations.
+priv fn apply_child_result(mut slot: FrameSlot, mut doc: crimson.dom.Document, result: crimson.js.EvalResult) -> bool {
+    let scripts = ScriptQueue {}
+    let title = apply_js_mutations(mut doc, mut scripts, mut slot.sessions[0u64], slot.title.clone(), result.mutations)
+    slot.title = move title
+    let shadow = sync_js_shadow_updates(mut doc, mut slot.sessions[0u64])
+    if shadow || !result.mutations.is_empty() {
+        seed_js_dom_snapshot(doc, slot.title, mut slot.sessions[0u64])
+        return true
+    }
+    false
+}
+
+priv fn ensure_child_session(mut tree: BrowsingContexts, i: u64, doc: crimson.dom.Document) {
+    if !tree.frames[i].sessions.is_empty() { return }
+    let id = tree.frames[i].id
+    let children = realm_children(tree, id, doc)
+    let sess = crimson.js.JsSession.new()
+    sess.set_location(tree.frames[i].url)
+    seed_js_dom_snapshot(doc, tree.frames[i].title, mut sess)
+    sess.init_window_realm(id.raw, tree.frames[i].parent.raw, tree.frames[i].origin, children)
+    tree.frames[i].sessions.push(move sess)
+}
+
+priv fn unstarted_window(tree: BrowsingContexts) -> bool {
+    for i in 1u64..tree.frames.len() {
+        if tree.frames[i].state == .Active && !tree.frames[i].started && !frame_scripts_waiting(tree.frames[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn start_child_windows(mut tree: BrowsingContexts) {
+    for i in 1u64..tree.frames.len() {
+        if tree.frames[i].started || tree.frames[i].state != .Active { continue }
+        if tree.frames[i].restrict_scripts || tree.frames[i].block_script_policy {
+            tree.frames[i].started = true
+            continue
+        }
+        let doc = match move std.mem.replace(mut tree.frames[i].document, .None) {
+            .Some(d) => move d
+            .None => { continue }
+        }
+        plan_child_scripts(mut tree.frames[i], doc)
+        if frame_scripts_waiting(tree.frames[i]) {
+            tree.frames[i].document = .Some(move doc)
+            continue
+        }
+        tree.frames[i].started = true
+        let urls: Vec<str> = []
+        for item in tree.frames[i].scripts { urls.push(item.url.clone()) }
+        let steps = script_schedule(doc, urls)
+        if !steps.is_empty() {
+            ensure_child_session(mut tree, i, doc)
+            for step in steps {
+                if !doc.is_valid(step.node) || !executable_script(doc, step.node) { continue }
+                let code = if step.slot is .Some(j) {
+                    if j >= tree.frames[i].scripts.len() { continue }
+                    tree.frames[i].scripts[j].body.clone()
+                } else {
+                    let nonce = doc.get_attr(step.node, "nonce") ?? ""
+                    if !frame_script_allowed(tree.frames[i], "", nonce) { continue }
+                    doc.text_content(step.node)
+                }
+                if code.trim().is_empty() { continue }
+                let res = if step.is_module {
+                    let srcs: Vec<crimson.js.ModuleSource> = [crimson.js.ModuleSource { specifier: "/inline.js", source: code.clone() }]
+                    tree.frames[i].sessions[0u64].eval_module_graph(srcs, "/inline.js")
+                } else {
+                    tree.frames[i].sessions[0u64].eval(code)
+                }
+                if apply_child_result(mut tree.frames[i], mut doc, res) {
+                    reconcile_child(mut tree, i, doc)
+                }
+            }
+        }
+        tree.frames[i].scripts.clear()
+        tree.frames[i].document = .Some(move doc)
+    }
+}
+
+priv fn deliver_to_window(
+    mut page: Page
+    mut rt: RealmRuntime
+    target: FrameId
+    worker: u64
+    source: u64
+    origin: str
+    payload: str
+    failed: bool
+) -> bool {
+    if target == FrameId.root() {
+        let res = page.js_session.deliver_realm_event(worker, source, origin, payload, failed)
+        let mutations = !res.mutations.is_empty()
+        let changed = apply_eval_result_to_page(mut page, move res)
+        if mutations { reconcile_root(mut rt, page.doc, mut page.js_session) }
+        return changed
+    }
+    let .Some(i) = frame_index(rt.tree, target) else { return false }
+    if rt.tree.frames[i].sessions.is_empty() { return false }
+    let res = rt.tree.frames[i].sessions[0u64].deliver_realm_event(worker, source, origin, payload, failed)
+    let doc = match move std.mem.replace(mut rt.tree.frames[i].document, .None) {
+        .Some(d) => move d
+        .None => { return false }
+    }
+    let changed = apply_child_result(mut rt.tree.frames[i], mut doc, res)
+    if changed {
+        reconcile_child(mut rt.tree, i, doc)
+        rt.dirty = true
+    }
+    rt.tree.frames[i].document = .Some(move doc)
+    false
+}
+
+priv fn route_tasks(mut rt: RealmRuntime, owner: FrameId, base: str, tasks: Vec<crimson.js.RealmTask>) {
+    for task in tasks {
+        match task {
+            .WindowPost { target, expected, payload } => {
+                let _ = rt.tree.post_message(owner, FrameId { raw: target }, payload, expected)
+            }
+            .StartWorker { worker, url } => start_worker(mut rt, owner, worker, base, url)
+            .WorkerPost { worker, payload } => send_to_worker(mut rt, owner, worker, payload)
+            .StopWorker { worker } => stop_worker(mut rt, owner, worker)
+        }
+    }
+}
+
+priv fn collect_window_tasks(mut page: Page, mut rt: RealmRuntime) {
+    if page.js_session.has_realm_tasks() {
+        let tasks = page.js_session.take_realm_tasks()
+        route_tasks(mut rt, FrameId.root(), page.doc.base_url, tasks)
+    }
+    for i in 1u64..rt.tree.frames.len() {
+        if rt.tree.frames[i].sessions.is_empty() || !rt.tree.frames[i].sessions[0u64].has_realm_tasks() { continue }
+        let id = rt.tree.frames[i].id
+        let base = if rt.tree.frames[i].document is .Some(doc) { doc.base_url.clone() } else { continue }
+        let tasks = rt.tree.frames[i].sessions[0u64].take_realm_tasks()
+        route_tasks(mut rt, id, base, tasks)
+    }
+}
+
+priv fn has_window_tasks(page: Page, rt: RealmRuntime) -> bool {
+    if page.js_session.has_realm_tasks() { return true }
+    for slot in rt.tree.frames {
+        if !slot.sessions.is_empty() && slot.sessions[0u64].has_realm_tasks() { return true }
+    }
+    false
+}
+
+/// Process a bounded number of asynchronous message turns. Calling again
+/// continues a ping-pong exchange. A quiescent page performs no VM work.
+pub fn Page.pump_contexts(mut page: Page, fonts: crimson.font.FontSet) -> bool {
+    if !page.realms.dirty && !has_window_tasks(page, page.realms) && !has_worker_tasks(page.realms) { return false }
+    let rt = std.mem.replace(mut page.realms, RealmRuntime {})
+    let changed = false
+    for _round in 0u64..8u64 {
+        if rt.dirty {
+            start_child_windows(mut rt.tree)
+            revoke_dead_workers(mut rt)
+        }
+        collect_window_tasks(mut page, mut rt)
+        if !rt.tree.messages.is_empty() {
+            for i in 0u64..rt.tree.frames.len() {
+                let target = rt.tree.frames[i].id
+                let incoming = rt.tree.take_messages(target)
+                for msg in incoming {
+                    if deliver_to_window(mut page, mut rt, target, 0u64, msg.source.raw, msg.origin, msg.data, false) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if rt.dirty { revoke_dead_workers(mut rt) }
+        if pump_workers(mut page, mut rt) { changed = true }
+        if !has_window_tasks(page, rt) && !has_worker_tasks(rt) && !unstarted_window(rt.tree) { break }
+    }
+    if changed {
+        rt.tree.frames[0u64].title = page.title.clone()
+        relayout_after_dom_change(mut page, fonts)
+        rt.dirty = rt.tree.len() > 1u64
+    }
+    page.realms = move rt
+    if page.realms.dirty {
+        refresh_child_windows(mut page, fonts)
+        page.realms.dirty = unstarted_window(page.realms.tree)
+        changed = true
+    }
+    changed
+}
+
+/// Diagnostics for the live frame tree, including committed host documents.
+pub fn Page.contexts_json(page: Page) -> str {
+    frame_json(page.realms.tree, page.title)
+}
+
+pub fn Page.has_context_timers(page: Page) -> bool {
+    for child in page.realms.tree.frames {
+        if !child.sessions.is_empty() && child.sessions[0u64].pending_timer_count() != 0u64 { return true }
+    }
+    for worker in page.realms.workers {
+        if !worker.sessions.is_empty() && worker.sessions[0u64].pending_timer_count() != 0u64 { return true }
+    }
+    false
+}
+
+/// Advance child and dedicated-worker clocks on the same timeline as the host.
+pub fn Page.tick_context_timers(mut page: Page, now_ms: u64, fonts: crimson.font.FontSet) -> bool {
+    for i in 1u64..page.realms.tree.frames.len() {
+        if page.realms.tree.frames[i].sessions.is_empty() { continue }
+        if page.realms.tree.frames[i].sessions[0u64].pending_timer_count() == 0u64 { continue }
+        let res = page.realms.tree.frames[i].sessions[0u64].tick_timers(now_ms)
+        let doc = match move std.mem.replace(mut page.realms.tree.frames[i].document, .None) {
+            .Some(d) => move d
+            .None => { continue }
+        }
+        if apply_child_result(mut page.realms.tree.frames[i], mut doc, res) {
+            reconcile_child(mut page.realms.tree, i, doc)
+            page.realms.dirty = true
+        }
+        page.realms.tree.frames[i].document = .Some(move doc)
+    }
+    for i in 0u64..page.realms.workers.len() {
+        if page.realms.workers[i].sessions.is_empty() { continue }
+        if page.realms.workers[i].sessions[0u64].pending_timer_count() == 0u64 { continue }
+        let res = page.realms.workers[i].sessions[0u64].tick_timers(now_ms)
+        if res.error is .Some(message) { page.realms.workers[i].failure = worker_error(message) }
+    }
+    page.pump_contexts(fonts)
+}

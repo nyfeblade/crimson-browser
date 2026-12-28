@@ -1,0 +1,121 @@
+/// Dedicated classic workers run cooperatively, each in a persistent JS VM.
+/// A creator's local port number is meaningful only with its owning FrameId.
+namespace crimson.engine
+
+priv const MAX_DEDICATED_WORKERS: u64 = 8u64
+
+priv struct DedicatedWorker {
+    priv owner: FrameId
+    priv port: u64
+    priv url: str
+    priv request_id: u64 = 0u64
+    priv failure: str = ""
+    priv stopped: bool = false
+    priv sessions: Vec<crimson.js.JsSession> = []
+    priv inbox: Vec<str> = []
+    priv bytes: u64 = 0u64
+}
+
+priv fn worker_error(message: str) -> str {
+    if message.is_empty() || message.len() > FRAME_MESSAGE_LIMIT { return "Worker execution failed" }
+    message.clone()
+}
+
+priv fn valid_worker_url(rt: RealmRuntime, owner: FrameId, url: str) -> bool {
+    let .Some(parsed) = frame_http_url(url) else { return false }
+    let .Some(origin) = rt.tree.origin(owner) else { return false }
+    let .Some(index) = frame_index(rt.tree, owner) else { return false }
+    parsed.origin() == origin && !rt.tree.frames[index].restrict_scripts
+        && frame_policy_allows(rt.tree.frames[index], .WorkerSrc, url, "")
+}
+
+priv fn start_worker(mut rt: RealmRuntime, owner: FrameId, port: u64, base: str, path: str) {
+    let url = frame_resolve(base, path) ?? ""
+    let failure = if !valid_worker_url(rt, owner, url) { "Worker URL blocked by security policy" } else { "" }
+    let worker = DedicatedWorker { owner, port, url: url.clone(), failure }
+    for i in 0u64..rt.workers.len() {
+        if rt.workers[i].stopped {
+            rt.workers[i] = move worker
+            return
+        }
+    }
+    if rt.workers.len() < MAX_DEDICATED_WORKERS {
+        rt.workers.push(move worker)
+    }
+}
+
+priv fn worker_index(rt: RealmRuntime, owner: FrameId, port: u64) -> Option<u64> {
+    for i in 0u64..rt.workers.len() {
+        let w = rt.workers[i]
+        if !w.stopped && w.owner == owner && w.port == port { return .Some(i) }
+    }
+    .None
+}
+
+priv fn send_to_worker(mut rt: RealmRuntime, owner: FrameId, port: u64, data: str) {
+    let .Some(i) = worker_index(rt, owner, port) else { return }
+    if !rt.workers[i].failure.is_empty() || rt.workers[i].inbox.len() >= FRAME_QUEUE_LIMIT { return }
+    if data.len() > FRAME_QUEUE_BYTES - rt.workers[i].bytes { return }
+    rt.workers[i].inbox.push(data.clone())
+    rt.workers[i].bytes += data.len()
+}
+
+priv fn stop_worker(mut rt: RealmRuntime, owner: FrameId, port: u64) {
+    let .Some(i) = worker_index(rt, owner, port) else { return }
+    rt.workers[i] = DedicatedWorker { owner, port, url: "", stopped: true }
+}
+
+priv fn has_worker_tasks(rt: RealmRuntime) -> bool {
+    for worker in rt.workers {
+        if worker.stopped { continue }
+        if !worker.failure.is_empty() { return true }
+        if !worker.sessions.is_empty() && (!worker.inbox.is_empty() || worker.sessions[0u64].has_realm_tasks()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pump_workers(mut page: Page, mut rt: RealmRuntime) -> bool {
+    let changed = false
+    for i in 0u64..rt.workers.len() {
+        if rt.workers[i].stopped { continue }
+        let owner = rt.workers[i].owner
+        let port = rt.workers[i].port
+        let url = rt.workers[i].url.clone()
+        if !rt.workers[i].failure.is_empty() {
+            let error = std.mem.replace(mut rt.workers[i].failure, "")
+            if deliver_to_window(mut page, mut rt, owner, port, 0u64, url, error, true) {
+                changed = true
+            }
+            if rt.workers[i].sessions.is_empty() {
+                stop_worker(mut rt, owner, port)
+                continue
+            }
+        }
+        if rt.workers[i].sessions.is_empty() { continue }
+        let inbox = std.mem.take(mut rt.workers[i].inbox)
+        rt.workers[i].bytes = 0u64
+        for payload in inbox {
+            let event = rt.workers[i].sessions[0u64].deliver_realm_event(0u64, 0u64, "", payload, false)
+            if event.error is .Some(message) {
+                if deliver_to_window(mut page, mut rt, owner, port, 0u64, url, worker_error(message), true) {
+                    changed = true
+                }
+            }
+        }
+        let replies = rt.workers[i].sessions[0u64].take_realm_tasks()
+        for reply in replies {
+            if reply is .StopWorker { .. } {
+                stop_worker(mut rt, owner, port)
+                break
+            }
+            if reply is .WorkerPost { payload, .. } {
+                if deliver_to_window(mut page, mut rt, owner, port, 0u64, "", payload, false) {
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}

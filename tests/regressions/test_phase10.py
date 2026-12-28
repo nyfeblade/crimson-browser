@@ -78,6 +78,79 @@ class Phase10(unittest.TestCase):
             </script>""")
         self.assertIn('\n        "cancelled"', tree)
 
+    def test_async_task_and_inserted_script_events(self):
+        (self.root / "async.js").write_text("trace += 'A';")
+        (self.root / "ok.js").write_text("trace += 'B';")
+        tree = self.run_page("""
+            <p id="out"></p><div id="wrap"></div>
+            <script async src="async.js"></script>
+            <script>
+              var trace = 'P', wrap = document.getElementById('wrap');
+              var good = document.createElement('script');
+              good.async = false;
+              good.onload = function() { trace += 'L'; };
+              good.src = 'ok.js'; wrap.appendChild(good);
+              var bad = document.createElement('script');
+              bad.async = false;
+              bad.addEventListener('error', function() {
+                document.getElementById('out').textContent = trace + 'E';
+              });
+              bad.src = 'missing.js'; wrap.appendChild(bad);
+            </script>""")
+        self.assertIn('"PABLE"', tree)
+
+    def test_import_graph_and_dynamic_module(self):
+        (self.root / "lib").mkdir()
+        (self.root / "lib/n.js").write_text("export const n = 29;")
+        (self.root / "lib/start.js").write_text("""
+            import { n } from './n.js';
+            document.getElementById('out').textContent = String(n + 1);
+        """)
+        tree = self.run_page("""
+            <p id="out"></p><div id="wrap"></div><script>
+            var added = document.createElement('script');
+            added.type = 'module'; added.src = 'lib/start.js';
+            added.onload = function() {
+                var p = document.getElementById('out'); p.textContent = p.textContent + '-done';
+            };
+            document.getElementById('wrap').appendChild(added);
+            </script>""")
+        self.assertIn('"30-done"', tree)
+
+    def test_parser_module_defers_and_resolves_local_import(self):
+        (self.root / "calc.js").write_text("export function twice(n) { return n * 2; }")
+        tree = self.run_page("""
+            <p id="out"></p><script type="module">
+            import { twice } from './calc.js';
+            document.getElementById('out').textContent = 'calc-' + twice(Number(document.getElementById('out').textContent));
+            </script><script>document.getElementById('out').textContent = '24';</script>""")
+        self.assertIn('"calc-48"', tree)
+
+    def test_nested_message_delivery_in_live_page(self):
+        tree = self.run_page("""
+            <p id="out"></p><iframe id="child" srcdoc="<script>
+              window.onmessage = function(e) { parent.postMessage(e.data + '-reply', '*'); };
+            </script>"></iframe>
+            <script>
+              window.onmessage = function(e) { document.getElementById('out').textContent = e.data; };
+              document.getElementById('child').contentWindow.postMessage('ping', '*');
+            </script>""")
+        self.assertIn('"ping-reply"', tree)
+
+    def test_cssom_drives_real_layout_observation(self):
+        tree = self.run_page("""
+            <style>#card { width: 40px; height: 20px }</style>
+            <div id="card"></div><p id="out"></p>
+            <script>
+              var item = document.getElementById('card');
+              new ResizeObserver(function(entries) {
+                document.getElementById('out').textContent =
+                  entries[0].contentRect.width + '/' + getComputedStyle(item).width;
+              }).observe(item);
+              document.styleSheets[0].insertRule('#card {width: 72px}', 1);
+            </script>""")
+        self.assertIn('"72/72px"', tree)
+
     def test_frames_distinguish_pending_children(self):
         result = json.loads(self.run_page("""
             <iframe srcdoc="&lt;title&gt;Nested&lt;/title&gt;&lt;iframe src='about:blank'&gt;&lt;/iframe&gt;"></iframe>

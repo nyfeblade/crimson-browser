@@ -9,9 +9,11 @@ pub struct Page {
     pub sheets: Vec<crimson.css.Stylesheet>
     pub styles: crimson.css.StyleTable
     pub layout: crimson.layout.LayoutTree
+    pub layout_revision: u64 = 0u64
     pub images: crimson.paint.ImageBank
     pub js_session: crimson.js.JsSession
     priv script_queue: ScriptQueue = ScriptQueue {}
+    priv realms: RealmRuntime = RealmRuntime {}
     pub scroll_y: f32
     pub viewport_w: f32
     pub viewport_h: f32
@@ -80,9 +82,10 @@ priv fn clone_subtree_into(src_doc: crimson.dom.Document, src_id: crimson.core.N
     }
 }
 
-priv fn apply_js_mutations(mut doc: crimson.dom.Document, mut scripts: ScriptQueue, move title: str, muts: Vec<crimson.js.DomMutation>) -> str {
+priv fn apply_js_mutations(mut doc: crimson.dom.Document, mut scripts: ScriptQueue, mut sess: crimson.js.JsSession, move title: str, muts: Vec<crimson.js.DomMutation>) -> str {
     let cur_title = title
-    let temps = Map.new<str, crimson.core.NodeId>()
+    if muts.is_empty() { return cur_title }
+    let temps = sess.bound_dom_handles()
     for m in muts {
         match m {
             .SetTitle { title: t } => {
@@ -96,6 +99,11 @@ priv fn apply_js_mutations(mut doc: crimson.dom.Document, mut scripts: ScriptQue
             .SetAttrById { element_id, name, value } => {
                 if resolve_dom_target_with_temps(doc, temps, element_id) is .Some(nid) {
                     doc.set_attr(nid, name, value)
+                }
+            }
+            .RemoveAttrById { element_id, name } => {
+                if resolve_dom_target_with_temps(doc, temps, element_id) is .Some(nid) {
+                    let _ = doc.remove_attribute(nid, name)
                 }
             }
             .SetHtmlById { element_id, html } => {
@@ -143,6 +151,7 @@ priv fn apply_js_mutations(mut doc: crimson.dom.Document, mut scripts: ScriptQue
                 let eid = doc.create_element(tag)
                 track_script(mut scripts, tag, eid)
                 temps.insert(temp_id.clone(), eid)
+                sess.bind_created_node(temp_id, eid)
             }
             .AppendChild { parent_id, child_id } => {
                 if resolve_dom_target_with_temps(doc, temps, parent_id) is .Some(pid) {
@@ -262,6 +271,7 @@ priv fn seed_js_dom_snapshot(doc: crimson.dom.Document, title: str, mut sess: cr
         if doc.nodes[i].kind is .Element {
             let nid = crimson.core.NodeId.from_index(i)
             let tag = doc.nodes[i].tag
+            if tag == "style" && !active_document_node(doc, nid) { continue }
             let id_opt = doc.get_attr(nid, "id")
             let is_ctrl = tag == "input" || tag == "textarea" || tag == "select"
             if id_opt is .Some(el_id) {
@@ -276,11 +286,11 @@ priv fn seed_js_dom_snapshot(doc: crimson.dom.Document, title: str, mut sess: cr
                     }
                 }
             }
-            if i < max_tree || tag == "canvas" || id_opt.is_some() {
-                let key = node_js_key(doc, nid)
+            if i < max_tree || tag == "canvas" || tag == "style" || tag == "script" || tag == "iframe" || id_opt.is_some() {
+                let key = sess.created_node_key(i) ?? node_js_key(doc, nid)
                 let pid = doc.nodes[i].parent
                 let pkey = if doc.is_valid(pid) && doc.nodes[pid.index()].kind is .Element {
-                    node_js_key(doc, pid)
+                    sess.created_node_key(pid.index()) ?? node_js_key(doc, pid)
                 } else {
                     ""
                 }
@@ -303,6 +313,7 @@ priv fn seed_js_dom_snapshot(doc: crimson.dom.Document, title: str, mut sess: cr
     }
     sess.seed_dom_snapshot(id_texts, id_values, id_classes)
     sess.seed_dom_tree(tree_nodes)
+    sess.sync_style_dom()
     sess.set_dom_value("document", "title", title)
 }
 
@@ -351,6 +362,7 @@ pub fn Page.from_document(
     let doc = move source.doc
     let scheduled = script_schedule(doc, source.scripts)
     let script_queue = ScriptQueue {}
+    if source.host_tasks { schedule_host_scripts(doc, mut script_queue) }
     let title = doc.title()
     if title.is_empty() { title = url.clone() }
 
@@ -358,6 +370,8 @@ pub fn Page.from_document(
     let js_session = crimson.js.JsSession.new()
     js_session.set_location(url)
     seed_js_dom_snapshot(doc, title, mut js_session)
+    let realms = start_window_runtime(doc, url, title, mut js_session)
+    js_session.init_style_surface(external_css, viewport_w, viewport_h)
     let console_logs: Vec<str> = []
     let js_errors: Vec<str> = []
     let canvas_batches: Vec<crimson.js.CanvasDrawBatch> = []
@@ -367,6 +381,7 @@ pub fn Page.from_document(
     let external_budget: u64 = 16777216u64
     for step in scheduled {
         if !doc.is_valid(step.node) || !executable_script(doc, step.node) { continue }
+        if source.host_tasks && late_script(doc, step.node) { continue }
         let is_mod = step.is_module
         let sc = if step.slot is .Some(index) {
             if index >= external_js.len() { continue }
@@ -398,21 +413,15 @@ pub fn Page.from_document(
         }
         for b in res.canvas_batches { canvas_batches.push(clone_canvas_batch(b)) }
         let had_muts = !res.mutations.is_empty()
-        title = apply_js_mutations(mut doc, mut script_queue, move title, res.mutations)
+        title = apply_js_mutations(mut doc, mut script_queue, mut js_session, move title, res.mutations)
         let had_shadow = sync_js_shadow_updates(mut doc, mut js_session)
-        if had_muts || had_shadow { seed_js_dom_snapshot(doc, title, mut js_session) }
+        if had_muts || had_shadow {
+            seed_js_dom_snapshot(doc, title, mut js_session)
+            reconcile_root(mut realms, doc, mut js_session)
+        }
     }
 
-    // Parse external + inline <style> stylesheets
-    let sheets: Vec<crimson.css.Stylesheet> = []
-    for css_txt in external_css {
-        sheets.push(crimson.css.parse_stylesheet(css_txt))
-    }
-    let inline_styles = doc.extract_style_sheets()
-    for css_txt in inline_styles {
-        sheets.push(crimson.css.parse_stylesheet(css_txt))
-    }
-
+    let sheets = js_session.take_style_sheets()
     let keyframes = collect_all_keyframes(sheets)
     let styles = crimson.css.compute_styles_vp(doc, sheets, viewport_w, viewport_h)
     let has_active_animations = crimson.css.style_table_has_active_animations(styles, keyframes)
@@ -424,7 +433,8 @@ pub fn Page.from_document(
         let _ = replay_canvas_batches(doc, canvas_batches, mut canvas_fonts, mut images)
     }
 
-    Page {
+    let page = Page {
+        realms: move realms
         url: url.clone()
         title
         doc: move doc
@@ -445,6 +455,9 @@ pub fn Page.from_document(
         keyframes: move keyframes
         has_active_animations
     }
+    let _ = deliver_layout_changes(mut page, fonts)
+    let _ = page.pump_contexts(fonts)
+    move page
 }
 
 /// Build a full laid-out `Page` from HTML source and optional external CSS stylesheets.
@@ -565,7 +578,7 @@ pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
     let n = page.layout.boxes.len()
     for i in 0..n {
         let bx = page.layout.boxes[i]
-        if !bx.is_canvas && !bx.img_src.is_empty() && !bx.img_src.starts_with("crimson-canvas:") && seen.lookup(bx.img_src).is_none() {
+        if !bx.is_canvas && !bx.img_src.is_empty() && !bx.img_src.starts_with("crimson-canvas:") && !bx.img_src.starts_with("crimson-frame:") && seen.lookup(bx.img_src).is_none() {
             seen.insert(bx.img_src.clone(), true)
             let fetch_raw = if page.doc.is_valid(bx.node) {
                 if page.doc.get_attr(bx.node, "srcset") is .Some(ss) {
@@ -605,8 +618,11 @@ pub fn Page.add_svg_image(mut page: Page, raw_src: str, svg_bytes: [u8]) -> bool
     let n = page.layout.boxes.len()
     for i in 0..n {
         let b = page.layout.boxes[i]
-        if b.img_src == raw_src || b.bg_img_src == raw_src {
-            let r = if b.img_src == raw_src { b.content_rect } else { b.border_rect }
+        if b.bg_img_src == raw_src && b.img_src != raw_src {
+            return page.images.add_svg_background(raw_src, svg_bytes, b.border_rect, b.style.bg_size, b.style.color)
+        }
+        if b.img_src == raw_src {
+            let r = b.content_rect
             let bw = crimson.core.max_f32(16.0, r.w * 2.0).to_u32()
             let bh = crimson.core.max_f32(16.0, r.h * 2.0).to_u32()
             tw = if bw > 1024u32 { 1024u32 } else { bw }
@@ -622,11 +638,15 @@ pub fn Page.resize_with_fonts(mut page: Page, w: f32, h: f32, fonts: crimson.fon
     if w < 32.0 || h < 32.0 { return }
     page.viewport_w = w
     page.viewport_h = h
+    page.js_session.update_style_viewport(w, h)
     page.styles = crimson.css.compute_styles_vp(page.doc, page.sheets, w, h)
+    page.layout_revision += 1u64
     page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, w, h)
     rasterize_inline_svgs(page.layout, mut page.images)
+    refresh_child_windows(mut page, fonts)
     let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
     page.scroll_y = crimson.core.clamp_f32(page.scroll_y, 0.0, max_scroll)
+    let _ = deliver_layout_changes(mut page, fonts)
 }
 
 pub fn Page.resize(mut page: Page, w: f32, h: f32) {
@@ -635,8 +655,13 @@ pub fn Page.resize(mut page: Page, w: f32, h: f32) {
 }
 
 pub fn Page.scroll_by(mut page: Page, dy: f32) {
+    page.scroll_by_with_fonts(dy, crimson.font.FontSet.empty())
+}
+
+pub fn Page.scroll_by_with_fonts(mut page: Page, dy: f32, fonts: crimson.font.FontSet) {
     let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
     page.scroll_y = crimson.core.clamp_f32(page.scroll_y + dy, 0.0, max_scroll)
+    let _ = deliver_layout_changes(mut page, fonts)
 }
 
 priv fn page_canvas_bg(page: Page) -> crimson.core.Color {
@@ -713,10 +738,12 @@ pub fn Page.resolve_fetch_response(
     fonts: crimson.font.FontSet
 ) -> bool {
     let res = page.js_session.resolve_fetch_response(id, status, body, ok, final_url, headers)
-    let has_muts = !res.mutations.is_empty()
+    let has_muts = !res.mutations.is_empty() || page.js_session.sheets_changed()
     let changed = apply_eval_result_to_page(mut page, move res)
     if has_muts {
         relayout_after_dom_change(mut page, fonts)
+    } else if page.js_session.needs_layout_delivery() {
+        if deliver_layout_changes(mut page, fonts) { return true }
     }
     changed
 }
@@ -724,10 +751,12 @@ pub fn Page.resolve_fetch_response(
 /// Reject a failed host `fetch()` request in `page.js_session`.
 pub fn Page.reject_fetch(mut page: Page, id: u64, reason: str, fonts: crimson.font.FontSet) -> bool {
     let res = page.js_session.reject_fetch(id, reason)
-    let has_muts = !res.mutations.is_empty()
+    let has_muts = !res.mutations.is_empty() || page.js_session.sheets_changed()
     let changed = apply_eval_result_to_page(mut page, move res)
     if has_muts {
         relayout_after_dom_change(mut page, fonts)
+    } else if page.js_session.needs_layout_delivery() {
+        if deliver_layout_changes(mut page, fonts) { return true }
     }
     changed
 }
@@ -751,7 +780,9 @@ pub fn Page.tick_css_animations(mut page: Page, elapsed_ms: f64, fonts: crimson.
         return false
     }
     page.styles = move next_styles
+    page.layout_revision += 1u64
     page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, page.viewport_w, page.viewport_h)
+    let _ = deliver_layout_changes(mut page, fonts)
     true
 }
 
@@ -835,6 +866,9 @@ pub fn Page.render(page: Page) -> crimson.paint.Framebuffer {
 pub fn Page.hit_link_at(page: Page, vx: f32, vy: f32) -> Option<str> {
     let doc_y = vy + page.scroll_y
     let .Some(hit_node) = page.layout.hit_test(vx, doc_y) else { return .None }
+    if child_hit(page.realms, FrameId.root(), page.layout, hit_node, hit_node, vx, doc_y) is .Some(hit) {
+        return child_link(page.realms.tree, hit)
+    }
     let .Some(href) = page.doc.closest_link_href(hit_node) else { return .None }
     if href.starts_with("about:") || href.starts_with("http://") || href.starts_with("https://") || href.starts_with("file://") || href.starts_with("data:") {
         return .Some(href)
@@ -849,10 +883,22 @@ pub fn Page.hit_link_at(page: Page, vx: f32, vy: f32) -> Option<str> {
 }
 
 priv fn relayout_after_dom_change(mut page: Page, fonts: crimson.font.FontSet) {
+    relayout_tree(mut page, fonts)
+    let _ = deliver_layout_changes(mut page, fonts)
+}
+
+priv fn relayout_tree(mut page: Page, fonts: crimson.font.FontSet) {
+    if page.js_session.sheets_changed() {
+        page.sheets = page.js_session.take_style_sheets()
+        page.keyframes = collect_all_keyframes(page.sheets)
+    }
     page.styles = crimson.css.compute_styles_vp(page.doc, page.sheets, page.viewport_w, page.viewport_h)
     page.has_active_animations = crimson.css.style_table_has_active_animations(page.styles, page.keyframes)
+    page.layout_revision += 1u64
     page.layout = crimson.layout.layout_document_with_fonts(page.doc, page.styles, fonts, page.viewport_w, page.viewport_h)
     rasterize_inline_svgs(page.layout, mut page.images)
+    reconcile_root(mut page.realms, page.doc, mut page.js_session)
+    refresh_child_windows(mut page, fonts)
 }
 
 priv fn find_enclosing_label_target(doc: crimson.dom.Document, start: crimson.core.NodeId) -> Option<crimson.core.NodeId> {
@@ -1003,9 +1049,9 @@ priv fn cycle_select_option(mut doc: crimson.dom.Document, sel_id: crimson.core.
 priv fn apply_eval_result_to_page(mut page: Page, move res: crimson.js.EvalResult) -> bool {
     page.js_gc_runs += res.gc_runs
     page.js_gc_reclaimed += res.gc_reclaimed
-    let has_muts = !res.mutations.is_empty()
+    let has_muts = !res.mutations.is_empty() || page.js_session.sheets_changed()
     let has_canvas = !res.canvas_batches.is_empty()
-    let changed = has_muts || has_canvas || !res.logs.is_empty()
+    let changed = has_muts || has_canvas || !res.logs.is_empty() || page.js_session.needs_layout_delivery()
     for line in res.logs {
         page.console_logs.push(line.clone())
     }
@@ -1013,7 +1059,7 @@ priv fn apply_eval_result_to_page(mut page: Page, move res: crimson.js.EvalResul
         page.js_errors.push(err.clone())
         changed = true
     }
-    let next_title = apply_js_mutations(mut page.doc, mut page.script_queue, page.title.clone(), res.mutations)
+    let next_title = apply_js_mutations(mut page.doc, mut page.script_queue, mut page.js_session, page.title.clone(), res.mutations)
     page.title = next_title
     let had_shadow = sync_js_shadow_updates(mut page.doc, mut page.js_session)
     if had_shadow { changed = true }
@@ -1044,11 +1090,11 @@ pub fn Page.eval_in_session(mut page: Page, script: str, fonts: crimson.font.Fon
     let res = page.js_session.eval(script)
     page.js_gc_runs += res.gc_runs
     page.js_gc_reclaimed += res.gc_reclaimed
-    let has_muts = !res.mutations.is_empty()
+    let has_muts = !res.mutations.is_empty() || page.js_session.sheets_changed()
     let has_canvas = !res.canvas_batches.is_empty()
     for line in res.logs { page.console_logs.push(line.clone()) }
     if res.error is .Some(err) { page.js_errors.push(err.clone()) }
-    let next_title = apply_js_mutations(mut page.doc, mut page.script_queue, page.title.clone(), res.mutations)
+    let next_title = apply_js_mutations(mut page.doc, mut page.script_queue, mut page.js_session, page.title.clone(), res.mutations)
     page.title = next_title
     let had_shadow = sync_js_shadow_updates(mut page.doc, mut page.js_session)
     if has_canvas {
@@ -1059,6 +1105,8 @@ pub fn Page.eval_in_session(mut page: Page, script: str, fonts: crimson.font.Fon
     if has_muts || had_shadow {
         seed_js_dom_snapshot(page.doc, page.title, mut page.js_session)
         relayout_after_dom_change(mut page, fonts)
+    } else if page.js_session.needs_layout_delivery() {
+        let _ = deliver_layout_changes(mut page, fonts)
     }
     move res
 }
@@ -1068,10 +1116,12 @@ pub fn Page.eval_in_session(mut page: Page, script: str, fonts: crimson.font.Fon
 pub fn Page.tick_js_timers(mut page: Page, now_ms: u64, fonts: crimson.font.FontSet) -> bool {
     if page.js_session.pending_timer_count() == 0u64 { return false }
     let res = page.js_session.tick_timers(now_ms)
-    let has_muts = !res.mutations.is_empty()
+    let has_muts = !res.mutations.is_empty() || page.js_session.sheets_changed()
     let changed = apply_eval_result_to_page(mut page, move res)
     if has_muts {
         relayout_after_dom_change(mut page, fonts)
+    } else if page.js_session.needs_layout_delivery() {
+        if deliver_layout_changes(mut page, fonts) { return true }
     }
     changed
 }
@@ -1079,7 +1129,7 @@ pub fn Page.tick_js_timers(mut page: Page, now_ms: u64, fonts: crimson.font.Font
 /// Submit the `<form>` enclosing the currently focused control (e.g. pressing Enter in `<input>`).
 pub fn Page.submit_focused_form(mut page: Page, fonts: crimson.font.FontSet) -> ClickAction {
     let f = page.doc.focused_node
-    if !page.doc.is_valid(f) { return .None }
+    if !visible_focus(page) { return .None }
     let .Some(form_id) = find_enclosing_tag(page.doc, f, "form") else { return .None }
     if page.doc.get_attr(form_id, "id") is .Some(fid) {
         if dispatch_js_event(mut page, fid, "submit") {
@@ -1091,20 +1141,7 @@ pub fn Page.submit_focused_form(mut page: Page, fonts: crimson.font.FontSet) -> 
 
 /// Cycle keyboard focus across visible, enabled form controls (`Tab` / `Shift+Tab`).
 pub fn Page.focus_next_control(mut page: Page, reverse: bool, fonts: crimson.font.FontSet) -> bool {
-    let ctrls: Vec<crimson.core.NodeId> = []
-    let n = page.layout.boxes.len()
-    for i in 0..n {
-        let b = page.layout.boxes[i]
-        if (b.tag == "input" || b.tag == "textarea" || b.tag == "select" || b.tag == "button")
-            && page.doc.is_valid(b.node) && !page.doc.is_disabled(b.node)
-        {
-            if b.tag == "input" {
-                let it = crimson.core.ascii_lower((page.doc.get_attr(b.node, "type") ?? "text").trim())
-                if it == "hidden" { continue }
-            }
-            ctrls.push(b.node)
-        }
-    }
+    let ctrls = visible_controls(page)
     let cn = ctrls.len()
     if cn == 0u64 { return false }
     let cur = page.doc.focused_node
@@ -1121,6 +1158,7 @@ pub fn Page.focus_next_control(mut page: Page, reverse: bool, fonts: crimson.fon
         }
         .None => if reverse { cn - 1u64 } else { 0u64 }
     }
+    clear_child_focus(mut page.realms)
     page.doc.set_focused(ctrls[next_idx])
     relayout_after_dom_change(mut page, fonts)
     true
@@ -1132,6 +1170,10 @@ pub fn Page.focus_next_control(mut page: Page, reverse: bool, fonts: crimson.fon
 pub fn Page.interact_click(mut page: Page, vx: f32, vy: f32, fonts: crimson.font.FontSet) -> ClickAction {
     let doc_y = vy + page.scroll_y
     let hit_opt = page.layout.hit_test(vx, doc_y)
+    if hit_opt is .Some(owner) && child_hit(page.realms, FrameId.root(), page.layout, owner, owner, vx, doc_y) is .Some(hit) {
+        return child_click(mut page, hit, fonts)
+    }
+    clear_child_focus(mut page.realms)
 
     // 1. Toggle enclosing `<details>` when clicking its `<summary>`
     if hit_opt is .Some(hn) {
@@ -1293,16 +1335,22 @@ pub fn Page.type_char(mut page: Page, ch: u32, fonts: crimson.font.FontSet) -> b
 
 /// Delete the last UTF-8 character from the currently focused editable control.
 pub fn Page.backspace_focused(mut page: Page, fonts: crimson.font.FontSet) -> bool {
+    if editable_child(page) is .Some(i) { return edit_child(mut page, i, "", true, fonts) }
     let f = page.doc.focused_node
-    if !editable_control(page.doc, f) { return false }
-    let cur = page.doc.input_value(f)
-    if cur.is_empty() { return false }
+    if !page.can_insert_text() { return false }
+    let .Some(next) = previous_input_value(page.doc, f) else { return false }
+    commit_text_edit(mut page, f, next, fonts)
+    true
+}
+
+priv fn previous_input_value(doc: crimson.dom.Document, f: crimson.core.NodeId) -> Option<str> {
+    let cur = doc.input_value(f)
+    if cur.is_empty() { return .None }
     let cut = cur.len() - 1u64
     while cut > 0u64 && (cur.byte(cut) & 0xC0u8) == 0x80u8 {
         cut -= 1u64
     }
-    commit_text_edit(mut page, f, cur[0..cut].clone(), fonts)
-    true
+    .Some(cur[0..cut].clone())
 }
 
 pub fn Page.devtools_summary(page: Page) -> str {

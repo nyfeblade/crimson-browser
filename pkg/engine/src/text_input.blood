@@ -36,9 +36,52 @@ priv fn utf16_units(text: str) -> u64 {
     units
 }
 
+/// Only reachable, painted controls are keyboard destinations. A detached node
+/// can still be a valid arena handle and a CSSOM edit can hide a focused field
+/// without changing that handle or the document revision.
+priv fn collect_controls(
+    page: Page
+    id: crimson.core.BoxId
+    clip: crimson.core.Rect
+    mut controls: Vec<crimson.core.NodeId>
+    depth: u64
+) {
+    if id.is_none() || id.index() >= page.layout.boxes.len() || depth > 256u64 { return }
+    let b = page.layout.boxes[id.index()]
+    if b.style.sr_clipped || b.style.opacity * b.style.filter_opacity <= 0.001 { return }
+    if (b.tag == "input" || b.tag == "textarea" || b.tag == "select" || b.tag == "button")
+        && !b.style.visibility_hidden && !clip.intersect(b.border_rect).is_empty()
+        && page.doc.is_valid(b.node) && !page.doc.is_disabled(b.node)
+    {
+        let hidden = b.tag == "input" && crimson.core.ascii_lower((page.doc.get_attr(b.node, "type") ?? "text").trim()) == "hidden"
+        if !hidden { controls.push(b.node) }
+    }
+    let area = if b.style.overflow is .Visible { clip } else { clip.intersect(b.padding_rect) }
+    if area.is_empty() { return }
+    for kid in b.children {
+        collect_controls(page, kid, area, mut controls, depth + 1u64)
+    }
+}
+
+priv fn visible_controls(page: Page) -> Vec<crimson.core.NodeId> {
+    let controls: Vec<crimson.core.NodeId> = []
+    let area = crimson.core.Rect.new(0.0, 0.0, page.viewport_w, page.layout.content_height)
+    collect_controls(page, page.layout.root, area, mut controls, 0u64)
+    move controls
+}
+
+priv fn visible_focus(page: Page) -> bool {
+    let node = page.doc.focused_node
+    if !page.doc.is_valid(node) { return false }
+    for control in visible_controls(page) {
+        if control == node { return true }
+    }
+    false
+}
+
 /// Check focus before asking the host for clipboard contents.
 pub fn Page.can_insert_text(page: Page) -> bool {
-    editable_control(page.doc, page.doc.focused_node)
+    (editable_control(page.doc, page.doc.focused_node) && visible_focus(page)) || editable_child(page).is_some()
 }
 
 /// Append UTF-8 text to an editable focused control. Normalize CRLF and CR in a textarea,
@@ -48,10 +91,17 @@ pub fn Page.insert_text(mut page: Page, text: str, fonts: crimson.font.FontSet) 
     if text.is_empty() || text.len() > MAX_EDIT_BYTES || !page.can_insert_text() {
         return false
     }
-    let multi = page.doc.nodes[node.index()].tag == "textarea"
-    let current = page.doc.input_value(node)
-    if current.len() >= MAX_EDIT_BYTES { return false }
-    let limit = std.num.parse_u64((page.doc.get_attr(node, "maxlength") ?? "").trim()) ?? MAX_EDIT_BYTES
+    if editable_child(page) is .Some(i) { return edit_child(mut page, i, text, false, fonts) }
+    let .Some(next) = appended_input_value(page.doc, node, text) else { return false }
+    commit_text_edit(mut page, node, next, fonts)
+    true
+}
+
+priv fn appended_input_value(doc: crimson.dom.Document, node: crimson.core.NodeId, text: str) -> Option<str> {
+    let multi = doc.nodes[node.index()].tag == "textarea"
+    let current = doc.input_value(node)
+    if current.len() >= MAX_EDIT_BYTES { return .None }
+    let limit = std.num.parse_u64((doc.get_attr(node, "maxlength") ?? "").trim()) ?? MAX_EDIT_BYTES
     let units = utf16_units(current)
     let buf = std.bytes.of_str(current)
     for i in 0..text.len() {
@@ -65,12 +115,11 @@ pub fn Page.insert_text(mut page: Page, text: str, fonts: crimson.font.FontSet) 
             units += if b >= 0xf0u8 { 2u64 } else { 1u64 }
             if units > limit { break }
         }
-        if buf.len() >= MAX_EDIT_BYTES { return false }
+        if buf.len() >= MAX_EDIT_BYTES { return .None }
         buf.push_byte(b)
     }
-    if buf.len() == current.len() { return false }
+    if buf.len() == current.len() { return .None }
     let next = buf.to_str() ?? ""
-    if next.is_empty() { return false }
-    commit_text_edit(mut page, node, next, fonts)
-    true
+    if next.is_empty() { return .None }
+    .Some(move next)
 }

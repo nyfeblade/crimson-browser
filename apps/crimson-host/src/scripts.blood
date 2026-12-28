@@ -1,0 +1,96 @@
+/// Assemble bounded same-origin ES module graphs before handing code to the
+/// pure VM. Core module resolution owns link order and cycle detection.
+namespace crimson.host
+
+priv fn module_graph(
+    policy: crimson.net.SecurityContext
+    mut jar: crimson.net.CookieJar
+    entry: str
+    code: str
+    origin: str
+) -> Vec<crimson.js.ModuleSource> needs { std.sys.Fs, http.Client } {
+    let modules: Vec<crimson.js.ModuleSource> = [crimson.js.ModuleSource { specifier: entry.clone(), source: code.clone() }]
+    let cursor: u64 = 0u64
+    let bytes = code.len()
+    while cursor < modules.len() {
+        let .Ok(record) = crimson.js.parse_module(modules[cursor]) else { return [] }
+        cursor += 1u64
+        for specifier in record.dependencies {
+            let known = for item in modules {
+                if item.specifier == specifier { break true }
+            } else { false }
+            if known { continue }
+            if modules.len() >= 16u64 || !specifier.starts_with("/") || specifier.starts_with("//") { return [] }
+            let result = policy.request_resource("$origin$specifier", .Module, crimson.net.RequestOptions.default(), mut jar)
+            if result.error.is_some() || result.status < 200u16 || result.status >= 300u16 || !result.is_javascript() { return [] }
+            bytes += result.body.len()
+            if bytes > 4194304u64 { return [] }
+            modules.push(crimson.js.ModuleSource { specifier: specifier.clone(), source: result.body_text() })
+        }
+    }
+    move modules
+}
+
+priv fn dispatch_script(
+    mut page: crimson.engine.Page
+    policy: crimson.net.SecurityContext
+    mut jar: crimson.net.CookieJar
+    mut cache: crimson.net.ResourceCache
+    task: crimson.engine.ScriptTask
+    fonts: crimson.font.FontSet
+    mut log: crimson.devtools.NetworkLog
+) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if !page.current_script_task(task) { return }
+    let code = task.source.clone()
+    let ok = true
+    let target = task.url.clone()
+    if !task.is_inline {
+        let before = std.sys.Clock.now()
+        let r = if task.is_module {
+            policy.request_resource(task.url, .Module, crimson.net.RequestOptions.default(), mut jar)
+        } else {
+            policy.fetch_script(task.url, mut cache, mut jar)
+        }
+        let after = std.sys.Clock.now()
+        log.record(crimson.devtools.NetworkLogEntry {
+            url: task.url.clone(), status: r.status, bytes: r.body.len(), from_cache: r.from_cache
+            duration_us: if after >= before { (after - before) / 1000u64 } else { 0u64 }
+        })
+        ok = r.error.is_none() && r.status >= 200u16 && r.status < 300u16 && r.body.len() <= 4194304u64
+        if task.is_module && !r.is_javascript() { ok = false }
+        if ok {
+            target = r.url.clone()
+            code = r.body_text()
+        }
+    }
+    let entry = ""
+    let graph: Vec<crimson.js.ModuleSource> = []
+    if ok && task.is_module {
+        if crimson.core.Url.parse(target) is .Some(url) {
+            entry = url.path.clone()
+            let base = if url.is_file() { "file://" } else { url.origin() }
+            graph = module_graph(policy, mut jar, entry, code, base)
+            ok = !graph.is_empty()
+        } else { ok = false }
+    }
+    page.complete_script(task, ok, code, graph, entry, fonts)
+}
+
+pub fn dispatch_scripts(
+    mut page: crimson.engine.Page
+    policy: crimson.net.SecurityContext
+    mut jar: crimson.net.CookieJar
+    mut cache: crimson.net.ResourceCache
+    fonts: crimson.font.FontSet
+    mut log: crimson.devtools.NetworkLog
+) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let tasks = page.take_script_tasks()
+    // Async scripts are independent of the ordered classic/defer/module queue.
+    // Every callback's new work is deferred to the following host turn.
+    for async_turn in [true, false] {
+        for task in tasks {
+            if task.asynchronous == async_turn { dispatch_script(mut page, policy, mut jar, mut cache, task, fonts, mut log) }
+        }
+    }
+    !tasks.is_empty()
+}

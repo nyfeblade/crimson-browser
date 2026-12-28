@@ -1,0 +1,260 @@
+/// Route child pointer and editing events through the same cached geometry used
+/// for painting. Frame IDs prevent a replaced document from retaining focus.
+namespace crimson.engine
+
+priv struct ChildLayout {
+    priv frame: FrameId
+    priv layout: crimson.layout.LayoutTree
+}
+
+@derive(Copy)
+priv struct FrameHit {
+    priv frame: FrameId
+    priv root_owner: crimson.core.NodeId
+    priv node: crimson.core.NodeId
+    priv control: crimson.core.NodeId
+}
+
+priv fn child_hit(
+    rt: RealmRuntime
+    parent: FrameId
+    layout: crimson.layout.LayoutTree
+    owner: crimson.core.NodeId
+    root_owner: crimson.core.NodeId
+    x: f32
+    y: f32
+) -> Option<FrameHit> {
+    let .Some(frame) = rt.tree.child_for(parent, owner) else { return .None }
+    let rect = for bx in layout.boxes {
+        if bx.node == owner && bx.tag == "iframe" && bx.content_rect.contains(x, y) {
+            break bx.content_rect
+        }
+    } else { return .None }
+    if rect.is_empty() { return .None }
+    for cached in rt.layouts {
+        if cached.frame != frame { continue }
+        let local_x = (x - rect.x) * cached.layout.viewport_w / rect.w
+        let local_y = (y - rect.y) * cached.layout.viewport_h / rect.h
+        let node = cached.layout.hit_test(local_x, local_y) ?? crimson.core.NodeId.none()
+        if rt.tree.child_for(frame, node).is_some() {
+            return child_hit(rt, frame, cached.layout, node, root_owner, local_x, local_y)
+        }
+        let control = cached.layout.hit_form_control(local_x, local_y) ?? crimson.core.NodeId.none()
+        return .Some(FrameHit { frame, root_owner, node, control })
+    }
+    .None
+}
+
+priv fn child_link(tree: BrowsingContexts, hit: FrameHit) -> Option<str> {
+    let .Some(i) = frame_index(tree, hit.frame) else { return .None }
+    let .Some(doc) = tree.frames[i].document else { return .None }
+    if !doc.is_valid(hit.node) { return .None }
+    let .Some(href) = doc.closest_link_href(hit.node) else { return .None }
+    frame_resolve(doc.base_url, href)
+}
+
+priv fn clear_child_focus(mut rt: RealmRuntime) {
+    if rt.focused.raw == 0u64 { return }
+    if frame_index(rt.tree, rt.focused) is .Some(i) {
+        match move std.mem.replace(mut rt.tree.frames[i].document, .None) {
+            .Some(doc) => {
+                doc.set_focused(crimson.core.NodeId.none())
+                rt.tree.frames[i].document = .Some(move doc)
+            }
+            .None => ()
+        }
+    }
+    rt.focused = FrameId {}
+    rt.dirty = true
+}
+
+priv fn child_dispatch(mut slot: FrameSlot, mut doc: crimson.dom.Document, node: crimson.core.NodeId, kind: str) {
+    if slot.sessions.is_empty() || slot.restrict_scripts { return }
+    let target = find_enclosing_id(doc, node) ?? "document"
+    let result = slot.sessions[0u64].dispatch_event(target, kind)
+    let _ = apply_child_result(mut slot, mut doc, result)
+}
+
+priv fn child_control(mut slot: FrameSlot, mut doc: crimson.dom.Document, hit: FrameHit) {
+    let node = if doc.is_valid(hit.control) { hit.control } else {
+        find_enclosing_label_target(doc, hit.node) ?? hit.node
+    }
+    if !doc.is_valid(node) || doc.is_disabled(node) { return }
+    let tag = doc.nodes[node.index()].tag
+    if tag != "textarea" && tag != "button" && tag != "input" && tag != "select" { return }
+    doc.set_focused(node)
+    let kind = crimson.core.ascii_lower((doc.get_attr(node, "type") ?? "text").trim())
+    if tag == "select" {
+        let _ = cycle_select_option(mut doc, node)
+    } else if tag == "input" && kind == "checkbox" {
+        doc.toggle_checked(node)
+    } else if tag == "input" && kind == "radio" {
+        doc.set_checked(node, true)
+    } else { return }
+    if !slot.sessions.is_empty() && doc.get_attr(node, "id") is .Some(id) {
+        slot.sessions[0u64].set_dom_value(id, "value", doc.input_value(node))
+    }
+    child_dispatch(mut slot, mut doc, node, "change")
+}
+
+priv fn child_click(mut page: Page, hit: FrameHit, fonts: crimson.font.FontSet) -> ClickAction {
+    let .Some(i) = frame_index(page.realms.tree, hit.frame) else { return .None }
+    let link = child_link(page.realms.tree, hit)
+    clear_child_focus(mut page.realms)
+    let doc = match move std.mem.replace(mut page.realms.tree.frames[i].document, .None) {
+        .Some(d) => move d
+        .None => { return .None }
+    }
+    page.doc.set_focused(hit.root_owner)
+    page.realms.focused = hit.frame
+    let target = ""
+    if doc.is_valid(hit.node) {
+        if find_enclosing_tag(doc, hit.node, "a") is .Some(anchor) {
+            target = crimson.core.ascii_lower(doc.get_attr(anchor, "target") ?? "")
+        }
+        child_dispatch(mut page.realms.tree.frames[i], mut doc, hit.node, "click")
+        if find_enclosing_onclick(doc, hit.node) is .Some(code) && frame_script_allowed(page.realms.tree.frames[i], "", "") {
+            ensure_child_session(mut page.realms.tree, i, doc)
+            let res = page.realms.tree.frames[i].sessions[0u64].eval(code)
+            let _ = apply_child_result(mut page.realms.tree.frames[i], mut doc, res)
+        }
+        child_control(mut page.realms.tree.frames[i], mut doc, hit)
+        if !page.realms.tree.frames[i].sessions.is_empty() { reconcile_child(mut page.realms.tree, i, doc) }
+    }
+    page.realms.tree.frames[i].document = .Some(move doc)
+    page.realms.dirty = true
+    let _ = page.pump_contexts(fonts)
+    if link is .Some(url) && page.realms.tree.state(hit.frame) == .Some(.Active) {
+        if target == "_top" && page.realms.tree.same_origin(FrameId.root(), hit.frame)
+            && !page.realms.tree.frames[i].sandboxed {
+            return .Navigate { url: url.clone() }
+        }
+        if target.is_empty() || target == "_self" {
+            navigate_child(mut page, hit.frame, url)
+            let _ = page.pump_contexts(fonts)
+        }
+    }
+    .Mutated
+}
+
+priv fn navigate_child(mut page: Page, child: FrameId, url: str) {
+    let .Some(i) = frame_index(page.realms.tree, child) else { return }
+    let source = page.realms.tree.frames[i].source.clone()
+    let .Some(load) = page.realms.tree.begin_navigation(child, url) else { return }
+    page.realms.tree.frames[i].source = move source
+    page.realms.focused = FrameId {}
+    page.realms.dirty = true
+    revoke_dead_workers(mut page.realms)
+    if load.parent == FrameId.root() {
+        page.js_session.sync_child_windows(realm_children(page.realms.tree, load.parent, page.doc))
+    } else if frame_index(page.realms.tree, load.parent) is .Some(parent_index) {
+        if page.realms.tree.frames[parent_index].sessions.is_empty() { return }
+        let .Some(doc) = page.realms.tree.frames[parent_index].document else { return }
+        let children = realm_children(page.realms.tree, load.parent, doc)
+        page.realms.tree.frames[parent_index].sessions[0u64].sync_child_windows(children)
+    }
+}
+
+// Walk the painted tree from its root, not the flat arena. Detached nodes
+// can still have valid handles. Return full and unclipped geometry separately
+// so partial clips propagate through the nested viewport transforms.
+priv fn reachable_child_box(
+    layout: crimson.layout.LayoutTree
+    box_id: crimson.core.BoxId
+    node: crimson.core.NodeId
+    clip: crimson.core.Rect
+    depth: u64
+) -> Option<(crimson.core.Rect, crimson.core.Rect)> {
+    if box_id.is_none() || box_id.index() >= layout.boxes.len() || depth > 256u64 || clip.is_empty() { return .None }
+    let b = layout.boxes[box_id.index()]
+    if b.style.visibility_hidden || b.style.sr_clipped || b.style.opacity * b.style.filter_opacity <= 0.001 {
+        return .None
+    }
+    if b.node == node && (b.tag == "iframe" || b.tag == "input" || b.tag == "textarea") {
+        let visible = clip.intersect(b.content_rect)
+        if !visible.is_empty() { return .Some((b.content_rect, visible)) }
+    }
+    let area = if b.style.overflow is .Visible { clip } else { clip.intersect(b.padding_rect) }
+    for kid in b.children {
+        if reachable_child_box(layout, kid, node, area, depth + 1u64) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+priv fn attached_focus_node(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    let current = node
+    for _depth in 0u64..256u64 {
+        if !doc.is_valid(current) { return false }
+        if current == doc.root { return true }
+        if doc.has_attribute(current, "hidden") || doc.has_attribute(current, "inert") { return false }
+        current = doc.nodes[current.index()].parent
+    }
+    false
+}
+
+priv fn child_visible_area(page: Page, i: u64, depth: u64) -> Option<crimson.core.Rect> {
+    if depth > FRAME_DEPTH_LIMIT { return .None }
+    let slot = page.realms.tree.frames[i]
+    if slot.state != .Active { return .None }
+    let owner = slot.owner
+    let (full, visible) = if slot.parent == FrameId.root() {
+        if page.doc.focused_node != owner || !attached_focus_node(page.doc, owner) { return .None }
+        let view = crimson.core.Rect.new(0.0, page.scroll_y, page.viewport_w, page.viewport_h)
+        let .Some(box) = reachable_child_box(page.layout, page.layout.root, owner, view, 0u64) else { return .None }
+        box
+    } else {
+        let .Some(p) = frame_index(page.realms.tree, slot.parent) else { return .None }
+        let .Some(doc) = page.realms.tree.frames[p].document else { return .None }
+        if !attached_focus_node(doc, owner) { return .None }
+        let .Some(view) = child_visible_area(page, p, depth + 1u64) else { return .None }
+        for cached in page.realms.layouts {
+            if cached.frame != slot.parent { continue }
+            let .Some(box) = reachable_child_box(cached.layout, cached.layout.root, owner, view, 0u64) else { return .None }
+            break box
+        } else { return .None }
+    }
+    for cached in page.realms.layouts {
+        if cached.frame != slot.id { continue }
+        let sx = cached.layout.viewport_w / full.w
+        let sy = cached.layout.viewport_h / full.h
+        return .Some(crimson.core.Rect.new((visible.x - full.x) * sx, (visible.y - full.y) * sy, visible.w * sx, visible.h * sy))
+    }
+    .None
+}
+
+priv fn editable_child(page: Page) -> Option<u64> {
+    if page.realms.focused.raw == 0u64 || page.doc.focused_node.is_none() { return .None }
+    let .Some(i) = frame_index(page.realms.tree, page.realms.focused) else { return .None }
+    let .Some(doc) = page.realms.tree.frames[i].document else { return .None }
+    if !editable_control(doc, doc.focused_node) || !attached_focus_node(doc, doc.focused_node) { return .None }
+    let .Some(area) = child_visible_area(page, i, 0u64) else { return .None }
+    for cached in page.realms.layouts {
+        if cached.frame != page.realms.focused { continue }
+        if reachable_child_box(cached.layout, cached.layout.root, doc.focused_node, area, 0u64).is_some() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn edit_child(mut page: Page, i: u64, text: str, erase: bool, fonts: crimson.font.FontSet) -> bool {
+    let doc = match move std.mem.replace(mut page.realms.tree.frames[i].document, .None) {
+        .Some(d) => move d
+        .None => { return false }
+    }
+    let node = doc.focused_node
+    let next = if erase { previous_input_value(doc, node) } else { appended_input_value(doc, node, text) }
+    if next is .Some(value) {
+        doc.set_input_value(node, value)
+        if !page.realms.tree.frames[i].sessions.is_empty() && doc.get_attr(node, "id") is .Some(id) {
+            page.realms.tree.frames[i].sessions[0u64].set_dom_value(id, "value", value)
+            child_dispatch(mut page.realms.tree.frames[i], mut doc, node, "input")
+            reconcile_child(mut page.realms.tree, i, doc)
+        }
+        page.realms.dirty = true
+    }
+    page.realms.tree.frames[i].document = .Some(move doc)
+    if next.is_none() { return false }
+    let _ = page.pump_contexts(fonts)
+    true
+}

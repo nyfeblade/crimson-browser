@@ -1,28 +1,33 @@
-# Phase 10 development checkpoint
+# Phase 10 development milestone
 
-The baseline is `8b9c7a7`. This checkpoint adds browser features and a repeatable JavaScript regression check. The results below come from a local macOS arm64 build with Blood 0.0.25.
+The integration branch started at `8b9c7a7`. Local release builds use Blood 0.0.25 on macOS arm64. This milestone measures the engine before the separate extension host work.
 
-## What works
+## Upstream checks
 
-- The CLI and desktop host parse the document once for script and stylesheet discovery. They retain a response slot for failed downloads so later scripts execute in order. Classic scripts can repeat, deferred scripts run after ordinary scripts, and dynamically attached classic scripts can load further scripts. The host checks request policy on initial URLs and HTTP redirects.
-- `Page.browsing_contexts()` creates a snapshot with separate nested documents for `srcdoc` and `about:blank`. The engine checks origins, invalidates stale handles on navigation, and queues string messages. The CLI exposes the tree as JSON with `./bin/crimson-cli frames <url>`.
-- The desktop browser supports drag selection, highlights, copy and paste shortcuts, and Unicode text input. Paste appends to a focused editable field and respects its length limit. Closing a tab preserves the other tabs and their JavaScript state.
-- The JavaScript VM handles sparse array callbacks, inherited indices, callback receivers, mutations during iteration and more primitive conversions. The upstream sample measures three specific areas.
+| Pinned Test262 group | Phase 9 | First checkpoint | Phase 10 | Cases |
+| --- | ---: | ---: | ---: | ---: |
+| Array.prototype.map | 39 | 185 | 216 | 216 |
+| Array.prototype.filter | 61 | 199 | 242 | 242 |
+| Addition | 31 | 41 | 48 | 48 |
+| **Total** | **131** | **425** | **506** | **506** |
 
-| Upstream Test262 group | Baseline | Checkpoint | Cases |
-| --- | ---: | ---: | ---: |
-| Array.prototype.map | 39 | 185 | 216 |
-| Array.prototype.filter | 61 | 199 | 242 |
-| Addition | 31 | 41 | 48 |
-| **Total** | **131** | **425** | **506** |
+All 81 outstanding cases from the first checkpoint now pass. Each file runs once in default mode with the upstream harness. Four files use the host realm bridge. The changes cover constructor and species semantics, sparse arrays, primitive conversion, BigInt, resizable views, and reference errors. The results apply to these files and this mode only.
 
-Each file runs once in default mode with the upstream harness. All 131 previous passes held. The sample still has 81 failures and does not measure overall ECMAScript compatibility.
+The separate WPT sample checks 184 HTML trees from `blocks`, `comments01`, `entities01`, `entities02` and `tables01`. It also compares 13 flexbox `align-self` pages with their references at 800 × 600, 1× and zero pixel tolerance. All 197 pass. The CI pass lists protect individual cases in both suites.
 
-## Verification
+## Browser behavior and limits
 
-The local run passed all 1,487 memory-scrubbed workspace tests, 515 built-in checks, 18 CLI smoke checks and three offline host tests. Type checking and lint passed. Both release builds succeeded. The sandboxed CLI worker completed navigation, evaluation, rendering and shutdown. The desktop app opened for a one-frame smoke test. Clipboard handling was tested through the input code without modifying the operating system clipboard.
+- The shared host loads classic, deferred, asynchronous and dynamic scripts, resolves same-origin module dependencies and dispatches load/error events. It checks policy on redirects. I/O within a host turn is synchronous. The loader bounds distinct parser URLs at 16 and dynamic requests at eight. XHR supports asynchronous text and JSON responses, cancellation and same-origin policy.
+- Nested browsing contexts support rendered child documents, navigation, input, script execution, sandbox checks and origin-checked messages. The limit is 32 slots and eight levels. Run `./bin/crimson-cli frames <url>` to inspect the frame tree.
+- Up to eight dedicated workers use separate JS heaps, cooperative turns and JSON-compatible messages. Shared workers, transferable objects and parallel OS threads remain outside this implementation.
+- Layout drives observer delivery and computed style updates. CSSOM edits trigger restyling. Computed-property coverage remains partial. Flex alignment, baseline layout, named colors, SVG sizing and child clipping have regression tests.
+- Desktop selection and clipboard operations validate the current layout. Hidden or detached inputs, including those in child documents, cannot retain paste access. Native clipboard testing used a private macOS pasteboard. Full keyboard and clipboard round trips on other desktops still need testing.
+- The numeric loop tier specializes eligible hot loops and falls back to the interpreter. In 21 alternating release CLI pairs including startup, the median numeric `for` case fell from 23.925 ms to 6.805 ms, and the numeric `while` case fell from 13.261 ms to 6.459 ms. A callback fallback rose from 16.372 ms to 16.738 ms. These are isolated workloads.
+- IndexedDB and localStorage exist in the JavaScript session. The HTTP resource cache is in memory. A disk-backed storage component exists, but ordinary desktop browsing does not yet restore these stores after restart. Cache Storage and sessionStorage remain future work.
 
-All 11 Crimson fixture PNGs matched the baseline byte for byte at 960 × 600. All 11 still had pixel differences against Chromium at tolerance 8. The built-in checks and the upstream sample are reported separately.
+## Local verification
+
+All 1,575 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks and 10 offline host tests passed. Type checking, zero-finding lint, both release builds, the sandboxed renderer round trip and a one-frame desktop launch passed. The 11 Crimson images at 960 × 600 match the baseline. All 11 still differ from Chromium at tolerance 8. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
@@ -44,9 +49,12 @@ python3 -B tools/conformance/test262_sample.py --json-out out/test262-sample.jso
 
 CI checks each path in [the pass list](../tools/conformance/test262_sample_passes.txt). Losing one pass fails the run even if other files improve. After reviewing newly passing cases, run the sample with `--record` and commit the updated list. The recorder refuses to drop a passing case.
 
-## Remaining work
+To run the pinned WPT sample, use the same revision and sparse checkout as CI.
 
-1. Connect the frame tree to child rendering, host navigation and JavaScript `window.postMessage`. Remote children remain pending until a host supplies a document. Child scripts do not yet run. The tree is bounded to 32 slots and eight levels of nesting.
-2. Implement asynchronous script scheduling and events, dynamic modules and XMLHttpRequest. The current loader fetches synchronously with limits of 16 distinct parser URLs, 64 external executions, 256 scheduled steps and eight dynamic requests per document.
-3. Add dedicated web workers, live observer delivery, `getComputedStyle()` and CSSOM restyling. The existing sandboxed CLI worker exercises process isolation, a separate feature.
-4. Exercise native clipboard round trips on supported desktops. Expand real-page, SVG and upstream WPT coverage, and reduce the remaining Test262 and Chromium differences.
+```sh
+git clone --filter=blob:none --no-checkout https://github.com/web-platform-tests/wpt.git vendor/wpt
+git -C vendor/wpt sparse-checkout init --no-cone
+git -C vendor/wpt sparse-checkout set --no-cone '/html/syntax/parsing/resources/*.dat' '/css/css-flexbox/align-self-*.html' '/css/css-flexbox/reference/align-self-015-ref.html' '/css/reference/ref-filled-green-100px-square.xht' '/css/reference/ref-filled-green-200px-square.html'
+git -C vendor/wpt checkout --detach 66e15b9aa6c1b32b58fcc693237ea83a25262b27
+python3 -B tools/conformance/wpt_sample.py --json-out out/wpt-sample.json
+```

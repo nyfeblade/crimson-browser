@@ -22,9 +22,16 @@ crimson.core          (caps: [])  Geometry, Color, Handles, URL, FontMetrics
  ├── crimson.js       (caps: [])  ES2023 parser, bytecode compiler/VM, index-based GC
  ├── crimson.engine   (caps: [])  Page/Frame pipeline, JS<->DOM bindings, Input, DevTools data
  └── crimson.net      (caps: Net/Fs/Clock/Random/Process/Scheduler) HTTP/1.1+2, TLS, Brotli/Gzip, Cookies
+        ├── apps/crimson-host     Shared script, XHR, frame and worker request dispatch
         ├── apps/crimson-cli      Headless PNG render, layout-rect JSON dump, SIMD image.diff oracle
         └── apps/crimson-browser  Cross-platform native GUI (pkg/ui: Metal / Vulkan / D3D12)
 ```
+
+### Host and document ownership
+
+`crimson.engine.Page` owns its document, script queue, frame tree and worker runtime. Each child or worker gets its own JS heap. Navigation invalidates stale frame handles. The engine builds requests and consumes responses. The shared Blood host in `apps/crimson-host` applies network policy, resolves imports, checks redirects and feeds results back to the requesting realm. Worker turns are cooperative. The sandboxed CLI renderer process uses a separate IPC protocol.
+
+The engine recomputes style and layout after live DOM or CSSOM edits. A layout revision lets the desktop app revalidate selections against current painted geometry. The app owns native clipboard access and checks focused controls and ancestors before reading clipboard contents.
 
 ### Capability Invariant
 * **No engine package may ever declare host capabilities.** All network fetches, file reads, timers, and OS window events cross strictly into `crimson.engine` as explicit data values (bytes, timestamps, input events) and come back out as explicit effect requests (`LoadRequest`, `TimerRequest`, `NavigationAction`, `FrameBuffer`).

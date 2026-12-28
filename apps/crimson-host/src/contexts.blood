@@ -1,0 +1,58 @@
+/// A single turn resolves a bounded batch. Child documents and scripts stay in
+/// their own VM, and requests invalidated by navigation cannot deliver a body.
+namespace crimson.host
+
+priv fn frame_response_allowed(result: crimson.net.FetchResponse, request: crimson.engine.ContextRequest) -> bool {
+    if !result.is_html_document() || request.ancestors.is_empty() { return false }
+    for ancestor in request.ancestors {
+        if !result.permits_frame(ancestor) { return false }
+    }
+    true
+}
+
+pub fn dispatch_contexts(
+    mut page: crimson.engine.Page
+    policy: crimson.net.SecurityContext
+    mut jar: crimson.net.CookieJar
+    fonts: crimson.font.FontSet
+) -> bool needs { std.sys.Fs, http.Client } {
+    let changed = page.pump_contexts(fonts)
+    let requests = page.take_context_request_batch(8u64)
+    for request in requests {
+        if !page.context_request_pending(request.id) { continue }
+        if request.origin == "null" {
+            if page.reject_context_request(request.id, fonts) { changed = true }
+            continue
+        }
+        let purpose = match request.kind {
+            .Frame => if request.ancestors.len() > 1u64 {
+                crimson.net.ResourcePurpose.NestedFrame
+            } else { crimson.net.ResourcePurpose.Frame }
+            .Worker => crimson.net.ResourcePurpose.Worker
+            .FrameScript => crimson.net.ResourcePurpose.Module
+        }
+        let opts = crimson.net.RequestOptions.default()
+        let result = if request.uses_root_policy {
+            policy.request_resource(request.url, purpose, opts, mut jar)
+        } else {
+            let child = crimson.net.SecurityContext.for_child(request.origin, request.csp_header)
+            child.request_resource(request.url, purpose, opts, mut jar)
+        }
+        let ok = result.error.is_none() && result.status >= 200u16 && result.status < 300u16 && result.body.len() <= 262144u64
+        if !ok {
+            let _ = page.reject_context_request(request.id, fonts)
+        } else if request.kind is .Frame {
+            if frame_response_allowed(result, request) {
+                let _ = page.resolve_frame_response(request.id, result.url, result.body_text(), result.csp_header, fonts)
+            } else {
+                let _ = page.reject_context_request(request.id, fonts)
+            }
+        } else if result.is_javascript() {
+            let _ = page.resolve_context_request(request.id, result.url, result.body_text(), fonts)
+        } else {
+            let _ = page.reject_context_request(request.id, fonts)
+        }
+        changed = true
+    }
+    changed
+}

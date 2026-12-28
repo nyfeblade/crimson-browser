@@ -1,6 +1,6 @@
-/// A snapshot of a page's child browsing contexts. The root Page retains its DOM.
-/// Each child owns an independent parsed document. This layer never runs child
-/// scripts, fetches resources or grants parent code access to cross-origin DOMs.
+/// The root Page owns its DOM and each frame owns its child document.
+/// Snapshots are inert. The live runtime supplies isolated script sessions
+/// and host responses. Parent DOM reads require a same-origin document.
 namespace crimson.engine
 
 priv const FRAME_COUNT_LIMIT: u64 = 32u64
@@ -68,6 +68,16 @@ priv struct FrameSlot {
     priv origin: str = "null"
     priv opaque_id: u64 = 0u64
     priv restrict_origin: bool = false
+    priv restrict_scripts: bool = false
+    priv sandboxed: bool = false
+    priv owner_sandbox: str = ""
+    priv csp: str = ""
+    priv block_script_policy: bool = false
+    priv scripts: Vec<FrameScript> = []
+    priv request_id: u64 = 0u64
+    priv source: str = ""
+    priv started: bool = false
+    priv sessions: Vec<crimson.js.JsSession> = []
     priv body_bytes: u64 = 0u64
     priv document: Option<crimson.dom.Document> = .None
 }
@@ -202,10 +212,10 @@ priv fn frame_base_url(doc: crimson.dom.Document, fallback: str) -> str {
     fallback.clone()
 }
 
-priv fn frame_restricts_origin(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+priv fn frame_restricted(doc: crimson.dom.Document, node: crimson.core.NodeId, permission: str) -> bool {
     let .Some(flags) = doc.get_attr(node, "sandbox") else { return false }
     for flag in crimson.core.collapse_whitespace(flags).split(" ") {
-        if crimson.core.ascii_lower(flag) == "allow-same-origin" { return false }
+        if crimson.core.ascii_lower(flag) == permission { return false }
     }
     true
 }
@@ -255,18 +265,23 @@ priv fn discover_frames(mut tree: BrowsingContexts, parent_idx: u64, doc: crimso
     let depth = tree.frames[parent_idx].depth + 1u64
     let parent = tree.frames[parent_idx].id
     for owner in doc.find_all_tag("iframe") {
-        if inert_frame_owner(doc, owner) { continue }
+        if inert_frame_owner(doc, owner) || tree.child_for(parent, owner).is_some() { continue }
         if depth > FRAME_DEPTH_LIMIT || tree.len() >= FRAME_COUNT_LIMIT {
             tree.truncated = true
             return
         }
         let id = FrameId { raw: tree.next_id }
         tree.next_id += 1u64
-        let restricted = tree.frames[parent_idx].restrict_origin || frame_restricts_origin(doc, owner)
-        let slot = FrameSlot { id, parent, owner, depth, url: "", restrict_origin: restricted }
+        let restricted = tree.frames[parent_idx].restrict_origin || frame_restricted(doc, owner, "allow-same-origin")
+        let restrict_scripts = tree.frames[parent_idx].restrict_scripts || frame_restricted(doc, owner, "allow-scripts")
+        let slot = FrameSlot { id, parent, owner, depth, url: "", restrict_origin: restricted, restrict_scripts }
+        slot.sandboxed = tree.frames[parent_idx].sandboxed || doc.has_attribute(owner, "sandbox")
+        slot.owner_sandbox = owner_sandbox_flags(doc, owner)
+        slot.source = frame_owner_source(doc, owner)
         let srcdoc = doc.get_attr(owner, "srcdoc")
         let src = (doc.get_attr(owner, "src") ?? "").trim()
         if srcdoc.is_some() || src.is_empty() || crimson.core.ascii_lower(src) == "about:blank" {
+            inherit_frame_policy(tree.frames[parent_idx], mut slot)
             slot.url = if srcdoc.is_some() { "about:srcdoc" } else { "about:blank" }
             if restricted {
                 slot.opaque_id = id.raw
@@ -286,8 +301,12 @@ priv fn discover_frames(mut tree: BrowsingContexts, parent_idx: u64, doc: crimso
     }
 }
 
-/// Explicit snapshot, so normal pages pay no nested parsing cost unless requested.
+/// Build an inert snapshot of the DOM for diagnostics or independent use.
 pub fn Page.browsing_contexts(page: Page) -> BrowsingContexts {
+    new_context_tree(page.doc, page.url, page.title)
+}
+
+priv fn new_context_tree(doc: crimson.dom.Document, url: str, title: str) -> BrowsingContexts {
     let tree = BrowsingContexts {}
     let id = FrameId.root()
     let root = FrameSlot {
@@ -295,17 +314,17 @@ pub fn Page.browsing_contexts(page: Page) -> BrowsingContexts {
         parent: FrameId {}
         owner: crimson.core.NodeId.none()
         depth: 0u64
-        url: page.url.clone()
-        title: page.title.clone()
+        url: url.clone()
+        title: title.clone()
         state: .Active
     }
-    if frame_http_url(page.url) is .Some(url) {
-        root.origin = url.origin()
+    if frame_http_url(url) is .Some(parsed) {
+        root.origin = parsed.origin()
     } else {
         root.opaque_id = id.raw
     }
     tree.frames.push(move root)
-    discover_frames(mut tree, 0u64, page.doc, frame_base_url(page.doc, page.url))
+    discover_frames(mut tree, 0u64, doc, frame_base_url(doc, url))
     tree
 }
 
@@ -379,6 +398,9 @@ pub fn BrowsingContexts.begin_navigation(mut tree: BrowsingContexts, id: FrameId
         url: url.to_string()
         state: .Pending
         restrict_origin: tree.frames[i].restrict_origin
+        restrict_scripts: tree.frames[i].restrict_scripts
+        sandboxed: tree.frames[i].sandboxed
+        owner_sandbox: tree.frames[i].owner_sandbox.clone()
     }
     discard_frame(mut tree, i)
     tree.frames[i] = move frame
@@ -448,6 +470,11 @@ pub fn BrowsingContexts.take_messages(mut tree: BrowsingContexts, recipient: Fra
 
 /// Host diagnostics only. Cross-origin metadata must never be exposed as a script API.
 pub fn BrowsingContexts.to_json(tree: BrowsingContexts) -> str {
+    let title = if tree.frames.is_empty() { "" } else { tree.frames[0u64].title.clone() }
+    frame_json(tree, title)
+}
+
+priv fn frame_json(tree: BrowsingContexts, title: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"frames\":[")
     let first = true
@@ -472,7 +499,9 @@ pub fn BrowsingContexts.to_json(tree: BrowsingContexts) -> str {
             out.push_str("null")
         }
         out.push_str(",\"title\":")
-        std.json.push_str(mut out, f.title)
+        if f.id == FrameId.root() {
+            std.json.push_str(mut out, title)
+        } else { std.json.push_str(mut out, f.title) }
         out.push_str(",\"state\":")
         let name = match f.state {
             .Active => "active"

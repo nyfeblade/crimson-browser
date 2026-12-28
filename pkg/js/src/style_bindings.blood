@@ -1,0 +1,481 @@
+/// Native CSSOM bridge. Source sheets and JavaScript edits share one parsed rule set.
+/// The engine takes a fresh cascade only when an active sheet changes.
+namespace crimson.js
+
+priv const NAT_COMPUTED_STYLE: u32 = 4900u32
+priv const NAT_COMPUTED_VALUE: u32 = 4901u32
+priv const NAT_STYLE_SHEET: u32 = 4902u32
+priv const NAT_INSERT_RULE: u32 = 4903u32
+priv const NAT_DELETE_RULE: u32 = 4904u32
+priv const NAT_REPLACE_SYNC: u32 = 4905u32
+
+priv struct LiveSheet {
+    owner: str
+    source: str
+    sheet: crimson.css.Stylesheet
+    constructed: bool = false
+    oid: crimson.core.ObjId = crimson.core.ObjId.none()
+    rules_oid: crimson.core.ObjId = crimson.core.ObjId.none()
+}
+
+priv struct StyleSurface {
+    enabled: bool = false
+    created_keys: Map<u64, str> = Map.new<u64, str>()
+    width: f32 = 0.0
+    height: f32 = 0.0
+    sheets: Vec<LiveSheet> = []
+    external_count: u64 = 0u64
+    active: Vec<u64> = []
+    adopted: Vec<u64> = []
+    sheet_proto: crimson.core.ObjId = crimson.core.ObjId.none()
+    sheet_list: crimson.core.ObjId = crimson.core.ObjId.none()
+    changed: bool = false
+    cached_styles: Option<crimson.css.StyleTable> = .None
+    cached_nodes: Map<str, crimson.core.NodeId> = Map.new<str, crimson.core.NodeId>()
+    cached_mutations: u64 = 0u64
+    observers: Vec<LayoutObserver> = []
+    resize_proto: crimson.core.ObjId = crimson.core.ObjId.none()
+    intersection_proto: crimson.core.ObjId = crimson.core.ObjId.none()
+    needs_delivery: bool = false
+}
+
+priv fn style_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
+    if !vm.style_surface.enabled { return }
+    roots.push(.Obj { id: vm.style_surface.sheet_proto })
+    roots.push(.Obj { id: vm.style_surface.resize_proto })
+    roots.push(.Obj { id: vm.style_surface.intersection_proto })
+    if vm.style_surface.sheet_list.is_some() { roots.push(.Obj { id: vm.style_surface.sheet_list }) }
+    for sheet in vm.style_surface.sheets {
+        if sheet.oid.is_some() {
+            roots.push(.Obj { id: sheet.oid })
+            roots.push(.Obj { id: sheet.rules_oid })
+        }
+    }
+    for observer in vm.style_surface.observers {
+        if observer.targets.is_empty() && observer.records.is_empty() { continue }
+        roots.push(.Obj { id: observer.oid })
+        roots.push(observer.callback)
+        for record in observer.records { roots.push(record) }
+        for target in observer.targets { roots.push(.Obj { id: target.oid }) }
+    }
+}
+
+priv fn style_global(mut vm: Vm, name: str, val: JsVal) {
+    vm.heap.env_define(vm.global_env_id, name, val)
+    if vm.heap.env_get(vm.global_env_id, "window") is .Some(.Obj { id }) {
+        vm.heap.set_prop_non_enum(id, name, val)
+    }
+}
+
+priv fn style_constructor(mut vm: Vm, name: str, native_id: u32) -> crimson.core.ObjId {
+    let proto = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    let ctor = vm.heap.alloc_native_fn_object(native_id, vm.func_proto_oid)
+    vm.heap.set_prop_non_enum(ctor, "prototype", .Obj { id: proto })
+    vm.heap.set_prop_non_enum(proto, "constructor", .Obj { id: ctor })
+    let tag = vm.heap.intern_str(name)
+    vm.heap.set_sym_prop_non_enum(proto, SYM_TO_STRING_TAG, tag)
+    style_global(mut vm, name, .Obj { id: ctor })
+    proto
+}
+
+/// Called only for a browser document. A standalone JS VM or worker has no layout.
+pub fn JsSession.init_style_surface(mut sess: JsSession, external_css: Vec<str>, w: f32, h: f32) {
+    sess.vm.style_surface.enabled = true
+    sess.vm.style_surface.width = w
+    sess.vm.style_surface.height = h
+    if sess.vm.heap.env_get(sess.vm.global_env_id, "window").is_none() {
+        let win = sess.vm.heap.alloc_object_with_proto(false, sess.vm.object_proto_oid)
+        sess.vm.heap.env_define(sess.vm.global_env_id, "window", .Obj { id: win })
+    }
+    if sess.vm.heap.env_get(sess.vm.global_env_id, "MutationObserver") is .Some(mo) {
+        style_global(mut sess.vm, "MutationObserver", mo)
+    }
+    style_global(mut sess.vm, "getComputedStyle", .NativeFn { id: NAT_COMPUTED_STYLE })
+    let proto = style_constructor(mut sess.vm, "CSSStyleSheet", NAT_STYLE_SHEET)
+    sess.vm.style_surface.sheet_proto = proto
+    sess.vm.heap.set_prop_non_enum(proto, "insertRule", .NativeFn { id: NAT_INSERT_RULE })
+    sess.vm.heap.set_prop_non_enum(proto, "deleteRule", .NativeFn { id: NAT_DELETE_RULE })
+    sess.vm.heap.set_prop_non_enum(proto, "replaceSync", .NativeFn { id: NAT_REPLACE_SYNC })
+    let adopted = sess.vm.heap.alloc_object_with_proto(true, sess.vm.array_proto_oid)
+    sess.vm.heap.set_prop(sess.vm.doc_oid, "adoptedStyleSheets", .Obj { id: adopted })
+    install_layout_observers(mut sess.vm)
+    for source in external_css {
+        sess.vm.style_surface.sheets.push(LiveSheet {
+            owner: ""
+            source: ""
+            sheet: crimson.css.parse_stylesheet(source)
+        })
+    }
+    sess.vm.style_surface.external_count = external_css.len()
+    sync_live_sheets(mut sess.vm)
+}
+
+pub fn JsSession.update_style_viewport(mut sess: JsSession, w: f32, h: f32) {
+    sess.vm.style_surface.width = w
+    sess.vm.style_surface.height = h
+    sess.vm.style_surface.cached_styles = .None
+}
+
+priv fn style_changed(mut vm: Vm) {
+    vm.style_surface.changed = true
+    vm.style_surface.cached_styles = .None
+}
+
+priv fn live_sheet_for_key(vm: Vm, key: str) -> Option<u64> {
+    if key.is_empty() { return .None }
+    for i in vm.style_surface.external_count..vm.style_surface.sheets.len() {
+        if vm.style_surface.sheets[i].owner == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sync_live_sheets(mut vm: Vm) {
+    let active: Vec<u64> = []
+    for i in 0..vm.style_surface.external_count { active.push(i) }
+    for n in 0..vm.dom_nodes.len() {
+        if vm.dom_nodes[n].tag != "style" || !vm.dom_nodes[n].attached || vm.dom_nodes[n].removed { continue }
+        let key = vm.dom_nodes[n].key.clone()
+        let source = if vm.dom_texts.get_view_str(key) is .Some(text) { text.to_owned() } else { "" }
+        if live_sheet_for_key(vm, key) is .Some(idx) {
+            if vm.style_surface.sheets[idx].source != source {
+                vm.style_surface.sheets[idx].sheet = crimson.css.parse_stylesheet(source)
+                vm.style_surface.sheets[idx].source = source
+                refresh_rule_list(mut vm, idx)
+                style_changed(mut vm)
+            }
+            active.push(idx)
+        } else {
+            active.push(vm.style_surface.sheets.len())
+            vm.style_surface.sheets.push(LiveSheet {
+                owner: key
+                sheet: crimson.css.parse_stylesheet(source)
+                source
+            })
+        }
+    }
+    let changed = active.len() != vm.style_surface.active.len()
+    if !changed {
+        for i in 0..active.len() {
+            if active[i] != vm.style_surface.active[i] { changed = true; break }
+        }
+    }
+    if changed {
+        vm.style_surface.active = move active
+        style_changed(mut vm)
+        if vm.style_surface.sheet_list.is_some() { refresh_sheet_list(mut vm) }
+    }
+}
+
+/// Reconcile textContent, insertion and removal of <style> elements after DOM reseeding.
+pub fn JsSession.sync_style_dom(mut sess: JsSession) {
+    if !sess.vm.style_surface.enabled { return }
+    sess.vm.style_surface.cached_styles = .None
+    sync_live_sheets(mut sess.vm)
+}
+
+priv fn cascade_sheets(vm: Vm) -> Vec<crimson.css.Stylesheet> {
+    let out: Vec<crimson.css.Stylesheet> = []
+    for idx in vm.style_surface.active { out.push(vm.style_surface.sheets[idx].sheet.clone()) }
+    for idx in vm.style_surface.adopted { out.push(vm.style_surface.sheets[idx].sheet.clone()) }
+    out
+}
+
+pub fn JsSession.take_style_sheets(mut sess: JsSession) -> Vec<crimson.css.Stylesheet> {
+    sess.vm.style_surface.changed = false
+    cascade_sheets(sess.vm)
+}
+
+pub fn JsSession.sheets_changed(sess: JsSession) -> bool {
+    sess.vm.style_surface.changed
+}
+
+priv fn refresh_rule_list(mut vm: Vm, idx: u64) {
+    let rules = vm.style_surface.sheets[idx].rules_oid
+    if rules.is_none() { return }
+    vm.heap.objects[rules.index()].elements.clear()
+    for rule in vm.style_surface.sheets[idx].sheet.rules {
+        let sel = ""
+        for s in rule.selectors {
+            if !sel.is_empty() { sel.push(", ") }
+            sel.push(s)
+        }
+        let css = sel.clone()
+        css.push(" { ")
+        for decl in rule.declarations {
+            css.push(decl.property)
+            css.push(": ")
+            css.push(decl.value)
+            if decl.important { css.push(" !important") }
+            css.push("; ")
+        }
+        css.push("}")
+        let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        let text = vm.heap.intern_str(css)
+        let selector = vm.heap.intern_str(sel)
+        vm.heap.set_prop(oid, "cssText", text)
+        vm.heap.set_prop(oid, "selectorText", selector)
+        vm.heap.set_prop(oid, "type", .Num { v: 1.0 })
+        vm.heap.objects[rules.index()].elements.push(.Obj { id: oid })
+    }
+}
+
+priv fn sheet_handle(mut vm: Vm, idx: u64) -> JsVal {
+    let old = vm.style_surface.sheets[idx].oid
+    if old.is_some() { return .Obj { id: old } }
+    let oid = vm.heap.alloc_object_with_proto(false, vm.style_surface.sheet_proto)
+    let rules_oid = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    vm.style_surface.sheets[idx].oid = oid
+    vm.style_surface.sheets[idx].rules_oid = rules_oid
+    vm.heap.set_prop(oid, "cssRules", .Obj { id: rules_oid })
+    vm.heap.set_prop(oid, "rules", .Obj { id: rules_oid })
+    refresh_rule_list(mut vm, idx)
+    .Obj { id: oid }
+}
+
+priv fn refresh_sheet_list(mut vm: Vm) {
+    let list = vm.style_surface.sheet_list
+    vm.heap.objects[list.index()].elements.clear()
+    for i in 0..vm.style_surface.active.len() {
+        let idx = vm.style_surface.active[i]
+        let val = sheet_handle(mut vm, idx)
+        vm.heap.objects[list.index()].elements.push(val)
+    }
+}
+
+priv fn live_stylesheet_list(mut vm: Vm) -> JsVal {
+    if !vm.mutations.is_empty() { sync_live_sheets(mut vm) }
+    if vm.style_surface.sheet_list.is_none() {
+        vm.style_surface.sheet_list = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+        refresh_sheet_list(mut vm)
+    }
+    .Obj { id: vm.style_surface.sheet_list }
+}
+
+priv fn element_stylesheet(mut vm: Vm, dom_id: str) -> JsVal {
+    if !vm.mutations.is_empty() { sync_live_sheets(mut vm) }
+    if live_sheet_for_key(vm, dom_id) is .Some(i) {
+        for idx in vm.style_surface.active {
+            if idx == i { return sheet_handle(mut vm, i) }
+        }
+    }
+    .Null
+}
+
+priv fn sheet_receiver(vm: Vm, receiver: JsVal) -> Option<u64> {
+    let .Obj { id } = receiver else { return .None }
+    for i in 0..vm.style_surface.sheets.len() {
+        if vm.style_surface.sheets[i].oid == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn adopt_style_sheets(mut vm: Vm, val: JsVal) {
+    let .Obj { id } = val else {
+        vm_throw_error(mut vm, "TypeError", "adoptedStyleSheets requires a sequence of CSSStyleSheet objects")
+        return
+    }
+    let adopted: Vec<u64> = []
+    for item in vm.heap.objects[id.index()].elements {
+        let .Some(idx) = sheet_receiver(vm, item) else {
+            vm_throw_error(mut vm, "TypeError", "Expected CSSStyleSheet")
+            return
+        }
+        if !vm.style_surface.sheets[idx].constructed {
+            vm_throw_error(mut vm, "NotAllowedError", "Only constructed sheets can be adopted")
+            return
+        }
+        adopted.push(idx)
+    }
+    vm.style_surface.adopted = move adopted
+    vm.heap.set_prop(vm.doc_oid, "adoptedStyleSheets", val)
+    style_changed(mut vm)
+}
+
+priv fn edit_live_sheet(mut vm: Vm, id: u32, receiver: JsVal, args: Vec<JsVal>) -> JsVal {
+    let .Some(idx) = sheet_receiver(vm, receiver) else {
+        vm_throw_error(mut vm, "TypeError", "Invalid CSSStyleSheet receiver")
+        return .Undefined
+    }
+    if args.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "Missing CSSStyleSheet argument")
+        return .Undefined
+    }
+    let ret: JsVal = .Undefined
+    if id == NAT_REPLACE_SYNC {
+        if !vm.style_surface.sheets[idx].constructed {
+            vm_throw_error(mut vm, "NotAllowedError", "Only constructed sheets support replaceSync")
+            return .Undefined
+        }
+        vm.style_surface.sheets[idx].sheet = crimson.css.parse_stylesheet(vm.heap.val_to_string(args[0u64]))
+    } else {
+        let pos = if id == NAT_INSERT_RULE { 1u64 } else { 0u64 }
+        let at = if args.len() > pos { f64_to_u32(vm.heap.val_to_num(args[pos])).to_u64() } else { 0u64 }
+        let count = vm.style_surface.sheets[idx].sheet.rules.len()
+        if at > count || (at == count && id == NAT_DELETE_RULE) {
+            vm_throw_error(mut vm, "IndexSizeError", "CSS rule index is out of range")
+            return .Undefined
+        }
+        if id == NAT_INSERT_RULE {
+            let rule = vm.heap.val_to_string(args[0u64])
+            let parsed = crimson.css.parse_stylesheet(rule)
+            if parsed.rules.len() != 1u64 || !parsed.imports.is_empty() || !parsed.keyframes.is_empty() {
+                vm_throw_error(mut vm, "SyntaxError", "insertRule requires a single CSS rule")
+                return .Undefined
+            }
+            let _ = crimson.cssom.insert_rule(mut vm.style_surface.sheets[idx].sheet, rule, at)
+            ret = .Num { v: at.to_f64() }
+        } else {
+            let _ = crimson.cssom.delete_rule(mut vm.style_surface.sheets[idx].sheet, at)
+        }
+    }
+    refresh_rule_list(mut vm, idx)
+    style_changed(mut vm)
+    ret
+}
+
+priv fn call_style_native(mut vm: Vm, id: u32, receiver: JsVal, args: Vec<JsVal>) -> JsVal {
+    if id == NAT_COMPUTED_STYLE { return get_live_computed_style(mut vm, args) }
+    if id == NAT_COMPUTED_VALUE {
+        if receiver is .Obj { id: oid } && vm.heap.objects[oid.index()].obj_kind == OBJ_COMPUTED_STYLE {
+            let prop = if args.is_empty() { "" } else { vm.heap.val_to_string(args[0u64]) }
+            return computed_value(mut vm, oid, prop)
+        }
+        vm_throw_error(mut vm, "TypeError", "Invalid computed style receiver")
+        return .Undefined
+    }
+    if id == NAT_STYLE_SHEET {
+        let idx = vm.style_surface.sheets.len()
+        vm.style_surface.sheets.push(LiveSheet {
+            owner: "", source: "", constructed: true, sheet: crimson.css.Stylesheet { rules: [] }
+        })
+        return sheet_handle(mut vm, idx)
+    }
+    if id >= NAT_INSERT_RULE && id <= NAT_REPLACE_SYNC { return edit_live_sheet(mut vm, id, receiver, args) }
+    call_layout_observer(mut vm, id, receiver, args)
+}
+
+/// Recreate just the element tree from current VM state on first read after a
+/// mutation. This accounts for writes earlier in the *same* JavaScript turn.
+priv fn rebuild_computed_cache(mut vm: Vm) {
+    sync_live_sheets(mut vm)
+    let doc = crimson.dom.Document.new()
+    let ids = Map.new<str, crimson.core.NodeId>()
+    for node in vm.dom_nodes {
+        if node.removed || !node.attached || node.tag.is_empty() { continue }
+        let nid = doc.create_element(node.tag)
+        ids.insert(node.key.clone(), nid)
+        let inline_css = ""
+        if vm.dom_attrs.get_view_str(node.key) is .Some(attrs) {
+            for pair in attrs {
+                let (name, val) = pair.clone()
+                if name == "style" {
+                    inline_css = val.clone()
+                } else {
+                    doc.set_attr_raw(nid, name, val)
+                }
+            }
+        }
+        if !node.html_id.is_empty() && !node.html_id.starts_with("__dom_") {
+            doc.set_attr_raw(nid, "id", node.html_id)
+        }
+        if vm.dom_classes.get_view_str(node.key).is_some() {
+            let classes = join_class_tokens(vm_dom_get_classes(vm, node.key))
+            doc.set_attr_raw(nid, "class", classes)
+        }
+        if vm.dom_styles.get_view_str(node.key) is .Some(props) {
+            for p in props {
+                let (prop, val) = p
+                inline_css.push(";")
+                inline_css.push(prop)
+                inline_css.push(":")
+                inline_css.push(val)
+            }
+        }
+        if !inline_css.is_empty() { doc.set_attr_raw(nid, "style", inline_css) }
+    }
+    for node in vm.dom_nodes {
+        let .Some(nid) = ids.lookup(node.key) else { continue }
+        let parent = ids.lookup(node.parent_key) ?? doc.root
+        if parent != nid { doc.append_child(parent, nid) }
+        if node.children.is_empty() && vm.dom_texts.get_view_str(node.key) is .Some(text) && !text.is_empty() {
+            let leaf = doc.create_text(text.to_owned())
+            doc.append_child(nid, leaf)
+        }
+    }
+    let sheets = cascade_sheets(vm)
+    let styles = crimson.css.compute_styles_vp(doc, sheets, vm.style_surface.width, vm.style_surface.height)
+    vm.style_surface.cached_mutations = vm.mutations.len()
+    vm.style_surface.cached_nodes = move ids
+    vm.style_surface.cached_styles = .Some(move styles)
+}
+
+priv fn get_live_computed_style(mut vm: Vm, args: Vec<JsVal>) -> JsVal {
+    if !args.is_empty() && args[0u64] is .Obj { id } && vm.heap.objects[id.index()].dom_kind == 1u8 {
+        let node = dom_effective_id(vm, id)
+        let pseudo = if args.len() > 1u64 && args[1u64] != .Null && args[1u64] != .Undefined {
+            vm.heap.val_to_string(args[1u64])
+        } else { "" }
+        let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        vm.heap.objects[oid.index()].obj_kind = OBJ_COMPUTED_STYLE
+        vm.heap.objects[oid.index()].dom_id = node
+        vm.heap.objects[oid.index()].dom_tag = pseudo
+        return .Obj { id: oid }
+    }
+    vm_throw_error(mut vm, "TypeError", "getComputedStyle expects an Element")
+    .Undefined
+}
+
+priv fn read_computed_property(mut vm: Vm, oid: crimson.core.ObjId, name: str) -> JsVal {
+    if name == "getPropertyValue" { return .NativeFn { id: NAT_COMPUTED_VALUE } }
+    computed_value(mut vm, oid, camel_to_kebab(name))
+}
+
+priv fn computed_value(mut vm: Vm, oid: crimson.core.ObjId, prop: str) -> JsVal {
+    if vm.style_surface.cached_styles.is_none() || vm.style_surface.cached_mutations != vm.mutations.len() {
+        rebuild_computed_cache(mut vm)
+    }
+    let key = vm.heap.objects[oid.index()].dom_id.clone()
+    let pseudo = vm.heap.objects[oid.index()].dom_tag.clone()
+    let .Some(node) = vm.style_surface.cached_nodes.lookup(key) else { return vm.heap.intern_str("") }
+    let .Some(styles) = vm.style_surface.cached_styles else { return vm.heap.intern_str("") }
+    let result = if pseudo.is_empty() {
+        crimson.cssom.get_computed_property(styles, node, prop)
+    } else {
+        crimson.cssom.get_pseudo_computed_property(styles, node, pseudo, prop)
+    }
+    vm.heap.intern_str(result)
+}
+
+/// Preserve VM handles when an anonymous element crosses its first turn
+/// boundary and acquires an arena index. No synthetic HTML id is written.
+pub fn JsSession.bind_created_node(mut sess: JsSession, key: str, node: crimson.core.NodeId) {
+    if dom_find_node_idx(sess.vm, key) is .Some(i) {
+        sess.vm.dom_nodes[i].node_id = node.index()
+        sess.vm.style_surface.created_keys.insert(node.index(), key.clone())
+    }
+}
+
+pub fn JsSession.created_node_key(sess: JsSession, index: u64) -> Option<str> {
+    sess.vm.style_surface.created_keys.lookup(index)
+}
+
+pub fn JsSession.bound_dom_handles(sess: JsSession) -> Map<str, crimson.core.NodeId> {
+    let handles = Map.new<str, crimson.core.NodeId>()
+    for node in sess.vm.dom_nodes {
+        if node.node_id > 0u64 {
+            handles.insert(node.key.clone(), crimson.core.NodeId.from_index(node.node_id))
+        }
+    }
+    handles
+}
+
+priv fn document_element_by_tag(mut vm: Vm, tag: str) -> JsVal {
+    for i in 0..vm.dom_nodes.len() {
+        if vm.dom_nodes[i].tag == tag && vm.dom_nodes[i].attached && !vm.dom_nodes[i].removed {
+            let key = vm.dom_nodes[i].key.clone()
+            return .Obj { id: dom_make_element_handle(mut vm, key) }
+        }
+    }
+    let _ = dom_ensure_node(mut vm, tag, tag, tag, .AttachedExisting)
+    .Obj { id: dom_make_element_handle(mut vm, tag) }
+}

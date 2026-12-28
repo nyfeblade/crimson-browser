@@ -34,6 +34,7 @@ priv fn sort_nodes_by_order(styles: crimson.css.StyleTable, mut nodes: Vec<crims
 priv fn effective_item_align(container_align: crimson.css.AlignItems, item_self: crimson.css.AlignSelf) -> crimson.css.AlignItems {
     match item_self {
         .Auto => container_align
+        .Baseline => .Baseline
         .Stretch => .Stretch
         .FlexStart => .FlexStart
         .Center => .Center
@@ -443,6 +444,27 @@ priv fn apply_justify_vertical(mut boxes: Vec<LayoutBox>, col_boxes: Vec<crimson
     }
 }
 
+/// A wrapping column can form a line wider than its container, even when
+/// only one line fits. A definite item size (or its minimum) establishes a
+/// lower bound for the cross space available to its auto-width siblings.
+priv fn column_cross_minimum(
+    styles: crimson.css.StyleTable
+    kids: Vec<crimson.core.NodeId>
+    indices: Vec<u64>
+    cw: f32
+) -> f32 {
+    let max_outer: f32 = 0.0
+    for i in indices {
+        let st = styles.get(kids[i])
+        if st.width.is_auto() && st.min_width.is_auto() { continue }
+        let width = resolve_width(st, cw)
+        let outer = width + st.padding_left + st.padding_right + st.border_left + st.border_right
+            + st.margin_left + st.margin_right
+        max_outer = crimson.core.max_f32(max_outer, outer)
+    }
+    max_outer
+}
+
 priv fn layout_flex_container(
     doc: crimson.dom.Document
     styles: crimson.css.StyleTable
@@ -599,6 +621,14 @@ priv fn layout_flex_container(
                     forced_bw: if forced_w { target_bw } else { 0.0 }
                     suppress_auto_margins: true
                 }
+                // A single-line flex row takes its cross size from the
+                // container. Stretch before layout so percentages in the
+                // stretched item's descendants resolve against that size.
+                if !st.flex_wrap && def_h is .Some(dh) && kst.height.is_auto()
+                    && effective_item_align(st.align_items, kst.align_self) is .Stretch {
+                    ov.has_forced_bh = true
+                    ov.forced_bh = clamp_border_height(kst, dh - kst.margin_top - kst.margin_bottom, dh)
+                }
                 let item_avail = if forced_w {
                     target_bw + kst.margin_left + kst.margin_right
                 } else {
@@ -649,14 +679,16 @@ priv fn layout_flex_container(
             }
 
             // Apply align-items / align-self vertically on every line
+            line_h = align_flex_first_baselines(mut boxes, line_boxes, fonts, st.align_items, line_h)
+            if !st.flex_wrap && def_h is .Some(dh) { line_h = dh }
             for fb in line_boxes {
                 let bh = boxes[fb.index()].margin_rect.h
-                if bh < line_h {
+                if bh != line_h {
                     let kst = boxes[fb.index()].style
                     let eff_align = effective_item_align(st.align_items, kst.align_self)
                     match eff_align {
                         .Stretch => {
-                            if kst.height.is_auto() {
+                            if kst.height.is_auto() && (st.flex_wrap || def_h.is_none()) && bh < line_h {
                                 let delta = line_h - bh
                                 boxes[fb.index()].content_rect.h += delta
                                 boxes[fb.index()].padding_rect.h += delta
@@ -733,6 +765,9 @@ priv fn layout_flex_container(
             for vi in 0..vn { ordered_indices.push(vi) }
         }
 
+        let line_w = if st.flex_wrap {
+            crimson.core.max_f32(cw, column_cross_minimum(styles, visible_kids, ordered_indices, cw))
+        } else { cw }
         let cursor_y = cy
         let max_used_w: f32 = 0.0
         let col_boxes: Vec<crimson.core.BoxId> = []
@@ -762,16 +797,24 @@ priv fn layout_flex_container(
                     }
                 }
             }
+            // Resolve the main size against the original available width,
+            // then fit the contents to the line without changing that height.
+            let avail_cross = if kst.width.is_auto() { line_w } else { cw }
+            if avail_cross > cw && kst.height.is_auto() && !ov.has_forced_bh {
+                let main = probe_natural_border_h(doc, styles, fonts, vk, kst, cw, ref_h, eff_align, child_ctx, depth)
+                ov.has_forced_bh = true
+                ov.forced_bh = clamp_border_height(kst, main, ref_h)
+            }
             let empty_floats: Vec<FloatRect> = []
-            let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cx, cursor_y, cw, ref_h, want_shrink, child_ctx, ov, mut empty_floats, depth + 1u64)
+            let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cx, cursor_y, avail_cross, ref_h, want_shrink, child_ctx, ov, mut empty_floats, depth + 1u64)
             if kb.is_none() { continue }
             let mh = boxes[kb.index()].margin_rect.h
             let mw = boxes[kb.index()].margin_rect.w
             if mw > max_used_w { max_used_w = mw }
-            if mw < cw {
+            if mw < line_w {
                 match eff_align {
-                    .Center => shift_subtree(mut boxes, kb, (cw - mw) * 0.5, 0.0)
-                    .FlexEnd => shift_subtree(mut boxes, kb, cw - mw, 0.0)
+                    .Center => shift_subtree(mut boxes, kb, (line_w - mw) * 0.5, 0.0)
+                    .FlexEnd => shift_subtree(mut boxes, kb, line_w - mw, 0.0)
                     _ => ()
                 }
             }
@@ -945,6 +988,9 @@ priv fn layout_flex_container(
         let cursor_y = cy
         let col_w: f32 = 0.0
         let single_column = num_cols == 1u64
+        let min_cross = if st.flex_wrap {
+            column_cross_minimum(styles, visible_kids, col_indices, cw)
+        } else { 0.0 }
 
         for ci_pos in 0..cn {
             let vi = col_indices[ci_pos]
@@ -956,12 +1002,14 @@ priv fn layout_flex_container(
             } else {
                 kst.width.is_auto()
             }
-            let forced_h = is_forced_bh[ci_pos]
+            let expanded = min_cross > cw && kst.width.is_auto()
+            let forced_h = is_forced_bh[ci_pos] || expanded
             let ov = LayoutOverrides {
                 has_forced_bh: forced_h
                 forced_bh: if forced_h { resolved_bhs[ci_pos] } else { 0.0 }
             }
-            let item_avail_w = if single_column { cw } else { crimson.core.max_f32(1.0, cw - (cursor_x - cx)) }
+            let remaining = if single_column { cw } else { crimson.core.max_f32(1.0, cw - (cursor_x - cx)) }
+            let item_avail_w = if kst.width.is_auto() { crimson.core.max_f32(remaining, min_cross) } else { cw }
             let empty_floats: Vec<FloatRect> = []
             let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, vk, cursor_x, cursor_y, item_avail_w, ref_h, want_shrink, child_ctx, ov, mut empty_floats, depth + 1u64)
             if kb.is_none() { continue }
@@ -974,7 +1022,7 @@ priv fn layout_flex_container(
             boxes[box_id.index()].children.push(kb)
         }
 
-        let target_cross_w = if single_column { cw } else { col_w }
+        let target_cross_w = if single_column { crimson.core.max_f32(cw, min_cross) } else { col_w }
         for cb in col_boxes {
             let kst = boxes[cb.index()].style
             let eff_align = effective_item_align(st.align_items, kst.align_self)
