@@ -30,6 +30,8 @@ priv struct StyleSurface {
     sheet_proto: crimson.core.ObjId = crimson.core.ObjId.none()
     sheet_list: crimson.core.ObjId = crimson.core.ObjId.none()
     changed: bool = false
+    geometry: GeometryCache = GeometryCache {}
+    cached_doc: Option<crimson.dom.Document> = .None
     cached_styles: Option<crimson.css.StyleTable> = .None
     cached_nodes: Map<str, crimson.core.NodeId> = Map.new<str, crimson.core.NodeId>()
     cached_mutations: u64 = 0u64
@@ -40,7 +42,8 @@ priv struct StyleSurface {
 }
 
 priv fn style_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
-    if !vm.style_surface.enabled { return }
+    if vm.style_surface.sheet_proto.is_none() { return }
+    roots.push(.Obj { id: vm.style_surface.geometry.visual })
     roots.push(.Obj { id: vm.style_surface.sheet_proto })
     roots.push(.Obj { id: vm.style_surface.resize_proto })
     roots.push(.Obj { id: vm.style_surface.intersection_proto })
@@ -83,22 +86,6 @@ pub fn JsSession.init_style_surface(mut sess: JsSession, external_css: Vec<str>,
     sess.vm.style_surface.enabled = true
     sess.vm.style_surface.width = w
     sess.vm.style_surface.height = h
-    if sess.vm.heap.env_get(sess.vm.global_env_id, "window").is_none() {
-        let win = sess.vm.heap.alloc_object_with_proto(false, sess.vm.object_proto_oid)
-        sess.vm.heap.env_define(sess.vm.global_env_id, "window", .Obj { id: win })
-    }
-    if sess.vm.heap.env_get(sess.vm.global_env_id, "MutationObserver") is .Some(mo) {
-        style_global(mut sess.vm, "MutationObserver", mo)
-    }
-    style_global(mut sess.vm, "getComputedStyle", .NativeFn { id: NAT_COMPUTED_STYLE })
-    let proto = style_constructor(mut sess.vm, "CSSStyleSheet", NAT_STYLE_SHEET)
-    sess.vm.style_surface.sheet_proto = proto
-    sess.vm.heap.set_prop_non_enum(proto, "insertRule", .NativeFn { id: NAT_INSERT_RULE })
-    sess.vm.heap.set_prop_non_enum(proto, "deleteRule", .NativeFn { id: NAT_DELETE_RULE })
-    sess.vm.heap.set_prop_non_enum(proto, "replaceSync", .NativeFn { id: NAT_REPLACE_SYNC })
-    let adopted = sess.vm.heap.alloc_object_with_proto(true, sess.vm.array_proto_oid)
-    sess.vm.heap.set_prop(sess.vm.doc_oid, "adoptedStyleSheets", .Obj { id: adopted })
-    install_layout_observers(mut sess.vm)
     for source in external_css {
         sess.vm.style_surface.sheets.push(LiveSheet {
             owner: ""
@@ -110,14 +97,44 @@ pub fn JsSession.init_style_surface(mut sess: JsSession, external_css: Vec<str>,
     sync_live_sheets(mut sess.vm)
 }
 
+// A document always needs its stylesheets. Native constructors and
+// viewport objects can wait until the first script enters this realm.
+priv fn install_style_globals(mut vm: Vm) {
+    if !vm.style_surface.enabled || vm.style_surface.sheet_proto.is_some() { return }
+    if vm.heap.env_get(vm.global_env_id, "window").is_none() {
+        let win = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        vm.heap.env_define(vm.global_env_id, "window", .Obj { id: win })
+    }
+    if vm.heap.env_get(vm.global_env_id, "MutationObserver") is .Some(mo) {
+        style_global(mut vm, "MutationObserver", mo)
+    }
+    style_global(mut vm, "getComputedStyle", .NativeFn { id: NAT_COMPUTED_STYLE })
+    let proto = style_constructor(mut vm, "CSSStyleSheet", NAT_STYLE_SHEET)
+    vm.style_surface.sheet_proto = proto
+    vm.heap.set_prop_non_enum(proto, "insertRule", .NativeFn { id: NAT_INSERT_RULE })
+    vm.heap.set_prop_non_enum(proto, "deleteRule", .NativeFn { id: NAT_DELETE_RULE })
+    vm.heap.set_prop_non_enum(proto, "replaceSync", .NativeFn { id: NAT_REPLACE_SYNC })
+    let adopted = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    vm.heap.set_prop(vm.doc_oid, "adoptedStyleSheets", .Obj { id: adopted })
+    install_layout_observers(mut vm)
+    install_viewport(mut vm, vm.style_surface.width, vm.style_surface.height)
+}
+
 pub fn JsSession.update_style_viewport(mut sess: JsSession, w: f32, h: f32) {
     sess.vm.style_surface.width = w
     sess.vm.style_surface.height = h
-    sess.vm.style_surface.cached_styles = .None
+    if sess.vm.style_surface.geometry.visual.is_some() { publish_viewport(mut sess.vm, w, h) }
+    invalidate_style_cache(mut sess.vm)
 }
 
 priv fn style_changed(mut vm: Vm) {
     vm.style_surface.changed = true
+    invalidate_style_cache(mut vm)
+}
+
+priv fn invalidate_style_cache(mut vm: Vm) {
+    vm.style_surface.geometry.view = .None
+    vm.style_surface.cached_doc = .None
     vm.style_surface.cached_styles = .None
 }
 
@@ -169,7 +186,7 @@ priv fn sync_live_sheets(mut vm: Vm) {
 /// Reconcile textContent, insertion and removal of <style> elements after DOM reseeding.
 pub fn JsSession.sync_style_dom(mut sess: JsSession) {
     if !sess.vm.style_surface.enabled { return }
-    sess.vm.style_surface.cached_styles = .None
+    invalidate_style_cache(mut sess.vm)
     sync_live_sheets(mut sess.vm)
 }
 
@@ -351,6 +368,7 @@ priv fn call_style_native(mut vm: Vm, id: u32, receiver: JsVal, args: Vec<JsVal>
         return sheet_handle(mut vm, idx)
     }
     if id >= NAT_INSERT_RULE && id <= NAT_REPLACE_SYNC { return edit_live_sheet(mut vm, id, receiver, args) }
+    if id >= NAT_BOUNDING_RECT && id <= NAT_RECT_ITEM { return call_geometry(mut vm, id, receiver, args) }
     call_layout_observer(mut vm, id, receiver, args)
 }
 
@@ -406,6 +424,7 @@ priv fn rebuild_computed_cache(mut vm: Vm) {
     let styles = crimson.css.compute_styles_vp(doc, sheets, vm.style_surface.width, vm.style_surface.height)
     vm.style_surface.cached_mutations = vm.mutations.len()
     vm.style_surface.cached_nodes = move ids
+    vm.style_surface.cached_doc = .Some(move doc)
     vm.style_surface.cached_styles = .Some(move styles)
 }
 

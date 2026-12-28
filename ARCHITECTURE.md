@@ -39,6 +39,8 @@ The [extension contract](docs/extensions.md) separates pure policy, separate JS 
 
 The engine recomputes style and layout after live DOM or CSSOM edits. A layout revision lets the desktop app revalidate selections against current painted geometry. The app owns native clipboard access and checks focused controls and ancestors before reading clipboard contents.
 
+**Script measurements.** The [CSSOM View bridge](pkg/js/src/view_geometry.blood) uses the [reachable layout boxes](pkg/layout/src/view_geometry.blood) for element rectangles, offsets, client and scroll dimensions. A page publishes measurements for script consumers after reflow. Ordinary panning reuses document coordinates. Sticky positioning recalculates the projection. During initial scripts and after uncommitted writes, reads share a synchronous layout of the VM’s live element snapshot with portable font metrics. This snapshot has limited mixed text, image and font information, so results can change after the host finishes layout. The visual viewport currently tracks the single CSS viewport. Full transforms, nested scrolling and separate pinch zoom remain open. Run [the comparison](tools/oracle/geometry.cjs) against a release desktop worker and a local Chromium executable.
+
 ### Desktop process boundary
 
 The window owns the address bar, tab identities, history, cookie jar, native clipboard, and texture uploads. A navigation task handles the top-level fetch, including startup and form submission. It stages the response bytes alongside a browser-authored loading page. A unique request ID guards history, cookie and cache updates. Escape cancels the pending request or restores the address. Back and Forward update the committed history position when a matching result arrives.
