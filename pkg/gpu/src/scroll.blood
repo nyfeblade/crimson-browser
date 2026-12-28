@@ -1,0 +1,115 @@
+/// Reuse rows of the previous frame only when the display lists establish
+/// the same motion. Keep separate strips for the exposed edge, pinned
+/// elements and edits between frames. This also preserves scanline origins
+/// for gradients and text, even when only a narrow object changed.
+namespace crimson.gpu
+
+priv fn row_band(r: crimson.core.Rect, viewport: crimson.core.Rect) -> crimson.core.Rect {
+    let top = std.f64.floor(r.y.to_f64()).to_f32()
+    let end = std.f64.ceil(r.bottom().to_f64()).to_f32()
+    crimson.core.Rect.intersect(viewport, crimson.core.Rect.new(0.0, top, viewport.w, end - top))
+}
+
+priv fn mark_moved_command(
+    mut damage: DamageTracker, dl: crimson.paint.DisplayList, index: u64
+    shift: f32, viewport: crimson.core.Rect
+) {
+    let bounds = if dl.commands[index] is .PushTransform2D { .. } {
+        crimson.paint.transform_subtree_bounds(dl, index)
+    } else {
+        crimson.paint.display_command_bounds(dl.commands[index])
+    }
+    if bounds is .Some(r) {
+        let pad = if dl.commands[index] is .DrawText { font, .. } { font.size_px + 1.0 } else { 1.0 }
+        let moved = r.offset(0.0, -shift).expanded_by(crimson.core.Edges.xy(0.0, pad))
+        damage.mark_dirty(row_band(moved, viewport))
+    }
+}
+
+priv fn group_boundary(cmd: crimson.paint.DisplayCommand) -> bool {
+    match cmd {
+        .PushClip { .. } | .PushRoundedClip { .. } | .PopClip |
+        .PushOpacity { .. } | .PopOpacity | .PushBlendGroup { .. } | .PopBlendGroup => true
+        _ => false
+    }
+}
+
+priv fn plan_scroll(
+    mut damage: DamageTracker, previous: crimson.paint.DisplayList, next: crimson.paint.DisplayList
+    viewport: crimson.core.Rect, dy: f32
+) -> bool {
+    if !damage.is_empty() || previous.commands.len() != next.commands.len() { return false }
+    if dy > 0.0 {
+        damage.mark_dirty(crimson.core.Rect.new(0.0, viewport.h - dy, viewport.w, dy))
+    } else {
+        damage.mark_dirty(crimson.core.Rect.new(0.0, 0.0, viewport.w, -dy))
+    }
+    let filters = DamageTracker.new()
+    let transforms = 0u64
+    for i in 0..next.commands.len() {
+        let a = previous.commands[i]
+        let b = next.commands[i]
+        // A transformed subtree rasters in its own coordinate system.
+        // Only its projected bounds can be compared in viewport space.
+        if a is .PushTransform2D { .. } || b is .PushTransform2D { .. } {
+            if !(a is .PushTransform2D { .. }) || !(b is .PushTransform2D { .. }) { return false }
+            if transforms == 0u64 {
+                mark_moved_command(mut damage, previous, i, dy, viewport)
+                mark_moved_command(mut damage, next, i, 0.0, viewport)
+            }
+            transforms += 1u64
+            continue
+        }
+        if a is .PopTransform2D || b is .PopTransform2D {
+            if !(a is .PopTransform2D) || !(b is .PopTransform2D) || transforms == 0u64 { return false }
+            transforms -= 1u64
+            continue
+        }
+        if transforms > 0u64 { continue }
+        if !crimson.paint.display_command_eq(a, b, dy) {
+            if group_boundary(a) || group_boundary(b) { return false }
+            mark_moved_command(mut damage, previous, i, dy, viewport)
+            mark_moved_command(mut damage, next, i, 0.0, viewport)
+        }
+        match b {
+            .ApplyFilterRect { rect, blur_px, .. } | .ApplyBackdropBlur { rect, blur_px, .. } => {
+                if blur_px > 0.0 {
+                    let band = row_band(rect, viewport)
+                    filters.mark_dirty(band)
+                    if rect.y < 0.0 || rect.bottom() > viewport.h { damage.mark_dirty(band) }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Each merged interval includes all connected filters. Repaint the
+    // complete footprint if any input row changed, in either paint order.
+    for band in filters.rects {
+        if damage.intersects(band) { damage.mark_dirty(band) }
+    }
+    let rows = 0.0f32
+    for r in damage.rects { rows += r.h }
+    transforms == 0u64 && rows < viewport.h
+}
+
+/// Reuse only when motion preserves the physical sampling grid. Callers
+/// verify the backing size, format and resource generations first. Returning
+/// zero leaves pixels untouched and asks the caller for a fresh raster.
+pub fn repaint_scroll(
+    previous: crimson.paint.DisplayList, next: crimson.paint.DisplayList
+    width: u32, height: u32, scale: f32, dy: f32, bg: crimson.core.Color
+    mut fonts: crimson.font.FontSet, images: crimson.paint.ImageBank
+    mut fb: crimson.paint.Framebuffer, mut damage: DamageTracker
+) -> i64 {
+    let pixels = dy * scale
+    let viewport = crimson.core.Rect.new(0.0, 0.0, width.to_f32(), height.to_f32())
+    if (scale != 1.0 && scale != 2.0) || dy == 0.0 || !std.f32.is_finite(dy)
+        || dy <= -viewport.h || dy >= viewport.h || pixels.to_i64().to_f32() != pixels { return 0 }
+    if !plan_scroll(mut damage, previous, next, viewport, dy) { return 0 }
+    let bgra = fb.bgra_order
+    fb.scroll_shift_y(pixels.to_i64())
+    for band in damage.rects {
+        crimson.paint.rasterize_dirty_rect_with_images(next, width, height, scale, bg, bgra, band, mut fonts, images, mut fb)
+    }
+    pixels.to_i64()
+}

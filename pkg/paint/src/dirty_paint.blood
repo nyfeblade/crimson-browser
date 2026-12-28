@@ -187,6 +187,21 @@ priv fn apply_diff_transforms(r: crimson.core.Rect, stack: [DiffTransform; 16], 
     cur
 }
 
+/// Project one transform into its parent's coordinates. The scroll walker
+/// already knows which transforms are outermost, so it can skip the prefix
+/// scan for ancestor state and conservatively ignore ancestor clips.
+pub fn transform_subtree_bounds(dl: DisplayList, index: u64) -> Option<crimson.core.Rect> {
+    if index >= dl.commands.len() { return .None }
+    if dl.commands[index] is .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } {
+        let end = find_matching_transform_pop(dl, index, dl.commands.len())
+        let inner = subtree_logical_bounds(dl, index + 1u64, end)
+        if inner.is_empty() { return .None }
+        let proj = transform_2d_rect_aabb(inner, cx, cy, scale_x, scale_y, rotate_deg)
+        return .Some(crimson.core.Rect.new(proj.x - 1.5, proj.y - 1.5, proj.w + 3.0, proj.h + 3.0))
+    }
+    .None
+}
+
 /// Compute the effective screen-space visual bounds of command `idx` inside `dl`,
 /// taking enclosing `PushTransform2D` / `PushClip` state and wrapper subtrees into account.
 priv fn effective_command_bounds_at(dl: DisplayList, target_idx: u64) -> Option<crimson.core.Rect> {
@@ -240,16 +255,7 @@ priv fn effective_command_bounds_at(dl: DisplayList, target_idx: u64) -> Option<
     }
 
     let raw = match dl.commands[target_idx] {
-        .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
-            let pop_i = find_matching_transform_pop(dl, target_idx, n)
-            let inner = subtree_logical_bounds(dl, target_idx + 1u64, pop_i)
-            if inner.is_empty() {
-                crimson.core.Rect.zero()
-            } else {
-                let proj = transform_2d_rect_aabb(inner, cx, cy, scale_x, scale_y, rotate_deg)
-                crimson.core.Rect.new(proj.x - 1.5, proj.y - 1.5, proj.w + 3.0, proj.h + 3.0)
-            }
-        }
+        .PushTransform2D { .. } => transform_subtree_bounds(dl, target_idx) ?? crimson.core.Rect.zero()
         .PushOpacity { rect, .. } => {
             let pop_i = find_matching_opacity_pop(dl, target_idx, n)
             rect_union_paint(rect, subtree_logical_bounds(dl, target_idx + 1u64, pop_i))
@@ -377,96 +383,116 @@ priv fn gradient_stops_eq(a: Vec<crimson.css.GradientStop>, b: Vec<crimson.css.G
     true
 }
 
-/// Exact structural equality between two `DisplayCommand` values.
-priv fn display_command_eq(a: DisplayCommand, b: DisplayCommand) -> bool {
+/// Compare in document coordinates. Widen before subtracting so a large
+/// coordinate cannot round a real subpixel change to the scroll distance.
+@inline
+priv fn same_row(previous: f32, current: f32, dy: f32) -> bool {
+    previous.to_f64() - current.to_f64() == dy.to_f64()
+}
+
+@inline
+priv fn translated_rect(a: crimson.core.Rect, b: crimson.core.Rect, dy: f32) -> bool {
+    a.x == b.x && a.w == b.w && a.h == b.h && same_row(a.y, b.y, dy)
+}
+
+priv fn translated_area(a: Option<crimson.core.Rect>, b: Option<crimson.core.Rect>, dy: f32) -> bool {
+    if a is .Some(r) {
+        if b is .Some(other) { return translated_rect(r, other, dy) }
+        return false
+    }
+    b.is_none()
+}
+
+/// A positive scroll moves document content toward the top of the viewport.
+pub fn display_command_eq(a: DisplayCommand, b: DisplayCommand, scroll_delta: f32 = 0.0) -> bool {
     match a {
         .FillRect { rect, color, radius, r_tl, r_tr, r_br, r_bl } => {
             if b is .FillRect { rect: br, color: bc, radius: brad, r_tl: btl, r_tr: btr, r_br: bbr, r_bl: bbl } {
-                rect == br && color == bc && radius == brad && r_tl == btl && r_tr == btr && r_br == bbr && r_bl == bbl
+                translated_rect(rect, br, scroll_delta) && color == bc && radius == brad && r_tl == btl && r_tr == btr && r_br == bbr && r_bl == bbl
             } else { false }
         }
         .BorderRect { rect, top, right, bottom, left, color } => {
             if b is .BorderRect { rect: br, top: bt, right: bri, bottom: bb, left: bl, color: bc } {
-                rect == br && top == bt && right == bri && bottom == bb && left == bl && color == bc
+                translated_rect(rect, br, scroll_delta) && top == bt && right == bri && bottom == bb && left == bl && color == bc
             } else { false }
         }
         .RoundedBorderRect { rect, top, right, bottom, left, color, radius, r_tl, r_tr, r_br, r_bl } => {
             if b is .RoundedBorderRect { rect: br, top: bt, right: bri, bottom: bb, left: bl, color: bc, radius: brad, r_tl: btl, r_tr: btr, r_br: bbr, r_bl: bbl } {
-                rect == br && top == bt && right == bri && bottom == bb && left == bl && color == bc
+                translated_rect(rect, br, scroll_delta) && top == bt && right == bri && bottom == bb && left == bl && color == bc
                     && radius == brad && r_tl == btl && r_tr == btr && r_br == bbr && r_bl == bbl
             } else { false }
         }
         .DrawText { text, x, y, w, h, color, font, underline, strike } => {
             if b is .DrawText { text: bt, x: bx, y: by, w: bw, h: bh, color: bc, font: bf, underline: bu, strike: bs } {
-                text == bt && x == bx && y == by && w == bw && h == bh && color == bc && font == bf && underline == bu && strike == bs
+                text == bt && x == bx && same_row(y, by, scroll_delta) && w == bw && h == bh && color == bc && font == bf && underline == bu && strike == bs
             } else { false }
         }
         .FillGradient { rect, start, end, horiz, radius } => {
             if b is .FillGradient { rect: br, start: bs, end: be, horiz: bh, radius: brad } {
-                rect == br && start == bs && end == be && horiz == bh && radius == brad
+                translated_rect(rect, br, scroll_delta) && start == bs && end == be && horiz == bh && radius == brad
             } else { false }
         }
         .DrawShadow { rect, dx, dy, blur, color, radius } => {
             if b is .DrawShadow { rect: br, dx: bdx, dy: bdy, blur: bbl, color: bc, radius: brad } {
-                rect == br && dx == bdx && dy == bdy && blur == bbl && color == bc && radius == brad
+                translated_rect(rect, br, scroll_delta) && dx == bdx && dy == bdy && blur == bbl && color == bc && radius == brad
             } else { false }
         }
         .DrawImage { rect, key, opacity, object_fit, is_background, bg_size, bg_repeat, bg_pos_x, bg_pos_y, positioning } => {
             if b is .DrawImage { rect: br, key: bk, opacity: bo, object_fit: bof, is_background: bib, bg_size: bgs, bg_repeat: bgr, bg_pos_x: bpx, bg_pos_y: bpy, positioning: area } {
-                rect == br && key == bk && opacity == bo && object_fit == bof && is_background == bib
-                    && bg_size == bgs && bg_repeat == bgr && bg_pos_x == bpx && bg_pos_y == bpy && positioning == area
+                translated_rect(rect, br, scroll_delta) && key == bk && opacity == bo && object_fit == bof && is_background == bib
+                    && bg_size == bgs && bg_repeat == bgr && bg_pos_x == bpx && bg_pos_y == bpy && translated_area(positioning, area, scroll_delta)
             } else { false }
         }
         .PushClip { rect } => {
-            if b is .PushClip { rect: br } { rect == br } else { false }
+            if b is .PushClip { rect: br } { translated_rect(rect, br, scroll_delta) } else { false }
         }
         .PopClip => b is .PopClip
         .FillMultiGradient { rect, kind, angle_deg, cx_frac, cy_frac, rx_px, ry_px, stops, radius, pattern } => {
             if b is .FillMultiGradient { rect: br, kind: bk, angle_deg: ba, cx_frac: bcx, cy_frac: bcy, rx_px: brx, ry_px: bry, stops: bs, radius: brad, pattern: tile } {
-                rect == br && kind == bk && angle_deg == ba && cx_frac == bcx && cy_frac == bcy
-                    && rx_px == brx && ry_px == bry && radius == brad && pattern == tile && gradient_stops_eq(stops, bs)
+                translated_rect(rect, br, scroll_delta) && kind == bk && angle_deg == ba && cx_frac == bcx && cy_frac == bcy
+                    && rx_px == brx && ry_px == bry && radius == brad && translated_area(pattern, tile, scroll_delta) && gradient_stops_eq(stops, bs)
             } else { false }
         }
         .DrawDashedBorder { rect, top, right, bottom, left, color, style, radius } => {
             if b is .DrawDashedBorder { rect: br, top: bt, right: bri, bottom: bb, left: bl, color: bc, style: bs, radius: brad } {
-                rect == br && top == bt && right == bri && bottom == bb && left == bl && color == bc && style == bs && radius == brad
+                translated_rect(rect, br, scroll_delta) && top == bt && right == bri && bottom == bb && left == bl && color == bc && style == bs && radius == brad
             } else { false }
         }
         .DrawInsetShadow { rect, dx, dy, blur, color, radius } => {
             if b is .DrawInsetShadow { rect: br, dx: bdx, dy: bdy, blur: bbl, color: bc, radius: brad } {
-                rect == br && dx == bdx && dy == bdy && blur == bbl && color == bc && radius == brad
+                translated_rect(rect, br, scroll_delta) && dx == bdx && dy == bdy && blur == bbl && color == bc && radius == brad
             } else { false }
         }
         .ApplyFilterRect { rect, blur_px, grayscale, brightness, opacity, radius, contrast, invert, saturate, is_backdrop } => {
             if b is .ApplyFilterRect { rect: br, blur_px: bbl, grayscale: bgs, brightness: bbr, opacity: bo, radius: brad, contrast: bct, invert: binv, saturate: bsat, is_backdrop: bbd } {
-                rect == br && blur_px == bbl && grayscale == bgs && brightness == bbr && opacity == bo
+                translated_rect(rect, br, scroll_delta) && blur_px == bbl && grayscale == bgs && brightness == bbr && opacity == bo
                     && radius == brad && contrast == bct && invert == binv && saturate == bsat && is_backdrop == bbd
             } else { false }
         }
         .ApplyBackdropBlur { rect, blur_px, radius } => {
             if b is .ApplyBackdropBlur { rect: br, blur_px: bbl, radius: brad } {
-                rect == br && blur_px == bbl && radius == brad
+                translated_rect(rect, br, scroll_delta) && blur_px == bbl && radius == brad
             } else { false }
         }
         .DrawFormControl { rect, kind, accent, border_color, bg_color } => {
             if b is .DrawFormControl { rect: br, kind: bk, accent: ba, border_color: bbc, bg_color: bbg } {
-                rect == br && kind == bk && accent == ba && border_color == bbc && bg_color == bbg
+                translated_rect(rect, br, scroll_delta) && kind == bk && accent == ba && border_color == bbc && bg_color == bbg
             } else { false }
         }
         .PushRoundedClip { rect, radius } => {
-            if b is .PushRoundedClip { rect: br, radius: brad } { rect == br && radius == brad } else { false }
+            if b is .PushRoundedClip { rect: br, radius: brad } { translated_rect(rect, br, scroll_delta) && radius == brad } else { false }
         }
         .PushBlendGroup { rect, mode } => {
-            if b is .PushBlendGroup { rect: br, mode: bm } { rect == br && mode == bm } else { false }
+            if b is .PushBlendGroup { rect: br, mode: bm } { translated_rect(rect, br, scroll_delta) && mode == bm } else { false }
         }
         .PopBlendGroup => b is .PopBlendGroup
         .PushOpacity { rect, opacity } => {
-            if b is .PushOpacity { rect: br, opacity: bo } { rect == br && opacity == bo } else { false }
+            if b is .PushOpacity { rect: br, opacity: bo } { translated_rect(rect, br, scroll_delta) && opacity == bo } else { false }
         }
         .PopOpacity => b is .PopOpacity
         .PushTransform2D { cx, cy, scale_x, scale_y, rotate_deg } => {
             if b is .PushTransform2D { cx: bcx, cy: bcy, scale_x: bsx, scale_y: bsy, rotate_deg: brd } {
-                cx == bcx && cy == bcy && scale_x == bsx && scale_y == bsy && rotate_deg == brd
+                cx == bcx && same_row(cy, bcy, scroll_delta) && scale_x == bsx && scale_y == bsy && rotate_deg == brd
             } else { false }
         }
         .PopTransform2D => b is .PopTransform2D

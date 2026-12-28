@@ -1221,220 +1221,90 @@ priv fn draw_inset_shadow(
     }
 }
 
-/// Zero-allocation in-place 1D horizontal sliding-window box blur on `[x0..x1) x [y0..y1)`.
-/// Uses a fixed 33-entry stack ring buffer (`r <= 32`) so warmed frames perform 0 heap allocations.
-priv fn box_blur_horizontal_inplace(
-    mut fb: Framebuffer
-    x0: i64
-    y0: i64
-    x1: i64
-    y1: i64
-    r: i64
-    box_rect: crimson.core.Rect
-    rad: f32
-    rc: RoundedClipState
+/// Four 16-bit sums share a word. Each channel is at most 65 × 255,
+/// so adding a sample never carries into the next channel. Subtract only
+/// samples still in the window. Byte order is unchanged for BGRA and RGBA.
+@inline
+priv fn blur_sample(fb: Framebuffer, at: u64) -> u64 {
+    fb.rgba[at].to_u64()
+        | (fb.rgba[at + 1u64].to_u64() << 16u64)
+        | (fb.rgba[at + 2u64].to_u64() << 32u64)
+        | (fb.rgba[at + 3u64].to_u64() << 48u64)
+}
+
+/// One sliding window for both axes. Keep original samples ahead of the
+/// write cursor so each source pixel is read once, even with a rounded mask.
+priv fn blur_axis(
+    mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64
+    r: i64, box_rect: crimson.core.Rect, rad: f32, rc: RoundedClipState, vertical: bool
 ) {
-    let w = x1 - x0
-    if w < 2 || r <= 0 { return }
-    let rad_clamped = if r > 32 { 32 } else { r }
-    let cap = (rad_clamped + 1).to_u64()
-    let k = (rad_clamped * 2 + 1).to_u64()
-    let half_k = rad_clamped.to_u64()
+    let length = if vertical { y1 - y0 } else { x1 - x0 }
+    if length < 2 || r <= 0 { return }
+    let n = length.to_u64()
+    let radius = if r > 32 { 32u64 } else { r.to_u64() }
+    let count = radius * 2u64 + 1u64
     let stride = fb.width.to_u64() * 4u64
-    let has_mask = rad > 0.5 || rc.depth > 0u64
-    let cx = box_rect.x + box_rect.w * 0.5
-    let cy = box_rect.y + box_rect.h * 0.5
+    let step = if vertical { stride } else { 4u64 }
+    let pitch = if vertical { 4u64 } else { stride }
+    let lines = if vertical { x1 - x0 } else { y1 - y0 }
+    let masked = rad > 0.5 || rc.depth > 0u64
     let hx = box_rect.w * 0.5
     let hy = box_rect.h * 0.5
+    let cx = box_rect.x + hx
+    let cy = box_rect.y + hy
 
-    let ring0: [u8; 33] = [0u8; 33]
-    let ring1: [u8; 33] = [0u8; 33]
-    let ring2: [u8; 33] = [0u8; 33]
-    let ring3: [u8; 33] = [0u8; 33]
-
-    let y = y0
-    while y < y1 {
-        let fy = y.to_f32() + 0.5
-        let row_base = y.to_u64() * stride
-        let first_off = row_base + x0.to_u64() * 4u64
-        let f0 = fb.rgba[first_off]
-        let f1 = fb.rgba[first_off + 1u64]
-        let f2 = fb.rgba[first_off + 2u64]
-        let f3 = fb.rgba[first_off + 3u64]
-
-        let s0 = f0.to_u64() * cap
-        let s1 = f1.to_u64() * cap
-        let s2 = f2.to_u64() * cap
-        let s3 = f3.to_u64() * cap
-
-        let j: i64 = 1
-        while j <= rad_clamped {
-            let idx = if j < w { j } else { w - 1 }
-            let off = row_base + (x0 + idx).to_u64() * 4u64
-            s0 += fb.rgba[off].to_u64()
-            s1 += fb.rgba[off + 1u64].to_u64()
-            s2 += fb.rgba[off + 2u64].to_u64()
-            s3 += fb.rgba[off + 3u64].to_u64()
-            j += 1
+    // The next power of two above the maximum 65-sample window.
+    let ring: [u64; 128] = [0u64; 128]
+    let base = y0.to_u64() * stride + x0.to_u64() * 4u64
+    for line in 0..lines.to_u64() {
+        let start = base + line * pitch
+        let first = blur_sample(fb, start)
+        ring[0u64] = first
+        let sum = first * (radius + 1u64)
+        let incoming = first
+        let j = 1u64
+        while j <= radius {
+            if j < n { incoming = blur_sample(fb, start + j * step) }
+            ring[j] = incoming
+            sum += incoming
+            j += 1u64
         }
 
-        let i: i64 = 0
-        while i < w {
-            let cur_off = row_base + (x0 + i).to_u64() * 4u64
-            let c0 = fb.rgba[cur_off]
-            let c1 = fb.rgba[cur_off + 1u64]
-            let c2 = fb.rgba[cur_off + 2u64]
-            let c3 = fb.rgba[cur_off + 3u64]
-
-            let out0 = ((s0 + half_k) / k).to_u8()
-            let out1 = ((s1 + half_k) / k).to_u8()
-            let out2 = ((s2 + half_k) / k).to_u8()
-            let out3 = ((s3 + half_k) / k).to_u8()
-
-            let old0 = if i < rad_clamped { f0 } else { ring0[(i - rad_clamped).to_u64() % cap] }
-            let old1 = if i < rad_clamped { f1 } else { ring1[(i - rad_clamped).to_u64() % cap] }
-            let old2 = if i < rad_clamped { f2 } else { ring2[(i - rad_clamped).to_u64() % cap] }
-            let old3 = if i < rad_clamped { f3 } else { ring3[(i - rad_clamped).to_u64() % cap] }
-
-            let slot = i.to_u64() % cap
-            ring0[slot] = c0
-            ring1[slot] = c1
-            ring2[slot] = c2
-            ring3[slot] = c3
-
-            let allow_write = if !has_mask {
-                true
-            } else {
-                let fx = (x0 + i).to_f32() + 0.5
-                let in_rad = if rad > 0.5 { sdf_rounded_rect(fx, fy, cx, cy, hx, hy, rad) <= 0.0 } else { true }
-                in_rad && rclip_coverage(rc, fx, fy) >= 0.5
+        for i in 0..n {
+            let current = ring[i & 127u64]
+            // A constant run needs neither division, mask checks nor writes.
+            if sum != current * count {
+                let visible = true
+                if masked {
+                    let fx = x0.to_f32() + (if vertical { line } else { i }).to_f32() + 0.5
+                    let fy = y0.to_f32() + (if vertical { i } else { line }).to_f32() + 0.5
+                    visible = (rad <= 0.5 || sdf_rounded_rect(fx, fy, cx, cy, hx, hy, rad) <= 0.0)
+                        && rclip_coverage(rc, fx, fy) >= 0.5
+                }
+                if visible {
+                    let at = start + i * step
+                    for c in 0..4u64 {
+                        let lane = (sum >> (c * 16u64)) & 65535u64
+                        fb.rgba[at + c] = ((lane + radius) / count).to_u8()
+                    }
+                }
             }
-            if allow_write {
-                fb.rgba[cur_off] = out0
-                fb.rgba[cur_off + 1u64] = out1
-                fb.rgba[cur_off + 2u64] = out2
-                fb.rgba[cur_off + 3u64] = out3
-            }
-
-            if i + 1 < w {
-                let nxt_idx = if i + 1 + rad_clamped < w { i + 1 + rad_clamped } else { w - 1 }
-                let nxt_off = row_base + (x0 + nxt_idx).to_u64() * 4u64
-                s0 = s0 + fb.rgba[nxt_off].to_u64() - old0.to_u64()
-                s1 = s1 + fb.rgba[nxt_off + 1u64].to_u64() - old1.to_u64()
-                s2 = s2 + fb.rgba[nxt_off + 2u64].to_u64() - old2.to_u64()
-                s3 = s3 + fb.rgba[nxt_off + 3u64].to_u64() - old3.to_u64()
-            }
-            i += 1
+            let outgoing = if i < radius { first } else { ring[(i - radius) & 127u64] }
+            let next = i + radius + 1u64
+            if next < n { incoming = blur_sample(fb, start + next * step) }
+            ring[next & 127u64] = incoming
+            sum = sum - outgoing + incoming
         }
-        y += 1
     }
 }
 
-/// Zero-allocation in-place 1D vertical sliding-window box blur on `[x0..x1) x [y0..y1)`.
-priv fn box_blur_vertical_inplace(
-    mut fb: Framebuffer
-    x0: i64
-    y0: i64
-    x1: i64
-    y1: i64
-    r: i64
-    box_rect: crimson.core.Rect
-    rad: f32
-    rc: RoundedClipState
+priv fn blur_region(
+    mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64
+    r: i64, rect: crimson.core.Rect, rad: f32, rc: RoundedClipState
 ) {
-    let h = y1 - y0
-    if h < 2 || r <= 0 { return }
-    let rad_clamped = if r > 32 { 32 } else { r }
-    let cap = (rad_clamped + 1).to_u64()
-    let k = (rad_clamped * 2 + 1).to_u64()
-    let half_k = rad_clamped.to_u64()
-    let stride = fb.width.to_u64() * 4u64
-    let has_mask = rad > 0.5 || rc.depth > 0u64
-    let cx = box_rect.x + box_rect.w * 0.5
-    let cy = box_rect.y + box_rect.h * 0.5
-    let hx = box_rect.w * 0.5
-    let hy = box_rect.h * 0.5
-
-    let ring0: [u8; 33] = [0u8; 33]
-    let ring1: [u8; 33] = [0u8; 33]
-    let ring2: [u8; 33] = [0u8; 33]
-    let ring3: [u8; 33] = [0u8; 33]
-
-    let x = x0
-    while x < x1 {
-        let fx = x.to_f32() + 0.5
-        let col_b = x.to_u64() * 4u64
-        let first_off = y0.to_u64() * stride + col_b
-        let f0 = fb.rgba[first_off]
-        let f1 = fb.rgba[first_off + 1u64]
-        let f2 = fb.rgba[first_off + 2u64]
-        let f3 = fb.rgba[first_off + 3u64]
-
-        let s0 = f0.to_u64() * cap
-        let s1 = f1.to_u64() * cap
-        let s2 = f2.to_u64() * cap
-        let s3 = f3.to_u64() * cap
-
-        let j: i64 = 1
-        while j <= rad_clamped {
-            let idx = if j < h { j } else { h - 1 }
-            let off = (y0 + idx).to_u64() * stride + col_b
-            s0 += fb.rgba[off].to_u64()
-            s1 += fb.rgba[off + 1u64].to_u64()
-            s2 += fb.rgba[off + 2u64].to_u64()
-            s3 += fb.rgba[off + 3u64].to_u64()
-            j += 1
-        }
-
-        let i: i64 = 0
-        while i < h {
-            let cur_off = (y0 + i).to_u64() * stride + col_b
-            let c0 = fb.rgba[cur_off]
-            let c1 = fb.rgba[cur_off + 1u64]
-            let c2 = fb.rgba[cur_off + 2u64]
-            let c3 = fb.rgba[cur_off + 3u64]
-
-            let out0 = ((s0 + half_k) / k).to_u8()
-            let out1 = ((s1 + half_k) / k).to_u8()
-            let out2 = ((s2 + half_k) / k).to_u8()
-            let out3 = ((s3 + half_k) / k).to_u8()
-
-            let old0 = if i < rad_clamped { f0 } else { ring0[(i - rad_clamped).to_u64() % cap] }
-            let old1 = if i < rad_clamped { f1 } else { ring1[(i - rad_clamped).to_u64() % cap] }
-            let old2 = if i < rad_clamped { f2 } else { ring2[(i - rad_clamped).to_u64() % cap] }
-            let old3 = if i < rad_clamped { f3 } else { ring3[(i - rad_clamped).to_u64() % cap] }
-
-            let slot = i.to_u64() % cap
-            ring0[slot] = c0
-            ring1[slot] = c1
-            ring2[slot] = c2
-            ring3[slot] = c3
-
-            let allow_write = if !has_mask {
-                true
-            } else {
-                let fy = (y0 + i).to_f32() + 0.5
-                let in_rad = if rad > 0.5 { sdf_rounded_rect(fx, fy, cx, cy, hx, hy, rad) <= 0.0 } else { true }
-                in_rad && rclip_coverage(rc, fx, fy) >= 0.5
-            }
-            if allow_write {
-                fb.rgba[cur_off] = out0
-                fb.rgba[cur_off + 1u64] = out1
-                fb.rgba[cur_off + 2u64] = out2
-                fb.rgba[cur_off + 3u64] = out3
-            }
-
-            if i + 1 < h {
-                let nxt_idx = if i + 1 + rad_clamped < h { i + 1 + rad_clamped } else { h - 1 }
-                let nxt_off = (y0 + nxt_idx).to_u64() * stride + col_b
-                s0 = s0 + fb.rgba[nxt_off].to_u64() - old0.to_u64()
-                s1 = s1 + fb.rgba[nxt_off + 1u64].to_u64() - old1.to_u64()
-                s2 = s2 + fb.rgba[nxt_off + 2u64].to_u64() - old2.to_u64()
-                s3 = s3 + fb.rgba[nxt_off + 3u64].to_u64() - old3.to_u64()
-            }
-            i += 1
-        }
-        x += 1
+    for _pass in 0..2u64 {
+        blur_axis(mut fb, x0, y0, x1, y1, r, rect, rad, rc, false)
+        blur_axis(mut fb, x0, y0, x1, y1, r, rect, rad, rc, true)
     }
 }
 
@@ -1467,10 +1337,7 @@ priv fn apply_filter_rect(
     if blur_px >= 0.5 {
         let r_i = (blur_px * 0.75 + 0.5).to_i64()
         let r = if r_i < 1 { 1 } else if r_i > 32 { 32 } else { r_i }
-        box_blur_horizontal_inplace(mut fb, x0, y0, x1, y1, r, sr, rad, rc)
-        box_blur_vertical_inplace(mut fb, x0, y0, x1, y1, r, sr, rad, rc)
-        box_blur_horizontal_inplace(mut fb, x0, y0, x1, y1, r, sr, rad, rc)
-        box_blur_vertical_inplace(mut fb, x0, y0, x1, y1, r, sr, rad, rc)
+        blur_region(mut fb, x0, y0, x1, y1, r, sr, rad, rc)
     }
 
     // 2. Color matrix pass: grayscale + saturate + invert + brightness + contrast + opacity

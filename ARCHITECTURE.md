@@ -19,6 +19,7 @@ crimson.core          (caps: [])  Geometry, Color, Handles, URL, FontMetrics
  │    └── crimson.css  (caps: []) CSS Syntax L3, Selectors L4, Cascade, ComputedStyle
  ├── crimson.layout   (caps: [])  Box tree, BFC/IFC/Flex/Grid/Tables, Hit-test, JSON dump
  ├── crimson.paint    (caps: [])  DisplayList IR, Pure-Blood RGBA8 Rasterizer, Font/Image/SVG
+ ├── crimson.gpu      (caps: [])  Retained viewport, scrolling, damage tracking, tile accounting
  ├── crimson.js       (caps: [])  ES2023 parser, bytecode compiler/VM, index-based GC
  ├── crimson.extensions (caps: []) Manifest validation, site matching and permission grants
  ├── crimson.engine   (caps: [])  Page/Frame pipeline, JS<->DOM bindings, Input, DevTools data
@@ -71,7 +72,15 @@ Traditional C++ browser engines rely heavily on raw cyclic pointer graphs (`Node
 
 The style cascade resolves animation targets to their base computed style and winning keyframe rule. Layout records the affected boxes. A tick samples those targets, skips unchanged styles and updates opacity on existing boxes. Geometry changes rebuild layout. A new cascade replaces the bindings, and an image reflow refreshes box indices. Finite effects stop requesting ticks after applying their fill mode.
 
-Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport. Incremental compositing includes the clear color and overlay scrollbar in its damage decisions.
+Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport.
+
+#### Retained viewport
+
+The desktop `FrameCompositor` and an embedder calling `Page.render_incremental` share `crimson.gpu.repaint_scroll`. The caller keeps one framebuffer between frames. The renderer compares the old and new display lists in document coordinates. For a vertical scroll of whole device pixels at 1× or 2×, it can move the overlapping rows in place. Fractional device offsets, incompatible clip or group changes, surface changes and stale image generations trigger a full repaint. Callers replacing an entire document, image bank or font set must invalidate the retained frame.
+
+A new strip is exposed at the leading edge. Pinned elements and edits add their old and new bounds. The planner projects each outer transform in its own subtree, expands damage across connected blur regions and merges touching bands. This keeps a pinned header and an exposed bottom strip from invalidating the rows between them. It replays the original display list in paint order for each band. The scrollbar is a separate overlay with a narrow saved strip so the thumb never moves with the document.
+
+Tile counts describe the 256 × 256 device-pixel tiles touched by repaint. They exclude row copies, overlay work and texture upload. The backing store covers the visible viewport. Rasterization and scrolling still run on the CPU, and the desktop uploads the complete surface.
 
 ### 2.3 Index-Based Tracing GC for JavaScript (`crimson.js`)
 * All heap-allocated JS values (Objects, Arrays, Functions, Closures, Scopes, Bound DOM Wrappers) live in flat arenas indexed by `ObjId` (`u32`).
