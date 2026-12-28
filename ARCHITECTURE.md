@@ -74,6 +74,12 @@ The style cascade resolves animation targets to their base computed style and wi
 
 Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport.
 
+#### List items
+
+The cascade resolves direction before logical spacing. It records each list item on entry and numbers the group when its parent finishes. Nested groups finish first. Even a reversed list without an explicit start needs only a scan of the completed group. Layout can reuse each ordinal across line breaks and resizes.
+
+An inside marker consumes space in the first line. An outside marker sits beyond the inline-start border and shares the first in-flow baseline without changing the text width. Paint uses the same fragment for text labels and the bounds of geometric bullets.
+
 #### Retained viewport
 
 The desktop `FrameCompositor` and an embedder calling `Page.render_incremental` share `crimson.gpu.repaint_scroll`. The caller keeps one framebuffer between frames. The renderer compares the old and new display lists in document coordinates. For a vertical scroll of whole device pixels at 1× or 2×, it can move the overlapping rows in place. Fractional device offsets, incompatible clip or group changes, surface changes and stale image generations trigger a full repaint. Callers replacing an entire document, image bank or font set must invalidate the retained frame.

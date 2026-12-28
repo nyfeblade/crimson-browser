@@ -412,6 +412,7 @@ priv fn format_counter_value(v: i64, raw_style: str) -> str {
     if st == "none" { return "" }
     if st == "decimal-leading-zero" {
         if v >= 0 && v < 10 { return "0$v" }
+        if v < 0 && v > -10 { return "-0${-v}" }
         return "$v"
     }
     if st == "lower-alpha" || st == "lower-latin" {
@@ -704,7 +705,7 @@ priv fn compute_pseudo_element(
     let pst = ComputedStyle.inherit_from(elem_st)
     pst.display = .Inline
     for w in winners {
-        if w.prop == "font" || w.prop == "font-size" {
+        if w.prop == "font" || w.prop == "font-size" || w.prop == "direction" {
             pst = apply_decl(mut pst, w.prop, w.val, elem_st.font_size, root_font_px, vp_w, vp_h, elem_st, vars, mut arena)
         }
     }
@@ -714,7 +715,7 @@ priv fn compute_pseudo_element(
         }
     }
     for w in winners {
-        if w.prop != "font" && w.prop != "font-size" && w.prop != "color" && w.prop != "content" {
+        if w.prop != "font" && w.prop != "font-size" && w.prop != "direction" && w.prop != "color" && w.prop != "content" {
             pst = apply_decl(mut pst, w.prop, w.val, pst.font_size, root_font_px, vp_w, vp_h, elem_st, vars, mut arena)
         }
     }
@@ -914,8 +915,7 @@ priv fn apply_presentational_attrs(
 @derive(Copy)
 priv enum CascadeWalkStep {
     Enter { id: crimson.core.NodeId, depth: u64, scope_idx: u64 }
-    Leave { depth: u64 }
-    LeaveWithAfter { id: crimson.core.NodeId, depth: u64 }
+    Leave { id: crimson.core.NodeId, depth: u64, has_after: bool }
 }
 
 priv fn pop_child_counters(mut counters: Vec<CounterEntry>, parent_depth: u64) {
@@ -971,21 +971,19 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
 
     // CSS counter stack scoped by tree depth (CSS Lists & Counters L3)
     let counters: Vec<CounterEntry> = []
+    let list_items: Vec<crimson.core.NodeId> = []
     let after_stack: Vec<Vec<MatchedDecl>> = []
 
     // Compute top-down via stack (Enter -> children -> Leave guarantees counter scoping & ::after evaluation)
     let stack: Vec<CascadeWalkStep> = []
     stack.push(.Enter { id: doc.root, depth: 0u64, scope_idx: 0u64 })
     while !stack.is_empty() {
-        let step = stack.pop() ?? .Leave { depth: 0u64 }
+        let step = stack.pop() ?? .Leave { id: doc.root, depth: 0u64, has_after: false }
         match step {
-            .Leave { depth } => {
+            .Leave { id, depth, has_after } => {
+                if !list_items.is_empty() { number_children(doc, id, mut list_items, mut styles) }
                 pop_child_counters(mut counters, depth)
-                continue
-            }
-            .LeaveWithAfter { id, depth } => {
-                pop_child_counters(mut counters, depth)
-                if after_stack.is_empty() { continue }
+                if !has_after || after_stack.is_empty() { continue }
                 let after_matched = after_stack.pop() ?? []
                 if doc.is_valid(id) {
                     let idx = id.index()
@@ -1221,13 +1219,16 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                     let active_scope = node_var_scope[idx]
                     let winners = resolve_winners(lists.matched)
 
-                    // Pass 1: apply font/font-size first so `em` units resolve against updated font size
+                    // Resolve font-relative lengths and logical sides before applying box properties.
                     for w in winners {
-                        if w.prop == "font" || w.prop == "font-size" {
+                        if w.prop == "font" || w.prop == "font-size" || w.prop == "direction" {
                             st = apply_decl(mut st, w.prop, w.val, parent_st.font_size, root_font_px, vp_w, vp_h, parent_st, var_scopes[active_scope], mut arena)
                         }
                     }
                     if st.line_height_factor >= 0.0 { st.line_height = st.line_height_factor * st.font_size }
+                    if tag == "ul" || tag == "ol" || tag == "li" || tag == "menu" {
+                        list_defaults(doc, id, tag, mut st)
+                    }
                     // Resolve UA em margins after computing the font and before author margins.
                     let margin_em: f32 = match tag {
                         "p" => 1.0
@@ -1254,7 +1255,7 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                     }
                     // Pass 3: apply all remaining properties
                     for w in winners {
-                        if w.prop != "font" && w.prop != "font-size" && w.prop != "color" {
+                        if w.prop != "font" && w.prop != "font-size" && w.prop != "direction" && w.prop != "color" {
                             st = apply_decl(mut st, w.prop, w.val, st.font_size, root_font_px, vp_w, vp_h, parent_st, var_scopes[active_scope], mut arena)
                         }
                     }
@@ -1262,10 +1263,9 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                         let name = lookup_interned_name(arena.interned_names, st.animation_name_id)
                         st = resolve_scroll_clip(st, sheets, name, var_scopes[active_scope], root_font_px, vp_w, vp_h)
                     }
-                    // Only `display: list-item` generates a list bullet marker
-                    if !(st.display is .ListItem) {
-                        st.list_bullet = false
-                    }
+                    st.list_style_none = st.list_type is .None
+                    st.list_bullet = (st.display is .ListItem) && !st.list_style_none
+                    if st.display is .ListItem { list_items.push(id) }
 
                     // Apply CSS Counters (reset -> set -> increment) for non-`display: none` elements
                     if !(st.display is .None) {
@@ -1304,11 +1304,7 @@ pub fn compute_styles_vp(doc: crimson.dom.Document, sheets: Vec<Stylesheet>, vp_
                 }
                 styles[idx] = st
 
-                if has_after {
-                    stack.push(.LeaveWithAfter { id, depth })
-                } else {
-                    stack.push(.Leave { depth })
-                }
+                stack.push(.Leave { id, depth, has_after })
 
                 // Push light-DOM children in reverse (staying in outer `scope_idx`), then push attached ShadowRoot
                 // on top of the stack so the ShadowRoot and its `<slot>` elements are styled FIRST before slotted light-DOM children!

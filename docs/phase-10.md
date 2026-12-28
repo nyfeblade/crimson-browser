@@ -65,30 +65,46 @@ node tools/oracle/scroll.cjs out/next-scroll out/scroll/report.json
 | Chromium 161, tolerance 8 | Previous matches | Current matches | Pixels outside tolerance, before → after |
 | --- | ---: | ---: | ---: |
 | 14 focused layouts × 2 widths × 5 positions | 92/140 | 140/140 | 1,168,166 → 0 |
-| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 1,254,868 |
-| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 974,962 |
+| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 1,218,302 |
+| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 939,029 |
 
-The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Nine broader views improved, 56 were unchanged and one modern color view at 768 px had 37 additional pixels outside tolerance. At 320 px the same page stopped at 222 px while Chromium reached 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Sixteen broader views improved, 49 were unchanged and one modern color view at 768 px had 37 additional pixels outside tolerance. At 320 px the same page stopped at 222 px while Chromium reached 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+
+### List layout and numbering
+
+The [list-item path](../ARCHITECTURE.md#list-items) handles nested lists, reversed numbering, explicit starts and value resets, inherited marker styles and right-to-left spacing. The old layout code counted previous siblings for every number. The cascade now numbers each group once. Counting currently groups direct siblings. Custom `::marker` content, image markers and vertical writing remain outside this coverage.
+
+Run the deterministic regressions with `BLOOD_RT_SCRUB=1 blood test pkg/css/ pkg/cssom/ pkg/layout/ pkg/engine/`. They include JavaScript edits, hidden items, marker suppression and empty items.
+
+A separate local comparison used 26 short documents at widths of 220, 360 and 720 px, all 360 px tall, with 16 px Arial and a 20 px line height by default. A case passes geometry only when every visible list item matches Chromium 161 in x, y, width and height, and every direct text start matches in x, within 0.05 CSS px. Across 222 items and 213 text starts, the result went from 0/78 at `f0bd07f` to 78/78. Marker shape and glyph pixels are measured separately. All 78 screenshots improved at tolerance 8. Differing pixels fell from 257,974 to 133,550, with 0/78 full screenshot matches. Compared with the same prior build, seven of the 66 broader scroll views improved and 59 were unchanged.
+
+| Ordered list items | Prior median | Current median | Median change within pairs | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 100 | 682.5 µs | 689.5 µs | -0.43% | 9/16 |
+| 500 | 2,722.0 µs | 1,981.5 µs | -26.60% | 16/16 |
+| 1,000 | 8,188.0 µs | 3,942.5 µs | -52.26% | 16/16 |
+
+The warm release CLI loaded local HTML with an ordered list starting at 501, 75 px left padding and repeated `<li>List item</li>` in 14 px Arial with an 18 px line height. Each pair alternated build order against `f0bd07f`. Samples cover parsing through 1× paint, with three iterations per sample for the two smaller lists and one for the largest. Paired percentages use the change within each pair, so their signs may differ from the change between the two medians. Small lists showed no clear speedup.
 
 ### Reusing pixels on scroll
 
 The [retained viewport](../ARCHITECTURE.md#retained-viewport) keeps document pixels separate from the overlay scrollbar. A shared box blur uses a rolling sum for four channels and bounded storage for the original samples. The reference test checks each channel against a clamped scalar average on both axes.
 
-In an offscreen release build, both the desktop compositor and `Page.render_incremental` matched all 2,366 full Crimson renders byte for byte. The compositor shifted rows in 1,714 frames. This checks self-consistency on the 25 documents above at 320 and 768 px, 1× RGBA and 2× BGRA, including direction changes. Chromium compatibility is measured separately.
+In an offscreen release build at `f0bd07f`, both the desktop compositor and `Page.render_incremental` matched all 2,366 full Crimson renders byte for byte. The compositor shifted rows in 1,714 frames. This checks self-consistency on the 25 documents above at 320 and 768 px, 1× RGBA and 2× BGRA, including direction changes. Chromium compatibility is measured separately.
 
 Run the deterministic regressions with `BLOOD_RT_SCRUB=1 blood test pkg/paint/ pkg/gpu/ pkg/engine/`. They cover fixed and sticky content, transformed siblings, overlapping filters, fractional movement, image replacement, scale changes and scroll reversal.
 
 | Offscreen Raycast, 1,220 × 704 at 2× | Median repaint | p95 | Steps over 16.67 ms | Median tiles repainted |
 | --- | ---: | ---: | ---: | ---: |
 | `868c8de` down | 35.998 ms | 47.159 ms | 60/60 | 60/60 |
-| Retained down | 18.501 ms | 49.611 ms | 40/60 | 30/60 |
-| Retained up | 14.926 ms | 23.692 ms | 21/60 | 30/60 |
+| `f0bd07f` down | 18.501 ms | 49.611 ms | 40/60 | 30/60 |
+| `f0bd07f` up | 14.926 ms | 23.692 ms | 21/60 | 30/60 |
 
 Each step moved 32 CSS pixels. The two builds loaded the live page separately using same-host GET requests. Both reported ten JavaScript errors. The new run reused rows on 118 of 120 steps and checked each frame against a fresh raster outside the timer. Timings include scrollbars and exclude display list construction, texture upload and presentation. These measurements describe one workload and cannot establish a displayed frame rate.
 
 In a separate control run, the same loaded document and display list fed two reusable buffers. The full and retained paths alternated which painted first. Across 120 scroll steps, full raster took 22.579 ms at the median and retention took 12.998 ms. Retention was faster on 117 steps, exceeded 16.67 ms on 30 and matched all 120 full frames byte for byte. This comparison isolates reuse within the new build. Live loads and concurrent machine activity can vary substantially.
 
-| Local scroll case | Median at `868c8de` | Median with retention |
+| Local scroll case | Median at `868c8de` | Median at `f0bd07f` |
 | --- | ---: | ---: |
 | Flow | 166.40 µs | 150.75 µs |
 | Pinned | 176.06 µs | 167.48 µs |
@@ -155,7 +171,7 @@ An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing 
 
 ## Local verification
 
-All 1,751 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the latest total to 299,207. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
+All 1,758 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
