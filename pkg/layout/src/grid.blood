@@ -2,6 +2,40 @@
 /// intrinsic `min-content`/`max-content`/`fit-content`/`auto` & `minmax`/`fr` track sizing, `justify-items`/`align-items`) (`crimson.layout`).
 namespace crimson.layout
 
+// CSS Grid 2, expand stretched auto tracks. Implicit tracks default to auto.
+// Intrinsic limits, fixed tracks and flexible tracks keep their resolved size.
+priv fn grid_track_stretches(tracks: Vec<crimson.css.GridTrack>, i: u64) -> bool {
+    i >= tracks.len() || (tracks[i].kind is .Auto && tracks[i].intrinsic_mode is .Auto)
+}
+
+priv fn position_grid_tracks(
+    tracks: Vec<crimson.css.GridTrack>
+    mut sizes: Vec<f32>
+    origin: f32
+    available: f32
+    gap: f32
+    alignment: crimson.css.JustifyContent
+) -> Vec<f32> {
+    let n = sizes.len()
+    if n == 0u64 { return [] }
+    let stretch = alignment is .Normal || alignment is .Stretch
+    let free = available - gap * (n - 1u64).to_f32()
+    let eligible = 0u64
+    for i in 0..n {
+        free -= sizes[i]
+        if stretch && grid_track_stretches(tracks, i) { eligible += 1u64 }
+    }
+    let share = if free > 0.0 && eligible > 0u64 { free / eligible.to_f32() } else { 0.0 }
+    let offsets = if !stretch && free > 0.0 { compute_justify_offsets(n, alignment, free) } else { Vec.filled<f32>(n, 0.0) }
+    let cursor = origin
+    for i in 0..n {
+        if share > 0.0 && grid_track_stretches(tracks, i) { sizes[i] += share }
+        offsets[i] += cursor
+        cursor += sizes[i] + gap
+    }
+    move offsets
+}
+
 @derive(Copy)
 priv struct GridPlacement {
     node_idx: u64
@@ -282,96 +316,27 @@ priv fn resolve_grid_item_row(
     (false, 0u64, sp)
 }
 
-priv fn layout_grid_container(
-    doc: crimson.dom.Document
+priv fn place_grid_items(
     styles: crimson.css.StyleTable
-    fonts: crimson.font.FontSet
-    mut boxes: Vec<LayoutBox>
-    box_id: crimson.core.BoxId
     st: crimson.css.ComputedStyle
-    kids: Vec<crimson.core.NodeId>
-    cx: f32
-    cy: f32
-    cw: f32
-    avail_h: f32
-    def_h: Option<f32>
-    child_ctx: LayoutCtx
-    mut abs_kids: Vec<crimson.core.NodeId>
-    depth: u64
-) -> (f32, f32) {
-    let visible_kids: Vec<crimson.core.NodeId> = []
-    for k in kids {
-        if !doc.is_valid(k) { continue }
-        let kst = styles.get(k)
-        if kst.display is .None { continue }
-        if doc.nodes[k.index()].kind is .Comment { continue }
-        if doc.nodes[k.index()].kind is .Text {
-            if crimson.core.collapse_whitespace(doc.nodes[k.index()].text).trim().is_empty() {
-                continue
-            }
-        }
-        if doc.nodes[k.index()].kind is .Element && is_out_of_flow(kst) {
-            abs_kids.push(k)
-            continue
-        }
-        visible_kids.push(k)
-    }
-
+    visible_kids: Vec<crimson.core.NodeId>
+    tpl_opt: Option<crimson.css.GridAreaTemplate>
+    num_cols: u64
+    explicit_row_count: u64
+    automatic: bool
+) -> (Vec<GridPlacement>, u64) {
     let vn = visible_kids.len()
-    if vn == 0u64 { return (0.0, 0.0) }
-
-    sort_nodes_by_order(styles, mut visible_kids)
-
-    let rgap = eff_row_gap(st)
-    let cgap = eff_col_gap(st)
-
-    // Inspect optional `grid-template-areas`
-    let tpl_opt = styles.template_areas(st.grid_template_areas_id)
-    let tpl_rows: u64 = 0
-    let tpl_cols: u64 = 0
-    if tpl_opt is .Some(area_tpl) {
-        tpl_rows = area_tpl.rows.len()
-        for row in area_tpl.rows {
-            if row.len() > tpl_cols { tpl_cols = row.len() }
+    // Unit-span auto placement cannot leave holes. Dense and sparse flow
+    // have the same order here and neither needs an occupancy table.
+    if automatic {
+        let items: Vec<GridPlacement> = []
+        items.reserve(vn)
+        for i in 0..vn {
+            items.push(GridPlacement { node_idx: i, col_start: i % num_cols, col_span: 1u64, row_start: i / num_cols, row_span: 1u64 })
         }
+        let rows = (vn - 1u64) / num_cols + 1u64
+        return (move items, if rows > explicit_row_count { rows } else { explicit_row_count })
     }
-
-    // Build column tracks list
-    let col_tracks: Vec<crimson.css.GridTrack> = []
-    if st.grid_min_col_px > 0.0 {
-        let fit = ((cw + cgap) / (st.grid_min_col_px + cgap)).to_i64()
-        let cnt: u64 = if fit < 1 { 1u64 } else { fit.to_u64() }
-        for _ in 0..cnt {
-            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
-        }
-    } else if st.grid_col_tracks_id > 0u32 {
-        col_tracks = styles.col_tracks(st.grid_col_tracks_id)
-    }
-    if col_tracks.is_empty() {
-        let cnt: u64 = if st.grid_cols > 0u8 {
-            st.grid_cols.to_u64()
-        } else if tpl_cols > 0u64 {
-            tpl_cols
-        } else {
-            1u64
-        }
-        for _ in 0..cnt {
-            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
-        }
-    } else if tpl_cols > col_tracks.len() {
-        col_tracks.reserve(tpl_cols - col_tracks.len())
-        while col_tracks.len() < tpl_cols {
-            col_tracks.push(crimson.css.GridTrack { kind: .Auto, value: 0.0, max_value: 0.0, max_is_fr: false })
-        }
-    }
-
-    let num_cols = col_tracks.len()
-    let row_tracks = styles.row_tracks(st.grid_row_tracks_id)
-    let explicit_row_count: u64 = 1
-    if row_tracks.len() > explicit_row_count { explicit_row_count = row_tracks.len() }
-    if tpl_rows > explicit_row_count { explicit_row_count = tpl_rows }
-
-    // 2D occupancy grid placement
     let occ: Vec<Vec<bool>> = []
     let placements: Vec<GridPlacement> = Vec.filled<GridPlacement>(vn, GridPlacement { node_idx: 0u64, col_start: 0u64, col_span: 1u64, row_start: 0u64, row_span: 1u64 })
     let placed: Vec<bool> = Vec.filled<bool>(vn, false)
@@ -492,7 +457,108 @@ priv fn layout_grid_container(
     }
 
     let num_rows = if occ.len() > explicit_row_count { occ.len() } else { explicit_row_count }
-    if num_rows == 0u64 { return (0.0, 0.0) }
+    (move placements, num_rows)
+}
+
+priv fn layout_grid_container(
+    doc: crimson.dom.Document
+    styles: crimson.css.StyleTable
+    fonts: crimson.font.FontSet
+    mut boxes: Vec<LayoutBox>
+    box_id: crimson.core.BoxId
+    st: crimson.css.ComputedStyle
+    kids: Vec<crimson.core.NodeId>
+    cx: f32
+    cy: f32
+    cw: f32
+    avail_h: f32
+    def_h: Option<f32>
+    child_ctx: LayoutCtx
+    mut abs_kids: Vec<crimson.core.NodeId>
+    depth: u64
+) -> (f32, f32) {
+    let visible_kids: Vec<crimson.core.NodeId> = []
+    let automatic = true
+    let reordered = false
+    for k in kids {
+        if !doc.is_valid(k) { continue }
+        let kst = styles.get(k)
+        if kst.display is .None { continue }
+        if doc.nodes[k.index()].kind is .Comment { continue }
+        if doc.nodes[k.index()].kind is .Text {
+            if crimson.core.collapse_whitespace(doc.nodes[k.index()].text).trim().is_empty() {
+                continue
+            }
+        }
+        if doc.nodes[k.index()].kind is .Element && is_out_of_flow(kst) {
+            abs_kids.push(k)
+            continue
+        }
+        if kst.order != 0 { reordered = true }
+        if automatic && (kst.grid_col_span != 1u16 || kst.grid_row_span != 1u16
+            || kst.grid_col_start != 0i16 || kst.grid_col_end != 0i16 || kst.grid_row_start != 0i16 || kst.grid_row_end != 0i16
+            || kst.grid_area_name_id != 0u32 || kst.grid_col_start_name_id != 0u32 || kst.grid_col_end_name_id != 0u32
+            || kst.grid_row_start_name_id != 0u32 || kst.grid_row_end_name_id != 0u32) {
+            automatic = false
+        }
+        visible_kids.push(k)
+    }
+
+    let vn = visible_kids.len()
+    if vn == 0u64 { return (0.0, 0.0) }
+
+    if reordered { sort_nodes_by_order(styles, mut visible_kids) }
+
+    let rgap = eff_row_gap(st)
+    let cgap = eff_col_gap(st)
+
+    // Inspect optional `grid-template-areas`
+    let tpl_opt = styles.template_areas(st.grid_template_areas_id)
+    let tpl_rows: u64 = 0
+    let tpl_cols: u64 = 0
+    if tpl_opt is .Some(area_tpl) {
+        tpl_rows = area_tpl.rows.len()
+        for row in area_tpl.rows {
+            if row.len() > tpl_cols { tpl_cols = row.len() }
+        }
+    }
+
+    // Build column tracks list
+    let col_tracks: Vec<crimson.css.GridTrack> = []
+    if st.grid_min_col_px > 0.0 {
+        let fit = ((cw + cgap) / (st.grid_min_col_px + cgap)).to_i64()
+        let cnt: u64 = if fit < 1 { 1u64 } else { fit.to_u64() }
+        for _ in 0..cnt {
+            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
+        }
+    } else if st.grid_col_tracks_id > 0u32 {
+        col_tracks = styles.col_tracks(st.grid_col_tracks_id)
+    }
+    if col_tracks.is_empty() {
+        let cnt: u64 = if st.grid_cols > 0u8 {
+            st.grid_cols.to_u64()
+        } else if tpl_cols > 0u64 {
+            tpl_cols
+        } else {
+            1u64
+        }
+        for _ in 0..cnt {
+            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
+        }
+    } else if tpl_cols > col_tracks.len() {
+        col_tracks.reserve(tpl_cols - col_tracks.len())
+        while col_tracks.len() < tpl_cols {
+            col_tracks.push(crimson.css.GridTrack { kind: .Auto, value: 0.0, max_value: 0.0, max_is_fr: false })
+        }
+    }
+
+    let num_cols = col_tracks.len()
+    let row_tracks = styles.row_tracks(st.grid_row_tracks_id)
+    let explicit_row_count: u64 = 1
+    if row_tracks.len() > explicit_row_count { explicit_row_count = row_tracks.len() }
+    if tpl_rows > explicit_row_count { explicit_row_count = tpl_rows }
+
+    let (placements, num_rows) = place_grid_items(styles, st, visible_kids, tpl_opt, num_cols, explicit_row_count, automatic)
 
     // Resolve column widths (Px, Percent, intrinsic min/max-content Auto, MinMax, Fr)
     let total_col_gap = cgap * (num_cols - 1u64).to_f32()
@@ -711,19 +777,7 @@ priv fn layout_grid_container(
         }
     }
 
-    let col_x: Vec<f32> = Vec.filled<f32>(num_cols, cx)
-    for ci in 1..num_cols {
-        col_x[ci] = col_x[ci - 1u64] + col_w[ci - 1u64] + cgap
-    }
-
-    // Apply horizontal `justify-content` across column tracks if tracks are narrower than `cw`
-    let total_tracks_w = (col_x[num_cols - 1u64] + col_w[num_cols - 1u64]) - cx
-    if cw - total_tracks_w > 0.5 {
-        let col_shifts = compute_justify_offsets(num_cols, st.justify_content, cw - total_tracks_w)
-        for ci in 0..num_cols {
-            col_x[ci] += col_shifts[ci]
-        }
-    }
+    let col_x = position_grid_tracks(col_tracks, mut col_w, cx, cw, cgap, st.justify_content)
 
     // Initialize explicit row track heights (if `grid-template-rows` is set)
     let row_h: Vec<f32> = Vec.filled<f32>(num_rows, 0.0)
@@ -843,20 +897,7 @@ priv fn layout_grid_container(
         }
     }
 
-    // Compute final row Y coordinates and apply vertical `align-content` when container has explicit height
-    let row_y: Vec<f32> = Vec.filled<f32>(num_rows, cy)
-    for ri in 1..num_rows {
-        row_y[ri] = row_y[ri - 1u64] + row_h[ri - 1u64] + rgap
-    }
-    let tracks_total_h = (row_y[num_rows - 1u64] + row_h[num_rows - 1u64]) - cy
-    if def_h is .Some(target_grid_h) {
-        if target_grid_h - tracks_total_h > 0.5 {
-            let row_shifts = compute_justify_offsets(num_rows, st.align_content, target_grid_h - tracks_total_h)
-            for ri in 0..num_rows {
-                row_y[ri] += row_shifts[ri]
-            }
-        }
-    }
+    let row_y = position_grid_tracks(row_tracks, mut row_h, cy, def_container_h, rgap, st.align_content)
 
     // Shift items to final row Y and apply `align-items` / `align-self` cell alignment
     for vi in 0..vn {
