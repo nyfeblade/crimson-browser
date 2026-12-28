@@ -699,68 +699,48 @@ priv enum GsubScope {
     PerGlyph
 }
 
+// A feature belongs to a source glyph even when a previous lookup
+// expanded or contracted its neighbors. Keep that source through every pass.
 priv fn apply_single_gsub_lookup(
-    lookup: GsubLookup
-    cur: [u16]
-    cur_feats: [u32]
-    lookup_tag: u32
-    scope: GsubScope
-) -> (Vec<u16>, Vec<u32>) {
-    let n = cur.len()
-    let out_g: Vec<u16> = Vec.with_capacity<u16>(n)
-    let out_f: Vec<u32> = Vec.with_capacity<u32>(n)
+    lookup: GsubLookup, cur: [u16], sources: [u64], features: [u32], lookup_tag: u32, scope: GsubScope
+) -> (Vec<u16>, Vec<u64>) {
+    let out: Vec<u16> = Vec.with_capacity<u16>(cur.len())
+    let origins: Vec<u64> = Vec.with_capacity<u64>(cur.len())
     let i: u64 = 0u64
-    while i < n {
-        let active_here = scope == .Global || (i < cur_feats.len() && cur_feats[i] == lookup_tag)
-        if !active_here {
-            out_g.push(cur[i])
-            if i < cur_feats.len() { out_f.push(cur_feats[i]) }
-            i += 1u64
-            continue
-        }
-        let lt = lookup.lookup_type
-        if lt == 1u16 {
-            let sub = gsub_apply_single_at(lookup, cur[i]) ?? cur[i]
-            out_g.push(sub)
-            if i < cur_feats.len() { out_f.push(cur_feats[i]) }
-            i += 1u64
-        } else if lt == 2u16 {
-            if gsub_apply_multiple_at(lookup, cur[i]) is .Some(packed) {
-                let si = packed >> 32u64
-                let idx = packed & 0xFFFFFFFFu64
-                let seq = lookup.multiples[si].sequences[idx].view_of()
-                let ftag = if i < cur_feats.len() { cur_feats[i] } else { 0u32 }
-                for sg in seq {
-                    out_g.push(sg)
-                    if i < cur_feats.len() { out_f.push(ftag) }
+    while i < cur.len() {
+        let source = sources[i]
+        let active = scope == .Global || (source < features.len() && features[source] == lookup_tag)
+        let glyph = cur[i]
+        let consumed = 1u64
+        if active {
+            let lt = lookup.lookup_type
+            if lt == 1u16 {
+                glyph = gsub_apply_single_at(lookup, glyph) ?? glyph
+            } else if lt == 2u16 {
+                if gsub_apply_multiple_at(lookup, glyph) is .Some(packed) {
+                    let si = packed >> 32u64
+                    let idx = packed & 0xFFFFFFFFu64
+                    for replacement in lookup.multiples[si].sequences[idx] {
+                        out.push(replacement)
+                        origins.push(source)
+                    }
+                    i += 1u64
+                    continue
                 }
-            } else {
-                out_g.push(cur[i])
-                if i < cur_feats.len() { out_f.push(cur_feats[i]) }
+            } else if lt == 3u16 {
+                glyph = gsub_apply_alternate_at(lookup, glyph) ?? glyph
+            } else if lt == 4u16 {
+                if gsub_apply_ligature_at(lookup, cur, i) is .Some((ligature, count)) {
+                    glyph = ligature
+                    consumed = count
+                }
             }
-            i += 1u64
-        } else if lt == 3u16 {
-            let sub = gsub_apply_alternate_at(lookup, cur[i]) ?? cur[i]
-            out_g.push(sub)
-            if i < cur_feats.len() { out_f.push(cur_feats[i]) }
-            i += 1u64
-        } else if lt == 4u16 {
-            if gsub_apply_ligature_at(lookup, cur, i) is .Some((lgid, cnt)) {
-                out_g.push(lgid)
-                if i < cur_feats.len() { out_f.push(cur_feats[i]) }
-                i += cnt
-            } else {
-                out_g.push(cur[i])
-                if i < cur_feats.len() { out_f.push(cur_feats[i]) }
-                i += 1u64
-            }
-        } else {
-            out_g.push(cur[i])
-            if i < cur_feats.len() { out_f.push(cur_feats[i]) }
-            i += 1u64
         }
+        out.push(glyph)
+        origins.push(source)
+        i += consumed
     }
-    (move out_g, move out_f)
+    (move out, move origins)
 }
 
 /// Return true when `table` defines a feature record matching `tag`.
@@ -817,12 +797,22 @@ pub fn apply_gsub_lookups_per_glyph(
     glyph_features: [u32]
     global_features: [u32]
 ) -> Vec<u16> {
-    let cur: Vec<u16> = Vec.with_capacity<u16>(glyphs.len())
-    for g in glyphs { cur.push(g) }
-    if table.lookups.is_empty() || cur.is_empty() { return cur }
+    let (result, _) = substitute_glyphs(table, glyphs, glyph_features, global_features)
+    move result
+}
 
-    let cur_feats: Vec<u32> = Vec.with_capacity<u32>(glyph_features.len())
-    for f in glyph_features { cur_feats.push(f) }
+/// Return substituted glyph IDs alongside their original input indices.
+/// Expansions share one source. Ligatures retain the first component.
+pub fn substitute_glyphs(
+    table: GsubTable, glyphs: [u16], glyph_features: [u32], global_features: [u32]
+) -> (Vec<u16>, Vec<u64>) {
+    let cur: Vec<u16> = Vec.with_capacity<u16>(glyphs.len())
+    let sources: Vec<u64> = Vec.with_capacity<u64>(glyphs.len())
+    for i in 0..glyphs.len() {
+        cur.push(glyphs[i])
+        sources.push(i)
+    }
+    if table.lookups.is_empty() || cur.is_empty() { return (move cur, move sources) }
 
     let num_lookups = table.lookups.len()
     // Track per-lookup enablement: 0 = disabled, 1 = per-glyph (tag stored in lookup_tag), 2 = global
@@ -850,17 +840,18 @@ pub fn apply_gsub_lookups_per_glyph(
         let mode = lookup_mode[li]
         if mode == 0u8 { continue }
         let scope: GsubScope = if mode == 2u8 { .Global } else { .PerGlyph }
-        let (next_g, next_f) = apply_single_gsub_lookup(
+        let (next_g, next_sources) = apply_single_gsub_lookup(
             table.lookups[li],
             cur.view_of(),
-            cur_feats.view_of(),
+            sources.view_of(),
+            glyph_features,
             lookup_tag[li],
             scope
         )
         cur = move next_g
-        cur_feats = move next_f
+        sources = move next_sources
     }
-    cur
+    (move cur, move sources)
 }
 
 // ============================================================================
