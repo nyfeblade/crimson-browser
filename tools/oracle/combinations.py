@@ -69,6 +69,48 @@ def document(key):
             + SCRIPTS[script] + '</script>')
 
 
+def background_cases():
+    """Isolate the canvas painting area from the positioning area and color interpolation."""
+    cases = {}
+    rgb = '#dc1f3a,#164373'
+    lab = 'oklch(0.55 0.22 25),oklch(0.52 0.21 290)'
+
+    def add(name, css, body='<div></div>'):
+        cases[('bg-' + name,)] = ('<!doctype html><style>body{margin:0}div{height:96px}' + css
+                                  + '</style><body>' + body + '</body>')
+
+    for name, bg in [('hex', 'linear-gradient(90deg,#d30925,#6e43d4)'),
+                     ('oklch', f'linear-gradient(90deg,{lab})'), ('flat', '#1e1b4b'),
+                     ('angled', 'linear-gradient(135deg,#0f172a,#1e1b4b,#4c0519)')]:
+        for height in (96, 180):
+            add(name + str(height), f'body{{background:{bg}}}div{{height:{height}px}}')
+    for tag, repeat, (space, stops) in itertools.product(
+            ['body', 'html', 'div'], ['repeat', 'no-repeat', 'repeat-x', 'repeat-y'],
+            [('hex', rgb), ('modern', lab)]):
+        add(f'{tag}-{repeat}-{space}', tag + '{background-image:linear-gradient(135deg,' + stops
+            + ');background-size:80px 48px;background-repeat:' + repeat + ';background-position:50% 50%;}')
+    for name, stops in [('mixed', '#e00000,oklch(.70 .15 180)'), ('alpha', 'red,transparent'),
+                        ('alpha-modern', 'oklch(.72 .15 110 / .8),oklch(.6 .1 270 / .2)'),
+                        ('three', 'red 10%,oklab(.6 -.08 .05) 50%,#e35 90%'),
+                        ('explicit', 'in oklab,red,blue'), ('srgb', 'in srgb,' + lab), ('legacy', 'red,blue')]:
+        for angle in ['90deg', '180deg', '135deg']:
+            sep = ' ' if stops.startswith('in ') else ','
+            add(name + angle, 'html{background-color:#123}div{background-image:linear-gradient('
+                + angle + sep + stops + ');height:180px}')
+    add('empty', 'body{background:linear-gradient(red,blue)}', '')
+    add('explicit-height', 'html{height:100%}body{background:linear-gradient(red,blue)}')
+    add('body-margin', 'body{margin:8px;background:linear-gradient(red,blue)}')
+    add('root-first', 'html{background:#123}body{margin:10px;background:#ff9500}')
+    add('root-gradient', 'html{background:linear-gradient(90deg,red,blue)}body{margin:10px;background:#ff9500}')
+    add('both', 'html{background:linear-gradient(90deg,' + rgb + ')}body{margin:10px;background:linear-gradient(' + lab + ')}')
+    add('alpha-root', 'body{background-color:rgba(0,0,255,.5)}')
+    add('repeat-small', 'body{background:linear-gradient(90deg,red,blue) 0 0 / 8px 4px repeat}')
+    add('fixed-height', 'body{height:160px;background:linear-gradient(90deg,red,blue)}')
+    add('html-image', 'html{background-image:url("data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22'
+        '%20width=%2216%22%20height=%2216%22%3E%3Crect%20width=%2216%22%20height=%2216%22%20fill=%22red%22/%3E%3C/svg%3E") }')
+    return cases
+
+
 def command(args, allowed=(0,)):
     run = subprocess.run(args, capture_output=True, text=True, timeout=25)
     if run.returncode not in allowed:
@@ -76,13 +118,13 @@ def command(args, allowed=(0,)):
     return run.stdout
 
 
-def measure(key, out, browser, tolerance):
-    width, height = VIEWS[key[-1]]
+def measure(key, out, browser, tolerance, backgrounds):
+    width, height = (320, 180) if backgrounds else VIEWS[key[-1]]
     label = '-'.join(key)
     folder = out / label
     folder.mkdir()
     source = folder / 'case.html'
-    source.write_text(document(key), encoding='utf-8')
+    source.write_text(backgrounds[key] if backgrounds else document(key), encoding='utf-8')
     row = dict(id=label, dimensions=[width, height], htmlBytes=source.stat().st_size)
     try:
         expected, actual = folder / 'chromium.png', folder / 'crimson.png'
@@ -112,6 +154,7 @@ def main():
     parser.add_argument('--jobs', default=2, type=int, choices=range(1, 5))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--pairwise', action='store_true', help='Fast subset covering every pair of settings')
+    mode.add_argument('--backgrounds', action='store_true', help='Canvas, repeat and gradient color tests')
     mode.add_argument('--case', help='Replay one case by its report ID')
     parser.add_argument('--tolerance', default=8, type=int)
     parser.add_argument('--baseline', type=Path, help='Fail on any lost match from a previous report')
@@ -122,7 +165,8 @@ def main():
         parser.error('Set CHROME and build bin/crimson-cli first')
     if not 0 <= args.tolerance <= 255:
         parser.error('Tolerance must be between 0 and 255')
-    keys = [k for k in itertools.product(*AXES) if not args.case or args.case == '-'.join(k)]
+    backgrounds = background_cases() if args.backgrounds or (args.case or '').startswith('bg-') else {}
+    keys = [k for k in (backgrounds or itertools.product(*AXES)) if not args.case or args.case == '-'.join(k)]
     if not keys:
         parser.error('Unknown case')
     if args.pairwise:
@@ -138,10 +182,10 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     with ThreadPoolExecutor(args.jobs) as pool:
-        rows = list(pool.map(lambda k: measure(k, out, browser, args.tolerance), keys))
+        rows = list(pool.map(lambda k: measure(k, out, browser, args.tolerance, backgrounds), keys))
     by_key = dict(zip(keys, rows))
     for key, row in by_key.items():
-        if row['status'] != 'different':
+        if backgrounds or row['status'] != 'different':
             continue
         # Look up every measured reduction with the same viewport. A smaller
         # mismatch is a triage lead and may have a different underlying cause.
@@ -152,7 +196,7 @@ def main():
     report = dict(browser=version, tolerance=args.tolerance, lostMatches=lost,
                   binarySHA256=hashlib.sha256(CLI.read_bytes()).hexdigest(),
                   counts=summarize(rows), total=len(rows), groups={}, cases=rows)
-    for i, axis in enumerate(AXES):
+    for i, axis in enumerate(() if backgrounds else AXES):
         for value in axis:
             report['groups'][value] = summarize([r for k, r in by_key.items() if k[i] == value])
     (out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')

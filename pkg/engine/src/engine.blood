@@ -26,8 +26,11 @@ pub struct Page {
     pub canvas_batches: Vec<crimson.js.CanvasDrawBatch> = []
     pub last_dl: Option<crimson.paint.DisplayList> = .None
     pub last_scale: f32 = 0.0
+    pub last_clear: crimson.core.Color = crimson.core.Color.white()
     pub keyframes: Vec<crimson.css.CssKeyframesRule> = []
     pub has_active_animations: bool = false
+    priv animations: Vec<AnimationTarget> = []
+    priv animated_boxes: Vec<u64> = []
 }
 
 priv fn resolve_dom_target_with_temps(
@@ -431,7 +434,6 @@ pub fn Page.from_document(
     let sheets = js_session.take_style_sheets()
     let keyframes = collect_all_keyframes(sheets)
     let styles = crimson.css.compute_styles_vp(doc, sheets, viewport_w, viewport_h)
-    let has_active_animations = crimson.css.style_table_has_active_animations(styles, keyframes)
     let layout = crimson.layout.layout_document_with_fonts(doc, styles, fonts, viewport_w, viewport_h)
     let images = crimson.paint.ImageBank.new()
     rasterize_inline_svgs(layout, mut images)
@@ -460,8 +462,9 @@ pub fn Page.from_document(
         js_gc_reclaimed: gc_reclaimed
         canvas_batches: move canvas_batches
         keyframes: move keyframes
-        has_active_animations
     }
+    bind_animations(mut page)
+    index_animated_boxes(mut page)
     let _ = deliver_layout_changes(mut page, fonts)
     let _ = page.pump_contexts(fonts)
     move page
@@ -557,6 +560,12 @@ pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
     let base = effective_base_url(page)
     let out: Vec<(str, str)> = []
     let seen = Map.new<str, bool>()
+    let canvas = page.layout.canvas_image
+    if !canvas.is_empty() {
+        seen.insert(canvas.clone(), true)
+        let resolved = resolve_href_against(base, canvas)
+        if !resolved.is_empty() { out.push((canvas.clone(), resolved)) }
+    }
     let n = page.layout.boxes.len()
     for i in 0..n {
         let bx = page.layout.boxes[i]
@@ -622,18 +631,6 @@ pub fn Page.scroll_by_with_fonts(mut page: Page, dy: f32, fonts: crimson.font.Fo
     let max_scroll = crimson.core.max_f32(0.0, page.layout.content_height - page.viewport_h)
     page.scroll_y = crimson.core.clamp_f32(page.scroll_y + dy, 0.0, max_scroll)
     let _ = deliver_layout_changes(mut page, fonts)
-}
-
-priv fn page_canvas_bg(page: Page) -> crimson.core.Color {
-    if page.doc.find_first_tag("body") is .Some(bid) {
-        let bst = page.styles.get(bid)
-        if !bst.bg_color.is_transparent() { return bst.bg_color }
-    }
-    if page.doc.find_first_tag("html") is .Some(hid) {
-        let hst = page.styles.get(hid)
-        if !hst.bg_color.is_transparent() { return hst.bg_color }
-    }
-    crimson.core.Color.white()
 }
 
 /// Result of a live user pointer click inside a rendered `Page`.
@@ -723,25 +720,7 @@ pub fn Page.reject_fetch(mut page: Page, id: u64, reason: str, fonts: crimson.fo
 
 /// Build the current viewport `DisplayList` and page canvas background color for GPU/tiled compositing.
 pub fn Page.build_display_list(page: Page) -> (crimson.paint.DisplayList, crimson.core.Color) {
-    let bg = page_canvas_bg(page)
-    let dl = crimson.paint.build_display_list_with_doc(page.layout, page.doc, page.styles, page.scroll_y)
-    (move dl, bg)
-}
-
-/// Evaluate active CSS `@keyframes` animations at `elapsed_ms` (zero cost on static pages).
-/// Returns `true` if any animated styles changed and a repaint is needed.
-pub fn Page.tick_css_animations(mut page: Page, elapsed_ms: f64, fonts: crimson.font.FontSet) -> bool {
-    if !page.has_active_animations || page.keyframes.is_empty() {
-        return false
-    }
-    let next_styles = crimson.css.compute_styles_vp(page.doc, page.sheets, page.viewport_w, page.viewport_h)
-    let applied = crimson.css.apply_animations_to_style_table(mut next_styles, page.keyframes, elapsed_ms)
-    if !applied {
-        return false
-    }
-    layout_new_styles(mut page, move next_styles, fonts)
-    let _ = deliver_layout_changes(mut page, fonts)
-    true
+    crimson.paint.build_page_display_list(page.layout, page.doc, page.styles, page.scroll_y)
 }
 
 /// Export serialized IndexedDB state from this page's `JsSession` for host persistence.
@@ -754,6 +733,13 @@ pub fn Page.import_idb_json(mut page: Page, json_str: str) -> Result<(), str> {
     page.js_session.import_idb_json(json_str)
 }
 
+/// Content snapshots can omit the host overlay without changing layout.
+@derive(Copy)
+pub enum Scrollbar {
+    Overlay
+    Hidden
+}
+
 /// Zero-allocation render straight into reusable `fb` (RGBA8 or native BGRA8) + overlay scrollbar.
 pub fn Page.render_into(
     page: Page
@@ -761,13 +747,15 @@ pub fn Page.render_into(
     bgra: bool
     mut fonts: crimson.font.FontSet
     mut fb: crimson.paint.Framebuffer
+    scrollbar: Scrollbar = .Overlay
 ) {
     let w = crimson.core.max_f32(1.0, page.viewport_w).to_u32()
     let h = crimson.core.max_f32(1.0, page.viewport_h).to_u32()
-    let bg = page_canvas_bg(page)
-    let dl = crimson.paint.build_display_list_with_doc(page.layout, page.doc, page.styles, page.scroll_y)
+    let (dl, bg) = page.build_display_list()
     crimson.paint.rasterize_into_with_images(dl, w, h, scale, bg, bgra, mut fonts, page.images, mut fb)
-    crimson.paint.draw_scrollbar(mut fb, page.viewport_w, page.viewport_h, page.layout.content_height, page.scroll_y, scale, bgra)
+    if scrollbar is .Overlay {
+        crimson.paint.draw_scrollbar(mut fb, page.viewport_w, page.viewport_h, page.layout.content_height, page.scroll_y, scale, bgra)
+    }
 }
 
 /// Incremental dirty-rect render into reusable `fb`.
@@ -781,11 +769,11 @@ pub fn Page.render_incremental(
 ) -> bool {
     let w = crimson.core.max_f32(1.0, page.viewport_w).to_u32()
     let h = crimson.core.max_f32(1.0, page.viewport_h).to_u32()
-    let bg = page_canvas_bg(page)
-    let dl = crimson.paint.build_display_list_with_doc(page.layout, page.doc, page.styles, page.scroll_y)
+    let (dl, bg) = page.build_display_list()
+    dl.append_scrollbar(page.layout, page.scroll_y)
     let target_w = crimson.core.max_f32(1.0, w.to_f32() * scale).to_u32()
     let target_h = crimson.core.max_f32(1.0, h.to_f32() * scale).to_u32()
-    let same_fb = fb.width == target_w && fb.height == target_h && page.last_scale == scale
+    let same_fb = fb.width == target_w && fb.height == target_h && page.last_scale == scale && page.last_clear == bg && fb.bgra_order == bgra
     if same_fb {
         if page.last_dl is .Some(prev) {
             let dirty_opt = crimson.paint.diff_display_lists_dirty_rect(prev, dl)
@@ -793,7 +781,6 @@ pub fn Page.render_incremental(
                 .None => return false
                 .Some(dirty) => {
                     crimson.paint.rasterize_dirty_rect_with_images(dl, w, h, scale, bg, bgra, dirty, mut fonts, page.images, mut fb)
-                    crimson.paint.draw_scrollbar(mut fb, page.viewport_w, page.viewport_h, page.layout.content_height, page.scroll_y, scale, bgra)
                     page.last_dl = .Some(move dl)
                     return true
                 }
@@ -801,16 +788,16 @@ pub fn Page.render_incremental(
         }
     }
     crimson.paint.rasterize_into_with_images(dl, w, h, scale, bg, bgra, mut fonts, page.images, mut fb)
-    crimson.paint.draw_scrollbar(mut fb, page.viewport_w, page.viewport_h, page.layout.content_height, page.scroll_y, scale, bgra)
     page.last_dl = .Some(move dl)
+    page.last_clear = bg
     page.last_scale = scale
     true
 }
 
 /// Render the current viewport at HiDPI `scale` using anti-aliased TrueType `fonts`.
-pub fn Page.render_scaled(page: Page, scale: f32, mut fonts: crimson.font.FontSet) -> crimson.paint.Framebuffer {
+pub fn Page.render_scaled(page: Page, scale: f32, mut fonts: crimson.font.FontSet, scrollbar: Scrollbar = .Overlay) -> crimson.paint.Framebuffer {
     let fb = crimson.paint.Framebuffer.empty()
-    page.render_into(scale, false, mut fonts, mut fb)
+    page.render_into(scale, false, mut fonts, mut fb, scrollbar)
     fb
 }
 
@@ -852,7 +839,6 @@ priv fn relayout_tree(mut page: Page, fonts: crimson.font.FontSet) {
         page.keyframes = collect_all_keyframes(page.sheets)
     }
     let styles = crimson.css.compute_styles_vp(page.doc, page.sheets, page.viewport_w, page.viewport_h)
-    page.has_active_animations = crimson.css.style_table_has_active_animations(styles, page.keyframes)
     layout_new_styles(mut page, move styles, fonts)
     rasterize_inline_svgs(page.layout, mut page.images)
     reconcile_root(mut page.realms, page.doc, mut page.js_session)

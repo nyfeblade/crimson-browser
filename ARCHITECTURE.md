@@ -65,6 +65,10 @@ Traditional C++ browser engines rely heavily on raw cyclic pointer graphs (`Node
 * `LayoutTree` stores `LayoutBox` nodes in a flat `Vec<LayoutBox>` addressed by `BoxId`, with explicit `content_rect`, `padding_rect`, `border_rect`, `margin_rect`, plus inline `TextRun` fragments.
 * Layout emits a deterministic JSON layout-rect dump (`LayoutTree.to_json()`) so the differential oracle can compare Crimson's computed coordinates box-for-box against headless Chromium.
 
+The style cascade resolves animation targets to their base computed style and winning keyframe rule. Layout records the affected boxes. A tick samples those targets, skips unchanged styles and updates opacity on existing boxes. Geometry changes rebuild layout. A new cascade replaces the bindings, and an image reflow refreshes box indices. Finite effects stop requesting ticks after applying their fill mode.
+
+Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport. Incremental compositing includes the clear color and overlay scrollbar in its damage decisions.
+
 ### 2.3 Index-Based Tracing GC for JavaScript (`crimson.js`)
 * All heap-allocated JS values (Objects, Arrays, Functions, Closures, Scopes, Bound DOM Wrappers) live in flat arenas indexed by `ObjId` (`u32`).
 * `JsValue` is a compact `@derive(Copy)` value (primitives inline + `ObjId` handles; interned string handles `StrId`).

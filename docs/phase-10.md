@@ -48,7 +48,29 @@ On macOS arm64 with Chrome for Testing 161.0.8219.4, **192 of 240** pages matche
 
 The default serif face has separate measurements and glyph cache entries. The software renderer positions outline glyphs at quarter-pixel horizontal intervals. The glyph cache includes that position in its key and retains its 2,048-entry default limit. Compared with `5ee8b6e`, pixels outside tolerance fell from 15,372 to 11,042 across the 48 text pages and from 477,582 to 445,580 across the 11 broader fixtures. All 59 improved at the same tolerance. None became a match.
 
-The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing and interaction after load still need broader comparisons.
+These 240 pages cover initial rendering. The separate background suite matched 63/63 images at tolerance 8, up from 9/63 on `c762b94`. Six images matched exactly.
+
+### Rendering after scrolling
+
+The scroll oracle uses Node with `playwright-core` and the Chromium executable selected by `CHROME`. It opens local HTML offline, waits for compositor frames, checks that two reference captures agree, then compares a fresh Crimson render at the same offset. The CLI can omit its host scrollbar for these comparisons. A match also requires reaching the requested offset. Provide a prior report as a second argument to reject a lost match or an incompatible reference.
+
+```sh
+python3 -B tools/oracle/combinations.py --backgrounds --strict --out out/backgrounds
+node tools/oracle/scroll.cjs out/scroll
+node tools/oracle/scroll.cjs out/scroll-pages --fixtures
+node tools/oracle/scroll.cjs out/next-scroll out/scroll/report.json
+./bin/crimson-cli render "$PWD/tests/fixtures/typography_article.html" article.png 320 240 1 140 --content-only
+```
+
+| Chromium 161, tolerance 8 | Previous matches | Current matches | Pixels outside tolerance, before → after |
+| --- | ---: | ---: | ---: |
+| 14 focused layouts × 2 widths × 5 positions | 92/140 | 140/140 | 1,168,166 → 0 |
+| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 1,255,517 |
+| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 974,982 |
+
+The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Five broader views improved, 60 were unchanged and one modern color view at 768 px had 37 additional pixels outside tolerance. At 320 px the same page stopped at 222 px while Chromium reached 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+
+These stationary captures leave scroll smoothness, asynchronous interaction and live site compatibility unmeasured.
 
 To check grid item positions independently of text rasterization, run the following command.
 
@@ -97,7 +119,7 @@ An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing 
 
 ## Local verification
 
-All 1,722 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 across those 11 images. The reference images in the upstream sample exercise different cases.
+All 1,739 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 across those 11 images. The latest changes reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

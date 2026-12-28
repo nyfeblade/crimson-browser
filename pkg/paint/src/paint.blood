@@ -59,6 +59,7 @@ pub enum DisplayCommand {
         radius: f32
     }
     DrawImage {
+        positioning: Option<crimson.core.Rect> = .None
         rect: crimson.core.Rect
         key: str
         opacity: f32 = 1.0
@@ -72,6 +73,7 @@ pub enum DisplayCommand {
     PushClip { rect: crimson.core.Rect }
     PopClip
     FillMultiGradient {
+        pattern: Option<crimson.core.Rect> = .None
         rect: crimson.core.Rect
         kind: crimson.css.GradientKind
         angle_deg: f32
@@ -164,6 +166,16 @@ pub fn Framebuffer.empty() -> Framebuffer {
     Framebuffer { width: 0u32, height: 0u32, rgba: [], bgra_order: false }
 }
 
+/// Double a fully opaque run in-place. Never copy across a dirty clip.
+priv fn repeat_bytes(mut pixels: Vec<u8>, start: u64, seed: u64, total: u64) {
+    let filled = seed
+    while filled < total {
+        let take = if filled < total - filled { filled } else { total - filled }
+        pixels.copy_within(start + filled, start, take)
+        filled += take
+    }
+}
+
 /// Fill a slice `[start_off..end_off)` of `fb.rgba` with repeating 4-byte pixel `(c0, c1, c2, c3)`
 /// using doubling `copy_within` (`memcpy` speed) for wide spans.
 priv fn fill_span_4(mut fb: Framebuffer, start_off: u64, end_off: u64, c0: u8, c1: u8, c2: u8, c3: u8) {
@@ -179,13 +191,7 @@ priv fn fill_span_4(mut fb: Framebuffer, start_off: u64, end_off: u64, c0: u8, c
         fb.rgba[off + 3u64] = c3
         off += 4u64
     }
-    let filled = seed
-    while filled < span {
-        let rem = span - filled
-        let chunk = if rem < filled { rem } else { filled }
-        fb.rgba.copy_within(start_off + filled, start_off, chunk)
-        filled += chunk
-    }
+    repeat_bytes(mut fb.rgba, start_off, seed, span)
 }
 
 /// Reuse `fb`'s existing backing buffer whenever `width * height * 4 <= fb.rgba.cap()`,
@@ -2509,44 +2515,6 @@ priv fn emit_text_runs(b: crimson.layout.LayoutBox, eff_scroll: f32, eff_op: f32
     }
 }
 
-/// Compute effective scroll offset for a `position: sticky` box, clamped strictly inside
-/// its containing parent block's `[sticky_min_y, sticky_max_y]` bounds (CSS Positioned Layout §3.4).
-/// Vertical offset inherited by descendants in paint and viewport discovery.
-pub fn box_scroll_offset(b: crimson.layout.LayoutBox, viewport_h: f32, scroll_y: f32) -> f32 {
-    let st = b.style
-    if st.position is .Fixed { return 0.0 }
-    if !(st.position is .Sticky) { return scroll_y }
-    let y0 = b.border_rect.y
-    let bh = b.border_rect.h
-    let doc_y = y0
-    if !st.top.is_auto() {
-        let sticky_top = st.top.resolve_px(viewport_h, 0.0)
-        let desired = scroll_y + sticky_top
-        if desired > doc_y {
-            doc_y = desired
-        }
-        if b.has_sticky_bounds {
-            let max_doc_y = crimson.core.max_f32(y0, b.sticky_max_y - bh)
-            if doc_y > max_doc_y {
-                doc_y = max_doc_y
-            }
-        }
-    } else if !st.bottom.is_auto() && viewport_h > 0.0 {
-        let sticky_bot = st.bottom.resolve_px(viewport_h, 0.0)
-        let desired = scroll_y + viewport_h - sticky_bot - bh
-        if desired < doc_y {
-            doc_y = desired
-        }
-        if b.has_sticky_bounds {
-            let min_doc_y = crimson.core.min_f32(y0, b.sticky_min_y)
-            if doc_y < min_doc_y {
-                doc_y = min_doc_y
-            }
-        }
-    }
-    scroll_y - (doc_y - y0)
-}
-
 // A clip-path encloses the element's own background as well as descendants.
 priv fn push_inset_clip(st: crimson.css.ComputedStyle, br: crimson.core.Rect, scroll_y: f32, mut cmds: Vec<DisplayCommand>) -> bool {
     if !st.inset_clip.active { return false }
@@ -2578,12 +2546,13 @@ priv fn emit_box(
     id: crimson.core.BoxId
     scroll_y: f32
     mut cmds: Vec<DisplayCommand>
+    canvas_background: bool = false
 ) {
     if id.is_none() || id.index() >= tree.boxes.len() { return }
     let b = tree.boxes[id.index()]
     let st = b.style
     if st.sr_clipped { return }
-    let eff_scroll = box_scroll_offset(b, tree.viewport_h, scroll_y)
+    let eff_scroll = b.scroll_offset(tree.viewport_h, scroll_y)
     let br = b.border_rect.offset(0.0, -eff_scroll)
     let eff_op = crimson.core.clamp_f32(st.opacity * st.filter_opacity, 0.0, 1.0)
     if eff_op <= 0.001 { return }
@@ -2647,67 +2616,9 @@ priv fn emit_box(
             })
         }
 
-        if !is_custom_widget {
-            if st.gradient_id > 0u32 && styles.gradient(st.gradient_id) is .Some(gdef) {
-                let stops_default = gdef.stops.len() == 2u64
-                    && gdef.stops[0u64].pos_pct <= 0.1
-                    && (gdef.stops[1u64].pos_pct < 0.0 || gdef.stops[1u64].pos_pct >= 99.9)
-                let fast_2stop_h = (gdef.kind is .Linear) && stops_default
-                    && abs_f32(gdef.angle_deg - 90.0) < 0.5
-                let fast_2stop_v = (gdef.kind is .Linear) && stops_default
-                    && abs_f32(gdef.angle_deg - 180.0) < 0.5
-                if fast_2stop_h || fast_2stop_v {
-                    cmds.push(.FillGradient {
-                        rect: br
-                        start: gdef.stops[0u64].color
-                        end: gdef.stops[1u64].color
-                        horiz: fast_2stop_h
-                        radius: max_r
-                    })
-                } else {
-                    cmds.push(.FillMultiGradient {
-                        rect: br
-                        kind: gdef.kind
-                        angle_deg: gdef.angle_deg
-                        cx_frac: 0.5
-                        cy_frac: 0.5
-                        rx_px: 0.0
-                        ry_px: 0.0
-                        stops: move gdef.stops
-                        radius: max_r
-                    })
-                }
-            } else if !st.grad_start.is_transparent() || !st.grad_end.is_transparent() {
-                cmds.push(.FillGradient {
-                    rect: br
-                    start: st.grad_start
-                    end: st.grad_end
-                    horiz: st.grad_horiz
-                    radius: max_r
-                })
-            } else if !st.bg_color.is_transparent() {
-                cmds.push(.FillRect {
-                    rect: if max_r == 0.0 { snap_box_edges(br) } else { br }
-                    color: st.bg_color
-                    radius: max_r
-                    r_tl: rtl
-                    r_tr: rtr
-                    r_br: rbr
-                    r_bl: rbl
-                })
-            }
-            if !b.bg_img_src.is_empty() {
-                cmds.push(.DrawImage {
-                    rect: br
-                    key: b.bg_img_src.clone()
-                    opacity: inner_op
-                    is_background: true
-                    bg_size: st.bg_size
-                    bg_repeat: st.bg_repeat
-                    bg_pos_x: st.bg_pos_x
-                    bg_pos_y: st.bg_pos_y
-                })
-            }
+        if !is_custom_widget && !canvas_background {
+            let area = if st.bg_fixed { crimson.core.Rect.new(0.0, 0.0, tree.viewport_w, tree.viewport_h) } else { br }
+            emit_background(styles, st, b.bg_img_src, br, area, max_r, rtl, rtr, rbr, rbl, inner_op, mut cmds)
         }
 
         if !st.shadow_color.is_transparent() && st.shadow_inset {
@@ -2771,51 +2682,18 @@ priv fn emit_box(
         }
     }
 
-    let any_z = for k in b.children {
-        if k.is_some() && k.index() < tree.boxes.len() && tree.boxes[k.index()].style.z_index != 0 {
-            break true
-        }
-    } else {
-        false
+    let order = tree.paint_order(b.children)
+    let kids = if order.is_empty() { b.children } else { order }
+    let first = 0u64
+    while first < kids.len() {
+        let k = kids[first]
+        if k.is_none() || k.index() >= tree.boxes.len() || tree.boxes[k.index()].style.z_index >= 0 { break }
+        emit_box(tree, doc, styles, k, eff_scroll, mut cmds)
+        first += 1u64
     }
-    if !any_z {
-        if !st.visibility_hidden {
-            emit_text_runs(b, eff_scroll, inner_op, mut cmds)
-        }
-        for k in b.children {
-            emit_box(tree, doc, styles, k, eff_scroll, mut cmds)
-        }
-    } else {
-        let ordered = b.children.clone()
-        let cn = ordered.len()
-        for i in 1..cn {
-            let key_id = ordered[i]
-            let key_z = if key_id.is_some() && key_id.index() < tree.boxes.len() { tree.boxes[key_id.index()].style.z_index } else { 0 }
-            let j = i
-            while j > 0u64 {
-                let prev_id = ordered[j - 1u64]
-                let prev_z = if prev_id.is_some() && prev_id.index() < tree.boxes.len() { tree.boxes[prev_id.index()].style.z_index } else { 0 }
-                if prev_z <= key_z { break }
-                ordered[j] = prev_id
-                j -= 1u64
-            }
-            ordered[j] = key_id
-        }
-        for k in ordered {
-            let kz = if k.is_some() && k.index() < tree.boxes.len() { tree.boxes[k.index()].style.z_index } else { 0 }
-            if kz < 0 {
-                emit_box(tree, doc, styles, k, eff_scroll, mut cmds)
-            }
-        }
-        if !st.visibility_hidden {
-            emit_text_runs(b, eff_scroll, inner_op, mut cmds)
-        }
-        for k in ordered {
-            let kz = if k.is_some() && k.index() < tree.boxes.len() { tree.boxes[k.index()].style.z_index } else { 0 }
-            if kz >= 0 {
-                emit_box(tree, doc, styles, k, eff_scroll, mut cmds)
-            }
-        }
+    if !st.visibility_hidden { emit_text_runs(b, eff_scroll, inner_op, mut cmds) }
+    for i in first..kids.len() {
+        emit_box(tree, doc, styles, kids[i], eff_scroll, mut cmds)
     }
 
     if clip_pushed {
@@ -2874,11 +2752,8 @@ pub fn build_display_list_with_doc(
     styles: crimson.css.StyleTable
     scroll_y: f32
 ) -> DisplayList {
-    let cmds: Vec<DisplayCommand> = []
-    if tree.root.is_some() {
-        emit_box(tree, doc, styles, tree.root, scroll_y, mut cmds)
-    }
-    DisplayList { commands: move cmds }
+    let (dl, _) = build_page_display_list(tree, doc, styles, scroll_y, false)
+    move dl
 }
 
 @inline
@@ -3044,13 +2919,13 @@ priv fn rasterize_commands_range(
                     draw_shadow(mut fb, srect, sdx, sdy, sblur, color, radius * s, cur_clip, opaque_next)
                 }
             }
-            .DrawImage { rect, key, opacity, object_fit, is_background, bg_size, bg_repeat, bg_pos_x, bg_pos_y } => {
+            .DrawImage { rect, key, opacity, object_fit, is_background, bg_size, bg_repeat, bg_pos_x, bg_pos_y, positioning } => {
                 let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
                     if images.get_index(key) is .Some(img_idx) {
                         if img_idx < images.images.len() {
                             if is_background {
-                                let shifted_logical = crimson.core.Rect.new(rect.x - log_off_x, rect.y - log_off_y, rect.w, rect.h)
+                                let shifted_logical = (positioning ?? rect).offset(-log_off_x, -log_off_y)
                                 draw_background_image(mut fb, shifted_logical, sr, s, images.images[img_idx], bg_size, bg_repeat, bg_pos_x, bg_pos_y, cur_clip, rclip, opacity)
                             } else {
                                 draw_replaced_image(mut fb, sr, s, images.images[img_idx], object_fit, cur_clip, rclip, opacity)
@@ -3098,10 +2973,11 @@ priv fn rasterize_commands_range(
                     clip_is_round[clip_depth] = false
                 }
             }
-            .FillMultiGradient { rect, kind, angle_deg, cx_frac, cy_frac, rx_px, ry_px, stops, radius } => {
+            .FillMultiGradient { rect, kind, angle_deg, cx_frac, cy_frac, rx_px, ry_px, stops, radius, pattern } => {
                 let sr = scale_shift_rect(rect, s, off_x, off_y)
                 if !rect_culled(sr, cur_clip) {
-                    fill_multi_gradient(mut fb, sr, kind, angle_deg, cx_frac, cy_frac, rx_px * s, ry_px * s, stops, radius * s, cur_clip, rclip)
+                    let tile: Option<crimson.core.Rect> = if pattern is .Some(area) { .Some(scale_shift_rect(area, s, off_x, off_y)) } else { .None }
+                    fill_multi_gradient(mut fb, sr, kind, angle_deg, cx_frac, cy_frac, rx_px * s, ry_px * s, stops, radius * s, cur_clip, rclip, tile)
                 }
             }
             .DrawDashedBorder { rect, top, right, bottom, left, color, style, radius } => {
@@ -3253,6 +3129,25 @@ priv fn rasterize_commands_clipped(
     rasterize_commands_range(dl, 0u64, dl.commands.len(), s, 0.0, 0.0, root_clip, mut fonts, images, mut fb)
 }
 
+// A full, square-cornered opaque first layer overwrites every byte. Reused
+// buffers need no separate clear pass in that case.
+priv fn opaque_first_layer(dl: DisplayList, bounds: crimson.core.Rect) -> bool {
+    if dl.commands.is_empty() { return false }
+    match dl.commands[0u64] {
+        .FillGradient { rect, radius, start, end, .. } =>
+            rect == bounds && radius == 0.0 && start.a == 255u8 && end.a == 255u8
+        .FillMultiGradient { rect, radius, kind, stops, pattern, .. } => {
+            if rect != bounds || radius != 0.0 || kind is .None || stops.is_empty() { return false }
+            if pattern is .Some(tile) && tile.is_empty() { return false }
+            for stop in stops {
+                if stop.color.a < 255u8 { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
 /// Rasterize `dl` directly into reusable `fb` in either RGBA8 (`bgra == false`) or native BGRA8
 /// (`bgra == true`), with viewport/clip culling, O(1) TrueType glyph blitting, multi-stop gradients,
 /// soft outset/inset shadows, dashed/rounded borders, filters, form widgets, and `ImageBank` blitting.
@@ -3271,7 +3166,10 @@ pub fn rasterize_into_with_images(
     let s = if scale < 1.0 { 1.0 } else { scale }
     let pw = (logical_w.to_f32() * s + 0.5).to_u32()
     let ph = (logical_h.to_f32() * s + 0.5).to_u32()
-    fb.reset(pw, ph, clear, bgra)
+    if fb.width != pw || fb.height != ph || fb.bgra_order != bgra || fb.rgba.len() != pw.to_u64() * ph.to_u64() * 4u64
+        || !opaque_first_layer(dl, crimson.core.Rect.new(0.0, 0.0, logical_w.to_f32(), logical_h.to_f32())) {
+        fb.reset(pw, ph, clear, bgra)
+    }
     if pw == 0u32 || ph == 0u32 { return }
     let full_clip = crimson.core.Rect.new(0.0, 0.0, pw.to_f32(), ph.to_f32())
     rasterize_commands_clipped(dl, s, full_clip, mut fonts, images, mut fb)
@@ -3346,6 +3244,29 @@ pub fn rasterize(dl: DisplayList, width: u32, height: u32, clear: crimson.core.C
     rasterize_scaled(dl, width, height, 1.0, clear, mut empty_fonts)
 }
 
+priv fn scrollbar_rects(vp_w: f32, vp_h: f32, content_h: f32, scroll_y: f32) -> (crimson.core.Rect, crimson.core.Rect) {
+    let margin: f32 = 3.0
+    let track_w: f32 = 6.0
+    let track_h = crimson.core.max_f32(1.0, vp_h - margin * 2.0)
+    let ratio = crimson.core.clamp_f32(vp_h / content_h, 0.0, 1.0)
+    let thumb_h = crimson.core.clamp_f32(track_h * ratio, 28.0, track_h)
+    let max_scroll = crimson.core.max_f32(1.0, content_h - vp_h)
+    let scroll_frac = crimson.core.clamp_f32(scroll_y / max_scroll, 0.0, 1.0)
+    let thumb_y = margin + (track_h - thumb_h) * scroll_frac
+    let thumb_x = vp_w - track_w - margin
+
+    (crimson.core.Rect.new(thumb_x, margin, track_w, track_h), crimson.core.Rect.new(thumb_x, thumb_y, track_w, thumb_h))
+}
+
+/// Dirty painting must include the thumb's old bounds and must never blend
+/// the translucent overlay onto pixels outside the invalidated region.
+pub fn DisplayList.append_scrollbar(mut dl: DisplayList, tree: crimson.layout.LayoutTree, scroll_y: f32) {
+    if tree.content_height <= tree.viewport_h + 1.0 || tree.viewport_w <= 16.0 || tree.viewport_h <= 24.0 { return }
+    let (track, thumb) = scrollbar_rects(tree.viewport_w, tree.viewport_h, tree.content_height, scroll_y)
+    dl.commands.push(.FillRect { rect: track, color: crimson.core.Color.rgba(128u8, 128u8, 128u8, 28u8), radius: 3.0 })
+    dl.commands.push(.FillRect { rect: thumb, color: crimson.core.Color.rgba(82u8, 82u8, 91u8, 135u8), radius: 3.0 })
+}
+
 /// Draw a subtle modern overlay scrollbar indicator along the right edge of `fb` when
 /// `content_h > vp_h`. Respects `scale` and `bgra` channel order.
 pub fn draw_scrollbar(
@@ -3364,20 +3285,11 @@ pub fn draw_scrollbar(
     let prev_bgra = fb.bgra_order
     fb.bgra_order = bgra
 
-    let margin: f32 = 3.0
-    let track_w: f32 = 6.0
-    let track_h = crimson.core.max_f32(1.0, vp_h - margin * 2.0)
-    let ratio = crimson.core.clamp_f32(vp_h / content_h, 0.0, 1.0)
-    let thumb_h = crimson.core.clamp_f32(track_h * ratio, 28.0, track_h)
-    let max_scroll = crimson.core.max_f32(1.0, content_h - vp_h)
-    let scroll_frac = crimson.core.clamp_f32(scroll_y / max_scroll, 0.0, 1.0)
-    let thumb_y = margin + (track_h - thumb_h) * scroll_frac
-    let thumb_x = vp_w - track_w - margin
-
+    let (track, thumb) = scrollbar_rects(vp_w, vp_h, content_h, scroll_y)
     let full_clip = crimson.core.Rect.new(0.0, 0.0, fb.width.to_f32(), fb.height.to_f32())
-    let pill_r = track_w * 0.5 * s
-    let track_rect = crimson.core.Rect.new(thumb_x * s, margin * s, track_w * s, track_h * s)
-    let thumb_rect = crimson.core.Rect.new(thumb_x * s, thumb_y * s, track_w * s, thumb_h * s)
+    let pill_r = 3.0 * s
+    let track_rect = scale_rect(track, s)
+    let thumb_rect = scale_rect(thumb, s)
 
     fill_rect(mut fb, track_rect, crimson.core.Color.rgba(128u8, 128u8, 128u8, 28u8), pill_r, full_clip)
     fill_rect(mut fb, thumb_rect, crimson.core.Color.rgba(82u8, 82u8, 91u8, 135u8), pill_r, full_clip)

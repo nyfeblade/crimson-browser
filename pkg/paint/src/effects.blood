@@ -362,6 +362,29 @@ priv fn resolve_stop_t(stops: Vec<crimson.css.GradientStop>, idx: u64) -> f32 {
     prev_t + (next_t - prev_t) * ((idx - prev_i).to_f32() / span)
 }
 
+/// Weight the color channels by opacity before interpolating, including
+/// transparent stops. Only the lookup table needs color space conversion.
+priv fn mix_gradient_stops(a: crimson.css.GradientStop, b: crimson.css.GradientStop, t: f32) -> crimson.core.Color {
+    let wa = (1.0 - t) * a.color.a.to_f32()
+    let wb = t * b.color.a.to_f32()
+    let alpha = wa + wb
+    if alpha <= 0.0 { return crimson.core.Color.transparent() }
+    let f = wb / alpha
+    let inv = 1.0 - f
+    if a.lab is .Some(c) && b.lab is .Some(d) {
+        return crimson.css.oklab_to_color(
+            (c.l * inv + d.l * f).to_f64(), (c.a * inv + d.a * f).to_f64()
+            (c.b * inv + d.b * f).to_f64(), alpha.to_f64() / 255.0
+        )
+    }
+    crimson.core.Color.rgba(
+        (a.color.r.to_f32() * inv + b.color.r.to_f32() * f + 0.5).to_u8()
+        (a.color.g.to_f32() * inv + b.color.g.to_f32() * f + 0.5).to_u8()
+        (a.color.b.to_f32() * inv + b.color.b.to_f32() * f + 0.5).to_u8()
+        (alpha + 0.5).to_u8()
+    )
+}
+
 /// Bake arbitrary multi-stop gradient into 256-entry pre-swizzled stack LUTs (zero heap allocations).
 /// Returns `true` if all 256 entries have `alpha == 255`.
 priv fn bake_gradient_lut(
@@ -375,40 +398,23 @@ priv fn bake_gradient_lut(
     let n = stops.len()
     if n == 0u64 { return false }
     let all_opaque = true
-    let k: u64 = 0u64
+    // Walk each interval once, even on gradients with many stops.
+    let si = 0u64
+    let left = resolve_stop_t(stops, 0u64)
+    let right = if n > 1u64 { resolve_stop_t(stops, 1u64) } else { left }
+    let k = 0u64
     while k < 256u64 {
         let t = k.to_f32() / 255.0
-        let col = stops[0u64].color
-        if n > 1u64 {
-            let first_t = resolve_stop_t(stops, 0u64)
-            let last_t = resolve_stop_t(stops, n - 1u64)
-            if t <= first_t {
-                col = stops[0u64].color
-            } else if t >= last_t {
-                col = stops[n - 1u64].color
-            } else {
-                let si: u64 = 0u64
-                let t0 = first_t
-                while si + 1u64 < n {
-                    let t1 = resolve_stop_t(stops, si + 1u64)
-                    if t <= t1 || si + 2u64 >= n {
-                        let c_a = stops[si].color
-                        let c_b = stops[si + 1u64].color
-                        let span = t1 - t0
-                        let f = if span <= 0.0001 { 1.0 } else { crimson.core.clamp_f32((t - t0) / span, 0.0, 1.0) }
-                        let inv = 1.0 - f
-                        col = crimson.core.Color.rgba(
-                            (c_a.r.to_f32() * inv + c_b.r.to_f32() * f + 0.5).to_u8()
-                            (c_a.g.to_f32() * inv + c_b.g.to_f32() * f + 0.5).to_u8()
-                            (c_a.b.to_f32() * inv + c_b.b.to_f32() * f + 0.5).to_u8()
-                            (c_a.a.to_f32() * inv + c_b.a.to_f32() * f + 0.5).to_u8()
-                        )
-                        break
-                    }
-                    t0 = t1
-                    si += 1u64
-                }
-            }
+        while si + 2u64 < n && t >= right {
+            si += 1u64
+            left = right
+            right = crimson.core.max_f32(left, resolve_stop_t(stops, si + 1u64))
+        }
+        let col = stops[si].color
+        if n > 1u64 && t >= right {
+            col = stops[si + 1u64].color
+        } else if n > 1u64 && t > left {
+            col = mix_gradient_stops(stops[si], stops[si + 1u64], (t - left) / (right - left))
         }
         lut0[k] = if bgra { col.b } else { col.r }
         lut1[k] = col.g
@@ -418,6 +424,12 @@ priv fn bake_gradient_lut(
         k += 1u64
     }
     all_opaque
+}
+
+@inline
+priv fn gradient_offset(v: f32, period: f32) -> f32 {
+    if v >= 0.0 && v < period { return v }
+    v - std.f64.floor((v / period).to_f64()).to_f32() * period
 }
 
 /// Fill an arbitrary multi-stop linear (any angle) or radial (circular/elliptical) gradient
@@ -435,6 +447,7 @@ priv fn fill_multi_gradient(
     radius: f32
     clip: crimson.core.Rect
     rc: RoundedClipState
+    pattern: Option<crimson.core.Rect> = .None
 ) {
     if r.is_empty() || stops.is_empty() || kind is .None { return }
     if stops.len() == 1u64 {
@@ -468,24 +481,33 @@ priv fn fill_multi_gradient(
     let by = r.bottom() - rad
     let stride = fb.width.to_u64() * 4u64
 
+    let tile = pattern ?? r
+    if tile.is_empty() { return }
+    let wrap_x = tile.x > vis.x || tile.right() < vis.right()
+    let wrap_y = tile.y > vis.y || tile.bottom() < vis.bottom()
     if kind is .Linear {
         // CSS angle convention: 0deg = to top (0,-1), 90deg = to right (1,0), 180deg = to bottom (0,1)
         let theta = angle_deg.to_f64() * (std.f64.PI / 180.0)
         let dx = std.f64.sin(theta).to_f32()
         let dy = (-std.f64.cos(theta)).to_f32()
-        let grad_len = abs_f32(r.w * dx) + abs_f32(r.h * dy)
+        let grad_len = abs_f32(tile.w * dx) + abs_f32(tile.h * dy)
         let inv_len = if grad_len > 0.001 { 1.0 / grad_len } else { 1.0 }
-        let mx = r.x + r.w * 0.5
-        let my = r.y + r.h * 0.5
+        let mx = tile.x + tile.w * 0.5
+        let my = tile.y + tile.h * 0.5
         let half_len = grad_len * 0.5
         let step_x = dx * inv_len
 
+        // Only the side bands need corner coverage. The middle of a
+        // rounded row is a normal span even on the first and last rows.
+        let center_left = crimson.core.max_f32(x0.to_f32(), std.f64.ceil(lx.to_f64()).to_f32()).to_i64()
+        let center_right = crimson.core.min_f32(x1.to_f32(), rx_c).to_i64()
         // Fast vertical path when dx == 0 (e.g. 0deg / 180deg)
         if abs_f32(dx) < 0.0005 && !use_rclip {
             let y = y0
             while y < y1 {
                 let fy = y.to_f32() + 0.5
-                let t = crimson.core.clamp_f32(((fy - my) * dy + half_len) * inv_len, 0.0, 1.0)
+                let sy = if wrap_y { gradient_offset(fy - tile.y, tile.h) - tile.h * 0.5 } else { fy - my }
+                let t = crimson.core.clamp_f32((sy * dy + half_len) * inv_len, 0.0, 1.0)
                 let li = (t * 255.0 + 0.5).to_u64()
                 let idx = if li > 255u64 { 255u64 } else { li }
                 let c0 = lut0[idx]
@@ -502,6 +524,11 @@ priv fn fill_multi_gradient(
                         let cdy2 = cdy * cdy
                         let x = x0
                         while x < x1 {
+                            if x == center_left && center_right > x {
+                                blend_span_const(mut fb, row_base + x.to_u64() * 4u64, row_base + center_right.to_u64() * 4u64, c0, c1, c2, ca)
+                                x = center_right
+                                continue
+                            }
                             let fx = x.to_f32() + 0.5
                             let cov = if fx < lx {
                                 let cdx = lx - fx
@@ -528,19 +555,46 @@ priv fn fill_multi_gradient(
         }
 
         // General arbitrary-angle linear gradient with incremental t per pixel
+        let horizontal = angle_deg == 90.0 || angle_deg == 270.0
+        let span = (x1 - x0).to_u64() * 4u64
+        let copy_rows = all_opaque && !use_rclip && !has_rad
+        let last_y = y1
+        if copy_rows {
+            if horizontal {
+                last_y = y0 + 1
+            } else if wrap_y && tile.h >= 1.0 && tile.h < (y1 - y0).to_f32() && tile.h.to_i64().to_f32() == tile.h {
+                last_y = y0 + tile.h.to_i64()
+            }
+        }
+        let last_x = x1
+        if copy_rows && wrap_x && tile.w >= 1.0 && tile.w < (x1 - x0).to_f32() && tile.w.to_i64().to_f32() == tile.w {
+            last_x = x0 + tile.w.to_i64()
+        }
+        let center_row = -1i64
+        let solid_row = -1i64
         let y = y0
-        while y < y1 {
+        while y < last_y {
             let fy = y.to_f32() + 0.5
             let row_base = y.to_u64() * stride
             let in_corner = has_rad && (fy < ty || fy > by)
+            if horizontal && all_opaque && !use_rclip && !in_corner {
+                if solid_row >= 0 {
+                    let start = x0.to_u64() * 4u64
+                    fb.rgba.copy_within(row_base + start, solid_row.to_u64() * stride + start, span)
+                    y += 1
+                    continue
+                }
+                solid_row = y
+            }
             let cdy = if in_corner { if fy < ty { ty - fy } else { fy - by } } else { 0.0 }
             let cdy2 = cdy * cdy
             let fx0 = x0.to_f32() + 0.5
-            let t_cur = ((fx0 - mx) * dx + (fy - my) * dy + half_len) * inv_len
+            let sy = if wrap_y { gradient_offset(fy - tile.y, tile.h) - tile.h * 0.5 } else { fy - my }
+            let t_cur = ((fx0 - mx) * dx + sy * dy + half_len) * inv_len
 
-            if all_opaque && !in_corner && !use_rclip {
+            if all_opaque && !in_corner && !use_rclip && !wrap_x {
                 let x = x0
-                while x < x1 {
+                while x < last_x {
                     let tc = crimson.core.clamp_f32(t_cur, 0.0, 1.0)
                     let li = (tc * 255.0 + 0.5).to_u64()
                     let idx = if li > 255u64 { 255u64 } else { li }
@@ -554,7 +608,17 @@ priv fn fill_multi_gradient(
                 }
             } else {
                 let x = x0
-                while x < x1 {
+                while x < last_x {
+                    if horizontal && in_corner && all_opaque && !use_rclip && x == center_left && center_right > x {
+                        if center_row >= 0 {
+                            let off = x.to_u64() * 4u64
+                            fb.rgba.copy_within(row_base + off, center_row.to_u64() * stride + off, (center_right - x).to_u64() * 4u64)
+                            x = center_right
+                            t_cur = ((x.to_f32() + 0.5 - mx) * dx + sy * dy + half_len) * inv_len
+                            continue
+                        }
+                        center_row = y
+                    }
                     let fx = x.to_f32() + 0.5
                     let cov = if in_corner && fx < lx {
                         let cdx = lx - fx
@@ -567,6 +631,10 @@ priv fn fill_multi_gradient(
                     }
                     let eff_cov = if use_rclip && cov > 0.0 { cov * rclip_coverage(rc, fx, fy) } else { cov }
                     if eff_cov > 0.0 {
+                        if wrap_x {
+                            let sx = gradient_offset(fx - tile.x, tile.w) - tile.w * 0.5
+                            t_cur = (sx * dx + sy * dy + half_len) * inv_len
+                        }
                         let tc = crimson.core.clamp_f32(t_cur, 0.0, 1.0)
                         let li = (tc * 255.0 + 0.5).to_u64()
                         let idx = if li > 255u64 { 255u64 } else { li }
@@ -579,16 +647,31 @@ priv fn fill_multi_gradient(
                     x += 1
                 }
             }
+            if last_x < x1 {
+                repeat_bytes(mut fb.rgba, row_base + x0.to_u64() * 4u64, (last_x - x0).to_u64() * 4u64, span)
+            }
             y += 1
+        }
+        if last_y < y1 {
+            let step = (last_y - y0).to_u64() * stride
+            if span == stride {
+                repeat_bytes(mut fb.rgba, y0.to_u64() * stride, step, (y1 - y0).to_u64() * stride)
+            } else {
+                while y < y1 {
+                    let start = y.to_u64() * stride + x0.to_u64() * 4u64
+                    fb.rgba.copy_within(start, start - step, span)
+                    y += 1
+                }
+            }
         }
         return
     }
 
     // Radial gradient (circular or elliptical)
-    let gcx = r.x + r.w * cx_frac
-    let gcy = r.y + r.h * cy_frac
-    let auto_rx = crimson.core.max_f32(gcx - r.x, r.right() - gcx)
-    let auto_ry = crimson.core.max_f32(gcy - r.y, r.bottom() - gcy)
+    let gcx = tile.x + tile.w * cx_frac
+    let gcy = tile.y + tile.h * cy_frac
+    let auto_rx = crimson.core.max_f32(gcx - tile.x, tile.right() - gcx)
+    let auto_ry = crimson.core.max_f32(gcy - tile.y, tile.bottom() - gcy)
     let grx = if rx_px > 0.001 { rx_px } else { crimson.core.max_f32(1.0, auto_rx) }
     let gry = if ry_px > 0.001 { ry_px } else if rx_px > 0.001 { rx_px } else { crimson.core.max_f32(1.0, auto_ry) }
     let inv_rx = 1.0 / grx
@@ -601,7 +684,7 @@ priv fn fill_multi_gradient(
         let in_corner = has_rad && (fy < ty || fy > by)
         let cdy = if in_corner { if fy < ty { ty - fy } else { fy - by } } else { 0.0 }
         let cdy2 = cdy * cdy
-        let ny = (fy - gcy) * inv_ry
+        let ny = (if wrap_y { gradient_offset(fy - tile.y, tile.h) - tile.h * cy_frac } else { fy - gcy }) * inv_ry
         let ny2 = ny * ny
 
         let x = x0
@@ -618,7 +701,7 @@ priv fn fill_multi_gradient(
             }
             let eff_cov = if use_rclip && cov > 0.0 { cov * rclip_coverage(rc, fx, fy) } else { cov }
             if eff_cov > 0.0 {
-                let nx = (fx - gcx) * inv_rx
+                let nx = (if wrap_x { gradient_offset(fx - tile.x, tile.w) - tile.w * cx_frac } else { fx - gcx }) * inv_rx
                 let dist = std.f32.sqrt(nx * nx + ny2)
                 let tc = crimson.core.clamp_f32(dist, 0.0, 1.0)
                 let li = (tc * 255.0 + 0.5).to_u64()

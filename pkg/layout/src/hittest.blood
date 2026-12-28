@@ -1,44 +1,92 @@
 /// Hit-testing (box, caret text offset, form controls), `getBoundingClientRect`, and JSON layout tree export (`crimson.layout`).
 namespace crimson.layout
 
-priv fn paint_ordered_children(tree: LayoutTree, kids: Vec<crimson.core.BoxId>) -> Vec<crimson.core.BoxId> {
-    let any_z = for k in kids {
-        if k.is_some() && k.index() < tree.boxes.len() && tree.boxes[k.index()].style.z_index != 0 {
-            break true
+/// Compute effective scroll offset for a `position: sticky` box, clamped strictly inside
+/// its containing parent block's `[sticky_min_y, sticky_max_y]` bounds (CSS Positioned Layout §3.4).
+/// Vertical offset inherited by descendants in paint, hit testing and viewport discovery.
+pub fn LayoutBox.scroll_offset(b: LayoutBox, viewport_h: f32, scroll_y: f32) -> f32 {
+    let st = b.style
+    if st.position is .Fixed { return 0.0 }
+    if !(st.position is .Sticky) { return scroll_y }
+    let y0 = b.border_rect.y
+    let bh = b.border_rect.h
+    let doc_y = y0
+    if !st.top.is_auto() {
+        let sticky_top = st.top.resolve_px(viewport_h, 0.0)
+        let desired = scroll_y + sticky_top
+        if desired > doc_y {
+            doc_y = desired
         }
-    } else {
-        false
-    }
-    let ordered = kids.clone()
-    if !any_z { return ordered }
-    let cn = ordered.len()
-    for i in 1..cn {
-        let key_id = ordered[i]
-        let key_z = if key_id.is_some() && key_id.index() < tree.boxes.len() { tree.boxes[key_id.index()].style.z_index } else { 0 }
-        let j = i
-        while j > 0u64 {
-            let prev_id = ordered[j - 1u64]
-            let prev_z = if prev_id.is_some() && prev_id.index() < tree.boxes.len() { tree.boxes[prev_id.index()].style.z_index } else { 0 }
-            if prev_z <= key_z { break }
-            ordered[j] = prev_id
-            j -= 1u64
+        if b.has_sticky_bounds {
+            let max_doc_y = crimson.core.max_f32(y0, b.sticky_max_y - bh)
+            if doc_y > max_doc_y {
+                doc_y = max_doc_y
+            }
         }
-        ordered[j] = key_id
+    } else if !st.bottom.is_auto() && viewport_h > 0.0 {
+        let sticky_bot = st.bottom.resolve_px(viewport_h, 0.0)
+        let desired = scroll_y + viewport_h - sticky_bot - bh
+        if desired < doc_y {
+            doc_y = desired
+        }
+        if b.has_sticky_bounds {
+            let min_doc_y = crimson.core.min_f32(y0, b.sticky_min_y)
+            if doc_y < min_doc_y {
+                doc_y = min_doc_y
+            }
+        }
     }
-    ordered
+    scroll_y - (doc_y - y0)
 }
 
-priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, py: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
+// Positioned siblings at stack level zero paint after normal-flow siblings.
+// Preserve source order within each level, including equal negative indices.
+priv fn stack_level(tree: LayoutTree, id: crimson.core.BoxId) -> i64 {
+    if id.is_none() || id.index() >= tree.boxes.len() { return 0i64 }
+    let st = tree.boxes[id.index()].style
+    if st.z_index < 0 { return st.z_index.to_i64() }
+    if st.z_index > 0 { return st.z_index.to_i64() + 1i64 }
+    if st.position is .Static { 0i64 } else { 1i64 }
+}
+
+/// Return an override only for out-of-order siblings. Hit testing walks the
+/// same sequence backwards without cloning child vectors on ordinary pages.
+pub fn LayoutTree.paint_order(tree: LayoutTree, kids: Vec<crimson.core.BoxId>) -> Vec<crimson.core.BoxId> {
+    if kids.len() < 2u64 { return [] }
+    let last = stack_level(tree, kids[0u64])
+    let ordered: Vec<crimson.core.BoxId> = []
+    for i in 1..kids.len() {
+        let key = kids[i]
+        let level = stack_level(tree, key)
+        if level >= last {
+            last = level
+            continue
+        }
+        if ordered.is_empty() { ordered = kids.clone() }
+        let j = i
+        while j > 0u64 && stack_level(tree, ordered[j - 1u64]) > level {
+            ordered[j] = ordered[j - 1u64]
+            j -= 1u64
+        }
+        ordered[j] = key
+    }
+    move ordered
+}
+
+priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, parent_y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
     if id.is_none() || id.index() >= tree.boxes.len() { return .None }
     let b = tree.boxes[id.index()]
+    let offset = b.scroll_offset(tree.viewport_h, scroll_y)
+    let py = parent_y + (offset - scroll_y)
     if b.style.pointer_events_none || b.style.clips_point(b.border_rect, scroll_y, px, py) { return .None }
     let allow_kids = (b.style.overflow is .Visible) || b.padding_rect.contains(px, py)
     if allow_kids {
-        let ordered = paint_ordered_children(tree, b.children)
+        let order = tree.paint_order(b.children)
+        let ordered = if order.is_empty() { b.children } else { order }
         let ci = ordered.len()
         while ci > 0u64 {
             ci -= 1u64
-            if hit_test_box(tree, ordered[ci], px, py, scroll_y) is .Some(hit) {
+            if hit_test_box(tree, ordered[ci], px, py, offset) is .Some(hit) {
                 return .Some(hit)
             }
         }
@@ -144,17 +192,20 @@ priv fn caret_in_fragment(run: TextFragment, ls: f32, fonts: crimson.font.FontSe
     (base_offset + char_count, run.x + run.w)
 }
 
-priv fn hit_text_in_box(tree: LayoutTree, fonts: crimson.font.FontSet, id: crimson.core.BoxId, x: f32, y: f32, scroll_y: f32) -> Option<TextHit> {
+priv fn hit_text_in_box(tree: LayoutTree, fonts: crimson.font.FontSet, id: crimson.core.BoxId, x: f32, parent_y: f32, scroll_y: f32) -> Option<TextHit> {
     if id.is_none() || id.index() >= tree.boxes.len() { return .None }
     let b = tree.boxes[id.index()]
+    let offset = b.scroll_offset(tree.viewport_h, scroll_y)
+    let y = parent_y + (offset - scroll_y)
     if b.style.pointer_events_none || b.style.visibility_hidden || b.style.clips_point(b.border_rect, scroll_y, x, y) { return .None }
     if !(b.style.overflow is .Visible) && !b.padding_rect.contains(x, y) { return .None }
 
-    let ordered = paint_ordered_children(tree, b.children)
+    let order = tree.paint_order(b.children)
+    let ordered = if order.is_empty() { b.children } else { order }
     let ci = ordered.len()
     while ci > 0u64 {
         ci -= 1u64
-        if hit_text_in_box(tree, fonts, ordered[ci], x, y, scroll_y) is .Some(hit) {
+        if hit_text_in_box(tree, fonts, ordered[ci], x, y, offset) is .Some(hit) {
             return .Some(hit)
         }
     }
@@ -225,17 +276,20 @@ priv fn is_form_control_tag(tag: str) -> bool {
     tag == "input" || tag == "textarea" || tag == "button" || tag == "select"
 }
 
-priv fn hit_form_in_box(tree: LayoutTree, id: crimson.core.BoxId, x: f32, y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
+priv fn hit_form_in_box(tree: LayoutTree, id: crimson.core.BoxId, x: f32, parent_y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
     if id.is_none() || id.index() >= tree.boxes.len() { return .None }
     let b = tree.boxes[id.index()]
+    let offset = b.scroll_offset(tree.viewport_h, scroll_y)
+    let y = parent_y + (offset - scroll_y)
     if b.style.pointer_events_none || b.style.visibility_hidden || b.style.clips_point(b.border_rect, scroll_y, x, y) { return .None }
     if !(b.style.overflow is .Visible) && !b.padding_rect.contains(x, y) { return .None }
 
-    let ordered = paint_ordered_children(tree, b.children)
+    let order = tree.paint_order(b.children)
+    let ordered = if order.is_empty() { b.children } else { order }
     let ci = ordered.len()
     while ci > 0u64 {
         ci -= 1u64
-        if hit_form_in_box(tree, ordered[ci], x, y, scroll_y) is .Some(hit) {
+        if hit_form_in_box(tree, ordered[ci], x, y, offset) is .Some(hit) {
             return .Some(hit)
         }
     }
