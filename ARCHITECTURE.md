@@ -103,6 +103,8 @@ Columns resolve before rows. Flexible rows collect item heights during normal la
 
 Intrinsic sizing and final layout share a `WrapCursor`. It scans ASCII text for spaces and breakable hyphens and uses the shaper’s boundary table for Unicode and keep-all text. The same loop fits both kinds of text around floats and handles overflow. Each segment borrows its range from the line until layout appends it to a text fragment. A break after a hyphen preserves the hyphen without inserting a space.
 
+CSS and Canvas resolve supported family lists in order. The desktop and command-line hosts share the same system font loader. They can install individual styles from a TrueType collection by reading its style flags. Shaping, line metrics and painting borrow the same face, and the glyph cache distinguishes requests by family and style. On macOS, the generic serif and sans-serif defaults use Times and Helvetica when available. Named Times New Roman and Arial stay distinct. The built-in family map covers a limited set of names. It does not enumerate installed fonts.
+
 Text lines retain the parent’s baseline and minimum line height. A decorated inline span can paint its padding above and below the line. Minimum-only sizing can scan ordinary ASCII words without allocating a normalized line. In the font reader, a bounded filter skips searches for impossible kerning pairs. A filter hit still checks the original font data. Large tables fall back to the full lookup.
 
 #### List items
