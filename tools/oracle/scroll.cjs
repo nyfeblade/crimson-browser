@@ -1,11 +1,15 @@
 // Offline viewport comparisons. Requires playwright-core and CHROME.
-// Usage: node tools/oracle/scroll.cjs output-dir [baseline-report.json] [--fixtures]
+// Usage: node tools/oracle/scroll.cjs output-dir [baseline-report.json] [--fixtures [--wide]]
 const fs = require('node:fs')
 const { pathToFileURL } = require('node:url')
 const { createHash } = require('node:crypto')
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const fixtures = process.argv.includes('--fixtures')
-const baseline = process.argv.slice(3).find(arg => arg !== '--fixtures')
+// Use the browser session's font preferences at the same size as
+// oracle.py diff-all. Standalone --screenshot has its own font defaults.
+const wide = process.argv.includes('--wide')
+if (wide && !fixtures) throw Error('--wide requires --fixtures')
+const baseline = process.argv.slice(3).find(arg => !arg.startsWith('--'))
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { chromium } = require('playwright-core')
@@ -59,14 +63,14 @@ async function compare() {
     }
   }
   try {
-    for (const width of [320, 768]) {
-      const height = 240
+    for (const width of wide ? [960] : [320, 768]) {
+      const height = wide ? 600 : 240
       const page = await browser.newPage({viewport:{width,height}, offline:true, deviceScaleFactor:1})
       for (const [name, source] of Object.entries(sources)) {
         const sourceHash = digest(fs.readFileSync(source))
         await page.goto(pathToFileURL(source).href)
         const end = await page.evaluate(() => document.scrollingElement.scrollHeight - innerHeight)
-        const positions = fixtures ? [...new Set([0, Math.floor(end / 2), end])] : depths
+        const positions = wide ? [0] : fixtures ? [...new Set([0, Math.floor(end / 2), end])] : depths
         for (const y of positions) {
           const id = [name, width, y].join('-')
           const ref = path.join(out, id + '-chromium.png')
@@ -78,8 +82,10 @@ async function compare() {
           const reference = await page.screenshot({path:ref})
           if (!reference.equals(await page.screenshot()) || await page.evaluate(() => scrollY) !== y)
             throw Error('Unstable reference for ' + id)
-          const log = run(['render', source, actual, width, height, 1, y, '--content-only'])
-          const offset = Number(/scrollY=([\d.]+)/.exec(log)?.[1])
+          const log = run(['render', wide ? pathToFileURL(source).href : source, actual, width, height, 1,
+            ...(wide ? [] : [y, '--content-only'])])
+          if (log.includes('Rendered Load Error')) throw Error('Document failed to load for ' + id)
+          const offset = wide ? 0 : Number(/scrollY=([\d.]+)/.exec(log)?.[1])
           if (!Number.isFinite(offset)) throw Error('Missing scroll position for ' + id)
           const diff = JSON.parse(run(['diff', ref, actual, tolerance], true))
           if (diff.total !== width * height) throw Error('Invalid dimensions for ' + id)
