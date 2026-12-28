@@ -1,0 +1,285 @@
+/// Exercise the host with immutable in-memory assets. No disk profile,
+/// navigation, signing keys or live HTTP requests are needed.
+namespace crimson.host
+
+priv fn in_memory_addon(worker: str, content: str) -> Result<ExtensionHost, str> {
+    in_memory_addon_named("notebook", worker, content)
+}
+
+priv fn in_memory_addon_named(id: str, worker: str, content: str) -> Result<ExtensionHost, str> {
+    let json = r#"{
+        "manifest_version":3, "name":"Notebook", "version":"1.0",
+        "action":{"default_title":"Annotate"},
+        "background":{"service_worker":"worker.js"},
+        "permissions":["storage","activeTab"],
+        "content_scripts":[{
+            "matches":["https://example.org/*"],
+            "exclude_matches":["https://example.org/private/*"],
+            "js":["content.js"], "css":["content.css"], "run_at":"document_end"
+        }]
+    }"#
+    let manifest = match move crimson.extensions.parse_manifest(json) {
+        .Ok(value) => move value
+        .Err(err) => { return .Err(move err) }
+    }
+    let registry = crimson.extensions.Registry.new()
+    let .Ok(generation) = registry.install(id, json) else { return .Err("Invalid test registration") }
+    let bundle = ExtensionBundle {
+        id: id.clone()
+        manifest: move manifest
+        json: json.clone()
+        signed: false
+        assets: [
+            ExtensionAsset { name: "worker.js", source: worker.clone() }
+            ExtensionAsset { name: "content.js", source: content.clone() }
+            ExtensionAsset { name: "content.css", source: "#note { color:#123456 }" }
+        ]
+    }
+    .Ok(ExtensionHost { bundle: move bundle, registry: move registry, generation, profile: "" })
+}
+
+priv fn addon_test_page(url: str) -> crimson.engine.Page {
+    crimson.engine.Page.load_html(url, """
+        <title>Article</title><style>body { margin:0 }</style>
+        <p id="note">original</p><script>var pageOnly = 10;</script>
+    """, [], 320.0, 180.0)
+}
+
+test "extension host requires approval and injects each script and sheet only once" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("let starts = 1;", """
+            let extensionOnly = 7;
+            document.title = document.title + '!';
+            document.getElementById('note').textContent = typeof pageOnly;
+        """) else { assert false; return }
+        let page = addon_test_page("https://example.org/story")
+        let doc = ExtensionDocument.new()
+        let fonts = crimson.font.FontSet.empty()
+        let sheets = page.sheets.len()
+        assert !host.granted() && host.action_title() == "Annotate"
+        assert host.visit(mut doc, mut page, fonts, false).is_err()
+        assert host.workers.is_empty() && doc.sessions.is_empty()
+        assert page.title == "Article" && page.sheets.len() == sheets
+        assert host.grant() == .Ok(true)
+        let generation = host.generation
+        assert host.visit(mut doc, mut page, fonts, false) == .Ok(true)
+        assert host.grant() == .Ok(true) && generation == host.generation
+        assert host.visit(mut doc, mut page, fonts, false) == .Ok(false)
+        assert page.title == "Article!" && page.sheets.len() == sheets + 1u64
+        assert host.workers.len() == 1u64 && doc.sessions.len() == 1u64
+        let .Some(note) = page.doc.find_by_id("note") else { assert false; return }
+        assert page.doc.text_content(note) == "undefined"
+        assert page.js_session.eval("typeof extensionOnly + '/' + typeof browser").value == "undefined/undefined"
+        doc.detach(mut page, fonts)
+        assert doc.sessions.is_empty() && page.sheets.len() == sheets
+    }
+}
+
+test "extension host stop and reapproval invalidate queued sends and old content sessions" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("""
+            let received = 0;
+            browser.runtime.onMessage.addListener(() => { received++; return 'ok'; });
+        """, "let oldState = 0;") else { assert false; return }
+        let fonts = crimson.font.FontSet.empty()
+        let page = addon_test_page("https://example.org/")
+        let doc = ExtensionDocument.new()
+        assert host.grant().is_ok()
+        assert host.visit(mut doc, mut page, fonts, false).is_ok()
+        let old = doc.generation
+        assert doc.sessions[0u64].eval("oldState = 99; browser.runtime.sendMessage('stale');").error.is_none()
+        host.stop()
+        assert !host.granted() && host.workers.is_empty()
+        assert !deliver_extension(mut host, mut doc, mut page, fonts)
+        assert host.visit(mut doc, mut page, fonts, true).is_err()
+        assert host.grant().is_ok() && host.generation != old
+        assert !deliver_extension(mut host, mut doc, mut page, fonts)
+        assert host.visit(mut doc, mut page, fonts, false) == .Ok(true)
+        assert doc.generation == host.generation
+        assert host.workers[0u64].eval("received").value == "0"
+        assert doc.sessions[0u64].eval("oldState").value == "0"
+        assert doc.sessions[0u64].eval("browser.runtime.sendMessage('fresh')").error.is_none()
+        assert deliver_extension(mut host, mut doc, mut page, fonts)
+        assert host.workers[0u64].eval("received").value == "1"
+    }
+}
+
+test "extension host matches only the approved public origin and path and refuses old URL dispatch" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("", "document.title = 'injected';") else { assert false; return }
+        let fonts = crimson.font.FontSet.empty()
+        let doc = ExtensionDocument.new()
+        assert host.grant().is_ok()
+        let first = addon_test_page("https://example.org/news")
+        assert host.visit(mut doc, mut first, fonts, false) == .Ok(true)
+        assert first.title == "injected"
+        for url in ["https://example.org/private/item", "https://example.org.evil.test/",
+            "https://other.org/", "http://example.org/", "file:///tmp/test.html", "about:crimson"] {
+            let blocked = addon_test_page(url)
+            let sheets = blocked.sheets.len()
+            assert !deliver_extension(mut host, mut doc, mut blocked, fonts)
+            assert host.visit(mut doc, mut blocked, fonts, false) == .Ok(false)
+            assert doc.sessions.is_empty() && blocked.title == "Article"
+            assert blocked.sheets.len() == sheets
+        }
+    }
+}
+
+test "extension host activeTab applies only during a gesture and returns the content reply" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("""
+            let queried = '', clicked = '', answer = '', actions = 0;
+            function probe() { browser.tabs.query({active:true}).then(t => { queried = String(t[0].url); }); }
+            browser.action.onClicked.addListener(tab => {
+                actions++;
+                clicked = String(tab.url);
+                if (tab.url) browser.tabs.sendMessage(tab.id, {title:tab.title}).then(r => { answer = r; });
+            });
+            probe();
+        """, """
+            browser.runtime.onMessage.addListener(m => {
+                document.title = m.title + '/clicked';
+                return 'ack';
+            });
+        """) else { assert false; return }
+        let fonts = crimson.font.FontSet.empty()
+        let page = addon_test_page("https://example.org/book")
+        let doc = ExtensionDocument.new()
+        assert host.grant().is_ok()
+        assert host.visit(mut doc, mut page, fonts, false).is_ok()
+        assert host.workers[0u64].eval("queried").value == "undefined"
+        assert host.visit(mut doc, mut page, fonts, true) == .Ok(true)
+        assert page.title == "Article/clicked"
+        assert host.workers[0u64].eval("clicked + '/' + answer").value == "https://example.org/book/ack"
+        assert host.workers[0u64].eval("probe()").error.is_none()
+        assert host.workers[0u64].eval("queried").value == "undefined"
+        assert host.visit(mut doc, mut page, fonts, false) == .Ok(false)
+        assert host.workers[0u64].eval("actions").value == "1"
+        let hidden = addon_test_page("about:crimson")
+        assert host.visit(mut doc, mut hidden, fonts, true).is_ok()
+        assert host.workers[0u64].eval("clicked").value == "undefined"
+        assert hidden.title == "Article" && doc.sessions.is_empty()
+    }
+}
+
+test "extension host shares storage through the background while isolating tab sessions" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("""
+            let count = 0;
+            browser.runtime.onMessage.addListener((m, sender) => {
+                count++;
+                browser.storage.local.set({count:count});
+                return {number:count, tab:sender.tab.id};
+            });
+        """, """
+            let visits = 0;
+            browser.runtime.sendMessage('opened').then(reply => {
+                visits++;
+                browser.storage.local.get('count').then(data => {
+                    document.title = reply.number + '/' + data.count + '/' + visits;
+                    browser.storage.local.set({lastTab:reply.tab});
+                });
+            });
+        """) else { assert false; return }
+        let fonts = crimson.font.FontSet.empty()
+        let first = addon_test_page("https://example.org/first")
+        let second = addon_test_page("https://example.org/second")
+        let a = ExtensionDocument.new()
+        let b = ExtensionDocument.new()
+        assert host.grant().is_ok()
+        assert host.visit(mut a, mut first, fonts, false).is_ok()
+        assert first.title == "1/1/1"
+        assert host.visit(mut b, mut second, fonts, false).is_ok()
+        assert second.title == "2/2/1" && first.title == "1/1/1"
+        assert a.tab_id != b.tab_id && host.workers.len() == 1u64
+        let stored = std.json.Cursor.new(host.storage_json)
+        assert (try { stored.field("count")?.as_u64()? }) == .Ok(2u64)
+        assert (try { stored.field("lastTab")?.as_u64()? }) == .Ok(b.tab_id)
+        assert host.workers[0u64].extension_storage_json() == host.storage_json
+        assert b.sessions[0u64].extension_storage_json() == host.storage_json
+    }
+}
+
+test "extension host failed content edit rolls back storage and discards privileged worlds" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("browser.storage.local.set({temporary:1});", """
+            document.getElementById('note').setAttribute('onclick', 'bad()');
+        """) else { assert false; return }
+        let fonts = crimson.font.FontSet.empty()
+        let page = addon_test_page("https://example.org/")
+        let doc = ExtensionDocument.new()
+        let sheets = page.sheets.len()
+        assert host.grant().is_ok()
+        assert host.visit(mut doc, mut page, fonts, false).is_err()
+        assert !host.granted() && host.storage_json == "{}"
+        assert host.workers.is_empty() && doc.sessions.is_empty()
+        assert page.sheets.len() == sheets
+        let .Some(note) = page.doc.find_by_id("note") else { assert false; return }
+        assert !page.doc.has_attribute(note, "onclick")
+    }
+}
+
+test "extension host never reuses a different extension's document at the same URL" {
+    provide { std.sys.MemFs } {
+        let .Ok(first) = in_memory_addon_named("one", "", """
+            browser.runtime.onMessage.addListener(() => { document.title = 'old world'; });
+            browser.storage.local.set({owner:'one'});
+        """) else { assert false; return }
+        let .Ok(second) = in_memory_addon_named("two", """
+            browser.action.onClicked.addListener(tab => browser.tabs.sendMessage(tab.id, 'ping'));
+        """, """
+            browser.runtime.onMessage.addListener(() => { document.title = browser.runtime.id; });
+            browser.storage.local.set({owner:'two'});
+        """) else { assert false; return }
+        let fonts = crimson.font.FontSet.empty()
+        let page = addon_test_page("https://example.org/story")
+        let doc = ExtensionDocument.new()
+        assert first.grant().is_ok() && second.grant().is_ok()
+        assert first.generation == second.generation
+        let prior = ExtensionDocument.new()
+        let prior_page = addon_test_page("https://example.org/story")
+        assert second.visit(mut prior, mut prior_page, fonts, false).is_ok()
+        assert first.visit(mut doc, mut page, fonts, false).is_ok()
+        assert prior.tab_id == doc.tab_id
+        assert !deliver_extension(mut second, mut doc, mut page, fonts)
+        assert second.visit(mut doc, mut page, fonts, true).is_ok()
+        assert page.title == "two"
+        assert first.storage_json == r#"{"owner":"one"}"#
+        assert second.storage_json == r#"{"owner":"two"}"#
+    }
+}
+
+test "extension host clears the old snapshot if a profile file was removed before reapproval" {
+    provide { std.sys.MemFs } {
+        let .Ok(host) = in_memory_addon("", "") else { assert false; return }
+        host.profile = "/profile"
+        assert host.grant().is_ok()
+        host.storage_json = r#"{"obsolete":true}"#
+        assert save_extension_storage(host)
+        host.stop()
+        assert (try { std.sys.Fs.remove(host.store)? }) is .Ok(_)
+        assert host.grant().is_ok()
+        assert host.storage_json == "{}"
+    }
+}
+
+test "extension host separates the same ID across independent profiles" {
+    provide { std.sys.MemFs } {
+        let .Ok(first) = in_memory_addon("", "let marker = 'first';") else { assert false; return }
+        let .Ok(second) = in_memory_addon("", "let marker = 'second';") else { assert false; return }
+        first.profile = "/first"
+        second.profile = "/second"
+        let fonts = crimson.font.FontSet.empty()
+        let page = addon_test_page("https://example.org/story")
+        let doc = ExtensionDocument.new()
+        let prior = ExtensionDocument.new()
+        let prior_page = addon_test_page("https://example.org/story")
+        assert first.grant().is_ok() && second.grant().is_ok()
+        assert first.visit(mut doc, mut page, fonts, false) == .Ok(true)
+        assert second.visit(mut prior, mut prior_page, fonts, false) == .Ok(true)
+        assert prior.tab_id == doc.tab_id
+        assert !deliver_extension(mut second, mut doc, mut page, fonts)
+        assert second.visit(mut doc, mut page, fonts, false) == .Ok(true)
+        assert doc.sessions[0u64].eval("marker").value == "second"
+    }
+}

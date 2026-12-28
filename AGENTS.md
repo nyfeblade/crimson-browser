@@ -46,6 +46,7 @@ blood build crimson.browser.main -o bin/crimson-browser
 
 | Package | Namespace | Caps | Owns |
 |---|---|---|---|
+| `pkg/extensions` | `crimson.extensions` | `[]` | Local manifest validation, per-generation grants, host patterns and script matching |
 | `pkg/core` | `crimson.core` | `[]` | `Rect`, `Color`, `NodeId`/`BoxId`/`ObjId`, `Url`, `FontMetrics`, ASCII helpers |
 | `pkg/dom` | `crimson.dom` | `[]` | Arena `Document`, `Node`, attributes, tree mutation, events, selectors helpers |
 | `pkg/html` | `crimson.html` | `[]` | WHATWG HTML5 tokenizer, entity decoder, tree builder |

@@ -1,0 +1,186 @@
+/// An installed extension is identified by a host-assigned ID and a generation.
+/// API calls and queued work must use both. Installation never grants access.
+namespace crimson.extensions
+
+priv const MAX_EXTENSIONS: u64 = 64u64
+priv const MAX_REQUESTS: u64 = 128u64
+
+priv struct Installed {
+    priv id: str
+    priv generation: u64
+    priv version: u64
+    priv enabled: bool = true
+    priv manifest: Manifest
+    priv requested: Vec<str> = []
+    priv granted: Vec<str> = []
+    priv start: Vec<u64> = []
+    priv end: Vec<u64> = []
+    priv idle: Vec<u64> = []
+}
+
+pub struct Registry {
+    priv slots: Vec<Installed> = []
+    priv next: u64 = 1u64
+}
+
+pub fn Registry.new() -> Registry {
+    Registry {}
+}
+
+priv fn find_extension(registry: Registry, id: str) -> Option<u64> {
+    if !valid_id(id) { return .None }
+    for i in 0u64..registry.slots.len() {
+        if registry.slots[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn active_index(registry: Registry, id: str, generation: u64) -> Option<u64> {
+    let .Some(i) = find_extension(registry, id) else { return .None }
+    if generation == 0u64 || !registry.slots[i].enabled || registry.slots[i].generation != generation { return .None }
+    .Some(i)
+}
+
+priv fn index_manifest(mut slot: Installed) -> bool {
+    for item in slot.manifest.permissions { unique_append(mut slot.requested, item) }
+    if slot.manifest.has_action { unique_append(mut slot.requested, "action") }
+    for pattern in slot.manifest.host_permissions { unique_append(mut slot.requested, pattern) }
+    for i in 0u64..slot.manifest.content_scripts.len() {
+        let script = slot.manifest.content_scripts[i]
+        for pattern in script.matches {
+            unique_append(mut slot.requested, pattern)
+            if slot.requested.len() > MAX_REQUESTS { return false }
+        }
+        if script.run_at == "document_start" { slot.start.push(i) }
+        else if script.run_at == "document_end" { slot.end.push(i) }
+        else { slot.idle.push(i) }
+    }
+    true
+}
+
+/// Installation and updates validate fully before replacing an old generation.
+/// A disabled extension can be reinstalled at the same version. Every successful
+/// install requires a fresh review, including a reinstall after disable.
+pub fn Registry.install(mut registry: Registry, id: str, manifest_json: str) -> Result<u64, str> {
+    if !valid_id(id) { return .Err("Invalid extension ID") }
+    let manifest = match move parse_manifest(manifest_json) {
+        .Ok(value) => move value
+        .Err(reason) => { return .Err(move reason) }
+    }
+    let .Some(version) = version_number(manifest.version) else { return .Err("Invalid version") }
+    let existing = find_extension(registry, id)
+    if existing is .Some(i) {
+        let previous = registry.slots[i]
+        if previous.version > version || (previous.enabled && previous.version == version) {
+            return .Err("An active extension update must increase its version")
+        }
+    } else if registry.slots.len() >= MAX_EXTENSIONS { return .Err("Extension limit reached") }
+    let generation = registry.next
+    if generation == 18446744073709551615u64 { return .Err("Extension generations exhausted") }
+    let slot = Installed { id: id.clone(), generation, version, manifest: move manifest }
+    if !index_manifest(mut slot) { return .Err("Too many permission requests") }
+    if existing is .Some(index) {
+        registry.slots[index] = move slot
+    } else { registry.slots.push(move slot) }
+    registry.next += 1u64
+    .Ok(generation)
+}
+
+pub fn Registry.disable(mut registry: Registry, id: str) -> bool {
+    let .Some(i) = find_extension(registry, id) else { return false }
+    if !registry.slots[i].enabled { return false }
+    registry.slots[i].enabled = false
+    registry.slots[i].granted.clear()
+    true
+}
+
+pub fn Registry.is_current(registry: Registry, id: str, generation: u64) -> bool {
+    active_index(registry, id, generation).is_some()
+}
+
+pub fn Registry.requested(registry: Registry, id: str) -> Vec<str> {
+    let .Some(i) = find_extension(registry, id) else { return [] }
+    copy_strings(registry.slots[i].requested)
+}
+
+/// A grant refers to the exact string reviewed by the user. A different
+/// spelling or broader wildcard cannot silently substitute for that string.
+pub fn Registry.grant(mut registry: Registry, id: str, generation: u64, permission: str) -> bool {
+    let .Some(i) = active_index(registry, id, generation) else { return false }
+    if !includes(registry.slots[i].requested, permission) { return false }
+    unique_append(mut registry.slots[i].granted, permission)
+    true
+}
+
+pub fn Registry.revoke(mut registry: Registry, id: str, generation: u64, permission: str) -> bool {
+    let .Some(i) = active_index(registry, id, generation) else { return false }
+    if !includes(registry.slots[i].requested, permission) { return false }
+    let retained: Vec<str> = []
+    for granted in registry.slots[i].granted {
+        if granted != permission { retained.push(granted.clone()) }
+    }
+    registry.slots[i].granted = move retained
+    true
+}
+
+pub fn Registry.allows(registry: Registry, id: str, generation: u64, permission: str) -> bool {
+    let .Some(i) = active_index(registry, id, generation) else { return false }
+    includes(registry.slots[i].granted, permission)
+}
+
+/// Only declared and granted host_permissions authorize programmatic access.
+/// Static matches alone do not give the background script arbitrary access.
+pub fn Registry.allows_host(registry: Registry, id: str, generation: u64, url: str) -> bool {
+    let .Some(i) = active_index(registry, id, generation) else { return false }
+    let .Some(target) = http_parts(url, false) else { return false }
+    let slot = registry.slots[i]
+    for pattern in slot.manifest.host_permissions {
+        if includes(slot.granted, pattern) && pattern_applies(pattern, target) { return true }
+    }
+    false
+}
+
+pub fn Registry.can_inject(registry: Registry, id: str, generation: u64, url: str) -> bool {
+    registry.allows(id, generation, "scripting") && registry.allows_host(id, generation, url)
+}
+
+priv fn applicable_scripts(slot: Installed, indexes: Vec<u64>, target: ExtensionUrl) -> Vec<ContentScript> {
+    let selected: Vec<ContentScript> = []
+    for i in indexes {
+        let script = slot.manifest.content_scripts[i]
+        let matched = for pattern in script.matches {
+            if includes(slot.granted, pattern) && pattern_applies(pattern, target) { break true }
+        } else { false }
+        if !matched { continue }
+        let excluded = for pattern in script.exclude_matches {
+            if pattern_applies(pattern, target) { break true }
+        } else { false }
+        if excluded { continue }
+        selected.push(ContentScript {
+            matches: copy_strings(script.matches)
+            exclude_matches: copy_strings(script.exclude_matches)
+            js: copy_strings(script.js)
+            css: copy_strings(script.css)
+            run_at: script.run_at.clone()
+        })
+    }
+    selected
+}
+
+pub fn Registry.scripts_for(
+    registry: Registry
+    id: str
+    generation: u64
+    url: str
+    run_at: str
+    is_child: bool
+) -> Vec<ContentScript> {
+    if is_child { return [] }
+    let .Some(i) = active_index(registry, id, generation) else { return [] }
+    let .Some(target) = http_parts(url, false) else { return [] }
+    let slot = registry.slots[i]
+    if run_at == "document_start" { return applicable_scripts(slot, slot.start, target) }
+    if run_at == "document_end" { return applicable_scripts(slot, slot.end, target) }
+    if run_at == "document_idle" { return applicable_scripts(slot, slot.idle, target) }
+    []
+}

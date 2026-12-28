@@ -1,0 +1,153 @@
+/// Host-side extension lifecycle. Web content has no route to these controls.
+namespace crimson.browser
+
+priv struct BrowserLaunch {
+    priv start_url: str = "about:crimson"
+    priv max_frames: u64 = 0u64
+    priv folder: str = ""
+    priv key: str = ""
+    priv profile: str = ""
+}
+
+priv fn browser_launch(args: Vec<str>) -> Result<BrowserLaunch, str> {
+    let launch = BrowserLaunch {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        i += 1u64
+        if flag == "--extension" || flag == "--extension-key" || flag == "--profile" || flag == "--frames" {
+            if i >= args.len() || args[i].trim().is_empty() || args[i].starts_with("--") {
+                return .Err("Missing value for $flag")
+            }
+            let value = args[i]
+            i += 1u64
+            if flag == "--extension" {
+                if !launch.folder.is_empty() { return .Err("Select only one extension") }
+                launch.folder = value.clone()
+            } else if flag == "--extension-key" {
+                if !launch.key.is_empty() { return .Err("Select only one extension key") }
+                launch.key = value.clone()
+            } else if flag == "--profile" {
+                if !launch.profile.is_empty() { return .Err("Select only one profile") }
+                launch.profile = value.clone()
+            } else {
+                let number: Option<u64> = try { std.num.parse_u64(value)? }
+                let .Some(frames) = number else { return .Err("Invalid --frames value") }
+                launch.max_frames = frames
+            }
+        } else if !flag.starts_with("--") {
+            launch.start_url = flag.clone()
+        }
+    }
+    if launch.folder.is_empty() && !launch.key.is_empty() { return .Err("--extension-key requires --extension") }
+    .Ok(move launch)
+}
+
+/// Reader mode holds the original page and its extension world off-screen.
+priv fn detach_extension_tab(mut tab: Tab, fonts: crimson.font.FontSet) {
+    let doc = std.mem.replace(mut tab.extension_doc, crimson.host.ExtensionDocument.new())
+    let saved = std.mem.replace(mut tab.saved_page, .None)
+    if saved is .Some(original) {
+        doc.detach(mut original, fonts)
+        tab.saved_page = .Some(move original)
+    } else {
+        doc.detach(mut tab.page, fonts)
+    }
+    tab.extension_action = false
+}
+
+priv fn detach_extension_pages(mut s: BrowserState) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].has_web_fonts {
+            let wf = std.mem.replace(mut s.tabs[i].web_fonts, crimson.font.FontSet.empty())
+            detach_extension_tab(mut s.tabs[i], wf)
+            s.tabs[i].web_fonts = move wf
+        } else {
+            detach_extension_tab(mut s.tabs[i], s.fonts)
+        }
+    }
+    if s.show_find { refresh_find_matches(mut s) }
+    s.compositor.invalidate()
+    s.frame_dirty = true
+}
+
+priv fn stop_extension(mut s: BrowserState, mut host: crimson.host.ExtensionHost, enabled: bool, message: str) {
+    host.stop()
+    detach_extension_pages(mut s)
+    update_extension_status(mut s, enabled, false, message)
+    s.tabs[s.active_tab].status_msg = extension_label(message)
+}
+
+/// Bind a toolbar click to the current tab until the host consumes the event.
+/// An intervening navigation, close, or tab switch cannot redirect the action.
+priv fn take_active_action(mut s: BrowserState) -> bool {
+    let valid = s.tabs[s.active_tab].extension_action && !s.tabs[s.active_tab].reader_mode
+        && s.pending_nav.is_none() && s.pending_post.is_none()
+    for i in 0..s.tabs.len() { s.tabs[i].extension_action = false }
+    valid
+}
+
+priv fn visit_extension(
+    mut s: BrowserState
+    mut host: crimson.host.ExtensionHost
+    action: bool
+) -> bool needs { std.sys.Fs } {
+    let ti = s.active_tab
+    if !host.granted() || s.tabs[ti].reader_mode { return false }
+    let doc = std.mem.replace(mut s.tabs[ti].extension_doc, crimson.host.ExtensionDocument.new())
+    let result = if s.tabs[ti].has_web_fonts {
+        let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
+        let res = host.visit(mut doc, mut s.tabs[ti].page, wf, action)
+        s.tabs[ti].web_fonts = move wf
+        move res
+    } else {
+        host.visit(mut doc, mut s.tabs[ti].page, s.fonts, action)
+    }
+    s.tabs[ti].extension_doc = move doc
+    match move result {
+        .Ok(changed) => {
+            if changed {
+                if s.show_find { refresh_find_matches(mut s) }
+                s.frame_dirty = true
+            }
+            if action {
+                update_extension_status(mut s, true, host.granted(), "Action dispatched")
+            }
+            changed || action
+        }
+        .Err(reason) => {
+            stop_extension(mut s, mut host, false, reason)
+            true
+        }
+    }
+}
+
+/// Process explicit requests before any queued navigation. Separate per-frame
+/// visits never approve permissions or synthesize an action.
+priv fn service_extension(mut s: BrowserState, mut host: crimson.host.ExtensionHost) -> bool needs { std.sys.Fs } {
+    let .Some(request) = take_extension_request(mut s) else { return false }
+    match request {
+        .Grant => {
+            match move host.grant() {
+                .Ok(ok) => {
+                    if ok && host.granted() {
+                        update_extension_status(mut s, true, true, "Access granted")
+                    } else {
+                        stop_extension(mut s, mut host, false, "Grant failed")
+                    }
+                }
+                .Err(reason) => stop_extension(mut s, mut host, false, reason)
+            }
+        }
+        .Revoke => stop_extension(mut s, mut host, true, "Extension permissions revoked")
+        .Disable => stop_extension(mut s, mut host, false, "Extension disabled")
+        .Action => {
+            if take_active_action(mut s) && host.granted() {
+                let _ = visit_extension(mut s, mut host, true)
+            } else {
+                update_extension_status(mut s, true, host.granted(), "Action cancelled")
+            }
+        }
+    }
+    true
+}

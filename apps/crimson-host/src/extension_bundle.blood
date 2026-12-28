@@ -1,0 +1,175 @@
+/// Unpacked extension loader. Manifest and resource bytes are read once, bounded,
+/// and kept together for the lifetime of this installation.
+namespace crimson.host
+
+priv const ADDON_RESOURCE_LIMIT: u64 = 1048576u64
+priv const ADDON_BUNDLE_LIMIT: u64 = 4194304u64
+priv const ADDON_STORAGE_LIMIT: u64 = 10485760u64
+
+priv struct ExtensionAsset {
+    priv name: str
+    priv source: str
+    priv binary: Vec<u8> = []
+}
+
+priv struct ExtensionBundle {
+    priv id: str
+    priv root: str = ""
+    priv manifest: crimson.extensions.Manifest
+    priv json: str
+    priv assets: Vec<ExtensionAsset>
+    priv signed: bool
+}
+
+priv fn extension_asset(bundle: ExtensionBundle, name: str) -> str {
+    for file in bundle.assets {
+        if file.name == name { return file.source.clone() }
+    }
+    ""
+}
+
+priv fn restricted_file(path: str, limit: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let .Ok(info) = try { std.sys.Fs.lstat(path)? } else { return .Err("Missing file: $path") }
+    if !(info.kind is .File) || info.len > limit { return .Err("Expected a regular file within the size limit: $path") }
+    let .Ok(fd) = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } else { return .Err("Cannot open $path") }
+    let .Ok(current) = try { std.sys.Fs.stat_fd(fd)? } else {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("Cannot inspect $path")
+    }
+    if !(current.kind is .File) || current.len != info.len || current.inode != info.inode || current.dev != info.dev {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("File changed during load")
+    }
+    let buf = std.bytes.Bytes.new()
+    let read = try { std.sys.Fs.read_at(fd, 0u64, info.len + 1u64, mut buf)? }
+    std.sys.Fs.close_quiet(move fd)
+    if read is .Err(_) || buf.len() != info.len { return .Err("Incomplete file read") }
+    .Ok(buf.into_vec())
+}
+
+priv fn extension_bytes(root: str, relative: str, limit: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    if !crimson.extensions.valid_resource_path(relative) { return .Err("Invalid extension path") }
+    let path = "$root/$relative"
+    let .Ok(canonical) = try { std.sys.Fs.resolve(path)? } else { return .Err("Cannot resolve $relative") }
+    if canonical != path || !canonical.starts_with("$root/") { return .Err("Resource must remain in the extension folder") }
+    let result = restricted_file(path, limit)
+    if (std.sys.Fs.resolve(path) ?? "") != canonical { return .Err("Resource path changed while loading") }
+    move result
+}
+
+priv fn extension_source(root: str, relative: str, limit: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes = match extension_bytes(root, relative, limit) {
+        .Ok(data) => data
+        .Err(err) => return .Err(err)
+    }
+    let .Ok(text) = try { std.text.from_utf8_slice(bytes.view_of())? } else { return .Err("Expected UTF-8: $relative") }
+    .Ok(text)
+}
+
+priv fn extension_id(identity: [u8]) -> str {
+    let digest = std.crypto.sha256(identity)
+    let text = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for i in 0..24u64 {
+        text.push_byte(digits.byte((digest[i] / 16u8).to_u64()))
+        text.push_byte(digits.byte((digest[i] % 16u8).to_u64()))
+    }
+    text.to_str() ?? ""
+}
+
+priv fn append_field(mut data: std.bytes.Bytes, value: str) {
+    data.push_str("${value.len()}:")
+    data.push_str(value)
+}
+
+/// The trusted public key is supplied by the operator outside the add-on.
+/// The signed payload covers raw manifest bytes and every named source in order.
+priv fn verify_bundle(key: Vec<u8>, signature: Vec<u8>, manifest: str, assets: Vec<ExtensionAsset>) -> bool {
+    if key.len() != 32u64 || signature.len() != 64u64 { return false }
+    let public_key: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { public_key[i] = key[i] }
+    let message = bundle_bytes(manifest, assets)
+    std.crypto.ed25519_verify_bytes(public_key, message.view_of(), signature.view_of()) is .Valid
+}
+
+priv fn bundle_bytes(manifest: str, assets: Vec<ExtensionAsset>) -> std.bytes.Bytes {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("Crimson extension v1\n")
+    append_field(mut msg, manifest)
+    for asset in assets {
+        append_field(mut msg, asset.name)
+        if !asset.binary.is_empty() {
+            msg.push_str("${asset.binary.len()}:")
+            msg.push_bytes(asset.binary.view_of())
+        } else { append_field(mut msg, asset.source) }
+    }
+    move msg
+}
+
+priv fn parse_folder(folder: str) -> Result<ExtensionBundle, str> needs { std.sys.Fs } {
+    if folder.is_empty() { return .Err("No extension selected") }
+    let .Ok(root) = try { std.sys.Fs.resolve(folder)? } else { return .Err("Extension folder unavailable") }
+    let json = match extension_source(root, "manifest.json", 65536u64) {
+        .Ok(text) => text
+        .Err(reason) => return .Err(reason)
+    }
+    let manifest = match crimson.extensions.parse_manifest(json) {
+        .Ok(parsed) => parsed
+        .Err(reason) => return .Err(reason)
+    }
+    let assets: Vec<ExtensionAsset> = []
+    let size = json.len()
+    for name in manifest.resources {
+        if name.ends_with(".png") {
+            let .Ok(data) = extension_bytes(root, name, ADDON_RESOURCE_LIMIT) else { return .Err("Invalid icon") }
+            size += data.len()
+            if size > ADDON_BUNDLE_LIMIT { return .Err("Extension bundle exceeds 4 MiB") }
+            assets.push(ExtensionAsset { name: name.clone(), source: "", binary: move data })
+            continue
+        }
+        let src = match extension_source(root, name, ADDON_RESOURCE_LIMIT) {
+            .Ok(text) => text
+            .Err(reason) => return .Err(reason)
+        }
+        size += src.len()
+        if size > ADDON_BUNDLE_LIMIT { return .Err("Extension bundle exceeds 4 MiB") }
+        assets.push(ExtensionAsset { name: name.clone(), source: src })
+    }
+    .Ok(ExtensionBundle { id: "", root, manifest: move manifest, json, assets: move assets, signed: false })
+}
+
+/// Export reviewed source bytes for an external signer. Never executes code
+/// and never accepts secret key material from the command line.
+pub fn extension_payload(folder: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    match move parse_folder(folder) {
+        .Ok(bundle) => {
+            let payload = bundle_bytes(bundle.json, bundle.assets)
+            .Ok(payload.into_vec())
+        }
+        .Err(reason) => .Err(move reason)
+    }
+}
+
+priv fn read_extension(folder: str, key_path: str) -> Result<ExtensionBundle, str> needs { std.sys.Fs } {
+    let bundle = match move parse_folder(folder) {
+        .Ok(value) => move value
+        .Err(reason) => { return .Err(move reason) }
+    }
+    let root = bundle.root.clone()
+    let identity = std.bytes.of_str("local:$root")
+    let signed = !key_path.is_empty()
+    if signed {
+        let .Ok(key_file) = try { std.sys.Fs.resolve(key_path)? } else { return .Err("Missing trusted extension key") }
+        if key_file.starts_with("$root/") { return .Err("Keep the trusted key outside the extension folder") }
+        let .Ok(key) = restricted_file(key_path, 32u64) else { return .Err("Missing trusted extension key") }
+        let .Ok(sig) = restricted_file("$root/manifest.sig", 64u64) else { return .Err("Missing detached signature") }
+        if !verify_bundle(key, sig, bundle.json, bundle.assets) { return .Err("Extension signature verification failed") }
+        identity = std.bytes.of_str("signed:${bundle.manifest.name}:")
+        for byte in key { identity.push(byte) }
+    } else if (try { std.sys.Fs.lstat("$root/manifest.sig")? }) is .Ok(_) {
+        return .Err("Signed extension requires --extension-key with a trusted public key")
+    }
+    bundle.id = extension_id(identity.view_of())
+    bundle.signed = signed
+    .Ok(move bundle)
+}

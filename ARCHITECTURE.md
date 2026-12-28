@@ -20,12 +20,17 @@ crimson.core          (caps: [])  Geometry, Color, Handles, URL, FontMetrics
  ├── crimson.layout   (caps: [])  Box tree, BFC/IFC/Flex/Grid/Tables, Hit-test, JSON dump
  ├── crimson.paint    (caps: [])  DisplayList IR, Pure-Blood RGBA8 Rasterizer, Font/Image/SVG
  ├── crimson.js       (caps: [])  ES2023 parser, bytecode compiler/VM, index-based GC
+ ├── crimson.extensions (caps: []) Manifest validation, site matching and permission grants
  ├── crimson.engine   (caps: [])  Page/Frame pipeline, JS<->DOM bindings, Input, DevTools data
  └── crimson.net      (caps: Net/Fs/Clock/Random/Process/Scheduler) HTTP/1.1+2, TLS, Brotli/Gzip, Cookies
         ├── apps/crimson-host     Shared script, XHR, frame and worker request dispatch
         ├── apps/crimson-cli      Headless PNG render, layout-rect JSON dump, SIMD image.diff oracle
         └── apps/crimson-browser  Cross-platform native GUI (pkg/ui: Metal / Vulkan / D3D12)
 ```
+
+### Optional extension host
+
+The [extension contract](docs/extensions.md) separates pure policy, separate JS sessions and restricted document edits from host-owned file access, signature verification, storage and grant prompts. Embedders choose whether to expose this facility. The CLI and desktop app share the Blood implementation in `apps/crimson-host`.
 
 ### Host and document ownership
 

@@ -1,0 +1,251 @@
+/// Strict unpacked Manifest V3 subset. Validate the complete JSON and all
+/// referenced resources before installing anything or requesting permissions.
+namespace crimson.extensions
+
+pub const MANIFEST_BYTES: u64 = 65536u64
+pub const MAX_RESOURCES: u64 = 128u64
+
+pub struct ContentScript {
+    pub matches: Vec<str> = []
+    pub exclude_matches: Vec<str> = []
+    pub js: Vec<str> = []
+    pub css: Vec<str> = []
+    pub run_at: str = "document_idle"
+    pub all_frames: bool = false
+}
+
+pub struct Manifest {
+    pub name: str = ""
+    pub version: str = ""
+    pub description: str = ""
+    pub background_worker: str = ""
+    pub has_action: bool = false
+    pub action_title: str = ""
+    pub permissions: Vec<str> = []
+    pub host_permissions: Vec<str> = []
+    pub resources: Vec<str> = []
+    pub content_scripts: Vec<ContentScript> = []
+}
+
+priv fn includes(values: Vec<str>, item: str) -> bool {
+    for value in values { if value == item { return true } }
+    false
+}
+
+priv fn unique_append(mut values: Vec<str>, item: str) {
+    if !includes(values, item) { values.push(item.clone()) }
+}
+
+priv fn copy_strings(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in values { out.push(item.clone()) }
+    out
+}
+
+priv fn valid_label(text: str, limit: u64) -> bool {
+    if text.trim().is_empty() || text.len() > limit { return false }
+    // Keep permission prompts on one line, without directional overrides.
+    for cp in text.chars() {
+        if cp < 32u32 || (cp >= 127u32 && cp <= 159u32) || cp == 0x061cu32
+            || (cp >= 0x200eu32 && cp <= 0x200fu32) || (cp >= 0x2028u32 && cp <= 0x202eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32) { return false }
+    }
+    true
+}
+
+// The four numeric components compare in order, with absent suffixes set to zero.
+priv fn version_number(text: str) -> Option<u64> {
+    if text.len() > 23u64 || text.starts_with(".") || text.ends_with(".") || text.contains("..") { return .None }
+    let fields = text.split(".")
+    if fields.is_empty() || fields.len() > 4u64 { return .None }
+    let value = 0u64
+    for i in 0u64..4u64 {
+        value = value << 16u64
+        if i < fields.len() {
+            let .Some(number) = decimal_segment(fields[i], 65535u64) else { return .None }
+            value += number
+        }
+    }
+    if value == 0u64 { return .None }
+    .Some(value)
+}
+
+priv fn string_list(value: std.json.Cursor) -> Option<Vec<str>> {
+    let cursor = value
+    let items: Vec<str> = []
+    loop {
+        let .Ok(next) = (try { cursor.next_elem()? }) else { return .None }
+        let .Some(elem) = next else { break }
+        if items.len() >= 32u64 { return .None }
+        let .Ok(text) = (try { elem.as_str()? }) else { return .None }
+        if text.is_empty() || text.len() > PATTERN_BYTES || includes(items, text) { return .None }
+        items.push(text)
+    }
+    .Some(move items)
+}
+
+priv fn add_resource(mut manifest: Manifest, path: str, suffix: str) -> bool {
+    if !valid_resource_path(path) || !path.ends_with(suffix) { return false }
+    // Signed bundles enumerate the first occurrence of each exact path in
+    // source order. Avoid filesystem-dependent aliases on case-folding hosts.
+    let folded = crimson.core.ascii_lower(path)
+    for existing in manifest.resources {
+        if existing == path { return true }
+        if crimson.core.ascii_lower(existing) == folded { return false }
+    }
+    if manifest.resources.len() >= MAX_RESOURCES { return false }
+    manifest.resources.push(path.clone())
+    true
+}
+
+priv fn parse_background(mut manifest: Manifest, value: std.json.Cursor) -> bool {
+    let cursor = value
+    let .Ok(.Some(field)) = (try { cursor.next_field()? }) else { return false }
+    if !field.key_eq("service_worker") { return false }
+    let .Ok(worker) = (try { field.value.as_str()? }) else { return false }
+    if !add_resource(mut manifest, worker, ".js") { return false }
+    manifest.background_worker = worker
+    (try { cursor.next_field()? }) is .Ok(.None)
+}
+
+priv fn parse_icons(mut manifest: Manifest, value: std.json.Cursor, allow_string: bool) -> bool {
+    if allow_string && (try { value.as_str()? }) is .Ok(path) {
+        return add_resource(mut manifest, path, ".png")
+    }
+    let cursor = value
+    let keys: Vec<str> = []
+    loop {
+        let .Ok(next) = (try { cursor.next_field()? }) else { return false }
+        let .Some(field) = next else { break }
+        let .Ok(key) = (try { field.key_str()? }) else { return false }
+        if keys.len() >= 16u64 || includes(keys, key) { return false }
+        let .Some(size) = decimal_segment(key, 4096u64) else { return false }
+        if size == 0u64 { return false }
+        keys.push(key)
+        let .Ok(path) = (try { field.value.as_str()? }) else { return false }
+        if !add_resource(mut manifest, path, ".png") { return false }
+    }
+    !keys.is_empty()
+}
+
+priv fn parse_action(mut manifest: Manifest, value: std.json.Cursor) -> bool {
+    let cursor = value
+    let keys: Vec<str> = []
+    loop {
+        let .Ok(next) = (try { cursor.next_field()? }) else { return false }
+        let .Some(field) = next else { break }
+        let .Ok(key) = (try { field.key_str()? }) else { return false }
+        if includes(keys, key) { return false }
+        if key == "default_title" {
+            let .Ok(text) = (try { field.value.as_str()? }) else { return false }
+            if !valid_label(text, 128u64) { return false }
+            manifest.action_title = text
+        } else if key == "default_icon" {
+            if !parse_icons(mut manifest, field.value, true) { return false }
+        } else { return false }
+        keys.push(key)
+    }
+    manifest.has_action = true
+    true
+}
+
+priv fn parse_script(mut manifest: Manifest, value: std.json.Cursor) -> bool {
+    let cursor = value
+    let keys: Vec<str> = []
+    let script = ContentScript {}
+    loop {
+        let .Ok(next) = (try { cursor.next_field()? }) else { return false }
+        let .Some(field) = next else { break }
+        let .Ok(key) = (try { field.key_str()? }) else { return false }
+        if includes(keys, key) { return false }
+        if key == "run_at" {
+            let .Ok(when) = (try { field.value.as_str()? }) else { return false }
+            if when != "document_start" && when != "document_end" && when != "document_idle" { return false }
+            script.run_at = when
+        } else if key == "all_frames" {
+            if !((try { field.value.as_bool()? }) is .Ok(false)) { return false }
+        } else {
+            let .Some(items) = string_list(field.value) else { return false }
+            if key == "matches" || key == "exclude_matches" {
+                for pattern in items { if !valid_pattern(pattern) { return false } }
+                if key == "matches" { script.matches = move items } else { script.exclude_matches = move items }
+            } else if key == "js" || key == "css" {
+                let suffix = if key == "js" { ".js" } else { ".css" }
+                for path in items { if !add_resource(mut manifest, path, suffix) { return false } }
+                if key == "js" { script.js = move items } else { script.css = move items }
+            } else { return false }
+        }
+        keys.push(key)
+    }
+    if script.matches.is_empty() || (script.js.is_empty() && script.css.is_empty()) { return false }
+    manifest.content_scripts.push(move script)
+    true
+}
+
+priv fn parse_content(mut manifest: Manifest, value: std.json.Cursor) -> bool {
+    let cursor = value
+    loop {
+        let .Ok(next) = (try { cursor.next_elem()? }) else { return false }
+        let .Some(elem) = next else { break }
+        if manifest.content_scripts.len() >= 32u64 || !parse_script(mut manifest, elem) { return false }
+    }
+    true
+}
+
+pub fn parse_manifest(json: str) -> Result<Manifest, str> {
+    if json.is_empty() || json.len() > MANIFEST_BYTES { return .Err("Expected a manifest of at most 64 KiB") }
+    let input = std.json.Cursor.new(json)
+    let .Ok(.Some(root)) = (try { input.next_doc()? }) else { return .Err("Invalid manifest JSON") }
+    if !input.at_end() { return .Err("Trailing manifest data") }
+    let cursor = root
+    let manifest = Manifest {}
+    let keys: Vec<str> = []
+    loop {
+        let .Ok(next) = (try { cursor.next_field()? }) else { return .Err("Manifest must be an object") }
+        let .Some(field) = next else { break }
+        let .Ok(key) = (try { field.key_str()? }) else { return .Err("Invalid manifest key") }
+        if includes(keys, key) { return .Err("Duplicate manifest field") }
+        if key == "manifest_version" {
+            if !((try { field.value.as_u64()? }) is .Ok(3u64)) { return .Err("Expected manifest_version 3") }
+        } else if key == "name" || key == "version" || key == "description" {
+            let .Ok(text) = (try { field.value.as_str()? }) else { return .Err("Expected manifest string") }
+            if key == "name" { manifest.name = text }
+            else if key == "version" { manifest.version = text }
+            else {
+                if !text.is_empty() && !valid_label(text, 4096u64) { return .Err("Invalid description") }
+                manifest.description = text
+            }
+        } else if key == "permissions" || key == "host_permissions" {
+            let .Some(items) = string_list(field.value) else { return .Err("Invalid permissions list") }
+            if key == "permissions" {
+                for item in items {
+                    if item != "tabs" && item != "activeTab" && item != "storage" && item != "scripting" {
+                        return .Err("Unsupported extension permission")
+                    }
+                }
+                manifest.permissions = move items
+            } else {
+                for item in items { if !valid_pattern(item) { return .Err("Invalid host permission") } }
+                manifest.host_permissions = move items
+            }
+        } else if key == "content_scripts" {
+            if !parse_content(mut manifest, field.value) {
+                return .Err("Invalid content script or unsupported all_frames, execution world or match option")
+            }
+        } else if key == "background" {
+            if !parse_background(mut manifest, field.value) { return .Err("Expected a local background.service_worker script") }
+        } else if key == "action" {
+            if !parse_action(mut manifest, field.value) { return .Err("Invalid action or unsupported default_popup") }
+        } else if key == "icons" {
+            if !parse_icons(mut manifest, field.value, false) { return .Err("Invalid icons") }
+        } else { return .Err("Unsupported manifest field") }
+        keys.push(key)
+    }
+    if !includes(keys, "manifest_version") || !valid_label(manifest.name, 75u64) || version_number(manifest.version).is_none() {
+        return .Err("Expected manifest_version 3, name and a valid version")
+    }
+    if manifest.has_action {
+        if manifest.action_title.is_empty() { manifest.action_title = manifest.name.clone() }
+    }
+    .Ok(move manifest)
+}

@@ -1,0 +1,308 @@
+/// A host owns a reviewed, immutable bundle. Each tab owns only its own
+/// content session. Replacing the document also replaces that session.
+namespace crimson.host
+
+pub struct ExtensionDocument {
+    priv sessions: Vec<crimson.js.JsSession> = []
+    priv owner: str = ""
+    priv profile: str = ""
+    priv generation: u64 = 0u64
+    priv url: str = ""
+    priv tab_id: u64 = 0u64
+}
+
+pub struct ExtensionHost {
+    priv bundle: ExtensionBundle
+    priv registry: crimson.extensions.Registry
+    priv generation: u64
+    priv profile: str
+    priv store: str = ""
+    priv storage_dir: str = ""
+    priv storage_json: str = "{}"
+    priv workers: Vec<crimson.js.JsSession> = []
+    priv next_tab: u64 = 1u64
+    priv approved: bool = false
+}
+
+pub fn ExtensionHost.open(folder: str, key: str, profile: str) -> Result<ExtensionHost, str> needs { std.sys.Fs } {
+    let bundle = match move read_extension(folder, key) {
+        .Ok(bundle) => move bundle
+        .Err(err) => { return .Err(move err) }
+    }
+    let registry = crimson.extensions.Registry.new()
+    let .Ok(generation) = registry.install(bundle.id, bundle.json) else { return .Err("Cannot register extension") }
+    .Ok(ExtensionHost { bundle: move bundle, registry: move registry, generation, profile: profile.clone() })
+}
+
+pub fn ExtensionHost.name(host: ExtensionHost) -> str { host.bundle.manifest.name.clone() }
+pub fn ExtensionHost.id(host: ExtensionHost) -> str { host.bundle.id.clone() }
+pub fn ExtensionHost.version(host: ExtensionHost) -> str { host.bundle.manifest.version.clone() }
+pub fn ExtensionHost.signed(host: ExtensionHost) -> bool { host.bundle.signed }
+pub fn ExtensionHost.action_title(host: ExtensionHost) -> str {
+    if !host.bundle.manifest.has_action || host.bundle.manifest.background_worker.is_empty() { return "" }
+    if host.bundle.manifest.action_title.is_empty() { return host.name() }
+    host.bundle.manifest.action_title.clone()
+}
+pub fn ExtensionHost.requested(host: ExtensionHost) -> Vec<str> { host.registry.requested(host.bundle.id) }
+pub fn ExtensionHost.granted(host: ExtensionHost) -> bool {
+    host.approved && host.registry.is_current(host.bundle.id, host.generation)
+}
+
+priv fn permission(host: ExtensionHost, name: str) -> bool {
+    host.registry.allows(host.bundle.id, host.generation, name)
+}
+
+priv fn load_extension_storage(mut host: ExtensionHost) -> bool needs { std.sys.Fs } {
+    if host.profile.is_empty() || !permission(host, "storage") { return true }
+    if !(std.sys.Fs.exists(host.profile) ?? false) {
+        if (try { std.sys.Fs.create_dir_mode(host.profile, 448u32)? }) is .Err(_) { return false }
+    }
+    let .Ok(root) = try { std.sys.Fs.resolve(host.profile)? } else { return false }
+    let dir = "$root/extensions"
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        if (try { std.sys.Fs.create_dir_mode(dir, 448u32)? }) is .Err(_) { return false }
+    }
+    if (std.sys.Fs.resolve(dir) ?? "") != dir { return false }
+    let path = "$dir/${host.bundle.id}.json"
+    host.storage_dir = dir.clone()
+    host.store = path.clone()
+    let .Ok(exists) = try { std.sys.Fs.exists(path)? } else { return false }
+    if !exists {
+        // A deleted file is an empty profile, even when re-enabling a live host.
+        host.storage_json = "{}"
+        return true
+    }
+    let .Ok(bytes) = restricted_file(path, ADDON_STORAGE_LIMIT) else { return false }
+    let .Ok(value) = try { std.text.from_utf8_slice(bytes.view_of())? } else { return false }
+    let probe = crimson.js.JsSession.new_extension(crimson.js.ExtensionContext {
+        extension_id: host.id(), background: true, storage: true, storage_json: value.clone()
+    })
+    if probe.extension_storage_json() != value { return false }
+    host.storage_json = value
+    true
+}
+
+priv fn save_extension_storage(host: ExtensionHost) -> bool needs { std.sys.Fs } {
+    if host.store.is_empty() { return true }
+    if (std.sys.Fs.resolve(host.storage_dir) ?? "") != host.storage_dir { return false }
+    if (try { std.sys.Fs.lstat(host.store)? }) is .Ok(info) && !(info.kind is .File) { return false }
+    let raw = std.bytes.of_str(host.storage_json)
+    let written = try { std.sys.Fs.write(host.store, raw)? }
+    written is .Ok(_)
+}
+
+priv fn world(host: ExtensionHost, background: bool, tab_id: u64, url: str, title: str) -> crimson.js.JsSession {
+    crimson.js.JsSession.new_extension(crimson.js.ExtensionContext {
+        extension_id: host.id(), background, storage: permission(host, "storage")
+        tabs: permission(host, "tabs"), tab_id, url: url.clone(), title: title.clone()
+        storage_json: host.storage_json.clone()
+    })
+}
+
+pub fn ExtensionHost.stop(mut host: ExtensionHost) {
+    host.approved = false
+    host.workers.clear()
+    let _ = host.registry.disable(host.bundle.id)
+}
+
+pub fn ExtensionDocument.detach(mut doc: ExtensionDocument, mut page: crimson.engine.Page, fonts: crimson.font.FontSet) {
+    doc.sessions.clear()
+    doc.owner = ""
+    doc.profile = ""
+    doc.generation = 0u64
+    doc.tab_id = 0u64
+    doc.url = ""
+    page.set_extension_css("", fonts)
+}
+
+/// Only called in direct response to explicit approval of the reviewed bytes.
+pub fn ExtensionHost.grant(mut host: ExtensionHost) -> Result<bool, str> needs { std.sys.Fs } {
+    if host.granted() { return .Ok(true) }
+    if !host.registry.is_current(host.bundle.id, host.generation) {
+        let .Ok(next) = host.registry.install(host.bundle.id, host.bundle.json) else { return .Err("Reactivation failed") }
+        host.generation = next
+    }
+    for request in host.requested() {
+        if !host.registry.grant(host.bundle.id, host.generation, request) {
+            host.stop()
+            return .Err("Permission grant failed")
+        }
+    }
+    if !load_extension_storage(mut host) {
+        host.stop()
+        return .Err("Cannot read extension storage")
+    }
+    host.approved = true
+    .Ok(true)
+}
+
+priv fn update_worker(mut host: ExtensionHost, mut doc: ExtensionDocument) {
+    if !permission(host, "storage") || host.workers.is_empty() { return }
+    let next = host.workers[0u64].extension_storage_json()
+    if next == host.storage_json { return }
+    host.storage_json = next
+    if !doc.sessions.is_empty() { doc.sessions[0u64].extension_set_storage(host.storage_json) }
+}
+
+priv fn update_content(mut host: ExtensionHost, mut doc: ExtensionDocument) {
+    if !permission(host, "storage") || doc.sessions.is_empty() { return }
+    let next = doc.sessions[0u64].extension_storage_json()
+    if next == host.storage_json { return }
+    host.storage_json = next
+    if !host.workers.is_empty() { host.workers[0u64].extension_set_storage(host.storage_json) }
+}
+
+priv fn attach_content(mut host: ExtensionHost, mut doc: ExtensionDocument, mut page: crimson.engine.Page, fonts: crimson.font.FontSet) -> Result<bool, str> {
+    let css = std.bytes.Bytes.new()
+    let scripts: Vec<str> = []
+    for stage in ["document_start", "document_end", "document_idle"] {
+        let selected = host.registry.scripts_for(host.bundle.id, host.generation, page.url, stage, false)
+        for rule in selected {
+            for path in rule.css {
+                let source = extension_asset(host.bundle, path)
+                if css.len() + source.len() + 1u64 > ADDON_BUNDLE_LIMIT { return .Err("Too much extension CSS") }
+                css.push_str(source)
+                css.push_str("\n")
+            }
+            for path in rule.js {
+                if scripts.len() >= 64u64 { return .Err("Too many content scripts") }
+                scripts.push(path.clone())
+            }
+        }
+    }
+    page.set_extension_css(css.to_str() ?? "", fonts)
+    if scripts.is_empty() { return .Ok(!css.is_empty()) }
+    doc.sessions.push(world(host, false, doc.tab_id, page.url, page.title))
+    page.seed_extension(mut doc.sessions[0u64])
+    for path in scripts {
+        let res = doc.sessions[0u64].eval(extension_asset(host.bundle, path))
+        if res.error is .Some(err) { return .Err("Content $path: $err") }
+        if !page.apply_extension(mut doc.sessions[0u64], res, fonts) { return .Err("Unsupported content edit") }
+    }
+    update_content(mut host, mut doc)
+    .Ok(true)
+}
+
+// Generations are local to a registry. Different hosts may both have
+// generation 1 at the same URL, including the same add-on under two profiles.
+priv fn current_extension_document(host: ExtensionHost, doc: ExtensionDocument, page: crimson.engine.Page) -> bool {
+    doc.owner == host.bundle.id && doc.profile == host.profile
+        && doc.generation == host.generation && doc.url == page.url
+        && doc.tab_id > 0u64 && doc.tab_id < host.next_tab
+}
+
+/// All work is synchronous within this turn. Requests never outlive the host
+/// generation or cross tabs, and each reply goes back to its originating VM.
+priv fn deliver_extension(mut host: ExtensionHost, mut doc: ExtensionDocument, mut page: crimson.engine.Page, fonts: crimson.font.FontSet) -> bool {
+    for round in 0u64..9u64 {
+        if !host.granted() || !current_extension_document(host, doc, page) { return false }
+        let sent = false
+        if !doc.sessions.is_empty() {
+            let requests = doc.sessions[0u64].extension_take_messages()
+            for req in requests {
+                if round == 8u64 || req.to_tab || req.tab_id != doc.tab_id { return false }
+                sent = true
+                let failed = host.workers.is_empty()
+                let reply = "null"
+                if !failed {
+                    let out = host.workers[0u64].extension_dispatch_message(req.json, doc.tab_id)
+                    failed = out.error.is_some()
+                    reply = out.value.clone()
+                    update_worker(mut host, mut doc)
+                }
+                let result = doc.sessions[0u64].extension_resolve(req.request_id, reply, failed)
+                if !page.apply_extension(mut doc.sessions[0u64], result, fonts) { return false }
+                update_content(mut host, mut doc)
+            }
+        }
+        if !host.workers.is_empty() {
+            let requests = host.workers[0u64].extension_take_messages()
+            for req in requests {
+                if round == 8u64 || !req.to_tab || req.tab_id != doc.tab_id { return false }
+                sent = true
+                let failed = doc.sessions.is_empty()
+                let reply = "null"
+                if !failed {
+                    page.seed_extension(mut doc.sessions[0u64])
+                    let out = doc.sessions[0u64].extension_dispatch_message(req.json, 0u64)
+                    if !page.apply_extension(mut doc.sessions[0u64], out, fonts) { return false }
+                    reply = out.value.clone()
+                    update_content(mut host, mut doc)
+                }
+                let res = host.workers[0u64].extension_resolve(req.request_id, reply, failed)
+                if res.error.is_some() { return false }
+                update_worker(mut host, mut doc)
+            }
+        }
+        if !sent { return true }
+    }
+    false
+}
+
+priv fn extension_turn(mut host: ExtensionHost, mut doc: ExtensionDocument, mut page: crimson.engine.Page, fonts: crimson.font.FontSet, action: bool) -> Result<bool, str> {
+    if !host.granted() { return .Err("Review permissions first") }
+    let fresh = !current_extension_document(host, doc, page)
+    if !fresh && !action { return .Ok(false) }
+    if fresh {
+        doc.detach(mut page, fonts)
+        doc.owner = host.bundle.id.clone()
+        doc.profile = host.profile.clone()
+        doc.generation = host.generation
+        doc.url = page.url.clone()
+        doc.tab_id = host.next_tab
+        host.next_tab += 1u64
+    }
+    let public = crimson.extensions.matches_pattern("*://*/*", page.url)
+    let url = if public { page.url.clone() } else { "" }
+    let title = if public { page.title.clone() } else { "" }
+    let worker = host.bundle.manifest.background_worker.clone()
+    if !worker.is_empty() && host.workers.is_empty() {
+        let sess = world(host, true, doc.tab_id, url, title)
+        let res = sess.eval(extension_asset(host.bundle, worker))
+        if res.error is .Some(err) { return .Err("Background: $err") }
+        host.workers.push(move sess)
+        update_worker(mut host, mut doc)
+    }
+    if !host.workers.is_empty() {
+        host.workers[0u64].extension_set_tab(doc.tab_id, url, title, false)
+    }
+    let changed = false
+    if fresh {
+        match attach_content(mut host, mut doc, mut page, fonts) {
+            .Ok(value) => { changed = value }
+            .Err(err) => { return .Err(err) }
+        }
+        if !deliver_extension(mut host, mut doc, mut page, fonts) { return .Err("Extension messaging failed") }
+    }
+    if action {
+        if !permission(host, "action") || host.workers.is_empty() { return .Err("No background action") }
+        let active = public && permission(host, "activeTab")
+        if !doc.sessions.is_empty() { doc.sessions[0u64].extension_set_storage(host.storage_json) }
+        let current_title = if public { page.title.clone() } else { "" }
+        host.workers[0u64].extension_set_tab(doc.tab_id, url, current_title, active)
+        let res = host.workers[0u64].extension_action_click()
+        update_worker(mut host, mut doc)
+        let delivered = !res.error.is_some() && deliver_extension(mut host, mut doc, mut page, fonts)
+        host.workers[0u64].extension_set_tab(doc.tab_id, url, current_title, false)
+        if !delivered { return .Err("Action failed") }
+        changed = true
+    }
+    .Ok(changed)
+}
+
+pub fn ExtensionHost.visit(mut host: ExtensionHost, mut doc: ExtensionDocument, mut page: crimson.engine.Page, fonts: crimson.font.FontSet, action: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    if !host.granted() { return .Err("Extension is inactive") }
+    if !action && current_extension_document(host, doc, page) { return .Ok(false) }
+    let before = host.storage_json.clone()
+    let result = extension_turn(mut host, mut doc, mut page, fonts, action)
+    if result is .Err(_) || (before != host.storage_json && !save_extension_storage(host)) {
+        host.storage_json = before
+        host.stop()
+        doc.detach(mut page, fonts)
+        if result is .Err(reason) { return .Err(reason.clone()) }
+        return .Err("Cannot save extension storage")
+    }
+    move result
+}
+
+pub fn ExtensionDocument.new() -> ExtensionDocument { ExtensionDocument {} }

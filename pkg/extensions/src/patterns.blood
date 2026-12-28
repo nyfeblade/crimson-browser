@@ -1,0 +1,139 @@
+/// Match only public HTTP(S) destinations. Scheme, DNS authority and path are
+/// considered separately. Wildcards in the path never consume host characters.
+namespace crimson.extensions
+
+priv const PATTERN_BYTES: u64 = 1024u64
+priv const URL_BYTES: u64 = 8192u64
+
+priv fn decimal_segment(s: str, bound: u64) -> Option<u64> {
+    if s.is_empty() || s.len() > 5u64 || (s.len() > 1u64 && s.starts_with("0")) { return .None }
+    let number = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        number = number * 10u64 + (b - 48u8).to_u64()
+    }
+    if number > bound { return .None }
+    .Some(number)
+}
+
+// Reject single-label names and IP literals, including legacy numeric formats.
+// The host must also enforce its resolver policy before initiating any I/O.
+priv fn public_host(host: str) -> bool {
+    if host.len() > 253u64 || !host.contains(".") || host.starts_with(".") || host.ends_with(".") { return false }
+    for suffix in [".localhost", ".local", ".internal", ".localdomain", ".home.arpa", ".lan", ".onion"] {
+        if host.ends_with(suffix) { return false }
+    }
+    if host.contains("..") { return false }
+    let labels = host.split(".")
+    if labels.is_empty() { return false }
+    let tld = labels[labels.len() - 1u64].clone()
+    for label in labels {
+        if label.is_empty() || label.len() > 63u64 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0u64..label.len() {
+            let b = label.byte(i)
+            if b != 45u8 && !crimson.core.is_ascii_alnum(b) { return false }
+        }
+    }
+    if tld.len() < 2u64 { return false }
+    if tld.starts_with("xn--") { return tld.len() > 4u64 }
+    for i in 0u64..tld.len() {
+        if !crimson.core.is_ascii_alpha(tld.byte(i)) { return false }
+    }
+    true
+}
+
+priv struct ExtensionUrl {
+    priv scheme: str
+    priv host: str
+    priv path: str
+}
+
+priv fn http_parts(text: str, pattern: bool) -> Option<ExtensionUrl> {
+    let max_size = if pattern { PATTERN_BYTES } else { URL_BYTES }
+    if text.is_empty() || text.len() > max_size || (pattern && !valid_label(text, PATTERN_BYTES)) { return .None }
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b <= 32u8 || b == 92u8 || b == 127u8 { return .None }
+        if pattern && b == 35u8 { return .None }
+    }
+    let .Ok(sep) = (try { text.find("://")? }) else { return .None }
+    let scheme = crimson.core.ascii_lower(text[0..sep].clone())
+    if scheme != "http" && scheme != "https" && !(pattern && scheme == "*") { return .None }
+    let start = sep + 3u64
+    let end = text.len()
+    let fragment = text.len()
+    for i in start..text.len() {
+        let b = text.byte(i)
+        if end == text.len() && (b == 47u8 || b == 63u8 || b == 35u8) { end = i }
+        if b == 35u8 { fragment = i; break }
+    }
+    if end == start { return .None }
+    let host = crimson.core.ascii_lower(text[start..end].clone())
+    if pattern {
+        if end >= text.len() || text.byte(end) != 47u8 { return .None }
+        if host.starts_with("*.") {
+            if !public_host(host[2u64..host.len()].clone()) { return .None }
+        } else if host != "*" && !public_host(host) { return .None }
+    } else {
+        if (try { host.find(":")? }) is .Ok(colon) {
+            let .Some(port) = decimal_segment(host[colon + 1u64..host.len()].clone(), 65535u64) else { return .None }
+            if port == 0u64 { return .None }
+            host = host[0..colon].clone()
+        }
+        if !public_host(host) { return .None }
+    }
+    let path = text[end..fragment].clone()
+    if !path.starts_with("/") { path = "/$path" }
+    // A raw parent-directory segment can expand access outside a path grant.
+    // Require canonical paths and leave query matching byte-exact.
+    let low = crimson.core.ascii_lower(path)
+    let pathname = if (try { low.find("?")? }) is .Ok(q) { low[0..q].clone() } else { low.clone() }
+    if pathname.contains("%2e") || pathname.contains("%2f") || pathname.contains("%5c") { return .None }
+    for segment in pathname.split("/") {
+        if segment == "." || segment == ".." { return .None }
+    }
+    .Some(ExtensionUrl { scheme, host, path })
+}
+
+pub fn valid_pattern(pattern: str) -> bool {
+    http_parts(pattern, true).is_some()
+}
+
+priv fn path_glob(pattern: str, path: str) -> bool {
+    let i = 0u64
+    let j = 0u64
+    let star = pattern.len()
+    let retry = 0u64
+    while i < path.len() {
+        if j < pattern.len() && pattern.byte(j) == 42u8 {
+            star = j
+            retry = i
+            j += 1u64
+        } else if j < pattern.len() && pattern.byte(j) == path.byte(i) {
+            j += 1u64
+            i += 1u64
+        } else if star != pattern.len() {
+            retry += 1u64
+            i = retry
+            j = star + 1u64
+        } else { return false }
+    }
+    while j < pattern.len() && pattern.byte(j) == 42u8 { j += 1u64 }
+    j == pattern.len()
+}
+
+priv fn pattern_applies(pattern: str, target: ExtensionUrl) -> bool {
+    let .Some(rule) = http_parts(pattern, true) else { return false }
+    if rule.scheme != "*" && rule.scheme != target.scheme { return false }
+    if rule.host.starts_with("*.") {
+        let domain = rule.host[2u64..rule.host.len()].clone()
+        if target.host != domain && !target.host.ends_with(".$domain") { return false }
+    } else if rule.host != "*" && rule.host != target.host { return false }
+    path_glob(rule.path, target.path)
+}
+
+pub fn matches_pattern(pattern: str, url: str) -> bool {
+    let .Some(target) = http_parts(url, false) else { return false }
+    pattern_applies(pattern, target)
+}

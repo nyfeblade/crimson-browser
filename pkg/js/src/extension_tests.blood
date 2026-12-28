@@ -1,0 +1,268 @@
+/// Regression coverage for native extension worlds, messages and permissions.
+namespace crimson.js
+
+test "extension worlds are separate from pages and each other without network APIs" {
+    let page = JsSession.new()
+    let worker = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: true })
+    let content = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: false })
+    assert page.eval("var privateName = 3; typeof browser + '/' + typeof chrome").value == "undefined/undefined"
+    assert page.extension_action_click().error.is_some()
+    assert page.extension_dispatch_message("{}", 0u64).error.is_some()
+    assert worker.eval("typeof document + '/' + typeof window + '/' + typeof privateName").value == "undefined/undefined/undefined"
+    assert worker.eval("browser === chrome && self.browser === browser && browser.runtime.id === 'alpha'").value == "true"
+    assert worker.eval("typeof browser.storage").value == "undefined"
+    assert worker.eval("typeof fetch + '/' + typeof WebSocket + '/' + typeof XMLHttpRequest").value == "undefined/undefined/undefined"
+    assert content.eval("typeof browser.tabs + '/' + typeof browser.action + '/' + typeof privateName").value == "undefined/undefined/undefined"
+    assert content.eval("typeof document + '/' + typeof fetch + '/' + typeof Worker").value == "object/undefined/undefined"
+    assert content.extension_action_click().error.is_some()
+    assert worker.extension_dispatch_message("{}", 0u64).error.is_some()
+    assert content.extension_dispatch_message("{}", 1u64).error.is_some()
+    assert page.eval("privateName").value == "3"
+    assert !content.has_pending_fetches()
+}
+
+test "extension storage returns isolated JSON copies across host snapshots and preserves defaults" {
+    let worker = JsSession.new_extension(ExtensionContext {
+        extension_id: "alpha", background: true, storage: true, storage_json: r#"{"count":2}"#
+    })
+    let content = JsSession.new_extension(ExtensionContext {
+        extension_id: "alpha", background: false, storage: true
+    })
+    let r = worker.eval(r#"
+        let item = {note: "safe", flags: [true, null, 3]};
+        let seen = "";
+        browser.storage.local.set({item}).then(() => {
+            item.note = "mutated";
+            return chrome.storage.local.get({item:null, count: 0, missing: 9});
+        }).then(data => {
+            seen = [data.item.note, data.item.flags[2], data.count, data.missing].join("|");
+            data.item.note = "changed";
+        });
+    "#)
+    assert r.error.is_none()
+    assert worker.eval("seen").value == "safe|3|2|9"
+    assert content.extension_storage_json() == "{}"
+    content.extension_set_storage(worker.extension_storage_json())
+    let read = content.eval(r#"
+        let result = "";
+        chrome.storage.local.get(["item","absent"], data => {
+            result = data.item.note + "/" + typeof data.absent;
+        });
+    "#)
+    assert read.error.is_none()
+    assert content.eval("result").value == "safe/undefined"
+    assert content.eval("browser.storage.local.remove(['count', 'item'])").error.is_none()
+    assert content.extension_storage_json() == "{}"
+    assert worker.eval("browser.storage.local.remove('item')").error.is_none()
+    assert worker.extension_storage_json() == r#"{"count":2}"#
+    worker.extension_set_storage("[]")
+    assert worker.extension_storage_json() == r#"{"count":2}"#
+    assert worker.eval("browser.storage.local.clear()").error.is_none()
+    assert worker.extension_storage_json() == "{}"
+}
+
+test "extension action listeners survive GC and only receive granted active tab metadata" {
+    let worker = JsSession.new_extension(ExtensionContext {
+        extension_id: "alpha", background: true, url: "https://example.test/", title: "First"
+    })
+    let r = worker.eval(r#"
+        let clicks = "", queried = "";
+        const event = chrome.action.onClicked;
+        const handler = tab => { clicks += tab.id + ":" + String(tab.title) + "|"; };
+        function query() {
+            browser.tabs.query({active: true, currentWindow: true}).then(t => { queried = t[0].url; });
+        }
+        event.addListener(handler); event.addListener(handler); query();
+        event.hasListener(handler)
+    "#)
+    assert r.error.is_none()
+    assert r.value == "true"
+    assert worker.eval("String(queried)").value == "undefined"
+    assert worker.extension_action_click().error.is_none()
+    worker.extension_set_tab(1u64, "https://example.test/", "First", true)
+    worker.vm.heap.allocs_since_gc = worker.vm.heap.gc_threshold
+    vm_maybe_gc(mut worker.vm)
+    assert worker.extension_action_click().error.is_none()
+    assert worker.eval("query()").error.is_none()
+    assert worker.eval("queried").value == "https://example.test/"
+    worker.extension_set_tab(1u64, "https://other.test/", "Second", false)
+    assert worker.extension_action_click().error.is_none()
+    assert worker.eval("event.removeListener(handler); event.hasListener(handler)").value == "false"
+    assert worker.extension_action_click().error.is_none()
+    assert worker.eval("clicks").value == "1:undefined|1:First|1:undefined|"
+    assert worker.eval("query()").error.is_none()
+    assert worker.eval("String(queried)").value == "undefined"
+}
+
+test "extension runtime messages reply on the source VM and hold pending promises across GC" {
+    let worker = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: true })
+    let source = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: false })
+    let other = JsSession.new_extension(ExtensionContext { extension_id: "other", background: false })
+    let registered = worker.eval(r#"
+        browser.runtime.onMessage.addListener(async (message, sender) => {
+            const tag = await Promise.resolve(message.kind + sender.id);
+            return {tag, tab:sender.tab.id, visible:typeof sender.tab.url};
+        });
+    "#)
+    assert registered.error.is_none()
+    let sent = source.eval(r#"
+        let reply = "pending";
+        let payload = {kind:"ping/"};
+        browser.runtime.sendMessage(payload).then(r => { reply = r.tag + "/" + r.tab + "/" + r.visible; });
+        payload.kind = "changed";
+    "#)
+    assert sent.error.is_none()
+    let messages = source.extension_take_messages()
+    assert messages.len() == 1u64
+    assert !messages[0u64].to_tab
+    assert messages[0u64].tab_id == 1u64
+    assert messages[0u64].json == r#"{"kind":"ping/"}"#
+    assert source.extension_take_messages().is_empty()
+    source.vm.heap.allocs_since_gc = source.vm.heap.gc_threshold
+    vm_maybe_gc(mut source.vm)
+    worker.vm.heap.allocs_since_gc = worker.vm.heap.gc_threshold
+    vm_maybe_gc(mut worker.vm)
+    let r = worker.extension_dispatch_message(messages[0u64].json, messages[0u64].tab_id)
+    assert r.error.is_none()
+    let id = messages[0u64].request_id
+    assert other.extension_resolve(id, r.value, false).error.is_none()
+    assert source.eval("reply").value == "pending"
+    assert source.extension_resolve(id, r.value, false).error.is_none()
+    assert source.eval("reply").value == "ping/alpha/1/undefined"
+    assert source.extension_resolve(id, "null", true).error.is_none()
+    assert source.eval("reply").value == "ping/alpha/1/undefined"
+}
+
+test "extension worker sends to the active tab only with a live grant and handles chrome callbacks" {
+    let worker = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: true })
+    let content = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: false })
+    let deny = worker.eval(r#"
+        let blocked = 0, ack = 0;
+        browser.tabs.sendMessage(1, "x").catch(() => { blocked++; });
+        browser.runtime.sendMessage("x").catch(() => { blocked++; });
+    "#)
+    assert deny.error.is_none()
+    assert worker.eval("blocked").value == "2"
+    assert worker.extension_take_messages().is_empty()
+    worker.extension_set_tab(1u64, "https://example.test/", "First", true)
+    assert worker.eval("browser.tabs.sendMessage(2, 'x').catch(() => { blocked++; })").error.is_none()
+    assert worker.eval("blocked").value == "3"
+    assert worker.eval("chrome.tabs.sendMessage(1, {v:4}, r => { ack = r.answer; })").error.is_none()
+    let messages = worker.extension_take_messages()
+    assert messages.len() == 1u64
+    assert messages[0u64].to_tab
+    assert messages[0u64].tab_id == 1u64
+    let registered = content.eval(r#"
+        let previous;
+        chrome.runtime.onMessage.addListener((m, sender, sendResponse) => {
+            if (previous) previous({answer:99});
+            previous = sendResponse;
+            Promise.resolve().then(() => { sendResponse({answer:m.v*2}); });
+            return true;
+        });
+    "#)
+    assert registered.error.is_none()
+    let r = content.extension_dispatch_message(messages[0u64].json, 0u64)
+    assert r.error.is_none()
+    assert r.value == r#"{"answer":8}"#
+    assert worker.extension_resolve(messages[0u64].request_id, r.value, false).error.is_none()
+    assert worker.eval("ack").value == "8"
+    assert content.extension_dispatch_message(r#"{"v":5}"#, 0u64).value == r#"{"answer":10}"#
+    worker.extension_set_tab(1u64, "https://other.test/", "Second", false)
+    assert worker.eval("browser.tabs.sendMessage(1, 'x').catch(() => { blocked++; })").error.is_none()
+    assert worker.eval("blocked").value == "4"
+    assert worker.extension_take_messages().is_empty()
+}
+
+test "extension messages reject invalid data and storage changes atomically" {
+    let source = JsSession.new_extension(ExtensionContext {
+        extension_id: "alpha", background: false, storage: true, storage_json: r#"{"persist":true}"#
+    })
+    let r = source.eval(r#"
+        let failures = 0, accessed = 0;
+        let cyclic = {}; cyclic.self = cyclic;
+        const fail = () => { failures++; };
+        browser.storage.local.set({x: cyclic}).catch(fail);
+        browser.runtime.sendMessage({get secret(){ accessed++; return 1; }}).catch(fail);
+        browser.runtime.sendMessage(cyclic).catch(fail);
+        browser.runtime.sendMessage("other", {bad:true}).catch(fail);
+        browser.runtime.sendMessage(5).catch(fail);
+    "#)
+    assert r.error.is_none()
+    assert source.extension_storage_json() == r#"{"persist":true}"#
+    assert source.eval("failures + '/' + accessed").value == "4/0"
+    let batch = source.extension_take_messages()
+    assert batch.len() == 1u64
+    assert source.extension_resolve(batch[0u64].request_id, "private host detail", true).error.is_none()
+    assert source.eval("failures").value == "5"
+}
+
+test "extension synchronous replies, failures and explicitly granted tabs permission" {
+    let worker = JsSession.new_extension(ExtensionContext {
+        extension_id: "alpha", background: true, tabs: true, title: "Current"
+    })
+    let r = worker.eval(r#"
+        let title;
+        chrome.tabs.query({active:true}, tabs => { title = tabs[0].title; });
+        browser.tabs.sendMessage(1, {read:true});
+        browser.runtime.onMessage.addListener(m => {
+            if (m.bad) return Promise.reject(new Error("bad"));
+            return "ack:" + m.msg;
+        });
+    "#)
+    assert r.error.is_none()
+    assert worker.eval("title").value == "Current"
+    assert worker.extension_take_messages().len() == 1u64
+    assert worker.extension_dispatch_message(r#"{"msg":"hi"}"#, 1u64).value == r#""ack:hi""#
+    assert worker.extension_dispatch_message(r#"{"bad":true}"#, 1u64).error.is_some()
+    assert worker.extension_dispatch_message("{", 1u64).error.is_some()
+}
+
+test "extension request quota releases a slot only after a real response" {
+    let source = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: false })
+    let sent = source.eval(r#"
+        let rejected = 0;
+        for (let i = 0; i < 65; ++i) {
+            browser.runtime.sendMessage(i).catch(() => { rejected++; });
+        }
+    "#)
+    assert sent.error.is_none()
+    assert source.eval("rejected").value == "1"
+    let batch = source.extension_take_messages()
+    assert batch.len() == 64u64
+    let first = batch[0u64].request_id
+    assert source.extension_resolve(7000u64, "null", false).error.is_none()
+    assert source.eval("browser.runtime.sendMessage(66).catch(() => { rejected++; })").error.is_none()
+    assert source.eval("rejected").value == "2"
+    assert source.extension_resolve(first, "true", false).error.is_none()
+    assert source.eval("browser.runtime.sendMessage(67)").error.is_none()
+    assert source.extension_take_messages().len() == 1u64
+}
+
+test "extension callback errors exist only during the originating Chrome callback" {
+    let vm = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: true })
+    let r = vm.eval(r#"
+        let reported = "";
+        chrome.tabs.sendMessage(1, {}, function() { reported = chrome.runtime.lastError.message; });
+    "#)
+    assert r.error.is_none()
+    assert vm.eval("reported").value == "target tab is not granted"
+    assert vm.eval("typeof chrome.runtime.lastError").value == "undefined"
+    assert vm.extension_take_messages().is_empty()
+}
+
+test "extension event dispatch snapshots listeners and preserves first synchronous response" {
+    let worker = JsSession.new_extension(ExtensionContext { extension_id: "alpha", background: true })
+    let registered = worker.eval(r#"
+        let log = "";
+        const e = browser.runtime.onMessage;
+        const late = () => { log += "C"; };
+        const second = () => { log += "B"; return 2; };
+        e.addListener(() => { log += "A"; e.removeListener(second); e.addListener(late); return 1; });
+        e.addListener(second);
+    "#)
+    assert registered.error.is_none()
+    assert worker.extension_dispatch_message("{}", 1u64).value == "1"
+    assert worker.extension_dispatch_message("{}", 1u64).value == "1"
+    assert worker.eval("log").value == "ABAC"
+}

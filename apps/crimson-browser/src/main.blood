@@ -59,6 +59,7 @@ priv struct ChromeVisibility {
     show_bookmarks: bool
     show_find: bool
     show_devtools: bool
+    extension_h: f32 = 0.0
 }
 
 @derive(Eq, Show)
@@ -73,6 +74,13 @@ pub enum Msg {
     Reload
     Home
     ToggleDevTools
+    ToggleExtensionPanel
+    NextExtensionPage
+    PrevExtensionPage
+    GrantExtension
+    RevokeExtension
+    DisableExtension
+    RunExtension
     SelectDevToolsTab { tab: DevToolsTab }
     ToggleBookmarks
     ToggleBookmarkStar
@@ -119,6 +127,8 @@ pub enum Msg {
 }
 
 pub struct Tab {
+    priv extension_doc: crimson.host.ExtensionDocument = crimson.host.ExtensionDocument.new()
+    priv extension_action: bool = false
     priv script_policy: Option<crimson.net.SecurityContext> = .None
     pub page: crimson.engine.Page
     pub saved_page: Option<crimson.engine.Page>
@@ -164,6 +174,7 @@ pub struct BrowserState {
     pub history_scroll: u64
     pub console_input: str
     pub active_input: ActiveInput
+    priv extension_ui: ExtensionUi = ExtensionUi {}
     priv reading: ReadingSelection = ReadingSelection {}
     priv clipboard_request: Option<ClipboardRequest> = .None
     pub pending_nav: Option<str>
@@ -203,6 +214,7 @@ priv fn viewport_size(win_w: f32, win_h: f32, chrome: ChromeVisibility) -> (f32,
     let chrome_h = TABBAR_H
         + TOOLBAR_H
         + STATUS_H
+        + chrome.extension_h
         + (if chrome.show_bookmarks { BOOKMARKS_H } else { 0.0 })
         + (if chrome.show_find { FIND_H } else { 0.0 })
         + (if chrome.show_devtools { DEVTOOLS_H } else { 0.0 })
@@ -221,6 +233,7 @@ priv fn current_chrome(s: BrowserState) -> ChromeVisibility {
         show_bookmarks: s.show_bookmarks
         show_find: s.show_find
         show_devtools: s.show_devtools
+        extension_h: extension_height(s)
     }
 }
 
@@ -739,6 +752,7 @@ priv fn refresh_find_matches(mut s: BrowserState) {
 }
 
 priv fn reflow_active_tab(mut s: BrowserState) {
+    wrap_extension_permissions(mut s.extension_ui, s.win_w)
     reset_viewport_input(mut s)
     let (nw, nh) = viewport_size(s.win_w, s.win_h, current_chrome(s))
     s.vp_w = nw
@@ -1057,6 +1071,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
     })
 
     let cur_tab = s.tabs[s.active_tab]
+    let wide_extension = s.extension_ui.loaded && s.win_w >= 1280.0
     let is_starred = s.bookmarks.contains_url(cur_tab.page.url)
     let zoom_pct = (s.zoom * 100.0 + 0.5).to_u32()
 
@@ -1100,8 +1115,10 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             let tn = s.tabs.len()
             for ti in 0..tn {
                 let is_cur = ti == s.active_tab
-                let label = short_label(s.tabs[ti].page.title, 20u64)
-                v.button_box("tab_$ti", label, .Fixed(156.0), .Fixed(26.0), if is_cur { tab_active } else { tab_idle }, Msg.SelectTab { idx: ti })
+                let wide_tab = wide_extension && is_cur && tn <= 5u64
+                let label = short_label(s.tabs[ti].page.title, if wide_tab { 36u64 } else { 20u64 })
+                let width: f32 = if wide_tab { 320.0 } else { 156.0 }
+                v.button_box("tab_$ti", label, .Fixed(width), .Fixed(26.0), if is_cur { tab_active } else { tab_idle }, Msg.SelectTab { idx: ti })
                 if tn > 1u64 {
                     v.button_box("xtab_$ti", "x", .Fixed(22.0), .Fixed(26.0), tab_idle, Msg.CloseTab { idx: ti })
                 }
@@ -1125,7 +1142,16 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             v.button_box("find_btn", "Find", .Fixed(48.0), .Fixed(32.0), if s.show_find { btn_active } else { btn_style }, Msg.ToggleFind)
             v.button_box("bm_toggle", "BM", .Fixed(38.0), .Fixed(32.0), if s.show_bookmarks { tab_active } else { btn_style }, Msg.ToggleBookmarks)
             v.button_box("devtools", if s.show_devtools { "Dev ON" } else { "DevTools" }, .Fixed(76.0), .Fixed(32.0), if s.show_devtools { go_style } else { btn_style }, Msg.ToggleDevTools)
+            if !extension_compact(s) {
+                draw_extension_toolbar(s.extension_ui, cur_tab.reader_mode, wide_extension, mut v, btn_style, btn_active, star_on, muted)
+            }
         }
+        if extension_compact(s) {
+            v.row("extension_strip", ui.Box { w: .Fill, h: .Fixed(EXTENSION_STRIP_H), gap: 5.0, align: .Center, style: subbar_style }) { mut v =>
+                draw_extension_toolbar(s.extension_ui, cur_tab.reader_mode, wide_extension, mut v, btn_style, btn_active, star_on, muted)
+            }
+        }
+        draw_extension_panel(s.extension_ui, mut v, subbar_style, btn_style, btn_active, muted)
 
         // Slim Bookmarks Strip (toggleable via Cmd/Ctrl+B or BM button)
         if s.show_bookmarks {
@@ -1199,10 +1225,11 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             } else {
                 ""
             }
+            let title_limit = if wide_extension { 42u64 } else { 30u64 }
             let msg_txt = if !cur_tab.hover_url.is_empty() {
                 "Link: ${cur_tab.hover_url}"
             } else {
-                "${short_label(cur_tab.page.title, 30u64)}$mode_tag$sec_tag  |  ${cur_tab.status_msg}  |  Paint: $paint_ms  |  Zoom: ${zoom_pct}%  |  $font_tag  |  Cache: ${s.cache.hits}H/${s.cache.misses}M  |  Nodes: ${cur_tab.page.doc.node_count()}"
+                "${short_label(cur_tab.page.title, title_limit)}$mode_tag$sec_tag  |  ${cur_tab.status_msg}  |  Paint: $paint_ms  |  Zoom: ${zoom_pct}%  |  $font_tag  |  Cache: ${s.cache.hits}H/${s.cache.misses}M  |  Nodes: ${cur_tab.page.doc.node_count()}"
             }
             v.text("status_text", msg_txt, muted)
         }
@@ -1288,8 +1315,28 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 }
             }
         }
+        .ToggleExtensionPanel => toggle_extension_panel(mut s, mut cmds)
+        .NextExtensionPage => {
+            if s.extension_ui.open && s.extension_ui.page + 1u64 < extension_pages(s.extension_ui) {
+                s.extension_ui.page += 1u64
+            }
+        }
+        .PrevExtensionPage => {
+            if s.extension_ui.open && s.extension_ui.page > 0u64 { s.extension_ui.page -= 1u64 }
+        }
+        .GrantExtension => request_extension(mut s.extension_ui, .Grant)
+        .RevokeExtension => request_extension(mut s.extension_ui, .Revoke)
+        .DisableExtension => request_extension(mut s.extension_ui, .Disable)
+        .RunExtension => {
+            if !s.tabs[ti].reader_mode && extension_action_ready(s.extension_ui) {
+                s.tabs[ti].extension_action = true
+                request_extension(mut s.extension_ui, .Action)
+            }
+        }
         .EscapePressed => {
-            if s.reading.pressed || selection_range(s.reading).is_some() {
+            if s.extension_ui.open {
+                toggle_extension_panel(mut s, mut cmds)
+            } else if s.reading.pressed || selection_range(s.reading).is_some() {
                 reset_viewport_input(mut s)
                 s.frame_dirty = true
             } else if s.show_find {
@@ -1715,7 +1762,23 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
     s.frame_dirty = false
 }
 
-pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock } {
+pub fn run_browser(
+    start_url: str
+    max_frames: u64
+    extension_dir: str = ""
+    extension_key: str = ""
+    profile: str = ""
+) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } {
+    let hosts: Vec<crimson.host.ExtensionHost> = []
+    if !extension_dir.is_empty() {
+        match move crimson.host.ExtensionHost.open(extension_dir, extension_key, profile) {
+            .Ok(host) => hosts.push(move host)
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("crimson-browser extension load failed: ${extension_label(reason)}")
+                return 2u8
+            }
+        }
+    }
     let sh = ui.Window.open(INIT_W, INIT_H, "Crimson Browser", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
 
@@ -1787,6 +1850,11 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
         last_anim_tick_ns: 0u64
     }
 
+    if !hosts.is_empty() {
+        show_extension(mut state, hosts[0u64].name(), hosts[0u64].action_title(), hosts[0u64].requested())
+        let source = if hosts[0u64].signed() { "Signature verified" } else { "Unsigned local extension" }
+        update_extension_status(mut state, true, false, "$source  |  Version ${hosts[0u64].version()}")
+    }
     upload_page_frame(mut state, mut sh)
     let scene = ui.Scene.open<Msg>(128, INIT_W, INIT_H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -1801,6 +1869,9 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
         }
         if !open { break }
 
+        if !hosts.is_empty() && service_extension(mut state, mut hosts[0u64]) {
+            scene.invalidate()
+        }
         if state.clipboard_request.is_some() {
             service_clipboard(mut state, sh)
             scene.invalidate()
@@ -1832,6 +1903,8 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             state.tabs[ti].console = seed_tab_console(loaded.page)
             state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
             reset_viewport_input(mut state)
+            state.tabs[ti].extension_doc = crimson.host.ExtensionDocument.new()
+            state.tabs[ti].extension_action = false
             state.tabs[ti].page = move loaded.page
             state.tabs[ti].script_policy = move loaded.script_policy
             state.tabs[ti].saved_page = .None
@@ -1876,6 +1949,8 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             state.tabs[ti].console = seed_tab_console(loaded.page)
             state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
             reset_viewport_input(mut state)
+            state.tabs[ti].extension_doc = crimson.host.ExtensionDocument.new()
+            state.tabs[ti].extension_action = false
             state.tabs[ti].page = move loaded.page
             state.tabs[ti].script_policy = move loaded.script_policy
             state.tabs[ti].saved_page = .None
@@ -1960,6 +2035,9 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
             }
         }
 
+        if !hosts.is_empty() && visit_extension(mut state, mut hosts[0u64], false) {
+            scene.invalidate()
+        }
         if state.frame_dirty {
             upload_page_frame(mut state, mut sh)
             scene.invalidate()
@@ -1980,21 +2058,12 @@ pub fn run_browser(start_url: str, max_frames: u64) -> u8 needs { ui.WindowHost,
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, http.Client.Host } {
-        let args = std.os.args()
-        let start_url = "about:crimson"
-        let max_frames: u64 = 0u64
-        let i: u64 = 0
-        while i < args.len() {
-            if args[i] == "--frames" && i + 1u64 < args.len() {
-                max_frames = std.num.parse_u64(args[i + 1u64]) ?? 0u64
-                i += 2u64
-            } else if !args[i].starts_with("--") {
-                start_url = args[i].clone()
-                i += 1u64
-            } else {
-                i += 1u64
+        match move browser_launch(std.os.args()) {
+            .Ok(launch) => run_browser(launch.start_url, launch.max_frames, launch.folder, launch.key, launch.profile)
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("crimson-browser: $reason")
+                2u8
             }
         }
-        run_browser(start_url, max_frames)
     }
 }

@@ -1,0 +1,589 @@
+/// Privileged extension bindings exist only in an explicitly created, isolated
+/// VM. The host owns permissions, tab lifetimes, disk storage and transport.
+/// Only JSON data crosses a VM boundary. No page globals or object IDs do.
+namespace crimson.js
+
+pub struct ExtensionContext {
+    pub extension_id: str
+    pub background: bool
+    pub storage: bool = false
+    pub tabs: bool = false
+    pub active_tab: bool = false
+    pub tab_id: u64 = 1u64
+    pub url: str = ""
+    pub title: str = ""
+    pub storage_json: str = "{}"
+}
+
+/// Send only to this extension's own worker (to_tab=false) or a host-authorized
+/// content world on the indicated tab. Resolve on the originating session only.
+pub struct ExtensionMessage {
+    pub request_id: u64
+    pub tab_id: u64
+    pub to_tab: bool
+    pub json: str
+}
+
+@derive(Copy)
+priv struct ExtensionPending {
+    id: u64
+    promise: crimson.core.ObjId
+}
+
+priv struct ExtensionState {
+    enabled: bool = false
+    runtime: crimson.core.ObjId = crimson.core.ObjId.none()
+    extension_id: str = ""
+    background: bool = false
+    storage: bool = false
+    tabs: bool = false
+    active_tab: bool = false
+    tab_id: u64 = 0u64
+    url: str = ""
+    title: str = ""
+    storage_json: str = "{}"
+    action_handlers: Vec<JsVal> = []
+    message_handlers: Vec<JsVal> = []
+    outbox: Vec<ExtensionMessage> = []
+    pending: Vec<ExtensionPending> = []
+    next_request_id: u64 = 1u64
+    response_serial: u64 = 0u64
+    accepting_response: bool = false
+    response: Option<str> = .None
+}
+
+priv const EXT_STORAGE_LIMIT: u64 = 10485760u64
+priv const EXT_MESSAGE_LIMIT: u64 = 1048576u64
+priv const NAT_EXT_RUNTIME_SEND: u32 = 4700u32
+priv const NAT_EXT_MESSAGE_ADD: u32 = 4701u32
+priv const NAT_EXT_MESSAGE_REMOVE: u32 = 4702u32
+priv const NAT_EXT_MESSAGE_HAS: u32 = 4703u32
+priv const NAT_EXT_ACTION_ADD: u32 = 4704u32
+priv const NAT_EXT_ACTION_REMOVE: u32 = 4705u32
+priv const NAT_EXT_ACTION_HAS: u32 = 4706u32
+priv const NAT_EXT_STORAGE_GET: u32 = 4707u32
+priv const NAT_EXT_STORAGE_SET: u32 = 4708u32
+priv const NAT_EXT_STORAGE_REMOVE: u32 = 4709u32
+priv const NAT_EXT_STORAGE_CLEAR: u32 = 4710u32
+priv const NAT_EXT_TABS_QUERY: u32 = 4711u32
+priv const NAT_EXT_TABS_SEND: u32 = 4712u32
+priv const NAT_EXT_CALLBACK_ERROR: u32 = 4713u32
+priv const NAT_EXT_RESPOND: u32 = 4714u32
+
+priv fn extension_collect_gc_roots(vm: Vm, mut roots: Vec<JsVal>) {
+    if vm.extension.runtime.is_some() { roots.push(.Obj { id: vm.extension.runtime }) }
+    for listener in vm.extension.message_handlers { roots.push(listener) }
+    for listener in vm.extension.action_handlers { roots.push(listener) }
+    for entry in vm.extension.pending { roots.push(.Obj { id: entry.promise }) }
+}
+
+priv fn extension_namespace(mut vm: Vm, parent: crimson.core.ObjId, key: str) -> crimson.core.ObjId {
+    let oid = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop(parent, key, .Obj { id: oid })
+    oid
+}
+
+priv fn extension_event(mut vm: Vm, parent: crimson.core.ObjId, key: str, base: u32) {
+    let oid = extension_namespace(mut vm, parent, key)
+    vm.heap.set_prop(oid, "addListener", .NativeFn { id: base })
+    vm.heap.set_prop(oid, "removeListener", .NativeFn { id: base + 1u32 })
+    vm.heap.set_prop(oid, "hasListener", .NativeFn { id: base + 2u32 })
+}
+
+priv fn extension_global(mut vm: Vm, name: str, value: JsVal) {
+    vm.heap.env_define(vm.global_env_id, name, value)
+    vm.heap.set_prop_non_enum(vm.global_oid, name, value)
+}
+
+/// Allocate a fresh heap, global object, lexical environment and message queue.
+/// A host must never switch an existing page VM into a privileged context.
+pub fn JsSession.new_extension(ctx: ExtensionContext) -> JsSession {
+    let sess = JsSession.new()
+    sess.vm.extension = ExtensionState {
+        enabled: true
+        background: ctx.background
+        extension_id: ctx.extension_id.clone()
+        storage: ctx.storage
+        tabs: ctx.background && ctx.tabs
+    }
+    sess.extension_set_tab(ctx.tab_id, ctx.url, ctx.title, ctx.active_tab)
+    sess.extension_set_storage(ctx.storage_json)
+    let global = sess.vm.global_oid
+    extension_global(mut sess.vm, "self", .Obj { id: global })
+    for name in ["fetch", "XMLHttpRequest", "WebSocket", "Worker", "SharedWorker", "postMessage"] {
+        extension_global(mut sess.vm, name, .Undefined)
+    }
+    if ctx.background {
+        for name in ["window", "document", "localStorage", "location", "history", "parent", "top", "sessionStorage", "HTMLElement", "customElements"] {
+            extension_global(mut sess.vm, name, .Undefined)
+        }
+    }
+    let api = sess.vm.heap.alloc_object_with_proto(false, sess.vm.object_proto_oid)
+    extension_global(mut sess.vm, "browser", .Obj { id: api })
+    extension_global(mut sess.vm, "chrome", .Obj { id: api })
+    let runtime = extension_namespace(mut sess.vm, api, "runtime")
+    sess.vm.extension.runtime = runtime
+    let eid = sess.vm.heap.intern_str(ctx.extension_id)
+    sess.vm.heap.set_prop(runtime, "id", eid)
+    sess.vm.heap.set_prop(runtime, "sendMessage", .NativeFn { id: NAT_EXT_RUNTIME_SEND })
+    extension_event(mut sess.vm, runtime, "onMessage", NAT_EXT_MESSAGE_ADD)
+    if ctx.background {
+        let action = extension_namespace(mut sess.vm, api, "action")
+        extension_event(mut sess.vm, action, "onClicked", NAT_EXT_ACTION_ADD)
+        let tabs = extension_namespace(mut sess.vm, api, "tabs")
+        sess.vm.heap.set_prop(tabs, "query", .NativeFn { id: NAT_EXT_TABS_QUERY })
+        sess.vm.heap.set_prop(tabs, "sendMessage", .NativeFn { id: NAT_EXT_TABS_SEND })
+    }
+    if ctx.storage {
+        let storage = extension_namespace(mut sess.vm, api, "storage")
+        let local = extension_namespace(mut sess.vm, storage, "local")
+        sess.vm.heap.set_prop(local, "get", .NativeFn { id: NAT_EXT_STORAGE_GET })
+        sess.vm.heap.set_prop(local, "set", .NativeFn { id: NAT_EXT_STORAGE_SET })
+        sess.vm.heap.set_prop(local, "remove", .NativeFn { id: NAT_EXT_STORAGE_REMOVE })
+        sess.vm.heap.set_prop(local, "clear", .NativeFn { id: NAT_EXT_STORAGE_CLEAR })
+    }
+    sess
+}
+
+/// active_tab is a host-issued gesture grant for this tab only. The host must
+/// clear it on navigation. JS cannot mutate the authoritative permission bits.
+pub fn JsSession.extension_set_tab(mut sess: JsSession, tab_id: u64, url: str, title: str, active_tab: bool) {
+    if !sess.vm.extension.enabled { return }
+    sess.vm.extension.tab_id = tab_id
+    sess.vm.extension.active_tab = sess.vm.extension.background && active_tab && tab_id != 0u64
+    sess.vm.extension.url = url.clone()
+    sess.vm.extension.title = title.clone()
+}
+
+pub fn JsSession.extension_storage_json(sess: JsSession) -> str {
+    sess.vm.extension.storage_json.clone()
+}
+
+/// Invalid or oversized host snapshots are ignored atomically.
+pub fn JsSession.extension_set_storage(mut sess: JsSession, json: str) {
+    if !sess.vm.extension.storage || json.len() > EXT_STORAGE_LIMIT { return }
+    if parse_json_str_val(mut sess.vm, json) is .Ok(.Obj { id }) && !sess.vm.heap.objects[id.index()].is_array {
+        sess.vm.extension.storage_json = json.clone()
+    }
+}
+
+pub fn JsSession.extension_take_messages(mut sess: JsSession) -> Vec<ExtensionMessage> {
+    let batch: Vec<ExtensionMessage> = []
+    for m in sess.vm.extension.outbox {
+        batch.push(ExtensionMessage {
+            request_id: m.request_id
+            tab_id: m.tab_id
+            to_tab: m.to_tab
+            json: m.json.clone()
+        })
+    }
+    sess.vm.extension.outbox.clear()
+    batch
+}
+
+// Structured JSON data only. Read own data properties and never run toJSON,
+// proxies or accessors. Check the encoded quota while traversing shared graphs.
+priv struct ExtensionEncoder {
+    text: str = ""
+    ancestors: Vec<crimson.core.ObjId> = []
+    limit: u64
+}
+
+priv fn extension_write_json(heap: JsHeap, value: JsVal, mut enc: ExtensionEncoder) -> bool {
+    if enc.text.len() > enc.limit || enc.ancestors.len() > 64u64 { return false }
+    match value {
+        .Null => enc.text.push("null")
+        .Bool { v } => enc.text.push(if v { "true" } else { "false" })
+        .Num { v } => {
+            if std.f64.is_nan(v) || std.f64.is_infinite(v) { enc.text.push("null") }
+            else { enc.text.push(heap.val_to_string(value)) }
+        }
+        .Str { id } => {
+            let raw = heap.get_str(id)
+            if raw.len() > enc.limit { return false }
+            enc.text.push(json_escape_str(raw))
+        }
+        .Obj { id } => {
+            if id.is_none() || id.index() >= heap.objects.len() { return false }
+            let i = id.index()
+            if heap.objects[i].obj_kind != OBJ_PLAIN || heap.objects[i].dom_kind != 0u8 { return false }
+            for ancestor in enc.ancestors { if ancestor == id { return false } }
+            enc.ancestors.push(id)
+            if heap.objects[i].is_array {
+                enc.text.push("[")
+                let first = true
+                for v in heap.objects[i].elements {
+                    if enc.text.len() > enc.limit { return false }
+                    if !first { enc.text.push(",") }
+                    first = false
+                    if v is .Undefined { enc.text.push("null") }
+                    else if !extension_write_json(heap, v, mut enc) { return false }
+                }
+                enc.text.push("]")
+            } else {
+                enc.text.push("{")
+                let first = true
+                for p in heap.objects[i].props {
+                    if !p.enumerable || p.is_symbol { continue }
+                    if p.is_accessor || p.key.len() > enc.limit { return false }
+                    if p.val is .Undefined { continue }
+                    if !first { enc.text.push(",") }
+                    first = false
+                    enc.text.push(json_escape_str(p.key))
+                    enc.text.push(":")
+                    if !extension_write_json(heap, p.val, mut enc) { return false }
+                }
+                enc.text.push("}")
+            }
+            let _ = enc.ancestors.pop() ?? crimson.core.ObjId.none()
+        }
+        _ => { return false }
+    }
+    enc.text.len() <= enc.limit
+}
+
+priv fn extension_encode(heap: JsHeap, value: JsVal, limit: u64) -> Option<str> {
+    let enc = ExtensionEncoder { limit }
+    if !extension_write_json(heap, value, mut enc) { return .None }
+    .Some(enc.text)
+}
+
+priv fn extension_receiver(mut vm: Vm, promise: crimson.core.ObjId, cb: JsVal) -> JsVal {
+    if vm.heap.is_callable(cb) {
+        let on_error = vm.heap.alloc_bound_fn_object(.NativeFn { id: NAT_EXT_CALLBACK_ERROR }, .Undefined, [cb], vm.func_proto_oid)
+        let _ = call_promise_method(mut vm, promise, "then", [cb, .Obj { id: on_error }])
+        return .Undefined
+    }
+    .Obj { id: promise }
+}
+
+priv fn extension_succeed(mut vm: Vm, value: JsVal, cb: JsVal) -> JsVal {
+    let promise = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    vm_resolve_promise(mut vm, promise, value)
+    extension_receiver(mut vm, promise, cb)
+}
+
+priv fn extension_reject(mut vm: Vm, msg: str, cb: JsVal) -> JsVal {
+    let promise = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    let reason = vm.heap.intern_str(msg)
+    let err = make_error_obj(mut vm, "TypeError", [reason])
+    vm_reject_promise(mut vm, promise, err)
+    extension_receiver(mut vm, promise, cb)
+}
+
+priv fn extension_storage(mut vm: Vm, op: u32, arg: JsVal, cb: JsVal) -> JsVal {
+    if !vm.extension.storage { return extension_reject(mut vm, "storage permission required", cb) }
+    if op == NAT_EXT_STORAGE_CLEAR {
+        vm.extension.storage_json = "{}"
+        return extension_succeed(mut vm, .Undefined, cb)
+    }
+    // Parsing afresh gives each get() its own copy and makes set() atomic.
+    let raw = vm.extension.storage_json.clone()
+    let store = match parse_json_str_val(mut vm, raw) {
+        .Ok(.Obj { id }) => id
+        _ => { return extension_reject(mut vm, "invalid storage snapshot", cb) }
+    }
+    let get = op == NAT_EXT_STORAGE_GET
+    let set = op == NAT_EXT_STORAGE_SET
+    if get && (arg is .Null || arg is .Undefined) {
+        return extension_succeed(mut vm, .Obj { id: store }, cb)
+    }
+    let keys: Vec<str> = []
+    let defaults: Vec<JsVal> = []
+    if arg is .Str { id } && !set {
+        keys.push(vm.heap.get_str(id).clone())
+    } else if arg is .Obj { id: input } && vm.heap.objects[input.index()].obj_kind == OBJ_PLAIN {
+        if vm.heap.objects[input.index()].is_array && !set {
+            for key in vm.heap.objects[input.index()].elements {
+                if key is .Str { id: k } { keys.push(vm.heap.get_str(k).clone()) }
+                else { return extension_reject(mut vm, "expected a list of keys", cb) }
+            }
+        } else if !vm.heap.objects[input.index()].is_array && (get || set) {
+            for p in vm.heap.objects[input.index()].props {
+                if !p.enumerable || p.is_symbol { continue }
+                if p.is_accessor { return extension_reject(mut vm, "expected data properties", cb) }
+                keys.push(p.key.clone())
+                defaults.push(p.val)
+            }
+        } else { return extension_reject(mut vm, "invalid storage arguments", cb) }
+    } else { return extension_reject(mut vm, "invalid storage arguments", cb) }
+    let out = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if get {
+            if vm.heap.get_own_prop(store, key) is .Some(v) { vm.heap.set_prop(out, key, v) }
+            else if i < defaults.len() { vm.heap.set_prop(out, key, defaults[i]) }
+        } else if set {
+            vm.heap.set_prop(store, key, defaults[i])
+        } else {
+            let _ = vm.heap.delete_own_prop(store, key)
+        }
+    }
+    if get { return extension_succeed(mut vm, .Obj { id: out }, cb) }
+    if extension_encode(vm.heap, .Obj { id: store }, EXT_STORAGE_LIMIT) is .Some(json) {
+        vm.extension.storage_json = json
+        return extension_succeed(mut vm, .Undefined, cb)
+    }
+    extension_reject(mut vm, "storage data must be JSON within the storage quota", cb)
+}
+
+priv fn extension_listener(mut handlers: Vec<JsVal>, op: u32, callback: JsVal) -> JsVal {
+    let found = false
+    for fn_val in handlers { if JsHeap.strict_eq(fn_val, callback) { found = true } }
+    if op == NAT_EXT_MESSAGE_HAS || op == NAT_EXT_ACTION_HAS { return .Bool { v: found } }
+    if op == NAT_EXT_MESSAGE_ADD || op == NAT_EXT_ACTION_ADD {
+        if !found { handlers.push(callback) }
+    } else if found {
+        let kept: Vec<JsVal> = []
+        for fn_val in handlers { if !JsHeap.strict_eq(fn_val, callback) { kept.push(fn_val) } }
+        handlers = move kept
+    }
+    .Undefined
+}
+
+priv fn extension_tab(mut vm: Vm, tab_id: u64) -> JsVal {
+    let tab = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.set_prop(tab, "id", .Num { v: tab_id.to_f64() })
+    vm.heap.set_prop(tab, "active", .Bool { v: tab_id == vm.extension.tab_id })
+    if tab_id == vm.extension.tab_id && (vm.extension.tabs || vm.extension.active_tab) {
+        let url = vm.heap.intern_str(vm.extension.url)
+        let title = vm.heap.intern_str(vm.extension.title)
+        vm.heap.set_prop(tab, "url", url)
+        vm.heap.set_prop(tab, "title", title)
+    }
+    .Obj { id: tab }
+}
+
+priv fn extension_query(mut vm: Vm, options: JsVal, cb: JsVal) -> JsVal {
+    if !vm.extension.background { return extension_reject(mut vm, "background session required", cb) }
+    let tab_id = vm.extension.tab_id
+    let matches = tab_id != 0u64
+    if options is .Obj { id } {
+        for key in ["active", "currentWindow", "lastFocusedWindow"] {
+            if vm.heap.get_own_prop(id, key) is .Some(.Bool { v: false }) { matches = false }
+        }
+    }
+    let arr = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    if matches {
+        let tab = extension_tab(mut vm, tab_id)
+        vm.heap.objects[arr.index()].elements.push(tab)
+    }
+    extension_succeed(mut vm, .Obj { id: arr }, cb)
+}
+
+priv fn extension_send(mut vm: Vm, to_tab: bool, target: JsVal, message: JsVal, cb: JsVal) -> JsVal {
+    let tab_id = vm.extension.tab_id
+    if to_tab {
+        if !vm.extension.background || !(vm.extension.tabs || vm.extension.active_tab)
+            || tab_id == 0u64 || !JsHeap.strict_eq(target, .Num { v: tab_id.to_f64() }) {
+            return extension_reject(mut vm, "target tab is not granted", cb)
+        }
+    } else if vm.extension.background {
+        return extension_reject(mut vm, "use tabs.sendMessage to reach a content script", cb)
+    }
+    if tab_id == 0u64 { return extension_reject(mut vm, "missing source tab", cb) }
+    if vm.extension.pending.len() >= 64u64 { return extension_reject(mut vm, "too many pending messages", cb) }
+    let json = match extension_encode(vm.heap, message, EXT_MESSAGE_LIMIT) {
+        .Some(encoded) => encoded
+        .None => { return extension_reject(mut vm, "message must be JSON within the message quota", cb) }
+    }
+    let request_id = vm.extension.next_request_id
+    vm.extension.next_request_id += 1u64
+    let promise = vm.heap.alloc_promise_object(vm.promise_proto_oid)
+    vm.extension.pending.push(ExtensionPending { id: request_id, promise })
+    vm.extension.outbox.push(ExtensionMessage { request_id, tab_id, to_tab, json })
+    extension_receiver(mut vm, promise, cb)
+}
+
+priv fn call_extension_native(mut vm: Vm, op: u32, args: Vec<JsVal>) -> JsVal {
+    if !vm.extension.enabled { return .Undefined }
+    let n = args.len()
+    let first: JsVal = if n > 0u64 { args[0u64] } else { .Undefined }
+    let second: JsVal = if n > 1u64 { args[1u64] } else { .Undefined }
+    if op == NAT_EXT_CALLBACK_ERROR {
+        let runtime = vm.extension.runtime
+        vm.heap.set_prop(runtime, "lastError", second)
+        let _ = vm_invoke_val(mut vm, first, .Undefined, [], 1u64)
+        let _ = vm.heap.delete_own_prop(runtime, "lastError")
+        return .Undefined
+    }
+    if op == NAT_EXT_RESPOND {
+        if vm.extension.accepting_response && vm.extension.response.is_none()
+            && JsHeap.strict_eq(first, .Num { v: vm.extension.response_serial.to_f64() }) {
+            if second is .Undefined { vm.extension.response = .Some("null") }
+            else if extension_encode(vm.heap, second, EXT_MESSAGE_LIMIT) is .Some(encoded) {
+                vm.extension.response = .Some(encoded)
+            } else { vm_throw_error(mut vm, "TypeError", "invalid extension response") }
+        }
+        return .Undefined
+    }
+    if op >= NAT_EXT_MESSAGE_ADD && op <= NAT_EXT_ACTION_HAS {
+        if !vm.heap.is_callable(first) {
+            vm_throw_error(mut vm, "TypeError", "expected a listener")
+            return .Undefined
+        }
+        if op <= NAT_EXT_MESSAGE_HAS { return extension_listener(mut vm.extension.message_handlers, op, first) }
+        if vm.extension.background { return extension_listener(mut vm.extension.action_handlers, op, first) }
+        return .Undefined
+    }
+    let cb: JsVal = if n > 0u64 && vm.heap.is_callable(args[n - 1u64]) { args[n - 1u64] } else { .Undefined }
+    if op == NAT_EXT_TABS_QUERY { return extension_query(mut vm, first, cb) }
+    if op == NAT_EXT_TABS_SEND { return extension_send(mut vm, true, first, second, cb) }
+    if op == NAT_EXT_RUNTIME_SEND {
+        if n > 2u64 || (n == 2u64 && cb is .Undefined) {
+            return extension_reject(mut vm, "external extension messaging is not supported", cb)
+        }
+        return extension_send(mut vm, false, .Undefined, first, cb)
+    }
+    if op == NAT_EXT_STORAGE_GET && n == 1u64 && vm.heap.is_callable(first) {
+        return extension_storage(mut vm, op, .Undefined, first)
+    }
+    extension_storage(mut vm, op, first, cb)
+}
+
+priv fn extension_begin_turn(mut vm: Vm) {
+    vm.logs.clear()
+    vm.mutations.clear()
+    vm.turn_canvas_batches.clear()
+    vm.has_exception = false
+    vm.exception_val = .Undefined
+    vm.steps = 0u64
+    vm.turn_ic_hits_start = vm.ic_table.total_hits()
+    vm.turn_ic_misses_start = vm.ic_table.total_misses()
+}
+
+priv fn extension_dispatch(mut vm: Vm, click: bool, json: str, sender_tab_id: u64) {
+    if !vm.extension.enabled || (click && !vm.extension.background) {
+        vm_throw_error(mut vm, "TypeError", "invalid extension context")
+        return
+    }
+    let handlers = if click { vm.extension.action_handlers.clone() } else { vm.extension.message_handlers.clone() }
+    for handler in handlers { vm.temp_roots.push(handler) }
+    let args: Vec<JsVal> = []
+    if click {
+        let tab_id = vm.extension.tab_id
+        let tab = extension_tab(mut vm, tab_id)
+        args.push(tab)
+    } else {
+        if (sender_tab_id == 0u64) == vm.extension.background || json.len() > EXT_MESSAGE_LIMIT {
+            vm_throw_error(mut vm, "TypeError", "invalid extension message or sender")
+            return
+        }
+        let payload = match parse_json_str_val(mut vm, json) {
+            .Ok(v) => v
+            .Err(_) => {
+                vm_throw_error(mut vm, "TypeError", "invalid extension message")
+                return
+            }
+        }
+        let sender = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+        let eid = vm.heap.intern_str(vm.extension.extension_id)
+        vm.heap.set_prop(sender, "id", eid)
+        if sender_tab_id != 0u64 {
+            let tab = extension_tab(mut vm, sender_tab_id)
+            vm.heap.set_prop(sender, "tab", tab)
+        }
+        vm.extension.response_serial += 1u64
+        vm.extension.accepting_response = true
+        let token = JsVal.Num { v: vm.extension.response_serial.to_f64() }
+        let respond = vm.heap.alloc_bound_fn_object(.NativeFn { id: NAT_EXT_RESPOND }, .Undefined, [token], vm.func_proto_oid)
+        args.push(payload)
+        args.push(.Obj { id: sender })
+        args.push(.Obj { id: respond })
+    }
+    for arg in args { vm.temp_roots.push(arg) }
+    let results: Vec<JsVal> = []
+    for handler in handlers {
+        let val = vm_invoke_val(mut vm, handler, .Undefined, args, 0u64)
+        if vm.has_exception { return }
+        if !click && !(val is .Undefined) {
+            vm.temp_roots.push(val)
+            results.push(val)
+        }
+    }
+    vm_drain_microtasks(mut vm)
+    if vm.has_exception || click || vm.extension.response.is_some() { return }
+    // A same-turn sendResponse wins over a returned value (including the
+    // conventional "return true" from a callback-style Chrome listener).
+    for result in results {
+        let reply = result
+        if result is .Obj { id } && vm.heap.objects[id.index()].obj_kind == OBJ_PROMISE {
+            let state = vm.heap.objects[id.index()].promise_state
+            if state == PROMISE_PENDING {
+                vm_throw_error(mut vm, "TypeError", "extension response still pending at end of turn")
+                return
+            }
+            reply = vm.heap.objects[id.index()].promise_val
+            if state == PROMISE_REJECTED {
+                vm.exception_val = reply
+                vm.has_exception = true
+                return
+            }
+        }
+        if reply is .Undefined { continue }
+        if extension_encode(vm.heap, reply, EXT_MESSAGE_LIMIT) is .Some(encoded) {
+            vm.extension.response = .Some(encoded)
+        } else { vm_throw_error(mut vm, "TypeError", "invalid extension response") }
+        return
+    }
+}
+
+priv fn extension_run_event(mut vm: Vm, click: bool, json: str, sender_tab_id: u64) -> EvalResult {
+    extension_begin_turn(mut vm)
+    let runs = vm.heap.gc_runs
+    let reclaimed = vm.heap.gc_reclaimed
+    let saved = vm.temp_roots.len()
+    vm.extension.response = .None
+    extension_dispatch(mut vm, click, json, sender_tab_id)
+    vm.extension.accepting_response = false
+    let out: JsVal = if vm.extension.response is .Some(encoded) { vm.heap.intern_str(encoded) } else { .Null }
+    vm.extension.response = .None
+    vm_truncate_temp_roots(mut vm, saved)
+    finish_turn_result(mut vm, out, .None, runs, reclaimed)
+}
+
+/// The caller must verify extension identity and tab grants before delivering.
+/// Worker senders use tab ID 0. A content sender uses the actual source tab.
+/// A successful value is encoded JSON ("null" if no listener supplied a reply).
+pub fn JsSession.extension_dispatch_message(mut sess: JsSession, json: str, sender_tab_id: u64) -> EvalResult {
+    extension_run_event(mut sess.vm, false, json, sender_tab_id)
+}
+
+/// This event does not create grants. The host sets any activeTab gesture grant.
+pub fn JsSession.extension_action_click(mut sess: JsSession) -> EvalResult {
+    extension_run_event(mut sess.vm, true, "", 0u64)
+}
+
+/// Resolve exactly one outbound request on its source VM. Stale, duplicate or
+/// unknown request IDs do nothing. Failed requests reject with a generic error
+/// to keep host diagnostic details out of extension code.
+pub fn JsSession.extension_resolve(mut sess: JsSession, request_id: u64, json: str, failed: bool) -> EvalResult {
+    extension_begin_turn(mut sess.vm)
+    let runs = sess.vm.heap.gc_runs
+    let reclaimed = sess.vm.heap.gc_reclaimed
+    let next: Vec<ExtensionPending> = []
+    let promise = crimson.core.ObjId.none()
+    for p in sess.vm.extension.pending {
+        if p.id == request_id { promise = p.promise }
+        else { next.push(p) }
+    }
+    sess.vm.extension.pending = move next
+    if promise.is_some() {
+        let saved = sess.vm.temp_roots.len()
+        sess.vm.temp_roots.push(.Obj { id: promise })
+        let reply = if !failed && json.len() <= EXT_MESSAGE_LIMIT {
+            match parse_json_str_val(mut sess.vm, json) {
+                .Ok(v) => v
+                .Err(_) => JsVal.Undefined
+            }
+        } else { JsVal.Undefined }
+        if reply is .Undefined {
+            let reason = sess.vm.heap.intern_str("extension message delivery failed")
+            let err = make_error_obj(mut sess.vm, "TypeError", [reason])
+            vm_reject_promise(mut sess.vm, promise, err)
+        } else { vm_resolve_promise(mut sess.vm, promise, reply) }
+        vm_drain_microtasks(mut sess.vm)
+        vm_truncate_temp_roots(mut sess.vm, saved)
+    }
+    finish_turn_result(mut sess.vm, .Undefined, .None, runs, reclaimed)
+}

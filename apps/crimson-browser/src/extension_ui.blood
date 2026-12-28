@@ -1,0 +1,295 @@
+/// Trusted desktop controls for one explicitly loaded unpacked extension.
+/// Only the host can confirm a grant or report that an action succeeded.
+namespace crimson.browser
+
+priv const EXTENSION_PANEL_H: f32 = 216.0
+priv const EXTENSION_STRIP_H: f32 = 40.0
+priv const REVIEW_LINES: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+priv enum ExtensionRequest {
+    Grant
+    Revoke
+    Disable
+    Action
+}
+
+priv struct ExtensionUi {
+    priv loaded: bool = false
+    priv open: bool = false
+    priv enabled: bool = false
+    priv granted: bool = false
+    priv revoked: bool = false
+    priv busy: bool = false
+    priv request: Option<ExtensionRequest> = .None
+    priv name: str = ""
+    priv title: str = ""
+    priv message: str = ""
+    priv permissions: Vec<str> = []
+    priv lines: Vec<str> = []
+    priv columns: u64 = 0u64
+    priv page: u64 = 0u64
+}
+
+/// Keep manifest labels and runtime messages on one line. Direction overrides
+/// and hidden control characters must not reorder text in the browser chrome.
+priv fn extension_label(raw: str) -> str {
+    let result = std.bytes.Bytes.new()
+    for cp in raw.chars() {
+        if result.len() >= 1024u64 { break }
+        if cp < 32u32 || (cp >= 127u32 && cp <= 159u32) || cp == 1564u32
+            || (cp >= 8203u32 && cp <= 8207u32) || (cp >= 8232u32 && cp <= 8238u32)
+            || (cp >= 8288u32 && cp <= 8303u32) || cp == 65279u32 {
+            result.push_byte(32u8)
+        } else {
+            result.push_str(std.text.from_scalar(cp))
+        }
+    }
+    (result.to_str() ?? "").trim().clone()
+}
+
+/// Encode non-ASCII path bytes and direction controls in the review list.
+/// Literal backslashes are escaped too so two different grants stay distinct.
+priv fn permission_label(raw: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let result = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 92u8 {
+            result.push_str("\\x")
+            result.push_byte(hex.byte((b >> 4u8).to_u64()))
+            result.push_byte(hex.byte((b & 15u8).to_u64()))
+        } else {
+            result.push_byte(b)
+        }
+    }
+    result.to_str() ?? ""
+}
+
+priv fn extension_compact(s: BrowserState) -> bool {
+    s.extension_ui.loaded && s.win_w < 1024.0
+}
+
+priv fn extension_height(s: BrowserState) -> f32 {
+    let strip: f32 = if extension_compact(s) { EXTENSION_STRIP_H } else { 0.0 }
+    if s.extension_ui.open { strip + EXTENSION_PANEL_H } else { strip }
+}
+
+/// Wrap long host patterns on UTF-8 boundaries. Never use a shortened label
+/// to describe a permission. A narrower window restarts paginated review.
+priv fn wrap_extension_permissions(mut ext: ExtensionUi, width: f32) {
+    if !ext.loaded { return }
+    let columns = (crimson.core.max_f32(160.0, width - 100.0) / 10.0).to_u64()
+    if ext.columns == columns { return }
+    ext.columns = columns
+    ext.page = 0u64
+    ext.lines.clear()
+    for i in 0..ext.permissions.len() {
+        let raw = ext.permissions[i]
+        let pos: u64 = 0u64
+        while pos < raw.len() {
+            let end = if raw.len() - pos > columns { raw.floor_char_boundary(pos + columns) } else { raw.len() }
+            let prefix = if pos == 0u64 { "${i + 1u64}. " } else { "    " }
+            ext.lines.push("$prefix${raw[pos..end]}")
+            pos = end
+        }
+    }
+    if ext.lines.is_empty() { ext.lines.push("No permissions requested") }
+}
+
+priv fn extension_pages(ext: ExtensionUi) -> u64 {
+    (ext.lines.len() + REVIEW_LINES - 1u64) / REVIEW_LINES
+}
+
+priv fn show_extension(mut s: BrowserState, name: str, title: str, permissions: Vec<str>) {
+    let old_height = extension_height(s)
+    let label = extension_label(name)
+    let ext = ExtensionUi {
+        loaded: true
+        enabled: true
+        name: if label.is_empty() { "Unnamed extension" } else { move label }
+        title: extension_label(title)
+    }
+    for permission in permissions { ext.permissions.push(permission_label(permission)) }
+    wrap_extension_permissions(mut ext, s.win_w)
+    s.extension_ui = move ext
+    if old_height != extension_height(s) { reflow_active_tab(mut s) }
+}
+
+priv fn clear_extension(mut s: BrowserState) {
+    let old_height = extension_height(s)
+    s.extension_ui = ExtensionUi {}
+    if old_height != 0.0 { reflow_active_tab(mut s) }
+}
+
+priv fn take_extension_request(mut s: BrowserState) -> Option<ExtensionRequest> {
+    std.mem.replace(mut s.extension_ui.request, .None)
+}
+
+priv fn update_extension_status(mut s: BrowserState, enabled: bool, granted: bool, message: str) {
+    if !s.extension_ui.loaded { return }
+    let previously_granted = s.extension_ui.granted
+    s.extension_ui.enabled = enabled
+    s.extension_ui.granted = enabled && granted
+    s.extension_ui.revoked = enabled && !granted && (previously_granted || s.extension_ui.revoked)
+    if !s.extension_ui.granted && previously_granted { s.extension_ui.page = 0u64 }
+    s.extension_ui.message = extension_label(message)
+    s.extension_ui.busy = false
+    s.extension_ui.request = .None
+}
+
+priv fn extension_status(ext: ExtensionUi) -> str {
+    if ext.busy { return "Working..." }
+    if !ext.enabled { return "Disabled" }
+    if ext.revoked { return "Access revoked" }
+    if !ext.granted { return "Needs approval" }
+    "Enabled"
+}
+
+priv fn extension_action_ready(ext: ExtensionUi) -> bool {
+    ext.loaded && ext.enabled && ext.granted && !ext.busy && !ext.title.is_empty()
+}
+
+priv fn request_extension(mut ext: ExtensionUi, request: ExtensionRequest) {
+    if !ext.loaded || ext.busy { return }
+    let allowed = match request {
+        .Grant => ext.open && !ext.granted && ext.page + 1u64 == extension_pages(ext)
+        .Revoke => ext.open && ext.enabled && ext.granted
+        .Disable => ext.open && ext.enabled
+        .Action => extension_action_ready(ext)
+    }
+    if !allowed { return }
+    ext.busy = true
+    ext.request = .Some(request)
+}
+
+priv fn toggle_extension_panel(mut s: BrowserState, mut cmds: ui.Cmds<Msg>) {
+    if !s.extension_ui.loaded { return }
+    s.extension_ui.open = !s.extension_ui.open
+    s.extension_ui.page = 0u64
+    reflow_active_tab(mut s)
+    let root = ui.key("browser_root")
+    if s.extension_ui.open {
+        // Never move focus directly onto a permission grant.
+        cmds.focus(root.child("extension_panel").child("heading").child("close"))
+    } else {
+        let bar = if extension_compact(s) { "extension_strip" } else { "toolbar" }
+        cmds.focus(root.child(bar).child("extension_toggle"))
+    }
+}
+
+/// A focused button owns Enter before the root navigation shortcut.
+priv fn extension_button(
+    mut v: ui.View<Msg>
+    key: str
+    label: str
+    w: ui.Sizing
+    h: ui.Sizing
+    style: ui.StyleId
+    move msg: Msg
+) {
+    v.button_box(key, label, w, h, style, msg.clone())
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, move msg)
+}
+
+priv fn draw_extension_toolbar(
+    ext: ExtensionUi
+    reader_mode: bool
+    wide: bool
+    mut v: ui.View<Msg>
+    normal: ui.StyleId
+    active: ui.StyleId
+    pending: ui.StyleId
+    muted: ui.StyleId
+) {
+    if !ext.loaded { return }
+    let status = extension_status(ext)
+    let style = if ext.open { active } else if ext.enabled && !ext.granted { pending } else { normal }
+    extension_button(mut v, "extension_toggle", "Extensions", .Fixed(112.0), .Fixed(30.0), style, Msg.ToggleExtensionPanel)
+    v.describe(if ext.open { ui.EXPANDED } else { 0u8 }, "${ext.name}, $status")
+    v.describe_click_label(if ext.open { "Close extension controls" } else { "Review extension permissions" })
+    if ext.title.is_empty() { return }
+    let width: f32 = if wide { 244.0 } else { 150.0 }
+    let label = short_label(ext.title, if wide { 26u64 } else { 14u64 })
+    let full = "Run ${ext.title} for ${ext.name}"
+    if !reader_mode && extension_action_ready(ext) {
+        extension_button(mut v, "extension_action", label, .Fixed(width), .Fixed(30.0), normal, Msg.RunExtension)
+        v.describe(0u8, full)
+        v.describe_click_label(full)
+    } else {
+        v.text_box("extension_inactive", label, .Fixed(width), .Fixed(18.0), muted)
+        let unavailable = if reader_mode { "Unavailable in Reader mode" } else { status }
+        v.describe(ui.DISABLED, "$full, $unavailable")
+    }
+}
+
+priv fn draw_extension_panel(
+    ext: ExtensionUi
+    mut v: ui.View<Msg>
+    bar: ui.StyleId
+    normal: ui.StyleId
+    active: ui.StyleId
+    muted: ui.StyleId
+) {
+    if !ext.loaded || !ext.open { return }
+    let status = extension_status(ext)
+    let pages = extension_pages(ext)
+    let has_next = ext.page + 1u64 < pages
+    let detail = if ext.message.is_empty() { status } else { "$status  |  ${ext.message}" }
+    let max_label = ext.columns + 2u64
+    let permission = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MONO) })
+    v.col("extension_panel", ui.Box { w: .Fill, h: .Fixed(EXTENSION_PANEL_H), style: bar, gap: 4.0 }) { mut v =>
+        v.row("heading", ui.Box { w: .Fill, h: .Fixed(30.0), align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("name", short_label(ext.name, max_label), .Fill, .Fixed(24.0), ui.StyleId.none())
+            v.describe_heading()
+            v.describe(0u8, ext.name)
+            extension_button(mut v, "close", "Close", .Fixed(70.0), .Fixed(28.0), normal, Msg.ToggleExtensionPanel)
+            v.describe_click_label("Close extension controls")
+        }
+        v.text_box("status", short_label(detail, ext.columns + 9u64), .Fill, .Fixed(20.0), muted)
+        v.describe(0u8, detail)
+        v.describe_live_polite()
+        v.row("access", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 5.0 }) { mut v =>
+            let title = if pages > 1u64 { "Access ${ext.page + 1u64}/$pages" } else { "Requested access" }
+            v.text_box("review", title, .Fill, .Fixed(24.0), ui.StyleId.none())
+            if ext.page > 0u64 {
+                extension_button(mut v, "previous", "Prev", .Fixed(60.0), .Fixed(26.0), normal, Msg.PrevExtensionPage)
+                v.describe_click_label("Previous requested permissions")
+            }
+            if has_next {
+                extension_button(mut v, "next", "Next", .Fixed(60.0), .Fixed(26.0), normal, Msg.NextExtensionPage)
+                v.describe_click_label("Next requested permissions")
+            }
+        }
+        v.col("permissions", ui.Box { w: .Fill, h: .Fixed(78.0) }) { mut v =>
+            for row in 0..REVIEW_LINES {
+                let i = ext.page * REVIEW_LINES + row
+                if i < ext.lines.len() {
+                    v.text_box("permission_$row", ext.lines[i], .Fill, .Fixed(19.0), permission)
+                }
+            }
+        }
+        v.row("controls", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 4.0 }) { mut v =>
+            if !ext.busy {
+                // Retain distinct target positions when status changes. A
+                // double click on Disable or Revoke can never grant access.
+                if !ext.granted && !has_next {
+                    let label = if !ext.enabled { "Enable + grant" } else if ext.permissions.is_empty() { "Enable" } else { "Grant access" }
+                    extension_button(mut v, "grant", label, .Fixed(140.0), .Fixed(30.0), active, Msg.GrantExtension)
+                    v.describe_click_label("Enable ${ext.name} and grant the listed permissions")
+                } else if !ext.granted {
+                    v.text_box("review_hint", "Review all pages", .Fixed(140.0), .Fixed(24.0), muted)
+                } else {
+                    v.text_box("granted", "Access granted", .Fixed(140.0), .Fixed(24.0), muted)
+                }
+                if ext.enabled {
+                    extension_button(mut v, "disable", "Disable", .Fixed(77.0), .Fixed(30.0), normal, Msg.DisableExtension)
+                }
+                if ext.granted {
+                    extension_button(mut v, "revoke", "Revoke", .Fixed(72.0), .Fixed(30.0), normal, Msg.RevokeExtension)
+                    v.describe_click_label("Revoke access for ${ext.name}")
+                }
+            }
+        }
+    }
+}
