@@ -347,8 +347,8 @@ priv fn measure_text_ls(fonts: crimson.font.FontSet, s: str, font: crimson.core.
     if ls == 0.0 || s.is_empty() { return base }
     let nc: u64 = 0
     for _ in s.chars() { nc += 1u64 }
-    if nc <= 1u64 { return base }
-    crimson.core.max_f32(0.0, base + ls * (nc - 1u64).to_f32())
+    // Tracking contributes to the advance of the final character too.
+    crimson.core.max_f32(0.0, base + ls * nc.to_f32())
 }
 
 priv fn collapse_spaces_preserve_newlines(s: str) -> str {
@@ -465,12 +465,12 @@ priv struct LineAtomicBox {
     above: f32
 }
 
-priv fn last_in_flow_line_bottom(boxes: Vec<LayoutBox>, bid: crimson.core.BoxId, depth: u64) -> Option<f32> {
+priv fn last_in_flow_baseline(fonts: crimson.font.FontSet, boxes: Vec<LayoutBox>, bid: crimson.core.BoxId, depth: u64) -> Option<f32> {
     if bid.is_none() || bid.index() >= boxes.len() || depth > 16u64 { return .None }
     let b = boxes[bid.index()]
     let best: Option<f32> = .None
     for r in b.text_runs {
-        let rb = r.y + r.h
+        let rb = r.y + run_ascent(fonts, r)
         if best is .Some(prev) {
             if rb > prev { best = .Some(rb) }
         } else {
@@ -481,7 +481,7 @@ priv fn last_in_flow_line_bottom(boxes: Vec<LayoutBox>, bid: crimson.core.BoxId,
         if ck.is_none() || ck.index() >= boxes.len() { continue }
         let cst = boxes[ck.index()].style
         if is_out_of_flow(cst) || !(cst.float_mode is .None) { continue }
-        if last_in_flow_line_bottom(boxes, ck, depth + 1u64) is .Some(cb) {
+        if last_in_flow_baseline(fonts, boxes, ck, depth + 1u64) is .Some(cb) {
             if best is .Some(prev) {
                 if cb > prev { best = .Some(cb) }
             } else {
@@ -494,8 +494,8 @@ priv fn last_in_flow_line_bottom(boxes: Vec<LayoutBox>, bid: crimson.core.BoxId,
 
 /// CSS 2.1 §10.8.1 inline-block / atomic inline box baseline distance from top of margin box.
 /// Replaced elements, `overflow != visible`, and empty inline-blocks use their bottom margin edge;
-/// non-empty `overflow: visible` inline-blocks use the bottom of their last in-flow line box.
-priv fn atomic_box_baseline_above(boxes: Vec<LayoutBox>, bid: crimson.core.BoxId) -> f32 {
+/// non-empty `overflow: visible` inline-blocks use the baseline of their last in-flow line box.
+priv fn atomic_box_baseline_above(fonts: crimson.font.FontSet, boxes: Vec<LayoutBox>, bid: crimson.core.BoxId) -> f32 {
     if bid.is_none() || bid.index() >= boxes.len() { return 0.0 }
     let b = boxes[bid.index()]
     let h = b.margin_rect.h
@@ -504,7 +504,7 @@ priv fn atomic_box_baseline_above(boxes: Vec<LayoutBox>, bid: crimson.core.BoxId
     if is_replaced || !(b.style.overflow is .Visible) {
         return h
     }
-    if last_in_flow_line_bottom(boxes, bid, 0u64) is .Some(line_bot) {
+    if last_in_flow_baseline(fonts, boxes, bid, 0u64) is .Some(line_bot) {
         let rel = line_bot - b.margin_rect.y
         return crimson.core.clamp_f32(rel, 0.0, h)
     }
@@ -688,15 +688,13 @@ priv fn truncate_line_ellipsis(
     let budget = crimson.core.max_f32(0.0, limit_x - target.x)
     let kept = std.bytes.Bytes.new()
     let acc_w: f32 = 0.0
-    let char_count: u64 = 0
     for cp in target.text.chars() {
-        let adv = fonts.glyph_advance_px(cp, target.font) + (if char_count > 0u64 { letter_spacing } else { 0.0 })
+        let adv = fonts.glyph_advance_px(cp, target.font) + letter_spacing
         if acc_w + adv > budget + 0.01 {
             break
         }
         push_utf8_cp(mut kept, cp)
         acc_w += adv
-        char_count += 1u64
     }
     let prefix = (kept.to_str() ?? "").trim()
     let new_txt = if prefix.is_empty() { ell.clone() } else { "${prefix}${ell}" }
@@ -797,6 +795,21 @@ priv fn justify_inline_line(
     line_max_w
 }
 
+// A line containing baseline-aligned atomic content still has the parent
+// font's strut. Include the descender and split any extra leading evenly.
+priv fn line_strut(st: crimson.css.ComputedStyle, fonts: crimson.font.FontSet) -> (f32, f32) {
+    if st.line_height == 0.0 || st.font_size <= 0.0 { return (0.0, 0.0) }
+    let (ascent, natural) = fonts.line_metrics(st.font_spec())
+    let leading = if st.line_height >= 0.0 { (st.line_height - natural) * 0.5 } else { 0.0 }
+    (ascent + leading, natural - ascent + leading)
+}
+
+// Use the same baseline as text paint when sharing a line with atomic boxes.
+priv fn run_ascent(fonts: crimson.font.FontSet, run: TextFragment) -> f32 {
+    let (ascent, natural) = fonts.line_metrics(run.font)
+    ascent + (run.h - natural) * 0.5
+}
+
 priv fn finalize_inline_line(
     fonts: crimson.font.FontSet
     mut boxes: Vec<LayoutBox>
@@ -839,13 +852,25 @@ priv fn finalize_inline_line(
     let has_baseline = false
     for ri in line_start_run..end_run {
         let rh = runs[ri].h
-        if rh > max_above { max_above = rh }
+        let above = if line_atomics.is_empty() { rh } else { run_ascent(fonts, runs[ri]) }
+        max_above = crimson.core.max_f32(max_above, above)
+        max_below = crimson.core.max_f32(max_below, rh - above)
         has_baseline = true
     }
+    // Estimate x-height at half an em until the face supplies an x-height.
+    let half_x_height = container_st.font_size * 0.25
+    let needs_strut = true
     for ab in line_atomics {
-        if ab.valign is .Baseline {
-            let below = crimson.core.max_f32(0.0, ab.h - ab.above)
-            if ab.above > max_above { max_above = ab.above }
+        if ab.valign is .Baseline || ab.valign is .Middle {
+            if needs_strut {
+                let (above, under) = line_strut(container_st, fonts)
+                max_above = crimson.core.max_f32(max_above, above)
+                max_below = crimson.core.max_f32(max_below, under)
+                needs_strut = false
+            }
+            let above = if ab.valign is .Middle { ab.h * 0.5 + half_x_height } else { ab.above }
+            let below = crimson.core.max_f32(0.0, ab.h - above)
+            if above > max_above { max_above = above }
             if below > max_below { max_below = below }
             has_baseline = true
         }
@@ -867,7 +892,7 @@ priv fn finalize_inline_line(
                 .Top => 0.0
                 .TextTop => 0.0
                 .Super => 0.0
-                .Middle => crimson.core.max_f32(0.0, (final_line_h - ab.h) * 0.5)
+                .Middle => crimson.core.max_f32(0.0, baseline_y - half_x_height - ab.h * 0.5)
                 .Sub => crimson.core.max_f32(0.0, final_line_h - ab.h) + 2.0
                 .Baseline => crimson.core.max_f32(0.0, baseline_y - ab.above)
                 _ => crimson.core.max_f32(0.0, final_line_h - ab.h)
@@ -878,7 +903,7 @@ priv fn finalize_inline_line(
         }
         for ri in line_start_run..end_run {
             let rh = runs[ri].h
-            let dy = baseline_y - rh
+            let dy = baseline_y - (if line_atomics.is_empty() { rh } else { run_ascent(fonts, runs[ri]) })
             if dy > 0.5 {
                 runs[ri].y += dy
             }
@@ -926,7 +951,7 @@ priv fn split_word_prefix(fonts: crimson.font.FontSet, word: str, font: crimson.
             push_utf8_cp(mut tail, cp)
             continue
         }
-        let adv = fonts.glyph_advance_px(cp, font) + (if count > 0u64 { ls } else { 0.0 })
+        let adv = fonts.glyph_advance_px(cp, font) + ls
         if count > 0u64 && acc_w + adv > budget_w + 0.01 {
             in_tail = true
             push_utf8_cp(mut tail, cp)
@@ -1029,7 +1054,7 @@ priv fn layout_inline_items(
     depth: u64
     mut runs: Vec<TextFragment>
 ) -> InlineFlowResult {
-    let base_lh = if container_st.line_height > 0.0 {
+    let base_lh = if container_st.line_height >= 0.0 {
         container_st.line_height
     } else {
         fonts.line_height_px(container_st.font_spec())
@@ -1049,7 +1074,7 @@ priv fn layout_inline_items(
     for item in items {
         let font = item.style.font_spec()
         let ls = item.style.letter_spacing
-        let lh = if item.style.line_height > 0.0 {
+        let lh = if item.style.line_height >= 0.0 {
             item.style.line_height
         } else {
             fonts.line_height_px(font)
@@ -1198,7 +1223,7 @@ priv fn layout_inline_items(
             let dx = (cur_x + rel_dx) - boxes[kb.index()].margin_rect.x
             let dy = (cur_y + rel_dy) - boxes[kb.index()].margin_rect.y
             shift_subtree(mut boxes, kb, dx, dy)
-            let ab_above = atomic_box_baseline_above(boxes, kb)
+            let ab_above = atomic_box_baseline_above(fonts, boxes, kb)
             cur_x += bw
             if bh > line_h { line_h = bh }
             line_atomics.push(LineAtomicBox { box_id: kb, valign: kst.vertical_align, h: bh, above: ab_above })

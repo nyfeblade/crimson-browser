@@ -38,7 +38,23 @@ python3 -B tools/oracle/combinations.py --out out/next --baseline out/full/repor
 
 Five HTML structures, six CSS variants, four script modes and two viewport sizes produce 240 standalone pages. The quick run covers all 104 pairs of settings in 30 pages. Keep the full run for interactions across three or more factors. Each case saves HTML and both PNGs. A match allows up to eight levels per channel at every pixel by default. A lost baseline match, an execution error or a timeout fails the run. Use `--strict` to fail on any out-of-tolerance difference. Compare on the same machine with the same fonts, browser and tolerance. A `smallestMismatch` points to a measured simpler variant at that viewport. It may have a different cause.
 
-On macOS arm64 with Chrome for Testing 161.0.8219.4, 81 were pixel exact and four more matched within tolerance. The other 155 differed. No cases errored. These results only cover the generated pages at their initial render. They do not estimate live site compatibility. Animation timing, viewport-based lazy image loading and interaction after load need separate tests.
+On macOS arm64 with Chrome for Testing 161.0.8219.4, **192 of 240** pages matched. Of those, 184 were identical and eight more passed at tolerance 8. All 48 text cases still differed. No cases errored or lost a previous match. The pairwise run matched 24 of 30.
+
+| Rendering checkpoint | Matches | Differences |
+| --- | ---: | ---: |
+| Before grid sizing (`b085212`) | 85 | 155 |
+| Automatic grid tracks (`93b3365`) | 101 | 139 |
+| Inline baselines, margins, font metrics and paint edges | 192 | 48 |
+
+The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing, viewport-based lazy image loading and interaction after load need separate tests.
+
+To check grid item positions independently of text rasterization, run the following command.
+
+```sh
+python3 -B tools/oracle/grid_tracks.py --out out/grid-tracks.json
+```
+
+The sizing model and Chromium agreed on 792 row and 792 column layouts within 0.05 CSS pixels. Crimson matched 1,152 of 1,584 before the grid change and all 1,584 afterward. The model uses fixed-size items, one per track, and excludes overflow. It varies track sizing, gap, alignment and available space.
 
 To profile a single case with Blood 0.0.25, run the command below. It measures the entire CLI process including startup, rasterization and PNG encoding.
 
@@ -48,7 +64,7 @@ blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render
 
 ## Local verification
 
-All 1,677 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. The 11 Crimson images at 960 × 600 match the baseline. All 11 still differ from Chromium at tolerance 8. The reference images in the upstream sample exercise different cases.
+All 1,686 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 481,795 across those 11 images. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

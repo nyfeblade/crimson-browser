@@ -1904,6 +1904,9 @@ def build_wpt_cases() -> list[tuple[str, str, int, int, Callable[[dict], tuple[b
     )
 
     # 116. vertical-align: top, middle, bottom on inline-block siblings
+    # Chrome 161 at 800x600 gives y=0, 86.40625, 86.40625. Middle
+    # aligns the box center to the baseline minus half the parent's
+    # x-height. The protruding middle box also sets the bottom edge.
     add(
         "vertical_align_inline_block_modes",
         page(
@@ -1916,8 +1919,8 @@ def build_wpt_cases() -> list[tuple[str, str, int, int, Callable[[dict], tuple[b
         ),
         lambda t: (
             approx(by_tag(t, "section")[0]["y"], 0)
-            and approx(by_tag(t, "article")[0]["y"], 40)
-            and approx(by_tag(t, "nav")[0]["y"], 80),
+            and approx(by_tag(t, "article")[0]["y"], 86.40625)
+            and approx(by_tag(t, "nav")[0]["y"], 86.40625),
             f"ys={[by_tag(t, k)[0]['y'] for k in ('section', 'article', 'nav')]}",
         ),
     )
