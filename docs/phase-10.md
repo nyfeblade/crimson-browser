@@ -65,10 +65,42 @@ node tools/oracle/scroll.cjs out/next-scroll out/scroll/report.json
 | Chromium 161, tolerance 8 | Previous matches | Current matches | Pixels outside tolerance, before → after |
 | --- | ---: | ---: | ---: |
 | 14 focused layouts × 2 widths × 5 positions | 92/140 | 140/140 | 1,168,166 → 0 |
-| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 1,127,833 |
-| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 860,798 |
+| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 791,151 |
+| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 586,196 |
 
-The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Against that baseline 26 broader views improved, 34 were unchanged and six worsened. The largest increase was 863 pixels on the narrow flex page. At 320 px the modern colors page stopped at 260 px while Chromium reached 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Against that baseline 46 broader views improved, 17 were unchanged and three worsened. The largest increase was 863 pixels on the narrow flex page. At 320 px the modern colors page now reaches the full 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+
+### Flexible grid tracks
+
+Run the offline [grid comparison](../tools/oracle/grid_fractions.py) with a local Chromium executable. It reads each direct child’s start and size on the tested axis. Every measurement must be within 0.05 CSS pixels. A failed comparison exits with a nonzero status and prints the first difference.
+
+```sh
+CHROME=/path/to/chromium python3 -B tools/oracle/grid_fractions.py --out out/grid-fractions.json
+```
+
+| Axis | `038313d` | Current |
+| --- | ---: | ---: |
+| Columns | 98/240 | 240/240 |
+| Rows | 20/240 | 240/240 |
+
+The 480 cases use container sizes of 160, 300 and 480 px, with gaps of 0 and 8 px. They exercise fixed and automatic minimums, fractional weights, competing constraints, nested content, overflow, padding, borders and margins. The matrix checks geometry on one axis at a time. It excludes text, spanning items and subgrid.
+
+Compared with `038313d`, the combined grid, font and inline changes reduced pixels outside tolerance from 1,127,833 to 791,151 across the 66 broader views. Below the top the count fell from 860,798 to 586,196. Of the 66 views, 36 improved and 30 held steady. Only one scroll offset differed, by 0.2 CSS pixels.
+
+The following warm CLI timings compare `038313d` and this build on macOS arm64. Each row uses 40 alternating pairs. The medians include parsing, scripting, style, layout and 1× software paint. The percentage is the median change within each pair. Negative values mean less time. The two fractional grid stress tests use 32 grids of 12 items and ran again with longer batches. These small local documents exclude network time and desktop startup.
+
+| Workload | Iterations per build per pair | Prior µs | Current µs | Paired change |
+| --- | ---: | ---: | ---: | ---: |
+| Nested cards | 12 | 619.5 | 595.5 | -4.91% |
+| Grid areas | 12 | 893.0 | 872.5 | -3.87% |
+| 384 fixed items | 12 | 1,529.5 | 1,552.5 | +1.11% |
+| 384 text cards | 4 | 3,494.5 | 3,546.5 | +1.46% |
+| 32 grids, 384 items | 16 | 1,176.5 | 1,184.5 | +0.41% |
+| about:crimson | 24 | 1,993.0 | 1,822.5 | -8.43% |
+| Typography article | 24 | 955.0 | 837.0 | -12.13% |
+| Financial table | 24 | 821.5 | 774.0 | -5.17% |
+| 384 fixed items (60 iterations) | 60 | 1,468.5 | 1,502.5 | +2.38% |
+| 384 text cards (60 iterations) | 60 | 3,187.5 | 3,226.0 | +1.21% |
 
 ### Text wrapping
 
@@ -76,7 +108,7 @@ The [shared line breaker](../ARCHITECTURE.md#line-breaking) uses the same opport
 
 The local comparison used 40 short ASCII strings in 16 px Arial at 1, 48, 76, 112, 156 and 340 px wide. It compared the trimmed text on each nonempty line with Chromium 161. Normal wrapping went from 186/240 at `7df1a42` to 240/240. No-wrap stayed at 240/240. This checks where lines break. It does not check glyph positions or full Unicode behavior.
 
-Compared with `7df1a42`, 15 broader scroll views improved, 44 were unchanged and seven worsened. The increases were on flex, nesting and typography. Together the 66 views went from 1,218,302 pixels outside tolerance to 1,127,833. The 44 views below the top went from 939,029 to 860,798. The shortfall at the end of the modern colors page narrowed from 53 to 15 px at 320 px wide.
+From `7df1a42` to `7032257`, 15 broader scroll views improved, 44 were unchanged and seven worsened. The increases were on flex, nesting and typography. Together the 66 views went from 1,218,302 pixels outside tolerance to 1,127,833. The 44 views below the top went from 939,029 to 860,798. The shortfall at the end of the modern colors page narrowed from 53 to 15 px at 320 px wide in that comparison.
 
 | Warm 1× render | Prior median | Current median | Paired change | Middle half of changes |
 | --- | ---: | ---: | ---: | ---: |
@@ -192,11 +224,13 @@ Run `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./bin/crimson-browser --renderer-check`
 
 In the macOS check, a 16 px scroll at 480 × 260 sent 30,720 pixel bytes instead of a full 499,200. An idle turn sent zero pixel bytes. A separate comparison at 592 × 344 checked 16 scrolls in each combination of 1× or 2× scale, RGBA or BGRA and ordinary or fixed-header content. All 128 reconstructions matched a full transfer of the same Crimson framebuffer. The test covers transport fidelity. The broader Chromium comparisons below measure page rendering.
 
+A separate local check replayed the 66 broader views through the signed macOS preview’s renderer process at 1×. All 66 frames matched the release CLI exactly before the native window added its scrollbar. None matched Chromium within tolerance 8. A disposable build also simulated a renderer exit. The host showed a local error and loaded a new document on retry.
+
 The inspector check filters Elements to an input, selects it by document-local handle, reads its computed styles and box model, then requests Network and Audit. The four updates transfer zero pixel bytes on the stationary page. Window controls also support Console and History. Extension edits still need a separate document interface. Subresource requests have no profile cookies. See [desktop process ownership](../ARCHITECTURE.md#desktop-process-boundary) and [security limits](../SECURITY.md).
 
 ## Local verification
 
-All 1,769 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
+All 1,776 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The flexible grid and inline text changes reduced the total from 286,517 to 262,134. Eight fixtures improved and three were unchanged. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

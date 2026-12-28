@@ -460,6 +460,49 @@ priv fn place_grid_items(
     (move placements, num_rows)
 }
 
+// CSS Grid 2 §12.7.1. A track that cannot fit its share keeps its base.
+// Each restart removes at least one more flexible track. The fraction can
+// only decrease, so we can identify frozen tracks without a scratch vector.
+priv fn expand_grid_fractions(tracks: Vec<crimson.css.GridTrack>, mut sizes: Vec<f32>, budget: f32, factors: f32) {
+    if factors <= 0.0 || budget <= 0.0 { return }
+    let unit = budget / crimson.core.max_f32(1.0, factors)
+    for _ in 0..tracks.len() {
+        let remaining = budget
+        let weight: f32 = 0.0
+        for i in 0..tracks.len() {
+            let tr = tracks[i]
+            if !tr.max_is_fr { continue }
+            if sizes[i] > tr.max_value * unit {
+                remaining -= sizes[i]
+            } else {
+                weight += tr.max_value
+            }
+        }
+        if remaining <= 0.0 || weight <= 0.0 { return }
+        let next = remaining / crimson.core.max_f32(1.0, weight)
+        if next >= unit { break }
+        unit = next
+    }
+    for i in 0..tracks.len() {
+        let tr = tracks[i]
+        if tr.max_is_fr { sizes[i] = crimson.core.max_f32(sizes[i], unit * tr.max_value) }
+    }
+}
+
+// The minimum contribution of an auto-sized item in a single flexible
+// column includes its border and padding even if the content can shrink.
+priv fn grid_min_width(doc: crimson.dom.Document, styles: crimson.css.StyleTable, fonts: crimson.font.FontSet, node: crimson.core.NodeId, st: crimson.css.ComputedStyle) -> f32 {
+    let extra = st.padding_left + st.padding_right + st.border_left + st.border_right
+    if !st.width.is_auto() && !length_uses_percent(st.width) {
+        return resolve_width(st, 0.0) + extra
+    }
+    if !st.min_width.is_auto() || st.overflow.is_scrollable() {
+        return clamp_content_width(st, 0.0, 0.0) + extra
+    }
+    let (minimum, _) = estimate_min_max_intrinsic_width(doc, styles, fonts, node, 0u64, true)
+    minimum
+}
+
 priv fn layout_grid_container(
     doc: crimson.dom.Document
     styles: crimson.css.StyleTable
@@ -529,7 +572,7 @@ priv fn layout_grid_container(
         let fit = ((cw + cgap) / (st.grid_min_col_px + cgap)).to_i64()
         let cnt: u64 = if fit < 1 { 1u64 } else { fit.to_u64() }
         for _ in 0..cnt {
-            col_tracks.push(crimson.css.GridTrack { kind: .Fr, value: 1.0, max_value: 1.0, max_is_fr: true })
+            col_tracks.push(crimson.css.GridTrack { kind: .MinMax, value: st.grid_min_col_px, max_value: 1.0, max_is_fr: true })
         }
     } else if st.grid_col_tracks_id > 0u32 {
         col_tracks = styles.col_tracks(st.grid_col_tracks_id)
@@ -562,14 +605,13 @@ priv fn layout_grid_container(
 
     // Resolve column widths (Px, Percent, intrinsic min/max-content Auto, MinMax, Fr)
     let total_col_gap = cgap * (num_cols - 1u64).to_f32()
-    let avail_track_w = crimson.core.max_f32(1.0, cw - total_col_gap)
+    let avail_track_w = crimson.core.max_f32(0.0, cw - total_col_gap)
     let col_w: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let auto_min: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let auto_max: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
     let used_fixed: f32 = 0.0
     let min_fr_base: f32 = 0.0
     let total_fr: f32 = 0.0
     let has_auto_col = false
+    let has_auto_floor = false
     let has_flex_minmax = false
 
     // Pass 1: Fixed, Percent, MinMax, Fr bookkeeping
@@ -603,6 +645,7 @@ priv fn layout_grid_container(
                 }
             }
             .Fr => {
+                has_auto_floor = true
                 total_fr += tr.value
             }
         }
@@ -610,15 +653,29 @@ priv fn layout_grid_container(
 
     // Pass 2: Intrinsic min-content / max-content / fit-content / auto sizing for column tracks (CSS Grid §11.5)
     let used_non_fr = used_fixed
-    if has_auto_col || has_intrinsic_minmax {
+    if has_auto_col || has_intrinsic_minmax || has_auto_floor {
+        let intrinsic_count = if has_auto_col || has_intrinsic_minmax { num_cols } else { 0u64 }
+        let auto_min = Vec.filled<f32>(intrinsic_count, 0.0)
+        let auto_max = Vec.filled<f32>(intrinsic_count, 0.0)
         for p in placements {
+            if p.col_span != 1u64 { continue }
             let ct = col_tracks[p.col_start]
+            if ct.kind is .Fr {
+                let vk = visible_kids[p.node_idx]
+                let kst = styles.get(vk)
+                let minimum = grid_min_width(doc, styles, fonts, vk, kst) + kst.margin_left + kst.margin_right
+                if minimum > col_w[p.col_start] {
+                    min_fr_base += minimum - col_w[p.col_start]
+                    col_w[p.col_start] = minimum
+                }
+                continue
+            }
             let needs_meas = (ct.kind is .Auto) || (ct.kind is .MinMax && (ct.intrinsic_mode is .MinContent || ct.intrinsic_mode is .MaxContent))
-            if p.col_span == 1u64 && needs_meas {
+            if needs_meas {
                 let vk = visible_kids[p.node_idx]
                 let kst = styles.get(vk)
                 let margins = kst.margin_left + kst.margin_right
-                let (imin, imax) = estimate_min_max_intrinsic_width(doc, styles, fonts, vk, 0u64)
+                let (imin, imax) = estimate_min_max_intrinsic_width(doc, styles, fonts, vk, 0u64, false)
                 let eff_min = crimson.core.max_f32(0.0, imin + margins)
                 let eff_max = crimson.core.max_f32(eff_min, imax + margins)
                 if eff_min > auto_min[p.col_start] { auto_min[p.col_start] = eff_min }
@@ -669,7 +726,7 @@ priv fn layout_grid_container(
                     let vk = visible_kids[p.node_idx]
                     let kst = styles.get(vk)
                     let margins = kst.margin_left + kst.margin_right
-                    let (imin, imax) = estimate_min_max_intrinsic_width(doc, styles, fonts, vk, 0u64)
+                    let (imin, imax) = estimate_min_max_intrinsic_width(doc, styles, fonts, vk, 0u64, false)
                     if imin + margins > span_min {
                         let add = (imin + margins - span_min) / auto_span_cnt.to_f32()
                         for ci in p.col_start..(p.col_start + p.col_span) {
@@ -722,7 +779,7 @@ priv fn layout_grid_container(
             }
 
             // Next resolve true `auto` tracks within remaining budget
-            let auto_budget = crimson.core.max_f32(0.0, avail_track_w - used_fixed - used_explicit_intr)
+            let auto_budget = crimson.core.max_f32(0.0, avail_track_w - used_fixed - used_explicit_intr - min_fr_base)
             for ci in 0..num_cols {
                 let tr = col_tracks[ci]
                 if !(tr.kind is .Auto) || !(tr.intrinsic_mode is .Auto) { continue }
@@ -763,27 +820,13 @@ priv fn layout_grid_container(
         }
     }
 
-    if total_fr > 0.0 {
-        let rem_w = crimson.core.max_f32(0.0, avail_track_w - used_non_fr)
-        for ci in 0..num_cols {
-            let tr = col_tracks[ci]
-            if tr.kind is .Fr {
-                col_w[ci] = crimson.core.max_f32(1.0, rem_w * (tr.value / total_fr))
-            } else if tr.kind is .MinMax && tr.max_is_fr {
-                let share = rem_w * (tr.max_value / total_fr)
-                let min_bound = crimson.core.max_f32(tr.value, col_w[ci])
-                col_w[ci] = crimson.core.max_f32(min_bound, share)
-            }
-        }
-    }
-
+    expand_grid_fractions(col_tracks, mut col_w, avail_track_w - used_non_fr, total_fr)
     let col_x = position_grid_tracks(col_tracks, mut col_w, cx, cw, cgap, st.justify_content)
 
     // Initialize explicit row track heights (if `grid-template-rows` is set)
     let row_h: Vec<f32> = Vec.filled<f32>(num_rows, 0.0)
     let row_is_fixed: Vec<bool> = Vec.filled<bool>(num_rows, false)
     let def_container_h = def_h ?? 0.0
-    let used_fixed_rh: f32 = 0.0
     let total_row_fr: f32 = 0.0
     for ri in 0..row_tracks.len() {
         if ri >= num_rows { break }
@@ -792,14 +835,12 @@ priv fn layout_grid_container(
             .Px => {
                 row_h[ri] = tr.value
                 row_is_fixed[ri] = true
-                used_fixed_rh += tr.value
             }
             .Percent => {
                 if def_container_h > 0.0 {
                     let rh = def_container_h * (tr.value / 100.0)
                     row_h[ri] = rh
                     row_is_fixed[ri] = true
-                    used_fixed_rh += rh
                 }
             }
             .Fr => {
@@ -812,28 +853,13 @@ priv fn layout_grid_container(
                 } else {
                     row_h[ri] = tr.max_value
                     row_is_fixed[ri] = true
-                    used_fixed_rh += tr.max_value
                 }
             }
             _ => ()
         }
     }
-    if total_row_fr > 0.0 && def_container_h > 0.0 {
-        let total_rgap = rgap * (num_rows - 1u64).to_f32()
-        let rem_h = crimson.core.max_f32(0.0, def_container_h - total_rgap - used_fixed_rh)
-        for ri in 0..row_tracks.len() {
-            if ri >= num_rows { break }
-            let tr = row_tracks[ri]
-            if tr.kind is .Fr {
-                row_h[ri] = crimson.core.max_f32(0.0, rem_h * (tr.value / total_row_fr))
-                row_is_fixed[ri] = true
-            } else if tr.kind is .MinMax && tr.max_is_fr {
-                row_h[ri] = crimson.core.max_f32(tr.value, rem_h * (tr.max_value / total_row_fr))
-                row_is_fixed[ri] = true
-            }
-        }
-    }
-
+    // Flexible rows need the item heights at the resolved column widths.
+    // Collect them during normal layout rather than laying out the grid twice.
     // Lay out all grid items at their resolved column X and width (respecting `justify-items`)
     let item_boxes: Vec<crimson.core.BoxId> = Vec.filled<crimson.core.BoxId>(vn, crimson.core.BoxId.none())
     for vi in 0..vn {
@@ -855,7 +881,8 @@ priv fn layout_grid_container(
         } else {
             true
         }
-        let item_avail_h = if all_rows_def && def_cell_h > 0.0 { def_cell_h } else { avail_h }
+        let flex_row = p.row_start < row_tracks.len() && row_tracks[p.row_start].max_is_fr
+        let item_avail_h = if all_rows_def { def_cell_h } else if flex_row { 0.0 } else { avail_h }
         let j_align = st.justify_items
         let shrink_x = !(j_align is .Stretch) && kst.width.is_auto()
 
@@ -875,6 +902,17 @@ priv fn layout_grid_container(
             boxes[box_id.index()].children.push(kb)
             if p.row_span == 1u64 && !row_is_fixed[p.row_start] {
                 let kh = boxes[kb.index()].margin_rect.h
+                if flex_row && def_h.is_some() {
+                    let track = row_tracks[p.row_start]
+                    if track.kind is .MinMax && track.intrinsic_mode is .Auto {
+                        // A fixed minimum (including zero) is independent of the item.
+                        kh = track.value
+                    } else if track.kind is .Fr && !height_is_definite(kst.height, 0.0)
+                        && (!kst.min_height.is_auto() || kst.overflow.is_scrollable()) {
+                        kh = resolve_height(kst, 0.0, 0.0) + kst.border_top + kst.border_bottom
+                            + kst.padding_top + kst.padding_bottom + kst.margin_top + kst.margin_bottom
+                    }
+                }
                 if kh > row_h[p.row_start] { row_h[p.row_start] = kh }
             }
         }
@@ -888,15 +926,39 @@ priv fn layout_grid_container(
         if p.row_span <= 1u64 { continue }
         let kh = boxes[kb.index()].margin_rect.h
         let span_h: f32 = 0.0
+        let spans_flex = false
         for r in p.row_start..(p.row_start + p.row_span) {
             span_h += row_h[r]
+            if r < row_tracks.len() && row_tracks[r].max_is_fr { spans_flex = true }
             if r + 1u64 < p.row_start + p.row_span { span_h += rgap }
         }
-        if kh > span_h {
+        if kh > span_h && !(spans_flex && def_h.is_some()) {
             row_h[p.row_start + p.row_span - 1u64] += kh - span_h
         }
     }
 
+    if total_row_fr > 0.0 {
+        if def_h.is_some() {
+            let budget = def_container_h - rgap * (num_rows - 1u64).to_f32()
+            for ri in 0..num_rows {
+                if ri >= row_tracks.len() || !row_tracks[ri].max_is_fr { budget -= row_h[ri] }
+            }
+            expand_grid_fractions(row_tracks, mut row_h, budget, total_row_fr)
+        } else {
+            // Indefinite space: use the largest content contribution per fraction.
+            let unit: f32 = 0.0
+            for ri in 0..row_tracks.len() {
+                let tr = row_tracks[ri]
+                if tr.max_is_fr {
+                    unit = crimson.core.max_f32(unit, row_h[ri] / crimson.core.max_f32(1.0, tr.max_value))
+                }
+            }
+            for ri in 0..row_tracks.len() {
+                let tr = row_tracks[ri]
+                if tr.max_is_fr { row_h[ri] = crimson.core.max_f32(row_h[ri], unit * tr.max_value) }
+            }
+        }
+    }
     let row_y = position_grid_tracks(row_tracks, mut row_h, cy, def_container_h, rgap, st.align_content)
 
     // Shift items to final row Y and apply `align-items` / `align-self` cell alignment
@@ -912,21 +974,25 @@ priv fn layout_grid_container(
         let end_row = p.row_start + p.row_span - 1u64
         let span_h = (row_y[end_row] + row_h[end_row]) - target_y
         let bh = boxes[kb.index()].margin_rect.h
-        if bh < span_h {
-            let kst = boxes[kb.index()].style
-            let eff_v = effective_item_align(st.align_items, kst.align_self)
+        let kst = boxes[kb.index()].style
+        let eff_v = effective_item_align(st.align_items, kst.align_self)
+        let stretch = eff_v is .Stretch && kst.height.is_auto()
+        let actual_h = bh
+        if stretch || length_uses_percent(kst.height) {
+            let edges = kst.margin_top + kst.margin_bottom + kst.border_top + kst.border_bottom + kst.padding_top + kst.padding_bottom
+            actual_h = resolve_height(kst, crimson.core.max_f32(0.0, span_h - edges), span_h) + edges
+            let delta = actual_h - bh
+            if delta != 0.0 {
+                boxes[kb.index()].content_rect.h += delta
+                boxes[kb.index()].padding_rect.h += delta
+                boxes[kb.index()].border_rect.h += delta
+                boxes[kb.index()].margin_rect.h += delta
+            }
+        }
+        if actual_h < span_h {
             match eff_v {
-                .Stretch => {
-                    if kst.height.is_auto() {
-                        let delta = span_h - bh
-                        boxes[kb.index()].content_rect.h += delta
-                        boxes[kb.index()].padding_rect.h += delta
-                        boxes[kb.index()].border_rect.h += delta
-                        boxes[kb.index()].margin_rect.h += delta
-                    }
-                }
-                .Center => shift_subtree(mut boxes, kb, 0.0, (span_h - bh) * 0.5)
-                .FlexEnd => shift_subtree(mut boxes, kb, 0.0, span_h - bh)
+                .Center => shift_subtree(mut boxes, kb, 0.0, (span_h - actual_h) * 0.5)
+                .FlexEnd => shift_subtree(mut boxes, kb, 0.0, span_h - actual_h)
                 _ => ()
             }
         }

@@ -397,7 +397,7 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 }
 
 priv fn measure_text_ls(fonts: crimson.font.FontSet, s: str, font: crimson.core.FontSpec, ls: f32) -> f32 {
-    let base = fonts.measure_text(s, font).width
+    let base = fonts.text_width(s, font)
     if ls == 0.0 || s.is_empty() { return base }
     let nc: u64 = 0
     for _ in s.chars() { nc += 1u64 }
@@ -899,19 +899,19 @@ priv fn finalize_inline_line(
 
     // CSS 2.1 §10.8.1 baseline & vertical alignment within line box height
     let end_run = runs.len()
-    let max_above: f32 = 0.0
-    let max_below: f32 = 0.0
-    let has_baseline = false
+    // A line with text has at least the parent font's strut, even when
+    // every glyph comes from a smaller inline descendant.
+    let has_baseline = end_run > line_start_run
+    let (max_above, max_below) = if has_baseline { line_strut(container_st, fonts) } else { (0.0f32, 0.0f32) }
     for ri in line_start_run..end_run {
         let rh = runs[ri].h
-        let above = if line_atomics.is_empty() { rh } else { run_ascent(fonts, runs[ri]) }
+        let above = run_ascent(fonts, runs[ri])
         max_above = crimson.core.max_f32(max_above, above)
         max_below = crimson.core.max_f32(max_below, rh - above)
-        has_baseline = true
     }
     // Estimate x-height at half an em until the face supplies an x-height.
     let half_x_height = container_st.font_size * 0.25
-    let needs_strut = true
+    let needs_strut = !has_baseline
     for ab in line_atomics {
         if ab.valign is .Baseline || ab.valign is .Middle {
             if needs_strut {
@@ -954,9 +954,8 @@ priv fn finalize_inline_line(
             }
         }
         for ri in line_start_run..end_run {
-            let rh = runs[ri].h
-            let dy = baseline_y - (if line_atomics.is_empty() { rh } else { run_ascent(fonts, runs[ri]) })
-            if dy > 0.5 {
+            let dy = baseline_y - run_ascent(fonts, runs[ri])
+            if dy > 0.01 {
                 runs[ri].y += dy
             }
         }
@@ -1244,6 +1243,11 @@ priv fn layout_inline_items(
             let bw = boxes[kb.index()].margin_rect.w
             let bh = boxes[kb.index()].margin_rect.h
 
+            // Non-replaced inline decoration paints outside the line box.
+            let decoration = kst.display is .Inline && !is_inline_atomic_tag(boxes[kb.index()].tag)
+            let inset = if decoration { boxes[kb.index()].content_rect.y - boxes[kb.index()].margin_rect.y } else { 0.0 }
+            if decoration { bh = boxes[kb.index()].content_rect.h }
+
             // Wrap onto next line if exceeding remaining line width (unless outer container is white-space: nowrap)
             if !(container_st.white_space is .NoWrap) && cur_x > line_x && cur_x + bw > line_right + 0.5 {
                 let (used_w, fin_lh) = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
@@ -1273,9 +1277,9 @@ priv fn layout_inline_items(
             let rel_dx: f32 = if kst.position is .Relative && !kst.left.is_auto() { kst.left.resolve_px(container_w, 0.0) } else { 0.0 }
             let rel_dy: f32 = if kst.position is .Relative && !kst.top.is_auto() { kst.top.resolve_px(avail_h, 0.0) } else { 0.0 }
             let dx = (cur_x + rel_dx) - boxes[kb.index()].margin_rect.x
-            let dy = (cur_y + rel_dy) - boxes[kb.index()].margin_rect.y
+            let dy = (cur_y + rel_dy - inset) - boxes[kb.index()].margin_rect.y
             shift_subtree(mut boxes, kb, dx, dy)
-            let ab_above = atomic_box_baseline_above(fonts, boxes, kb)
+            let ab_above = atomic_box_baseline_above(fonts, boxes, kb) - inset
             cur_x += bw
             if bh > line_h { line_h = bh }
             line_atomics.push(LineAtomicBox { box_id: kb, valign: kst.vertical_align, h: bh, above: ab_above })
@@ -1393,17 +1397,13 @@ priv fn layout_inline_items(
         // Normal, NoWrap, and PreLine word-wrapping flow
         let space_w = fonts.glyph_advance_px(32u32, font) + ls
         let no_wrap = (item.style.white_space is .NoWrap) || (container_st.white_space is .NoWrap)
-        let nl_lines: Vec<str> = if item.style.white_space is .PreLine {
-            item.text.split("\n")
-        } else {
-            let single_nl: Vec<str> = []
-            single_nl.push(item.text.clone())
-            move single_nl
-        }
-        let nlc = nl_lines.len()
-        let nli = 0u64
-        for line_txt in move nl_lines {
-            nli += 1u64
+        // Normal whitespace has already been collapsed. Borrow that run
+        // directly instead of allocating a one-line vector for every node.
+        let pre_line = item.style.white_space is .PreLine
+        let nl_lines: Vec<str> = if pre_line { item.text.split("\n") } else { [] }
+        let nlc = if pre_line { nl_lines.len() } else { 1u64 }
+        for nli in 0..nlc {
+            let line_txt = if pre_line { nl_lines[nli] } else { item.text }
             let cursor = wrap_cursor(line_txt, item.style, !no_wrap)
             while cursor.offset < line_txt.len() {
                 let start = cursor.offset
@@ -1420,8 +1420,8 @@ priv fn layout_inline_items(
                 let word_w = measure_text_ls(fonts, line_txt[start..end], font, ls)
                 let prefix_w: f32 = if need_leading_space { space_w } else { 0.0 }
 
-                // Check if word needs wrapping or float-drop or mid-word breaking
-                if !no_wrap && cur_x > line_x && cur_x + prefix_w + word_w > line_right + 0.5 {
+                // Allow half a 1/64 px layout unit for fractional rounding.
+                if !no_wrap && cur_x > line_x && cur_x + prefix_w + word_w > line_right + 1.0 / 128.0 {
                     if item.style.word_break is .BreakAll {
                         let rem_w = line_right - (cur_x + prefix_w)
                         if rem_w > fonts.glyph_advance_px(109u32, font) {
@@ -1512,7 +1512,7 @@ priv fn layout_inline_items(
                     any_content = true
                 }
             }
-            if nli < nlc {
+            if nli + 1u64 < nlc {
                 let (used_w, fin_lh) = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
                 if used_w > max_line_w { max_line_w = used_w }
                 cur_y += if fin_lh > 0.0 { fin_lh } else { lh }

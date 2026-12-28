@@ -84,9 +84,17 @@ The style cascade resolves animation targets to their base computed style and wi
 
 Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport.
 
+#### Flexible grid tracks
+
+A bare `fr` track and `minmax(auto, …fr)` use the same automatic minimum. An explicit zero keeps the minimum fixed at zero. For a single flexible column, layout measures the item’s minimum contribution, including margins, borders and padding. A declared minimum or scrollable overflow can allow content to shrink. Clipping alone retains the automatic minimum.
+
+Columns resolve before rows. Flexible rows collect item heights during normal layout. Both axes use [CSS Grid’s fraction calculation](https://www.w3.org/TR/css-grid-2/#algo-find-fr-size) for definite space. Each pass sets aside the tracks that cannot fit their share, then divides the remaining space by the remaining weight with a denominator of at least one. The fraction only decreases, so the solver needs no per-pass allocation. Indefinite rows use the largest measured size per fraction. Contributions from items spanning multiple flexible tracks and percentage-dependent descendants remain incomplete.
+
 #### Line breaking
 
 Intrinsic sizing and final layout share a `WrapCursor`. It scans ASCII text for spaces and breakable hyphens and uses the shaper’s boundary table for Unicode and keep-all text. The same loop fits both kinds of text around floats and handles overflow. Each segment borrows its range from the line until layout appends it to a text fragment. A break after a hyphen preserves the hyphen without inserting a space.
+
+Text lines retain the parent’s baseline and minimum line height. A decorated inline span can paint its padding above and below the line. Minimum-only sizing can scan ordinary ASCII words without allocating a normalized line. In the font reader, a bounded filter skips searches for impossible kerning pairs. A filter hit still checks the original font data. Large tables fall back to the full lookup.
 
 #### List items
 

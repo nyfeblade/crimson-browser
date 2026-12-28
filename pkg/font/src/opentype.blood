@@ -100,6 +100,18 @@ priv fn ot_value_x_advance(b: [u8], off: u64, limit: u64, fmt: u16) -> i16 {
     be_i16(b, off + skip)
 }
 
+priv fn pair_set(b: [u8], sub_off: u64, limit: u64, cov_idx: u64, stride: u64) -> (u64, u64) {
+    let pair_set_count = be_u16(b, sub_off + 8u64).to_u64()
+    if cov_idx >= pair_set_count || sub_off + 10u64 + (cov_idx + 1u64) * 2u64 > limit {
+        return (0u64, 0u64)
+    }
+    let ps_off = sub_off + be_u16(b, sub_off + 10u64 + cov_idx * 2u64).to_u64()
+    if ps_off + 2u64 > limit { return (0u64, 0u64) }
+    let pv_count = be_u16(b, ps_off).to_u64()
+    if ps_off + 2u64 + pv_count * stride > limit { return (0u64, 0u64) }
+    (ps_off, pv_count)
+}
+
 priv fn ot_eval_pair_pos_subtable(b: [u8], sub_off: u64, limit: u64, left_gid: u16, right_gid: u16) -> Option<i16> {
     if sub_off + 10u64 > limit { return .None }
     let pos_fmt = be_u16(b, sub_off)
@@ -113,15 +125,8 @@ priv fn ot_eval_pair_pos_subtable(b: [u8], sub_off: u64, limit: u64, left_gid: u
     }
 
     if pos_fmt == 1u16 {
-        let pair_set_count = be_u16(b, sub_off + 8u64).to_u64()
-        if cov_idx >= pair_set_count || sub_off + 10u64 + (cov_idx + 1u64) * 2u64 > limit {
-            return .None
-        }
-        let ps_off = sub_off + be_u16(b, sub_off + 10u64 + cov_idx * 2u64).to_u64()
-        if ps_off + 2u64 > limit { return .None }
-        let pv_count = be_u16(b, ps_off).to_u64()
         let stride = 2u64 + sz1 + sz2
-        if ps_off + 2u64 + pv_count * stride > limit { return .None }
+        let (ps_off, pv_count) = pair_set(b, sub_off, limit, cov_idx, stride)
         let lo: u64 = 0u64
         let hi = pv_count
         while lo < hi {
@@ -186,6 +191,43 @@ priv fn collect_pair_offsets(b: [u8], base: u64, len: u64) -> Vec<u64> {
         }
     }
     offsets
+}
+
+// Reject impossible pairs before searching kern and GPOS. Index common
+// left glyphs directly and fold the right glyph into 64 bits. Collisions
+// only cost a lookup. Large fonts keep the normal bounded search path.
+priv fn kern_filter(b: [u8], start: u64, count: u64, pairs: Vec<u64>, limit: u64) -> Vec<u64> {
+    if count > 4096u64 || pairs.len() > 8u64 || (count == 0u64 && pairs.is_empty()) { return [] }
+    let masks = Vec.filled<u64>(128u64, 0u64)
+    for i in 0..count {
+        let pos = start + i * 6u64
+        let left = be_u16(b, pos).to_u64()
+        if left < masks.len() {
+            let bit = be_u16(b, pos + 2u64).to_u64() & 63u64
+            masks[left] = masks[left] | (1u64 << bit)
+        }
+    }
+    let budget = 4096u64
+    for offset in pairs {
+        let coverage = offset + be_u16(b, offset + 2u64).to_u64()
+        let stride = 2u64 + ot_value_record_size(be_u16(b, offset + 4u64)) + ot_value_record_size(be_u16(b, offset + 6u64))
+        for left in 0..masks.len() {
+            let .Some(idx) = ot_coverage_index(b, coverage, limit, left.to_u16()) else { continue }
+            if be_u16(b, offset) != 1u16 {
+                // A class can include any right glyph.
+                masks[left] = 0xFFFFFFFFFFFFFFFFu64
+                continue
+            }
+            let (pos, n) = pair_set(b, offset, limit, idx, stride)
+            if n > budget { return [] }
+            budget -= n
+            for i in 0..n {
+                let bit = be_u16(b, pos + 2u64 + i * stride).to_u64() & 63u64
+                masks[left] = masks[left] | (1u64 << bit)
+            }
+        }
+    }
+    move masks
 }
 
 /// Return the first nonzero PairPos adjustment in font units without allocation.
