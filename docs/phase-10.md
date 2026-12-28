@@ -46,7 +46,7 @@ On macOS arm64 with Chrome for Testing 161.0.8219.4, **192 of 240** pages matche
 | Automatic grid tracks (`93b3365`) | 101 | 139 |
 | Inline baselines, margins, font metrics and paint edges | 192 | 48 |
 
-The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing, viewport-based lazy image loading and interaction after load need separate tests.
+The default serif face now has separate measurements and glyph cache entries. Text runs still differ in rasterization. The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing, viewport-based lazy image loading and interaction after load need separate tests.
 
 To check grid item positions independently of text rasterization, run the following command.
 
@@ -56,6 +56,14 @@ python3 -B tools/oracle/grid_tracks.py --out out/grid-tracks.json
 
 The sizing model and Chromium agreed on 792 row and 792 column layouts within 0.05 CSS pixels. Crimson matched 1,152 of 1,584 before the grid change and all 1,584 afterward. The model uses fixed-size items, one per track, and excludes overflow. It varies track sizing, gap, alignment and available space.
 
+Compare two release binaries on the same machine. The script checks the loaded file and byte count, alternates run order, and saves the raw pairs and both binary hashes. The four workloads cover 32 grids with 384 items, `about:crimson`, the typography article and the financial table.
+
+```sh
+python3 -B tools/oracle/compare_speed.py /path/to/old/crimson-cli bin/crimson-cli --pairs 40 --out out/speed.json
+```
+
+For each workload, `total1xUs` measures page processing plus 1× paint after warming the glyph cache. The median paired percentage is negative when the second build is faster. It excludes process startup, font loading, network time and PNG encoding.
+
 To profile a single case with Blood 0.0.25, run the command below. It measures the entire CLI process including startup, rasterization and PNG encoding.
 
 ```sh
@@ -64,7 +72,7 @@ blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render
 
 ## Local verification
 
-All 1,686 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 481,795 across those 11 images. The reference images in the upstream sample exercise different cases.
+All 1,689 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 477,582 across those 11 images. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
