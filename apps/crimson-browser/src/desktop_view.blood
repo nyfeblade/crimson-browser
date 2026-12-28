@@ -1,0 +1,248 @@
+/// Window-side state holds a navigation identity and a frame, never the
+/// web document. Only browser-authored pages use the local Page directly.
+namespace crimson.browser
+
+priv struct RemoteView {
+    id: u64 = 0u64
+    start: Option<crimson.net.FetchResponse> = .None
+    events: Vec<ViewEvent> = []
+    busy: bool = false
+    ready: bool = false
+    again: bool = false
+    copy: bool = false
+    activate: bool = false
+    focused: bool = false
+    failed: bool = false
+    find_status: str = "Match 0/0"
+}
+
+priv fn renderer_status(r: RemoteView) -> str {
+    if r.failed { return "Renderer stopped" }
+    if r.id == 0u64 { return "Browser page" }
+    if !r.ready { return "Starting renderer" }
+    if std.os.target_os() == 1u8 { "macOS sandbox" } else { "No process sandbox" }
+}
+
+priv fn stage_document(
+    target: str, move resp: crimson.net.FetchResponse, fonts: crimson.font.FontSet, w: f32, h: f32
+) -> LoadedPageResult {
+    if resp.error is .Some(reason) { return navigation_error(target, reason, fonts, w, h) }
+    if resp.body.len() > RESOURCE_LIMIT {
+        return navigation_error(target, "Document exceeds the renderer limit", fonts, w, h)
+    }
+    let page = crimson.engine.Page.load_full(resp.url, "<!doctype html><title>Loading…</title>", [], [], fonts, w, h)
+    LoadedPageResult {
+        page: move page, script_policy: .Some(crimson.net.SecurityContext.for_response(resp))
+        has_web_fonts: false, web_fonts: crimson.font.FontSet.empty(), web_font_count: 0u64
+        hsts_active: !resp.hsts_header.trim().is_empty(), csp_active: !resp.csp_header.trim().is_empty()
+        cross_origin_isolated: crimson.net.is_cross_origin_isolated(resp), document: .Some(move resp)
+    }
+}
+
+priv fn queue_view_event(mut view: RemoteView, move ev: ViewEvent) {
+    let n = view.events.len()
+    if n > 0u64 && view.events[n - 1u64].kind == ev.kind {
+        if ev.kind == "scroll" {
+            view.events[n - 1u64].y += ev.y
+            return
+        }
+        if ev.kind == "hover" || ev.kind == "find" {
+            view.events[n - 1u64] = move ev
+            return
+        }
+    }
+    if n < 128u64 { view.events.push(move ev) }
+}
+
+priv fn route_view_input(mut s: BrowserState, msg: Msg) -> bool {
+    let i = s.active_tab
+    let event = match msg {
+        .ViewportPress { x, y } => {
+            s.active_input = .PageControl
+            ViewEvent { kind: "down", x, y }
+        }
+        .ViewportRelease { x, y } => ViewEvent { kind: "up", x, y }
+        .ViewportHover { x, y } => ViewEvent { kind: "hover", x, y }
+        .ViewportCancel => ViewEvent { kind: "cancel" }
+        .ViewportScroll { dy } | .ScrollPage { dy } => ViewEvent { kind: "scroll", y: dy }
+        .ViewportText { text } => ViewEvent { kind: "type", text: text.clone() }
+        .ViewportBackspace => ViewEvent { kind: "erase" }
+        .ViewportTab => {
+            s.active_input = .PageControl
+            ViewEvent { kind: "tab" }
+        }
+        .ViewportCopy => ViewEvent { kind: "copy" }
+        .ViewportPaste => {
+            if s.tabs[i].remote.focused {
+                s.clipboard_request = .Some(.RemotePaste { id: s.tabs[i].remote.id })
+            }
+            return true
+        }
+        .FindEdited { text } => {
+            s.active_input = .FindBar
+            s.find_query = text.clone()
+            ViewEvent { kind: "find", text: text.clone() }
+        }
+        .FindNext => ViewEvent { kind: "next" }
+        .FindPrev => ViewEvent { kind: "previous" }
+        .ToggleReaderMode => ViewEvent { kind: "reader" }
+        .EnterPressed | .ConsoleEval => {
+            if msg is .ConsoleEval || (s.active_input is .ConsoleInput && s.show_devtools && s.devtools_tab is .Console) {
+                ViewEvent { kind: "eval", text: std.mem.replace(mut s.console_input, "") }
+            } else if s.active_input is .FindBar && s.show_find {
+                ViewEvent { kind: "next" }
+            } else if s.active_input is .PageControl {
+                ViewEvent { kind: "enter" }
+            } else { return false }
+        }
+        _ => return false
+    }
+    queue_view_event(mut s.tabs[i].remote, move event)
+    true
+}
+
+priv fn stop_surface(mut s: BrowserState, i: u64) {
+    let url = s.tabs[i].page.url.clone()
+    let reason = "The renderer stopped. Reload to try again."
+    let error = navigation_error(url, reason, s.fonts, s.vp_w, s.vp_h)
+    // Keep the original address for Reload. Do not grant the error page
+    // the failed origin's permissions or append a second history entry.
+    s.tabs[i].page = move error.page
+    s.tabs[i].remote = RemoteView { failed: true }
+    s.tabs[i].script_policy = .None
+    s.tabs[i].hover_url = ""
+    s.tabs[i].status_msg = reason
+    if i == s.active_tab {
+        reset_viewport_input(mut s)
+        s.frame_dirty = true
+        s.compositor.invalidate()
+    }
+}
+
+priv fn accept_surface(mut s: BrowserState, move result: SurfaceReply) -> bool {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].remote.id != result.id || result.id == 0u64 || !s.tabs[i].remote.busy { continue }
+        let p = move result.packet
+        if !valid_frame(p) || p.size != result.pixels.len() {
+            stop_surface(mut s, i)
+            return false
+        }
+        let first = !s.tabs[i].remote.ready
+        s.tabs[i].remote.ready = true
+        s.tabs[i].remote.busy = false
+        s.tabs[i].remote.again = p.again
+        s.tabs[i].remote.focused = p.input
+        s.tabs[i].remote.find_status = if p.matches == 0u64 || p.current >= p.matches { "Match 0/0" }
+            else { "Match ${p.current + 1u64}/${p.matches}" }
+        s.tabs[i].reader_mode = p.reader
+        s.tabs[i].page.title = short_label(p.title, 512u64)
+        if first {
+            s.history_log.record(s.tabs[i].page.title, s.tabs[i].page.url)
+            if s.tabs[i].navigation_id == 0u64 { s.tabs[i].status_msg = "Loaded" }
+        }
+        for line in p.logs { s.tabs[i].console.push_log(short_label(line, 1024u64)) }
+        if i != s.active_tab { return false }
+        s.tabs[i].hover_url = if p.link.is_empty() { "" } else { short_label(p.link, 1024u64) }
+        if s.tabs[i].navigation_id == 0u64 && s.pending_nav.is_none() && s.pending_post.is_none() {
+            if s.tabs[i].remote.activate && !p.url.is_empty() && direct_address(p.url).is_some() {
+                if p.method == "link" || p.method == "GET" {
+                    queue_page_action(mut s, .Navigate { url: p.url.clone() }, p.method == "link")
+                } else if p.method == "POST" && p.mime == "application/x-www-form-urlencoded" {
+                    queue_page_action(mut s, .SubmitForm { url: p.url.clone(), method: "POST", content_type: p.mime.clone(), body: p.text.clone() }, false)
+                }
+            } else if s.tabs[i].remote.copy && p.method.is_empty() && !p.text.is_empty() {
+                s.clipboard_request = .Some(.Copy { text: p.text.clone() })
+            }
+        }
+        if p.size == 0u64 || s.frame_dirty { return false }
+        if !install_pixels(mut s.fb, p, move result.pixels) {
+            s.frame_dirty = true
+            return false
+        }
+        let (w, h) = css_viewport_size(s.vp_w.to_u32().to_f32(), s.vp_h.to_u32().to_f32(), s.zoom)
+        let content = crimson.core.clamp_f32(p.content_height, h, 100000000.0)
+        let scroll = crimson.core.clamp_f32(p.scroll, 0.0, content - h)
+        s.scrollbar.draw(mut s.fb, w, h, content, scroll, s.dpi_scale * s.zoom)
+        if p.paint_us <= 60_000_000u64 { s.perf.record(p.paint_us) }
+        return true
+    }
+    false
+}
+
+priv fn surface_lane(mut s: BrowserState, id: u64) -> Option<u64> {
+    for j in 0..TAB_LIMIT { if s.render_ids[j] == id { return .Some(j) } }
+    for j in 0..TAB_LIMIT {
+        if s.render_ids[j] == 0u64 {
+            s.render_ids[j] = id
+            return .Some(j)
+        }
+    }
+    .None
+}
+
+priv fn schedule_surface(mut s: BrowserState, inboxes: Vec<std.sync.Channel<SurfaceJob>>) {
+    for j in 0..TAB_LIMIT {
+        let id = s.render_ids[j]
+        if id == 0u64 { continue }
+        let live = for tab in s.tabs { if tab.remote.id == id { break true } } else { false }
+        if !live && inboxes[j].try_send(SurfaceJob { id, packet: DesktopPacket { kind: "stop" } }).is_ok() {
+            s.render_ids[j] = 0u64
+        }
+    }
+    let i = s.active_tab
+    let id = s.tabs[i].remote.id
+    if id == 0u64 || s.tabs[i].remote.busy { return }
+    if !s.frame_dirty && !s.tabs[i].remote.again && s.tabs[i].remote.events.is_empty() && s.tabs[i].remote.start.is_none() { return }
+    let .Some(j) = surface_lane(mut s, id) else { return }
+    if inboxes[j].len() >= 2u64 { return }
+    let packet = DesktopPacket {
+        kind: "step", width: s.vp_w.to_u32(), height: s.vp_h.to_u32(), scale: s.dpi_scale, zoom: s.zoom
+        bgra: s.use_external_tex, again: s.frame_dirty, retained: s.tabs[i].remote.ready && !s.frame_dirty
+        events: std.mem.replace(mut s.tabs[i].remote.events, [])
+    }
+    s.tabs[i].remote.copy = false
+    s.tabs[i].remote.activate = false
+    for ev in packet.events {
+        if ev.kind == "copy" { s.tabs[i].remote.copy = true }
+        if ev.kind == "up" || ev.kind == "enter" { s.tabs[i].remote.activate = true }
+    }
+    let bytes: Vec<u8> = []
+    if move std.mem.replace(mut s.tabs[i].remote.start, .None) is .Some(response) {
+        packet.kind = "open"
+        packet.url = move response.url
+        packet.status = response.status
+        packet.policy = move response.csp_header
+        packet.mime = move response.content_type
+        packet.size = response.body.len()
+        bytes = move response.body
+    }
+    let job = SurfaceJob { id, packet: move packet, bytes: move bytes }
+    if inboxes[j].try_send(move job).is_ok() {
+        s.tabs[i].remote.busy = true
+        s.frame_dirty = false
+    } else { stop_surface(mut s, i) }
+}
+
+priv fn pump_renderers(
+    mut s: BrowserState, inboxes: Vec<std.sync.Channel<SurfaceJob>>
+    replies: std.sync.Channel<SurfaceReply>, mut window: ui.Window
+) -> bool needs { ui.WindowHost } {
+    let changed = false
+    let id = s.tabs[s.active_tab].remote.id
+    if s.visible_document != id {
+        s.visible_document = id
+        window.release_image(s.vp_image)
+        s.vp_image = ui.ImageId.none()
+        s.frame_dirty = true
+        changed = true
+    }
+    while move replies.try_recv() is .Ok(result) {
+        if accept_surface(mut s, move result) {
+            upload_frame_pixels(mut s, mut window)
+            s.scrollbar.restore(mut s.fb)
+        }
+        changed = true
+    }
+    schedule_surface(mut s, inboxes)
+    changed
+}

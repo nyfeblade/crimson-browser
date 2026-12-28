@@ -2,7 +2,7 @@
 
 The policy, runtime bindings, DOM bridge and host are written in Blood. An embedder can omit the host entirely. Ordinary page VMs never receive the extension globals. Extension authors supply a local manifest and JavaScript or CSS resources. [Paper Trail](../examples/paper-trail) is the reference extension.
 
-**Use trusted code and test data only.** Privileged scripts have separate JavaScript heaps but share the application process with web content. Treat an extension with site access as able to read and alter that site's displayed content. Only load a folder that you control. Close and reopen the host to review changes.
+**Use trusted code and test data only.** The CLI extension host and its page share an application process and use separate JavaScript heaps. Treat an extension with site access as able to read and alter that site's displayed content. Only load a folder that you control. Close and reopen the host to review changes.
 
 ## Try Paper Trail
 
@@ -12,11 +12,7 @@ Build the binaries as described in the [quick start](../README.md#quick-start). 
 ./bin/crimson-cli extension examples/paper-trail
 ```
 
-For the desktop test host, open **Extensions**, review each requested permission, choose **Grant access**, then run **Toggle star on this visit**. The tab title changes to `Starred | Visit 1 | Example Domain` on the first visit with an empty profile. Use **Revoke** to withdraw grants or **Disable** to turn the extension off.
-
-```sh
-./bin/crimson-browser https://example.org/ --extension examples/paper-trail
-```
+The desktop can review grants and revoke or disable a local extension. Extension edits and toolbar actions cannot reach isolated documents yet. Use the CLI for the Paper Trail fixture.
 
 For an offline test with repeatable inputs, the CLI assigns a synthetic URL to a local fixture. Only use this option with trusted fixtures and disposable profiles.
 

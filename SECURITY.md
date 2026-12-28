@@ -12,7 +12,7 @@ Because Blood (`v0.0.25`) is an early pre-alpha language attracting rapid attent
 
 ### Host boundaries
 
-Crimson is an experimental engine for development and testing. The native desktop test host processes untrusted documents in the UI process. Separate JS heaps and Blood capabilities limit access through supported interfaces. A process compromise would still expose the host. The macOS sandbox smoke test exercises the separate CLI worker only. Source scans, conformance results and passing CI jobs provide regression evidence. No independent security assessment has been completed for this build.
+Crimson is an experimental engine for development and testing. The desktop runs each top-level web document in a child process. On macOS the launcher uses `sandbox-exec` and a Seatbelt profile. Other platforms lack equivalent enforced isolation. Frames and dedicated web workers share the document process. The broker still processes untrusted network data, response headers and renderer messages. No independent security assessment has been completed for this build.
 
 ### Embedded use
 
@@ -29,7 +29,7 @@ Crimson is an experimental engine for development and testing. The native deskto
 | Network | Document-scoped resource checks, redirect checks, passive resource policy, separate navigation and form rules, SameSite filtering on cross-site hops. | Hostname checks alone cannot prevent private DNS resolution. Network I/O can block a host turn. |
 | Cookies | Secure cookie protections, restricted Domain scope, control-character checks, public suffix rules, host-only and HttpOnly distinctions. | Cookie expiry and durable profile support remain incomplete. |
 | Tools | CI checks a pinned Blood release archive digest before extraction, uses a frozen lockfile and read-only repository permissions, and runs scrubbed tests and lint. | A compromised compiler or dependency can still affect the resulting build. |
-| Desktop | Error pages have an internal origin and escape untrusted diagnostics. Pages cannot request local browsing privileges. | The desktop renderer, extensions and UI currently share a process. |
+| Desktop | The macOS renderer profile denies direct networking and file writes. The broker checks frame sizes and destinations. Errors stay local. | Subframes share a process. The broker has network authority, lacks independent per-resource classification and can wait for in-flight I/O. No verified Linux or Windows sandbox. |
 
 The [Public Suffix List](https://publicsuffix.org/list/) snapshot is bundled for offline use under MPL 2.0. To review a data update, fetch the official file into a temporary directory, inspect its source revision and regenerate the deterministic table. The source URL, SHA-256, upstream commit and unique rule count are recorded in `pkg/sandbox/src/suffix_data.blood`. Keep both ICANN and private rules. Run the sandbox and cookie tests after reviewing the diff.
 
@@ -80,9 +80,7 @@ When AI agents browse untrusted pages, prompt injection can try to redirect the 
 ### Layer 4 — Audited TLS & OS Process Sandboxing (Pre-Beta Gate)
 Authenticated browsing remains blocked pending an audited transport, isolated rendering, DNS destination checks, a sustained fuzzing program and independent review.
 1. **Audited TLS backend:** Put TLS behind a clean boundary in `pkg/net` so production builds can use audited system TLS (macOS Security/Network.framework, OpenSSL/BoringSSL, or rustls) until Blood's native TLS is formally audited.
-2. **Multi-process renderer sandbox:** Split `crimson-browser` into:
-   * **Broker/UI process:** holds network, cookies, history (`bsqlite`), and native window.
-   * **Unprivileged Renderer process(es):** runs `crimson.engine` inside macOS Seatbelt / Linux `seccomp-bpf` + Landlock / Windows AppContainer with zero filesystem and zero network access, sending only rendered frames and typed IPC messages back to the broker.
+2. **Renderer hardening** requires enforced Linux seccomp and Landlock policies, Windows AppContainer, independent broker authorization for every resource purpose, cross-site frame separation and stronger process resource limits.
 
 ---
 

@@ -123,6 +123,7 @@ pub enum Msg {
 }
 
 pub struct Tab {
+    priv remote: RemoteView = RemoteView {}
     priv navigation_id: u64 = 0u64
     priv waiting: Option<Navigation> = .None
     priv image_document: u64 = 0u64
@@ -135,6 +136,7 @@ pub struct Tab {
     priv start_query: str = ""
     pub url_input: str
     pub history: Vec<str>
+    priv traversal: Option<u64> = .None
     pub history_idx: u64
     pub hover_url: str
     pub status_msg: str
@@ -149,6 +151,8 @@ pub struct Tab {
 }
 
 pub struct BrowserState {
+    priv render_ids: [u64; 8] = [0u64; 8]
+    priv visible_document: u64 = 0u64
     priv navigation_serial: u64 = 0u64
     priv loading: bool = false
     priv cache_cleared: bool = false
@@ -209,6 +213,7 @@ pub struct BrowserState {
 }
 
 priv struct LoadedPageResult {
+    priv document: Option<crimson.net.FetchResponse> = .None
     priv script_policy: Option<crimson.net.SecurityContext> = .None
     page: crimson.engine.Page
     has_web_fonts: bool
@@ -498,7 +503,7 @@ priv fn load_web_fonts_from_css(
 
 priv fn load_response_into_page(
     target: str
-    resp: crimson.net.FetchResponse
+    move resp: crimson.net.FetchResponse
     mut sys_fonts: crimson.font.FontSet
     mut cache: crimson.net.ResourceCache
     mut jar: crimson.net.CookieJar
@@ -509,7 +514,7 @@ priv fn load_response_into_page(
     if resp.error is .Some(err) {
         return navigation_error(target, err, sys_fonts, w, h)
     }
-    let raw_bytes = std.bytes.Bytes.from_vec(resp.body.clone())
+    let raw_bytes = std.bytes.Bytes.from_vec(std.mem.replace(mut resp.body, []))
     let html_src = crimson.html.decode_html_bytes(raw_bytes, resp.content_type)
     let source = crimson.engine.PreparedDocument.parse(resp.url, html_src)
     source.set_content_security_policy(resp.csp_header)
@@ -579,7 +584,7 @@ priv fn load_url_into_page(
         }
     }
     let resp = fetch_human_cached(target, mut cache, mut jar, mut net_log, source)
-    load_response_into_page(target, resp, mut sys_fonts, mut cache, mut jar, mut net_log, w, h)
+    stage_document(target, move resp, sys_fonts, w, h)
 }
 
 priv fn post_form_into_page(
@@ -614,7 +619,7 @@ priv fn post_form_into_page(
         from_cache: false
         duration_us: dur_us
     })
-    load_response_into_page(post.url, resp, mut sys_fonts, mut cache, mut jar, mut net_log, w, h)
+    stage_document(post.url, move resp, sys_fonts, w, h)
 }
 
 priv fn seed_tab_console(page: crimson.engine.Page) -> crimson.devtools.DevToolsConsole {
@@ -699,7 +704,11 @@ priv fn reflow_active_tab(mut s: BrowserState) {
     let (nw, nh) = viewport_size(s.win_w, s.win_h, current_chrome(s))
     s.vp_w = nw
     s.vp_h = nh
-    let (css_w, css_h) = css_viewport_size(nw, nh, s.zoom)
+    resize_document(mut s)
+}
+
+priv fn resize_document(mut s: BrowserState) {
+    let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
     let ti = s.active_tab
     if css_w != s.tabs[ti].page.viewport_w || css_h != s.tabs[ti].page.viewport_h {
         let fonts = if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode { s.tabs[ti].web_fonts } else { s.fonts }
@@ -777,12 +786,16 @@ priv fn draw_devtools_drawer(
             v.button_box("dt_network", "Network", .Fixed(72.0), .Fixed(24.0), if s.devtools_tab is .Network { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .Network })
             v.button_box("dt_audit", "Audit", .Fixed(60.0), .Fixed(24.0), if s.devtools_tab is .Audit { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .Audit })
             v.button_box("dt_history", "History", .Fixed(72.0), .Fixed(24.0), if s.devtools_tab is .History { tab_on } else { tab_off }, Msg.SelectDevToolsTab { tab: .History })
-            let sel_desc = crimson.devtools.describe_node(cur_tab.page.doc, cur_tab.selected_node)
-            v.text("dt_sel_node", "  Selected: $sel_desc  |  Nodes: ${cur_tab.page.doc.node_count()}  Boxes: ${cur_tab.page.layout.boxes.len()}", accent)
+            if cur_tab.remote.id == 0u64 {
+                let sel_desc = crimson.devtools.describe_node(cur_tab.page.doc, cur_tab.selected_node)
+                v.text("dt_sel_node", "  Selected: $sel_desc  |  Nodes: ${cur_tab.page.doc.node_count()}  Boxes: ${cur_tab.page.layout.boxes.len()}", accent)
+            }
         }
 
         // Active Tab Body
-        match s.devtools_tab {
+        if cur_tab.remote.id != 0u64 && !(s.devtools_tab is .Console) && !(s.devtools_tab is .History) {
+            v.text("remote_inspector", "This panel cannot inspect an isolated tab yet. Console and History are available.", muted)
+        } else { match s.devtools_tab {
             .Elements => {
                 let all_rows = crimson.devtools.build_dom_tree_rows(cur_tab.page.doc)
                 let shown = crimson.devtools.filter_dom_tree_rows(all_rows, s.dom_filter)
@@ -933,7 +946,7 @@ priv fn draw_devtools_drawer(
                     }
                 }
             }
-        }
+        } }
     }
 }
 
@@ -997,6 +1010,8 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
     let zoom_pct = (s.zoom * 100.0 + 0.5).to_u32()
 
     v.col("browser_root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 91u32 }, ui.Mods { cmd: true }, Msg.Back)
+        v.key(ui.KeyIn.Char { ch: 93u32 }, ui.Mods { cmd: true }, Msg.Forward)
         v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.EscapePressed)
         v.key(ui.KeyIn.Enter, ui.Mods {}, Msg.EnterPressed)
         // Cross-platform shortcuts: Cmd on macOS, Ctrl on Linux/Windows
@@ -1040,8 +1055,8 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         }
 
         v.row("toolbar", ui.Box { w: .Fill, h: .Fixed(TOOLBAR_H), gap: 6.0, align: .Center, style: toolbar_style }) { mut v =>
-            chrome_icon(mut v, "back", ToolbarIcon { symbol: "chevron.left", fallback: "←", label: "Back" }, if cur_tab.history_idx == 0u64 { inactive } else { btn_style }, Msg.Back)
-            chrome_icon(mut v, "fwd", ToolbarIcon { symbol: "chevron.right", fallback: "→", label: "Forward" }, if cur_tab.history_idx + 1u64 >= cur_tab.history.len() { inactive } else { btn_style }, Msg.Forward)
+            chrome_icon(mut v, "back", ToolbarIcon { symbol: "chevron.left", fallback: "←", label: "Back" }, if history_position(cur_tab) == 0u64 { inactive } else { btn_style }, Msg.Back)
+            chrome_icon(mut v, "fwd", ToolbarIcon { symbol: "chevron.right", fallback: "→", label: "Forward" }, if history_position(cur_tab) + 1u64 >= cur_tab.history.len() { inactive } else { btn_style }, Msg.Forward)
             chrome_icon(mut v, "reload", ToolbarIcon { symbol: "arrow.clockwise", fallback: "↻", label: "Reload" }, btn_style, Msg.Reload)
             if s.win_w >= 590.0 && !is_start(cur_tab) { chrome_icon(mut v, "home", ToolbarIcon { symbol: "house", fallback: "⌂", label: "Home" }, btn_style, Msg.Home) }
             v.field("url_bar", if s.win_w < 500.0 || is_start(cur_tab) { "Address" } else { "Search or enter address" }, cur_tab.url_input, ui.FieldSpec { w: .Fill, h: .Fixed(35.0), style: if cur_tab.url_input.is_empty() { empty_address } else { address } }, { move txt => Msg.UrlEdited { text: txt } })
@@ -1087,6 +1102,8 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
                 chrome_icon(mut v, "find_next", ToolbarIcon { symbol: "chevron.down", fallback: "↓", label: "Next match" }, btn_style, Msg.FindNext)
                 let match_lbl = if s.find_query.trim().is_empty() {
                     "Find in page (Enter = next, Esc = close)"
+                } else if cur_tab.remote.id != 0u64 {
+                    cur_tab.remote.find_status.clone()
                 } else if s.find_matches.is_empty() {
                     "Match 0/0"
                 } else {
@@ -1128,10 +1145,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
             let warning = v.style(ui.Style {
                 color: .Some(light_frame()), font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
             })
-            if std.os.target_os() == 1u8 {
-                v.system_symbol_styled("risk", "exclamationmark.triangle", 18.0, 11.0, 4u8, .StyleInk, star_on)
-            }
-            v.text_box("sandbox_warning", "No process sandbox", .Fixed(160.0), .Fixed(18.0), warning)
+            v.text_box("renderer_status", renderer_status(cur_tab.remote), .Fixed(160.0), .Fixed(18.0), warning)
             let dpi_pct = (s.dpi_scale * 100.0 + 0.5).to_u32()
             let font_tag = if cur_tab.has_web_fonts && !cur_tab.reader_mode {
                 "WebFont(${cur_tab.web_font_count}) ${dpi_pct}%"
@@ -1153,7 +1167,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
 
             let msg_txt = if !cur_tab.hover_url.is_empty() {
                 "Link: ${cur_tab.hover_url}"
-            } else if s.show_devtools && s.win_w >= 880.0 {
+            } else if s.show_devtools && s.win_w >= 880.0 && cur_tab.remote.id == 0u64 {
                 "${cur_tab.status_msg}$mode_tag$sec_tag   ·   Paint $paint_ms   ·   $font_tag   ·   Cache ${s.cache.hits}H/${s.cache.misses}M   ·   ${cur_tab.page.doc.node_count()} nodes"
             } else {
                 "${cur_tab.status_msg}$mode_tag$sec_tag"
@@ -1182,6 +1196,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
         s.show_tools = false
         reflow_active_tab(mut s)
     }
+    if s.tabs[ti].remote.id != 0u64 && route_view_input(mut s, msg) { return move cmds }
     match move msg {
         .UrlEdited { text } => {
             discard_page_request(mut s)
@@ -1289,30 +1304,19 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 s.show_find = false
                 s.active_input = .UrlBar
                 reflow_active_tab(mut s)
-            } else if s.tabs[ti].navigation_id != 0u64 {
-                cancel_navigation(mut s.tabs[ti])
             } else {
-                cmds.quit()
+                discard_page_request(mut s)
+                cancel_navigation(mut s.tabs[ti])
+                s.tabs[ti].url_input = displayed_address(s.tabs[ti].page.url)
+                s.tabs[ti].start_query = ""
             }
         }
-        .Back => {
-            if s.tabs[ti].history_idx > 0u64 {
-                s.tabs[ti].history_idx -= 1u64
-                let prev_url = s.tabs[ti].history[s.tabs[ti].history_idx].clone()
-                queue_browser_navigation(mut s, prev_url)
-            }
-        }
-        .Forward => {
-            if s.tabs[ti].history_idx + 1u64 < s.tabs[ti].history.len() {
-                s.tabs[ti].history_idx += 1u64
-                let next_url = s.tabs[ti].history[s.tabs[ti].history_idx].clone()
-                queue_browser_navigation(mut s, next_url)
-            }
-        }
+        .Back => traverse_history(mut s, false)
+        .Forward => traverse_history(mut s, true)
         .Reload => {
             s.cache.clear()
             s.cache_cleared = s.loading
-            let url = s.tabs[ti].page.url.clone()
+            let url = if s.tabs[ti].remote.failed { s.tabs[ti].history[s.tabs[ti].history_idx].clone() } else { s.tabs[ti].page.url.clone() }
             queue_browser_navigation(mut s, url)
         }
         .Home => {
@@ -1404,7 +1408,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 s.tabs[ti].reader_mode = false
                 s.tabs[ti].selected_node = default_selected_node(s.tabs[ti].page.doc)
                 s.tabs[ti].status_msg = "Full Page"
-                reflow_active_tab(mut s)
+                resize_document(mut s)
             } else {
                 let article = crimson.extract.extract_article(s.tabs[ti].page.doc, s.tabs[ti].page.url)
                 let src_url = s.tabs[ti].page.url.clone()
@@ -1491,7 +1495,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             s.history_scroll = 0u64
         }
         .NewTab => {
-            if s.tabs.len() < 8u64 {
+            if s.tabs.len() < TAB_LIMIT {
                 discard_page_request(mut s)
                 reset_viewport_input(mut s)
                 let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
@@ -1667,6 +1671,16 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
         s.frame_dirty = false
         return
     }
+    raster_page(mut s)
+    let tree = s.tabs[ti].page.layout
+    s.scrollbar.draw(mut s.fb, tree.viewport_w, tree.viewport_h, tree.content_height, s.tabs[ti].page.scroll_y, s.dpi_scale * s.zoom)
+    upload_frame_pixels(mut s, mut sh)
+    s.scrollbar.restore(mut s.fb)
+    s.frame_dirty = false
+}
+
+priv fn raster_page(mut s: BrowserState) needs { std.sys.Clock } {
+    let ti = s.active_tab
     let want_bgra = s.use_external_tex
     let eff_scale = s.dpi_scale * crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
     let w = crimson.core.max_f32(1.0, s.tabs[ti].page.viewport_w).to_u32()
@@ -1694,22 +1708,29 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
     s.perf.record(paint_us)
     s.last_comp_stats = stats
 
-    let tree = s.tabs[ti].page.layout
-    s.scrollbar.draw(mut s.fb, tree.viewport_w, tree.viewport_h, tree.content_height, scroll_y, eff_scale)
-    upload_frame_pixels(mut s, mut sh)
-    s.scrollbar.restore(mut s.fb)
-    s.frame_dirty = false
 }
 
 priv fn upload_frame_pixels(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost } {
     if s.use_external_tex {
         let ok = sh.upload_external(s.ext_slot, s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64(), ui.PixelOrder.Bgra8)
         if ok {
+            sh.release_image(s.vp_image)
             s.vp_image = ui.ImageId.external(s.ext_slot)
             return
         }
     }
-    let uploaded = sh.upload_image(s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64())
+    let existing = if s.vp_image.is_external() { ui.ImageId.none() } else { s.vp_image }
+    let uploaded = if s.fb.bgra_order {
+        let converted = s.fb.rgba.clone()
+        let offset = 0u64
+        while offset < converted.len() {
+            let blue = converted[offset]
+            converted[offset] = converted[offset + 2u64]
+            converted[offset + 2u64] = blue
+            offset += 4u64
+        }
+        sh.replace_image(existing, converted.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64())
+    } else { sh.replace_image(existing, s.fb.rgba.view_of(), s.fb.width.to_u64(), s.fb.height.to_u64()) }
     if !uploaded.is_none() {
         s.vp_image = uploaded
     }
@@ -1718,7 +1739,8 @@ priv fn upload_frame_pixels(mut s: BrowserState, mut sh: ui.Window) needs { ui.W
 priv fn install_document(mut state: BrowserState, ti: u64, move loaded: LoadedPageResult, final_url: str) {
     state.tabs[ti].image_document = 0u64
     let final_title = loaded.page.title.clone()
-    state.history_log.record(final_title, final_url)
+    state.tabs[ti].remote = RemoteView {}
+    if loaded.script_policy.is_none() { state.history_log.record(final_title, final_url) }
     state.tabs[ti].console = seed_tab_console(loaded.page)
     state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
     if state.active_tab == ti { reset_viewport_input(mut state) }
@@ -1744,41 +1766,155 @@ priv fn install_document(mut state: BrowserState, ti: u64, move loaded: LoadedPa
     }
 }
 
+priv fn advance_page(mut state: BrowserState) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let script_tab = state.active_tab
+    if !state.tabs[script_tab].reader_mode && run_pending_scripts(
+        mut state.tabs[script_tab], mut state.cache, mut state.jar, mut state.net_log, state.fonts
+    ) {
+        reset_viewport_input(mut state)
+        state.frame_dirty = true
+    }
+
+    // Drain queued JS host `fetch()` calls in active tab
+    let f_ti = state.active_tab
+    if state.tabs[f_ti].page.has_pending_fetches() {
+        if state.tabs[f_ti].script_policy is .Some(policy) {
+            if crimson.host.dispatch_fetches(mut state.tabs[f_ti].page, policy, mut state.jar, state.fonts) {
+                let _ = state.tabs[f_ti].page.rerender_canvases(mut state.fonts)
+                state.frame_dirty = true
+            }
+        }
+    }
+
+    // Advance live JS timers (`setTimeout`/`requestAnimationFrame`) in active tab
+    let cur_ti = state.active_tab
+    if state.tabs[cur_ti].page.js_session.pending_timer_count() > 0u64 {
+        let now_ms = std.sys.Clock.now() / 1000000u64
+        let ticked = if state.tabs[cur_ti].has_web_fonts && !state.tabs[cur_ti].reader_mode {
+            let wf = std.mem.replace(mut state.tabs[cur_ti].web_fonts, crimson.font.FontSet.empty())
+            let r = state.tabs[cur_ti].page.tick_js_timers(now_ms, wf)
+            state.tabs[cur_ti].web_fonts = move wf
+            r
+        } else {
+            state.tabs[cur_ti].page.tick_js_timers(now_ms, state.fonts)
+        }
+        if ticked {
+            state.frame_dirty = true
+        }
+    }
+
+    if state.tabs[cur_ti].page.has_context_timers() {
+        let now_ms = std.sys.Clock.now() / 1000000u64
+        let faces = if state.tabs[cur_ti].has_web_fonts { state.tabs[cur_ti].web_fonts } else { state.fonts }
+        if state.tabs[cur_ti].page.tick_context_timers(now_ms, faces) { state.frame_dirty = true }
+    }
+
+    // Advance live 60 FPS CSS `@keyframes` animations ONLY when the active page has running animations
+    if state.tabs[cur_ti].page.has_active_animations {
+        let now_ns = std.sys.Clock.now()
+        if state.last_anim_tick_ns == 0u64 || now_ns >= state.last_anim_tick_ns + 16_000_000u64 {
+            let elapsed_ms = if now_ns >= state.anim_start_ns {
+                ((now_ns - state.anim_start_ns) / 1_000_000u64).to_f64()
+            } else {
+                0.0
+            }
+            let anim_changed = if state.tabs[cur_ti].has_web_fonts && !state.tabs[cur_ti].reader_mode {
+                let wf = std.mem.replace(mut state.tabs[cur_ti].web_fonts, crimson.font.FontSet.empty())
+                let r = state.tabs[cur_ti].page.tick_css_animations(elapsed_ms, wf)
+                state.tabs[cur_ti].web_fonts = move wf
+                r
+            } else {
+                state.tabs[cur_ti].page.tick_css_animations(elapsed_ms, state.fonts)
+            }
+            state.last_anim_tick_ns = now_ns
+            if anim_changed {
+                state.frame_dirty = true
+            }
+        }
+    }
+}
+
+priv fn window_state(
+    move tabs: Vec<Tab>, move fonts: crimson.font.FontSet
+    move cache: crimson.net.ResourceCache, move jar: crimson.net.CookieJar
+    move net_log: crimson.devtools.NetworkLog, vp_w: f32, vp_h: f32, detected_dpi: f32
+) -> BrowserState needs { std.sys.Clock } {
+    BrowserState {
+        tabs: move tabs
+        active_tab: 0u64
+        fonts: move fonts
+        cache: move cache
+        jar: move jar
+        fb: crimson.paint.Framebuffer.empty()
+        bookmarks: crimson.devtools.BookmarkBar.default()
+        history_log: crimson.devtools.HistoryLog.new()
+        net_log: move net_log
+        perf: crimson.devtools.FramePerfStats.new()
+        show_bookmarks: false
+        show_find: false
+        find_query: ""
+        find_matches: []
+        find_idx: 0u64
+        zoom: 1.0
+        show_devtools: false
+        devtools_tab: .Elements
+        dom_filter: ""
+        dom_scroll: 0u64
+        styles_scroll: 0u64
+        history_filter: ""
+        history_scroll: 0u64
+        console_input: ""
+        active_input: .UrlBar
+        pending_nav: .None
+        frame_dirty: true
+        win_w: INIT_W
+        win_h: INIT_H
+        vp_w
+        vp_h
+        dpi_scale: detected_dpi
+        vp_image: ui.ImageId.none()
+        use_external_tex: false
+        ext_slot: ui.ExternalSlot { raw: 1u32 }
+        compositor: crimson.gpu.FrameCompositor.new()
+        last_comp_stats: crimson.gpu.FrameCompositeStats {}
+        anim_start_ns: std.sys.Clock.now()
+        last_anim_tick_ns: 0u64
+    }
+}
+
 pub fn run_browser(
     start_url: str
     max_frames: u64
     extension_dir: str = ""
     extension_key: str = ""
     profile: str = ""
-) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
-    let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process } {
+    let inboxes = renderer_inboxes()
+    let replies = std.sync.Channel.new<SurfaceReply>(TAB_LIMIT)
     let loads = std.sync.Channel.new<NavigationJob>(1u64)
     let pages = std.sync.Channel.new<NavigationReply>(1u64)
     let result = scope {
         let loader = fork { navigation_worker(loads, pages) }
-        let first = fork { crimson.host.image_worker(jobs, replies) }
-        let second = fork { crimson.host.image_worker(jobs, replies) }
-        let code = browser_loop(jobs, replies, loads, pages, start_url, max_frames, extension_dir, extension_key, profile)
+        let renderers = fork { renderer_workers(inboxes, replies) }
+        let code = browser_loop(inboxes, replies, loads, pages, start_url, max_frames, extension_dir, extension_key, profile)
         loads.close()
         pages.close()
         std.tasks.Task.cancel(move loader)
-        jobs.close()
+        for inbox in inboxes { inbox.close() }
         replies.close()
-        std.tasks.Task.cancel(move first)
-        std.tasks.Task.cancel(move second)
+        std.tasks.Task.join_ok(move renderers)
         code
     }
     loads.release()
     pages.release()
-    jobs.release()
+    release_renderers(move inboxes)
     replies.release()
     result
 }
 
 priv fn browser_loop(
-    jobs: std.sync.Channel<crimson.host.ImageJob>
-    replies: std.sync.Channel<crimson.host.ImageReply>
+    inboxes: Vec<std.sync.Channel<SurfaceJob>>
+    replies: std.sync.Channel<SurfaceReply>
     loads: std.sync.Channel<NavigationJob>
     pages: std.sync.Channel<NavigationReply>
     start_url: str
@@ -1803,16 +1939,12 @@ priv fn browser_loop(
     let fonts = load_system_fonts()
     let cache = crimson.net.ResourceCache.default()
     let jar = crimson.net.CookieJar.new()
-    let bookmarks = crimson.devtools.BookmarkBar.default()
-    let history_log = crimson.devtools.HistoryLog.new()
     let net_log = crimson.devtools.NetworkLog.new()
-    let perf = crimson.devtools.FramePerfStats.new()
 
     let init_chrome = ChromeVisibility { show_bookmarks: false, show_find: false, show_devtools: false }
     let (vp_w, vp_h) = viewport_size(INIT_W, INIT_H, init_chrome)
     let resolved_start = crimson.devtools.resolve_omnibox_input(start_url)
-    let init_loaded = load_url_into_page(resolved_start, mut fonts, mut cache, mut jar, mut net_log, vp_w, vp_h)
-    history_log.record(init_loaded.page.title, init_loaded.page.url)
+    let init_loaded = load_url_into_page(START_URL, mut fonts, mut cache, mut jar, mut net_log, vp_w, vp_h)
     let tabs: Vec<Tab> = []
     let displayed_url = displayed_address(init_loaded.page.url)
     tabs.push(make_tab(move init_loaded, displayed_url, "Ready"))
@@ -1827,57 +1959,19 @@ priv fn browser_loop(
         1.0
     }
 
-    let state = BrowserState {
-        wordmark: upload_mark(mut sh)
-        tab_mark: upload_icon(mut sh)
-        word: upload_word(mut sh)
-        tabs: move tabs
-        active_tab: 0u64
-        fonts: move fonts
-        cache: move cache
-        jar: move jar
-        fb: crimson.paint.Framebuffer.empty()
-        bookmarks: move bookmarks
-        history_log: move history_log
-        net_log: move net_log
-        perf
-        show_bookmarks: false
-        show_find: false
-        find_query: ""
-        find_matches: []
-        find_idx: 0u64
-        zoom: 1.0
-        show_devtools: false
-        devtools_tab: .Elements
-        dom_filter: ""
-        dom_scroll: 0u64
-        styles_scroll: 0u64
-        history_filter: ""
-        history_scroll: 0u64
-        console_input: ""
-        active_input: .UrlBar
-        pending_nav: .None
-        frame_dirty: true
-        win_w: INIT_W
-        win_h: INIT_H
-        vp_w
-        vp_h
-        dpi_scale: detected_dpi
-        vp_image: ui.ImageId.none()
-        use_external_tex: sh.has_cap(ui.CAP_EXTERNAL_TEX)
-        ext_slot: ui.ExternalSlot { raw: 1u32 }
-        compositor: crimson.gpu.FrameCompositor.new()
-        last_comp_stats: crimson.gpu.FrameCompositeStats {}
-        anim_start_ns: std.sys.Clock.now()
-        last_anim_tick_ns: 0u64
-    }
+    let state = window_state(move tabs, move fonts, move cache, move jar, move net_log, vp_w, vp_h, detected_dpi)
+    state.wordmark = upload_mark(mut sh)
+    state.tab_mark = upload_icon(mut sh)
+    state.word = upload_word(mut sh)
+    state.use_external_tex = sh.has_cap(ui.CAP_EXTERNAL_TEX)
+    state.history_log.record(state.tabs[0u64].page.title, state.tabs[0u64].page.url)
 
     if !hosts.is_empty() {
         show_extension(mut state, hosts[0u64].name(), hosts[0u64].action_title(), hosts[0u64].requested())
         let source = if hosts[0u64].signed() { "Signature verified" } else { "Unsigned local extension" }
         update_extension_status(mut state, true, false, "$source  |  Version ${hosts[0u64].version()}")
     }
-    refresh_images(mut state, jobs, replies)
+    if resolved_start != START_URL { queue_browser_navigation(mut state, resolved_start) }
     upload_page_frame(mut state, mut sh)
     let scene = ui.Scene.open<Msg>(128, INIT_W, INIT_H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -1887,7 +1981,8 @@ priv fn browser_loop(
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
             // Only input polling takes an outline fallback. Layout uses the host font below.
-            sh.poll_inputs_with(16u64, mut into, mut scene, mut state, ui.OutlineText {}, draw_browser, on_browser_msg)
+            let wait_ms = if state.tabs[state.active_tab].remote.busy { 4u64 } else { 16u64 }
+            sh.poll_inputs_with(wait_ms, mut into, mut scene, mut state, ui.OutlineText {}, draw_browser, on_browser_msg)
         }
         if !open { break }
 
@@ -1915,73 +2010,12 @@ priv fn browser_loop(
 
         if pump_navigation(mut state, loads, pages) { scene.invalidate() }
 
-        let script_tab = state.active_tab
-        if !state.tabs[script_tab].reader_mode && run_pending_scripts(
-            mut state.tabs[script_tab], mut state.cache, mut state.jar, mut state.net_log, state.fonts
-        ) {
-            reset_viewport_input(mut state)
-            state.frame_dirty = true
-            scene.invalidate()
-        }
-
-        // Drain queued JS host `fetch()` calls in active tab
-        let f_ti = state.active_tab
-        if state.tabs[f_ti].page.has_pending_fetches() {
-            if state.tabs[f_ti].script_policy is .Some(policy) {
-                if crimson.host.dispatch_fetches(mut state.tabs[f_ti].page, policy, mut state.jar, state.fonts) {
-                    let _ = state.tabs[f_ti].page.rerender_canvases(mut state.fonts)
-                    state.frame_dirty = true
-                    scene.invalidate()
-                }
-            }
-        }
-
-        // Advance live JS timers (`setTimeout`/`requestAnimationFrame`) in active tab
-        let cur_ti = state.active_tab
-        if state.tabs[cur_ti].page.js_session.pending_timer_count() > 0u64 {
-            let now_ms = std.sys.Clock.now() / 1000000u64
-            let ticked = if state.tabs[cur_ti].has_web_fonts && !state.tabs[cur_ti].reader_mode {
-                let wf = std.mem.replace(mut state.tabs[cur_ti].web_fonts, crimson.font.FontSet.empty())
-                let r = state.tabs[cur_ti].page.tick_js_timers(now_ms, wf)
-                state.tabs[cur_ti].web_fonts = move wf
-                r
-            } else {
-                state.tabs[cur_ti].page.tick_js_timers(now_ms, state.fonts)
-            }
-            if ticked {
-                state.frame_dirty = true
-            }
-        }
-
-        // Advance live 60 FPS CSS `@keyframes` animations ONLY when the active page has running animations
-        if state.tabs[cur_ti].page.has_active_animations {
-            let now_ns = std.sys.Clock.now()
-            if state.last_anim_tick_ns == 0u64 || now_ns >= state.last_anim_tick_ns + 16_000_000u64 {
-                let elapsed_ms = if now_ns >= state.anim_start_ns {
-                    ((now_ns - state.anim_start_ns) / 1_000_000u64).to_f64()
-                } else {
-                    0.0
-                }
-                let anim_changed = if state.tabs[cur_ti].has_web_fonts && !state.tabs[cur_ti].reader_mode {
-                    let wf = std.mem.replace(mut state.tabs[cur_ti].web_fonts, crimson.font.FontSet.empty())
-                    let r = state.tabs[cur_ti].page.tick_css_animations(elapsed_ms, wf)
-                    state.tabs[cur_ti].web_fonts = move wf
-                    r
-                } else {
-                    state.tabs[cur_ti].page.tick_css_animations(elapsed_ms, state.fonts)
-                }
-                state.last_anim_tick_ns = now_ns
-                if anim_changed {
-                    state.frame_dirty = true
-                }
-            }
-        }
+        if pump_renderers(mut state, inboxes, replies, mut sh) { scene.invalidate() }
 
         if !hosts.is_empty() && visit_extension(mut state, mut hosts[0u64], false) {
             scene.invalidate()
         }
-        refresh_images(mut state, jobs, replies)
-        if state.frame_dirty {
+        if state.tabs[state.active_tab].remote.id == 0u64 && state.frame_dirty {
             upload_page_frame(mut state, mut sh)
             scene.invalidate()
         }
@@ -1995,6 +2029,7 @@ priv fn browser_loop(
             }
         }
     }
+    sh.release_image(state.vp_image)
     sh.release_image(state.carbon)
     sh.release_image(state.word)
     sh.release_image(state.wordmark)
@@ -2005,7 +2040,12 @@ priv fn browser_loop(
 
 pub fn main() -> u8 {
     provide { ui.WindowHost, http.Client.Host } {
-        match move browser_launch(std.os.args()) {
+        let args = std.os.args()
+        if !args.is_empty() && args[0u64] == "--renderer-worker" {
+            provide { DocumentTransport } { return desktop_renderer() }
+        }
+        if args.len() == 1u64 && args[0u64] == "--renderer-check" { return desktop_worker_check() }
+        match move browser_launch(args) {
             .Ok(launch) => run_browser(launch.start_url, launch.max_frames, launch.folder, launch.key, launch.profile)
             .Err(reason) => {
                 std.sys.Stdio.eprintln("crimson-browser: $reason")

@@ -1,0 +1,105 @@
+/// Headless smoke test using the same executable, launcher and protocol as tabs.
+/// Only synthetic documents and a stub stylesheet are supplied to the child.
+namespace crimson.browser
+
+priv fn check_document(id: u64, html: str) -> SurfaceJob {
+    let packet = DesktopPacket {
+        kind: "open", url: "https://desktop.invalid/", status: 200u16, mime: "text/html"
+        size: html.len(), width: 400u32, height: 260u32
+    }
+    SurfaceJob { id, packet: move packet, bytes: std.bytes.of_str(html) }
+}
+
+priv fn check_resource() -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        if (try { headers.append("Content-Type", "text/css")? }).is_err() { return false }
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get), matcher: http.StubMatch.Exact { path: "/app.css" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move headers, body: std.bytes.of_str("body{background:#179547}") }
+        })
+        let job = check_document(1u64, "<link rel='stylesheet' href='/app.css'><body>Document</body>")
+        let .Ok(pipe) = move open_renderer(job.packet.url) else { return false }
+        let policy = crimson.net.SecurityContext.new(job.packet.url)
+        let budget = ResourceBudget {}
+        let jobs = std.sync.Channel.new<SurfaceJob>(1u64)
+        let r = exchange_surface(mut pipe, job, jobs, policy, mut budget)
+        jobs.close()
+        jobs.release()
+        std.sys.PipeChild.abort(move pipe)
+        std.sys.Stdio.eprintln("broker GETs=${http.ClientStubCtrl.request_count()} css_frame=${r.pixels.len()}")
+        http.ClientStubCtrl.request_count() == 1u64 && r.pixels.len() == 416000u64
+            && r.pixels[0u64] == 23u8 && r.pixels[1u64] == 149u8 && r.pixels[2u64] == 71u8
+    }
+}
+
+priv fn check_step(
+    inbox: std.sync.Channel<SurfaceJob>, replies: std.sync.Channel<SurfaceReply>, move job: SurfaceJob
+) -> SurfaceReply {
+    let id = job.id
+    if !inbox.try_send(move job).is_ok() { return failed_surface(id) }
+    if move replies.recv_timeout(20_000_000_000u64) is .Ok(r) && r.id == id { return move r }
+    failed_surface(id)
+}
+
+priv fn check_tabs(
+    inboxes: Vec<std.sync.Channel<SurfaceJob>>, replies: std.sync.Channel<SurfaceReply>
+) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let html = """
+        <title>before</title><body><form action="/send" method="post"><input id="field" name="v" value="A"></form>
+        <div style="height:1500px;background:red">Article</div><script>document.title="changed"</script></body>
+        """
+    let t0 = std.sys.Clock.now()
+    let first = check_step(inboxes[0u64], replies, check_document(1u64, html))
+    let load_us = (std.sys.Clock.now() - t0) / 1000u64
+    let other = check_step(inboxes[1u64], replies, check_document(2u64, "<title>Second</title><a href='/next'>Next</a>"))
+    std.sys.Stdio.eprintln("parent=${std.sys.Process.pid()} renderer=${first.packet.pid} sibling=${other.packet.pid} title=${first.packet.title} first=${first.pixels.len()} load_us=$load_us")
+    if first.packet.title != "changed" || first.pixels.len() != 416000u64 || other.packet.title != "Second" || other.packet.pid == first.packet.pid { return false }
+    let click = DesktopPacket { kind: "step", width: 400u32, height: 260u32, events: [
+        ViewEvent { kind: "down", x: 11.0, y: 14.0 }, ViewEvent { kind: "up", x: 11.0, y: 14.0 }
+    ] }
+    let link = check_step(inboxes[1u64], replies, SurfaceJob { id: 2u64, packet: move click })
+    let edit = DesktopPacket { kind: "step", width: 480u32, height: 260u32, events: [
+        ViewEvent { kind: "tab" }, ViewEvent { kind: "erase" }, ViewEvent { kind: "type", text: "Blood" }
+        ViewEvent { kind: "eval", text: "document.title=document.getElementById('field').value" }
+        ViewEvent { kind: "enter" }
+    ] }
+    let typed = check_step(inboxes[0u64], replies, SurfaceJob { id: 1u64, packet: move edit })
+    std.sys.Stdio.eprintln("click=${link.packet.url} resize=${typed.pixels.len()} field=${typed.packet.title} form=${typed.packet.text}")
+    if link.packet.url != "https://desktop.invalid/next" || typed.packet.title != "Blood" || typed.pixels.len() != 499200u64
+        || typed.packet.method != "POST" || typed.packet.text != "v=Blood" || typed.packet.pid != first.packet.pid { return false }
+    for kind in ["reader", "reader", "scroll", "idle"] {
+        let step = DesktopPacket { kind: "step", width: 480u32, height: 260u32 }
+        if kind != "idle" { step.events.push(ViewEvent { kind: kind.clone(), y: 165.0 }) }
+        let r = check_step(inboxes[0u64], replies, SurfaceJob { id: 1u64, packet: move step })
+        if r.packet.pid != first.packet.pid || r.pixels.len() != (if kind == "idle" { 0u64 } else { 499200u64 }) { return false }
+    }
+    let retained = DesktopPacket { kind: "step", width: 480u32, height: 260u32, retained: true, events: [ViewEvent { kind: "scroll", y: 16.0 }] }
+    let patch = check_step(inboxes[0u64], replies, SurfaceJob { id: 1u64, packet: move retained })
+    if !patch.packet.retained || patch.pixels.len() >= 499200u64 { return false }
+    std.sys.Stdio.eprintln("scroll_bytes=${patch.pixels.len()} full_bytes=499200")
+    // A malformed document is rejected. The next load gets a fresh process.
+    let bad = check_document(3u64, "<p>short</p>")
+    bad.packet.size += 1u64
+    let failed = check_step(inboxes[0u64], replies, move bad)
+    let retry = check_step(inboxes[0u64], replies, check_document(4u64, "<title>Recovered</title>"))
+    std.sys.Stdio.eprintln("reader=ok scroll=ok idle=0 rejected=${failed.packet.kind} retry=${retry.packet.title}")
+    failed.packet.kind == "failed" && retry.packet.title == "Recovered" && retry.packet.pid != first.packet.pid
+}
+
+priv fn desktop_worker_check() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, http.Client, std.tasks.Tasks } {
+    if !check_resource() { return 1u8 }
+    let inboxes = renderer_inboxes()
+    let replies = std.sync.Channel.new<SurfaceReply>(TAB_LIMIT)
+    let ok = scope {
+        let workers = fork { renderer_workers(inboxes, replies) }
+        let passed = check_tabs(inboxes, replies)
+        for inbox in inboxes { inbox.close() }
+        replies.close()
+        std.tasks.Task.join_ok(move workers)
+        passed
+    }
+    release_renderers(move inboxes)
+    replies.release()
+    if ok { 0u8 } else { 1u8 }
+}

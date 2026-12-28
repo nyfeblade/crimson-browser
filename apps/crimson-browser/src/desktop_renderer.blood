@@ -1,0 +1,155 @@
+/// The document side of the native window. No window, clipboard, extension
+/// host or browser profile is opened here.
+namespace crimson.browser
+
+priv fn handle_view_event(mut s: BrowserState, move ev: ViewEvent) {
+    let msg = match ev.kind {
+        "down" => Msg.ViewportPress { x: ev.x, y: ev.y }
+        "up" => Msg.ViewportRelease { x: ev.x, y: ev.y }
+        "hover" => Msg.ViewportHover { x: ev.x, y: ev.y }
+        "cancel" => Msg.ViewportCancel
+        "scroll" => Msg.ScrollPage { dy: ev.y }
+        "type" => Msg.ViewportText { text: move ev.text }
+        "erase" => Msg.ViewportBackspace
+        "tab" => Msg.ViewportTab
+        "enter" => {
+            if s.tabs[0u64].page.doc.focused_node.is_none() { return }
+            s.active_input = .PageControl
+            Msg.EnterPressed
+        }
+        "eval" => {
+            s.console_input = move ev.text
+            Msg.ConsoleEval
+        }
+        "copy" => Msg.ViewportCopy
+        "paste" => {
+            let _ = insert_viewport_text(mut s, ev.text)
+            return
+        }
+        "find" => {
+            s.show_find = true
+            Msg.FindEdited { text: move ev.text }
+        }
+        "next" => Msg.FindNext
+        "previous" => Msg.FindPrev
+        "reader" => Msg.ToggleReaderMode
+        _ => return
+    }
+    let _ = on_browser_msg(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn surface_dimensions(view: DesktopPacket) -> (u32, u32) {
+    let (w, h) = css_viewport_size(view.width.to_f32(), view.height.to_f32(), view.zoom)
+    let scale = crimson.core.max_f32(1.0, view.scale * view.zoom)
+    ((w.to_u32().to_f32() * scale + 0.5).to_u32(), (h.to_u32().to_f32() * scale + 0.5).to_u32())
+}
+
+priv fn valid_view(view: DesktopPacket) -> bool {
+    if view.width == 0u32 || view.height == 0u32 || view.width > 16384u32 || view.height > 16384u32 { return false }
+    if !(view.scale >= 1.0 && view.scale <= 3.0 && view.zoom >= ZOOM_MIN && view.zoom <= ZOOM_MAX) { return false }
+    let (w, h) = surface_dimensions(view)
+    crimson.ipc.checked_framebuffer_bytes(w, h, 0u32, PIXEL_LIMIT) is .Valid { .. }
+}
+
+priv fn renderer_frame(mut s: BrowserState, move request: DesktopPacket) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, http.Client, std.sys.Clock } {
+    let resize = request.width.to_f32() != s.vp_w || request.height.to_f32() != s.vp_h
+        || request.zoom != s.zoom || request.scale != s.dpi_scale || request.bgra != s.use_external_tex
+    s.vp_w = request.width.to_f32()
+    s.vp_h = request.height.to_f32()
+    s.zoom = request.zoom
+    s.dpi_scale = request.scale
+    s.use_external_tex = request.bgra
+    if resize { resize_document(mut s) }
+    for event in move request.events { handle_view_event(mut s, move event) }
+    advance_page(mut s)
+    // Send the initial text and controls before waiting for image requests.
+    let initial = request.kind == "open"
+    if !initial && s.tabs[0u64].script_policy is .Some(policy) && !s.tabs[0u64].reader_mode {
+        let faces = if s.tabs[0u64].has_web_fonts { s.tabs[0u64].web_fonts } else { s.fonts }
+        if crimson.host.dispatch_images(mut s.tabs[0u64].page, policy, mut s.cache, mut s.jar, mut s.net_log, 2u64, faces) {
+            s.frame_dirty = true
+        }
+    }
+    let page = s.tabs[0u64].page
+    let reply = DesktopPacket {
+        kind: "frame", pid: std.sys.Process.pid(), title: short_label(page.title, 512u64)
+        matches: s.find_matches.len(), current: s.find_idx, reader: s.tabs[0u64].reader_mode
+        link: if s.tabs[0u64].hover_url.is_empty() { "" } else { short_label(s.tabs[0u64].hover_url, 1024u64) }
+        input: page.can_insert_text(), bgra: request.bgra
+        again: initial || page.has_active_animations || page.js_session.pending_timer_count() > 0u64 || page.has_context_timers()
+            || page.has_pending_images() || page.has_pending_fetches()
+    }
+    for line in s.tabs[0u64].console.format_lines() {
+        if reply.logs.len() == 32u64 { break }
+        reply.logs.push(short_label(line, 1024u64))
+    }
+    s.tabs[0u64].console.clear()
+    if s.pending_nav is .Some(url) {
+        reply.url = url.clone()
+        reply.method = if s.pending_request is .Some(r) && r.purpose is .Form { "GET" } else { "link" }
+    } else if s.pending_post is .Some(post) {
+        reply.url = post.url.clone()
+        reply.method = post.method.clone()
+        reply.mime = post.content_type.clone()
+        reply.text = post.body.clone()
+    } else if s.clipboard_request is .Some(.Copy { text }) {
+        reply.text = text.clone()
+    }
+    s.clipboard_request = .None
+    discard_page_request(mut s)
+    if !s.frame_dirty && !request.again { return child_output(reply) }
+    raster_page(mut s)
+    reply.paint_us = s.perf.last_us
+    reply.width = s.fb.width
+    reply.height = s.fb.height
+    reply.content_height = s.tabs[0u64].page.layout.content_height
+    reply.scroll = s.tabs[0u64].page.scroll_y
+    reply.size = s.fb.rgba.len()
+    let damage = s.last_comp_stats
+    let start = 0u64
+    if request.retained && !request.again && !resize && !damage.full_repaint && !damage.dirty_rect_empty
+        && damage.dirty_px_h > 0u32 && damage.dirty_px_h < s.fb.height {
+        let stride = s.fb.width.to_u64() * 4u64
+        reply.retained = true
+        reply.row = damage.dirty_px_y
+        reply.rows = damage.dirty_px_h
+        reply.shift = damage.scroll_pixels
+        reply.size = stride * reply.rows.to_u64()
+        start = stride * reply.row.to_u64()
+    }
+    if !valid_frame(reply) || !child_output(reply) { return false }
+    let ok = (try { std.sys.Stdio.write_out_no_sigpipe(s.fb.rgba.view_of()[start..start + reply.size])? }).is_ok()
+    s.frame_dirty = false
+    ok
+}
+
+priv fn desktop_renderer() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, http.Client, std.sys.Clock } {
+    let fonts = load_system_fonts()
+    provide { std.sys.MemFs } { return render_document(move fonts) }
+}
+
+priv fn render_document(move fonts: crimson.font.FontSet) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, http.Client, std.sys.Clock } {
+    let .Some(open) = move child_input() else { return 2u8 }
+    if open.kind != "open" || !valid_view(open) || open.size > RESOURCE_LIMIT { return 2u8 }
+    let body = std.bytes.Bytes.with_capacity(open.size)
+    if !child_read(mut body, open.size) { return 2u8 }
+    let cache = crimson.net.ResourceCache.default()
+    let jar = crimson.net.CookieJar.new()
+    let log = crimson.devtools.NetworkLog.new()
+    let resp = crimson.net.FetchResponse {
+        url: open.url.clone(), status: open.status, content_type: open.mime.clone()
+        csp_header: open.policy.clone(), error: .None, body: std.bytes.Bytes.into_vec(move body)
+    }
+    let (w, h) = css_viewport_size(open.width.to_f32(), open.height.to_f32(), open.zoom)
+    let loaded = load_response_into_page(open.url, move resp, mut fonts, mut cache, mut jar, mut log, w, h)
+    let tab = make_tab(move loaded, open.url, "Ready")
+    let s = window_state([move tab], move fonts, move cache, move jar, move log, open.width.to_f32(), open.height.to_f32(), open.scale)
+    s.use_external_tex = open.bgra
+    s.zoom = open.zoom
+    if !renderer_frame(mut s, move open) { return 1u8 }
+    loop {
+        let .Some(next) = move child_input() else { return 0u8 }
+        if next.kind != "step" || next.size != 0u64 || !valid_view(next) { return 2u8 }
+        if !renderer_frame(mut s, move next) { return 1u8 }
+    }
+}

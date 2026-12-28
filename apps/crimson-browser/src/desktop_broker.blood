@@ -1,0 +1,147 @@
+/// The broker owns the process, network policy and document lifetime.
+/// A step may only be delivered to the pipe that accepted its open.
+namespace crimson.browser
+
+priv struct SurfaceJob {
+    id: u64
+    packet: DesktopPacket
+    bytes: Vec<u8> = []
+}
+
+priv struct SurfaceReply {
+    id: u64
+    packet: DesktopPacket
+    pixels: Vec<u8> = []
+}
+
+@derive(Copy)
+priv struct ResourceBudget {
+    bytes: u64 = 134_217_728u64
+    requests: u64 = 256u64
+}
+
+priv fn failed_surface(id: u64) -> SurfaceReply {
+    SurfaceReply { id, packet: DesktopPacket { kind: "failed" } }
+}
+
+priv fn open_renderer(url: str) -> Result<std.sys.PipeChild, str> needs { std.sys.Process } {
+    let .Ok(path) = try { std.sys.Process.self_path()? } else { return .Err("Missing renderer executable") }
+    let os = if std.os.target_os() == 1u8 {
+        crimson.sandbox.TargetOs.MacOs
+    } else if std.os.target_os() == 2u8 {
+        crimson.sandbox.TargetOs.Windows
+    } else { crimson.sandbox.TargetOs.LinuxX86_64 }
+    let origin = if crimson.core.Url.parse(url) is .Some(u) && u.is_http() { u.origin() } else { "null" }
+    let spec = crimson.sandbox.build_sandbox_spawn_spec(os, .Renderer, path, origin)
+    let .Ok(cmd) = move crimson.net.command_from_spawn_spec(spec) else { return .Err("Invalid renderer command") }
+    let spawned = try { std.sys.spawn_stdin(cmd)? }
+    match move spawned {
+        .Ok(child) => .Ok(move child)
+        .Err(_) => .Err("Renderer unavailable")
+    }
+}
+
+priv fn exchange_surface(
+    mut pipe: std.sys.PipeChild, job: SurfaceJob, jobs: std.sync.Channel<SurfaceJob>
+    policy: crimson.net.SecurityContext, mut budget: ResourceBudget
+) -> SurfaceReply needs { std.sys.Process, std.sys.Clock, http.Client } {
+    if !valid_view(job.packet) || !send_packet(mut pipe, job.packet, job.bytes.view_of()) {
+        return failed_surface(job.id)
+    }
+    let (w, h) = surface_dimensions(job.packet)
+    let start = std.sys.Clock.now()
+    loop {
+        // While one request is in flight the window can only enqueue a
+        // stop or replacement here. Do not start more network calls for it.
+        if jobs.is_closed() || jobs.len() > 0u64 || std.sys.Clock.now() - start > 60_000_000_000u64 {
+            return failed_surface(job.id)
+        }
+        let bytes = std.bytes.Bytes.new()
+        let .Some(reply) = move read_packet(mut pipe, mut bytes) else { return failed_surface(job.id) }
+        if reply.kind == "get" {
+            if reply.size != 0u64 || !bytes.is_empty() || budget.requests == 0u64 { return failed_surface(job.id) }
+            budget.requests -= 1u64
+            if !serve_resource(mut pipe, reply.url, policy, mut budget.bytes) { return failed_surface(job.id) }
+            continue
+        }
+        if (reply.retained && (!job.packet.retained || job.packet.again || job.packet.kind != "step"))
+            || !valid_frame(reply) || reply.bgra != job.packet.bgra || reply.pid == 0u32 || reply.pid == std.sys.Process.pid()
+            || (reply.size == 0u64 && (job.packet.kind == "open" || job.packet.again))
+            || (reply.size != 0u64 && (reply.width != w || reply.height != h))
+            || !read_pipe(mut pipe, mut bytes, reply.size) || bytes.len() != reply.size {
+            return failed_surface(job.id)
+        }
+        return SurfaceReply { id: job.id, packet: move reply, pixels: std.bytes.Bytes.into_vec(move bytes) }
+    }
+}
+
+priv fn run_document(
+    mut pipe: std.sys.PipeChild, move first: SurfaceJob
+    jobs: std.sync.Channel<SurfaceJob>, replies: std.sync.Channel<SurfaceReply>
+) -> Option<SurfaceJob> needs { std.sys.Process, std.sys.Clock, http.Client } {
+    let id = first.id
+    let policy = crimson.net.SecurityContext.for_child(first.packet.url, first.packet.policy)
+    let budget = ResourceBudget {}
+    let request = move first
+    loop {
+        let response = exchange_surface(mut pipe, request, jobs, policy, mut budget)
+        let failed = response.packet.kind != "frame"
+        if !replies.send(move response).is_ok() || failed { return .None }
+        let next = jobs.recv() catch { std.sync.ChannelClosed {} => return .None }
+        if next.id != id || next.packet.kind != "step" { return .Some(move next) }
+        request = move next
+    }
+}
+
+priv fn renderer_worker(
+    jobs: std.sync.Channel<SurfaceJob>, replies: std.sync.Channel<SurfaceReply>
+) needs { std.sys.Process, std.sys.Clock, http.Client } {
+    let pending: Option<SurfaceJob> = .None
+    loop {
+        let job = if move std.mem.replace(mut pending, .None) is .Some(next) { move next }
+            else { jobs.recv() catch { std.sync.ChannelClosed {} => break } }
+        if jobs.is_closed() { break }
+        if job.packet.kind == "stop" { continue }
+        if job.packet.kind == "open" && move open_renderer(job.packet.url) is .Ok(pipe) {
+            pending = run_document(mut pipe, move job, jobs, replies)
+            std.sys.PipeChild.abort(move pipe)
+        } else if !replies.send(failed_surface(job.id)).is_ok() { break }
+    }
+}
+
+// Each tab has one inbox. Blocking pipe or network I/O on one document
+// must never prevent another tab from delivering input or a new frame.
+priv const TAB_LIMIT: u64 = 8u64
+
+priv fn renderer_inboxes() -> Vec<std.sync.Channel<SurfaceJob>> {
+    let jobs: Vec<std.sync.Channel<SurfaceJob>> = []
+    for _ in 0..TAB_LIMIT { jobs.push(std.sync.Channel.new<SurfaceJob>(2u64)) }
+    move jobs
+}
+
+priv fn renderer_workers(
+    inboxes: Vec<std.sync.Channel<SurfaceJob>>, replies: std.sync.Channel<SurfaceReply>
+) needs { std.sys.Process, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let _ = scope {
+        let lane0 = fork { renderer_worker(inboxes[0u64], replies) }
+        let lane1 = fork { renderer_worker(inboxes[1u64], replies) }
+        let lane2 = fork { renderer_worker(inboxes[2u64], replies) }
+        let lane3 = fork { renderer_worker(inboxes[3u64], replies) }
+        let lane4 = fork { renderer_worker(inboxes[4u64], replies) }
+        let lane5 = fork { renderer_worker(inboxes[5u64], replies) }
+        let lane6 = fork { renderer_worker(inboxes[6u64], replies) }
+        let lane7 = fork { renderer_worker(inboxes[7u64], replies) }
+        std.tasks.Task.join_ok(move lane0)
+        std.tasks.Task.join_ok(move lane1)
+        std.tasks.Task.join_ok(move lane2)
+        std.tasks.Task.join_ok(move lane3)
+        std.tasks.Task.join_ok(move lane4)
+        std.tasks.Task.join_ok(move lane5)
+        std.tasks.Task.join_ok(move lane6)
+        std.tasks.Task.join_ok(move lane7)
+    }
+}
+
+priv fn release_renderers(move inboxes: Vec<std.sync.Channel<SurfaceJob>>) {
+    for job in move inboxes { std.sync.Channel.release(move job) }
+}

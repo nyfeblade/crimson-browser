@@ -1,0 +1,162 @@
+/// One dedicated pipe per document. Length-prefixed control messages are
+/// separate from the byte stream so a frame never becomes JSON or base64.
+namespace crimson.browser
+
+priv const CONTROL_LIMIT: u64 = 256u64 * 1024u64
+priv const RESOURCE_LIMIT: u64 = 16u64 * 1024u64 * 1024u64
+priv const PIXEL_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(std.Json)
+priv struct WireHeader {
+    name: str
+    value: str
+}
+
+@derive(std.Json)
+priv struct ViewEvent {
+    kind: str
+    x: f32 = 0.0
+    y: f32 = 0.0
+    text: str = ""
+}
+
+@derive(std.Json)
+priv struct DesktopPacket {
+    kind: str
+    size: u64 = 0u64
+    url: str = ""
+    mime: str = ""
+    policy: str = ""
+    pid: u32 = 0u32
+    paint_us: u64 = 0u64
+    matches: u64 = 0u64
+    current: u64 = 0u64
+    reader: bool = false
+    status: u16 = 0u16
+    title: str = ""
+    link: str = ""
+    text: str = ""
+    method: str = ""
+    width: u32 = 0u32
+    height: u32 = 0u32
+    scale: f32 = 1.0
+    zoom: f32 = 1.0
+    bgra: bool = false
+    again: bool = false
+    retained: bool = false
+    row: u32 = 0u32
+    rows: u32 = 0u32
+    shift: i64 = 0i64
+    content_height: f32 = 0.0
+    scroll: f32 = 0.0
+    input: bool = false
+    events: Vec<ViewEvent> = []
+    logs: Vec<str> = []
+    headers: Vec<WireHeader> = []
+}
+
+priv fn desktop_header(packet: DesktopPacket) -> std.bytes.Bytes {
+    let json = std.json.encode(packet)
+    let data = std.bytes.Bytes.new()
+    if json.len() > CONTROL_LIMIT { return move data }
+    for i in 0u64..4u64 {
+        data.push_byte(((json.len() >> (8u64 * i)) & 255u64).to_u8())
+    }
+    data.push_str(json)
+    move data
+}
+
+priv fn header_size(bytes: std.bytes.Bytes) -> u64 {
+    if bytes.len() < 4u64 { return 0u64 }
+    let size = 0u64
+    for i in 0u64..4u64 { size |= bytes.byte(i).to_u64() << (8u64 * i) }
+    if size > CONTROL_LIMIT { 0u64 } else { size }
+}
+
+priv fn decode_desktop(bytes: std.bytes.Bytes, length: u64) -> Option<DesktopPacket> {
+    if length == 0u64 || length > CONTROL_LIMIT || bytes.len() < length + 4u64 { return .None }
+    let decoded = try { std.json.decode_bytes<DesktopPacket>(bytes.view_of()[4u64..4u64 + length])? }
+    if move decoded is .Ok(packet) { return .Some(move packet) }
+    .None
+}
+
+priv fn child_output(packet: DesktopPacket) -> bool needs { std.sys.Stdio } {
+    let data = desktop_header(packet)
+    !data.is_empty() && (try { std.sys.Stdio.write_out_no_sigpipe(data.view_of())? }).is_ok()
+}
+
+priv fn child_read(mut bytes: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Stdio } {
+    if count > RESOURCE_LIMIT { return false }
+    while bytes.len() < count {
+        let read = try { std.sys.Stdio.read_in_max(mut bytes, count - bytes.len())? }
+        let .Ok(n) = read else { return false }
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+priv fn child_input() -> Option<DesktopPacket> needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    if !child_read(mut bytes, 4u64) { return .None }
+    let size = header_size(bytes)
+    if size == 0u64 || !child_read(mut bytes, size + 4u64) { return .None }
+    decode_desktop(bytes, size)
+}
+
+priv fn send_packet(mut pipe: std.sys.PipeChild, packet: DesktopPacket, payload: [u8]) -> bool needs { std.sys.Process } {
+    if payload.len != packet.size || payload.len > RESOURCE_LIMIT { return false }
+    let head = desktop_header(packet)
+    if head.is_empty() || (try { pipe.write_all(head.view_of())? }).is_err() { return false }
+    payload.len == 0u64 || (try { pipe.write_all(payload)? }).is_ok()
+}
+
+priv fn read_pipe(mut pipe: std.sys.PipeChild, mut bytes: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if count > PIXEL_LIMIT { return false }
+    if bytes.len() < count { bytes.reserve(count - bytes.len()) }
+    let start = std.sys.Clock.now()
+    while bytes.len() < count {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= 15_000_000_000u64 { return false }
+        let read = try { pipe.read_within(mut bytes, 15_000_000_000u64 - elapsed)? }
+        let .Ok(n) = read else { return false }
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+priv fn read_packet(mut pipe: std.sys.PipeChild, mut bytes: std.bytes.Bytes) -> Option<DesktopPacket> needs { std.sys.Process, std.sys.Clock } {
+    if !read_pipe(mut pipe, mut bytes, 4u64) { return .None }
+    let size = header_size(bytes)
+    if size == 0u64 || !read_pipe(mut pipe, mut bytes, size + 4u64) { return .None }
+    let packet = decode_desktop(bytes, size)
+    bytes.consume(size + 4u64)
+    move packet
+}
+
+priv fn valid_frame(packet: DesktopPacket) -> bool {
+    if packet.kind != "frame" { return false }
+    if !std.f32.is_finite(packet.scroll) || !std.f32.is_finite(packet.content_height) { return false }
+    if packet.size == 0u64 { return packet.width == 0u32 && packet.height == 0u32 && !packet.retained }
+    let .Valid { byte_len, .. } = crimson.ipc.checked_framebuffer_bytes(packet.width, packet.height, 0u32, PIXEL_LIMIT) else { return false }
+    if !packet.retained { return packet.size == byte_len && packet.shift == 0i64 && packet.row == 0u32 && packet.rows == 0u32 }
+    if packet.rows == 0u32 || packet.row >= packet.height || packet.rows > packet.height - packet.row { return false }
+    let height = packet.height.to_i64()
+    if packet.shift <= -height || packet.shift >= height { return false }
+    // The patch must contain every row exposed by the shift.
+    if packet.shift > 0 && (packet.row + packet.rows != packet.height || packet.rows.to_i64() < packet.shift) { return false }
+    if packet.shift < 0 && (packet.row != 0u32 || packet.rows.to_i64() < -packet.shift) { return false }
+    packet.size == packet.width.to_u64() * 4u64 * packet.rows.to_u64()
+}
+
+priv fn install_pixels(mut fb: crimson.paint.Framebuffer, p: DesktopPacket, move pixels: Vec<u8>) -> bool {
+    if !valid_frame(p) || p.size == 0u64 || p.size != pixels.len() { return false }
+    if !p.retained {
+        fb = crimson.paint.Framebuffer { width: p.width, height: p.height, rgba: move pixels, bgra_order: p.bgra }
+        return true
+    }
+    let stride = p.width.to_u64() * 4u64
+    if fb.width != p.width || fb.height != p.height || fb.bgra_order != p.bgra || fb.rgba.len() != stride * p.height.to_u64() { return false }
+    fb.scroll_shift_y(p.shift)
+    fb.rgba.copy_from_slice(p.row.to_u64() * stride, pixels.view_of(), 0u64, p.size)
+    true
+}

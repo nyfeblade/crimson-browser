@@ -1,0 +1,84 @@
+/// A renderer has no socket authority. Only the broker opens a connection.
+/// Every hop is checked independently. Renderer requests never carry the
+/// desktop cookie jar, authorization, an arbitrary method, or a local path.
+namespace crimson.browser
+
+priv fn broker_error() -> http.ClientError {
+    .Request { method: .Get, url: "", kind: .Transport { detail: "Desktop resource unavailable" } }
+}
+
+priv layer DocumentTransport: http.Client needs { std.sys.Stdio } {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        if !(req.method is .Get) || req.url.len() > 8192u64 { fail broker_error() }
+        if !child_output(DesktopPacket { kind: "get", url: req.url.clone() }) { fail broker_error() }
+        let .Some(r) = move child_input() else { fail broker_error() }
+        if r.kind != "resource" || r.status == 0u16 || r.size > RESOURCE_LIMIT { fail broker_error() }
+        let headers = http.ClientHeaders.new()
+        for row in r.headers {
+            if (try { headers.append(row.name, row.value)? }).is_err() { fail broker_error() }
+        }
+        http.OpenedResponse.new(r.status, move headers, http.BodyHandle.mint(cap, r.size.to_u32(), 1u32))
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let .Some((left, _)) = http.BodyHandle.parts(cap, handle) else { fail broker_error() }
+        let n = if left.to_u64() > max_bytes { max_bytes } else { left.to_u64() }
+        let data = std.bytes.Bytes.with_capacity(n)
+        if !child_read(mut data, n) { fail broker_error() }
+        let remaining = left - n.to_u32()
+        let old = std.mem.replace(mut handle, http.BodyHandle.mint(cap, remaining, 1u32))
+        let _ = http.BodyHandle.unpack(cap, move old)
+        http.ClientBodyChunk { data: std.bytes.Bytes.into_vec(move data), done: remaining == 0u32 }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let .Some((left, _)) = http.BodyHandle.unpack(cap, move handle) else { fail broker_error() }
+        if left > 0u32 {
+            let discard = std.bytes.Bytes.new()
+            if !child_read(mut discard, left.to_u64()) { fail broker_error() }
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for _ in reqs { out.push(.Err(broker_error())) }
+        move out
+    }
+}
+
+priv fn resource_destination(policy: crimson.net.SecurityContext, url: str) -> bool {
+    if url.len() > 8192u64 || direct_address(url).is_none() || crimson.net.is_private_target(url) { return false }
+    if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    if policy.page_url.starts_with("https://") && url.starts_with("http://") { return false }
+    for purpose in [crimson.net.ResourcePurpose.Stylesheet, .Image, .Font, .Script, .Connect] {
+        if policy.prepare_resource(url, purpose) is .Ok(safe) && safe == url { return true }
+    }
+    false
+}
+
+priv fn serve_resource(
+    mut pipe: std.sys.PipeChild, url: str, policy: crimson.net.SecurityContext, mut budget: u64
+) -> bool needs { std.sys.Process, http.Client } {
+    if budget > 0u64 && resource_destination(policy, url) {
+        let cap = if budget < RESOURCE_LIMIT { budget } else { RESOURCE_LIMIT }
+        let request = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { total_ms: 12000u64 })
+            .with_max_response_bytes(cap)
+        let response = try { http.Client.execute(request)? }
+        if move response is .Ok(r) {
+            let meta = DesktopPacket { kind: "resource", status: r.status, size: r.body.len() }
+            for pair in r.headers.entries() {
+                let name = crimson.core.ascii_lower(pair.name)
+                if name != "set-cookie" && name != "set-cookie2" {
+                    meta.headers.push(WireHeader { name, value: std.text.from_utf8_slice(pair.value.view_of()) ?? "" })
+                }
+            }
+            if r.body.len() > budget { return false }
+            budget -= r.body.len()
+            return send_packet(mut pipe, meta, r.body.view_of())
+        }
+    }
+    send_packet(mut pipe, DesktopPacket { kind: "resource" }, [])
+}

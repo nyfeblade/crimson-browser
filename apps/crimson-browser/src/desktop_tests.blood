@@ -1,0 +1,126 @@
+namespace crimson.browser
+
+test "desktop stages network data without installing web markup or executing script in the window" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let url = "https://example.org/page"
+        let html = "<title>External</title><script>document.title='Ran'</script><img src='/image'><input>"
+        let headers = http.ClientHeaders.new()
+        let _ = try { headers.append("Content-Type", "text/html")? }
+        let _ = try { headers.append("Content-Security-Policy", "form-action 'none'")? }
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get), matcher: http.StubMatch.Exact { path: "/page" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move headers, body: std.bytes.of_str(html) }
+        })
+        let s = selection_fixture("Old")
+        let jobs = std.sync.Channel.new<NavigationJob>(1u64)
+        let pages = std.sync.Channel.new<NavigationReply>(1u64)
+        queue_browser_navigation(mut s, url)
+        assert pump_navigation(mut s, jobs, pages)
+        if move jobs.try_recv() is .Ok(job) {
+            assert pages.try_send(load_navigation(move job, mut s.fonts)).is_ok()
+        }
+        assert pump_navigation(mut s, jobs, pages)
+        jobs.close()
+        pages.close()
+        jobs.release()
+        pages.release()
+        assert s.tabs[0u64].page.url == url && s.tabs[0u64].page.title == "Loading…"
+        assert s.tabs[0u64].page.doc.find_first_tag("script").is_none()
+        assert s.tabs[0u64].page.doc.find_first_tag("input").is_none()
+        assert s.tabs[0u64].csp_active && s.tabs[0u64].remote.id != 0u64
+        assert s.tabs[0u64].remote.start is .Some(r) && r.body_text() == html
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let inboxes = renderer_inboxes()
+        schedule_surface(mut s, inboxes)
+        assert s.tabs[0u64].remote.busy && s.tabs[0u64].remote.start.is_none()
+        assert inboxes[0u64].try_recv() is .Ok(open) && open.packet.kind == "open" && open.bytes.len() == html.len()
+        viewport_send(mut s, .NewTab)
+        viewport_send(mut s, .CloseTab { idx: 0u64 })
+        schedule_surface(mut s, inboxes)
+        assert inboxes[0u64].try_recv() is .Ok(stop) && stop.packet.kind == "stop"
+        for inbox in inboxes { inbox.close() }
+        release_renderers(move inboxes)
+    }
+}
+
+test "desktop drops stale frames, navigation and clipboard actions after switching or closing a tab" {
+    let s = selection_fixture("<p>Original</p>")
+    s.tabs[0u64].remote = RemoteView { id: 3u64, busy: true, activate: true, copy: true }
+    viewport_send(mut s, .NewTab)
+    let p = DesktopPacket { kind: "frame", title: "Hidden", method: "link", url: "https://example.org/next", text: "Unwanted" }
+    assert !accept_surface(mut s, SurfaceReply { id: 3u64, packet: move p })
+    assert s.tabs[0u64].page.title == "Hidden" && is_start(s.tabs[1u64])
+    assert s.clipboard_request.is_none() && s.pending_nav.is_none() && s.pending_post.is_none()
+    viewport_send(mut s, .CloseTab { idx: 0u64 })
+    assert !accept_surface(mut s, failed_surface(3u64))
+    assert is_start(s.tabs[0u64]) && !s.tabs[0u64].remote.failed
+}
+
+test "desktop broker denies local addresses and never trusts unsolicited renderer commands" {
+    let ctx = crimson.net.SecurityContext.new("https://example.org/")
+    assert resource_destination(ctx, "https://example.org/style.css")
+    for dest in ["file:///tmp/private", "data:text/html,page", "https://127.0.0.1/", "https://[::1]/",
+        "http://example.org/", "https://name:pass@example.org/", "https://example.org/\r\nx:y"] {
+        assert !resource_destination(ctx, dest)
+    }
+    let s = selection_fixture("Original")
+    for url in ["https://example.org/next", "file:///tmp/secret", "https://localhost/"] {
+        s.tabs[0u64].remote = RemoteView { id: 9u64, busy: true, ready: true, activate: !url.contains("example.org") }
+        let request = DesktopPacket { kind: "frame", url: url.clone(), method: "link", text: "Unwanted" }
+        assert !accept_surface(mut s, SurfaceReply { id: 9u64, packet: move request })
+        assert s.pending_nav.is_none() && s.clipboard_request.is_none()
+    }
+}
+
+test "desktop recovers from a failed renderer without giving the error document web permissions" {
+    let s = selection_fixture("<title>Original</title>")
+    s.tabs[0u64].remote = RemoteView { id: 4u64, busy: true }
+    s.tabs[0u64].script_policy = .Some(crimson.net.SecurityContext.new("https://example.org/"))
+    assert !accept_surface(mut s, failed_surface(4u64))
+    assert s.tabs[0u64].remote.failed && s.tabs[0u64].script_policy.is_none()
+    assert s.tabs[0u64].page.url == "about:neterror" && s.frame_dirty
+    viewport_send(mut s, .Reload)
+    assert s.pending_nav == .Some("https://example.org/")
+    viewport_send(mut s, .NewTab)
+    assert s.active_tab == 1u64 && is_start(s.tabs[1u64])
+}
+
+test "desktop frame bounds and row deltas are checked before any backing pixels change" {
+    let fb = crimson.paint.Framebuffer.empty()
+    let full = DesktopPacket { kind: "frame", width: 1u32, height: 3u32, size: 12u64 }
+    assert install_pixels(mut fb, full, [1u8,1,1,1,2,2,2,2,3,3,3,3])
+    let part = DesktopPacket { kind: "frame", width: 1u32, height: 3u32, size: 4u64, retained: true, row: 2u32, rows: 1u32, shift: 1i64 }
+    assert install_pixels(mut fb, part, [4u8,4,4,4])
+    assert fb.rgba[0u64] == 2u8 && fb.rgba[4u64] == 3u8 && fb.rgba[8u64] == 4u8
+    part.row = 0u32
+    assert !install_pixels(mut fb, part, [1u8,1,1,1])
+    part.shift = -1i64
+    assert install_pixels(mut fb, part, [1u8,1,1,1])
+    assert fb.rgba[0u64] == 1u8 && fb.rgba[4u64] == 2u8 && fb.rgba[8u64] == 3u8
+    part.bgra = true
+    assert !install_pixels(mut fb, part, [1u8,1,1,1])
+    part.row = 4294967295u32
+    assert !valid_frame(part)
+    full.size = 8u64
+    assert !valid_frame(full)
+    full.width = 4294967295u32
+    assert !valid_frame(full)
+    let invalid = std.bytes.Bytes.from_vec([255u8,255,255,255])
+    assert header_size(invalid) == 0u64
+    assert !valid_view(DesktopPacket { kind: "step", width: 16384u32, height: 16384u32 })
+}
+
+test "desktop queues viewport input once, merges adjacent scrolling and preserves key order" {
+    let s = selection_fixture("<input>")
+    s.tabs[0u64].remote = RemoteView { id: 7u64, busy: true }
+    for _ in 0..100u64 { viewport_send(mut s, .ViewportScroll { dy: 2.0 }) }
+    viewport_send(mut s, .ViewportTab)
+    viewport_send(mut s, .ViewportText { text: "Hello" })
+    viewport_send(mut s, .ViewportBackspace)
+    viewport_send(mut s, .EnterPressed)
+    let events = s.tabs[0u64].remote.events
+    assert events.len() == 5u64 && events[0u64].kind == "scroll" && events[0u64].y == 200.0
+    assert events[1u64].kind == "tab" && events[2u64].text == "Hello"
+    assert events[3u64].kind == "erase" && events[4u64].kind == "enter"
+    assert s.tabs[0u64].page.doc.focused_node.is_none() && s.pending_nav.is_none()
+}

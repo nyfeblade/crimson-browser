@@ -167,7 +167,7 @@ The animation test at `cc16267` used one animated element and 500 static cards. 
 
 The CLI and desktop load ordinary images and CSS backgrounds eagerly. For `<img loading="lazy">`, Crimson looks ahead one viewport beyond each edge. The desktop checks again after scrolling, resizing and live layout changes. The 48-attempt limit covers the whole document, including blocked and failed requests. The CLI processes requests synchronously before capturing the initial viewport.
 
-The desktop fetches and decodes images on two Blood workers. The event loop can paint and handle input while both slots are busy. Switching tabs preserves work for the original document. Closing or reloading a tab drops late results, including cookie and cache updates. Those jobs can still occupy their slots until they finish.
+The desktop renderer sends its initial frame before starting image requests. It fetches through a broker and decodes in batches of up to two images per turn. Requests within a turn are sequential. A blocked request can hold up that tab. Switching tabs preserves its process. Closing or reloading drops late results.
 
 Run the offline regressions with `BLOOD_RT_SCRUB=1 blood test pkg/net/ pkg/engine/ apps/crimson-host/ apps/crimson-browser/`. They check both directions of scrolling, fixed ancestors, shared sources, `srcset`, changes to page styles and sources, the request limit, policy denial, stale replies, the cache byte budget and the pixels painted after a late decode. These checks cover native images. They do not measure script-driven galleries or lazy iframes.
 
@@ -186,9 +186,17 @@ An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing 
 | 1× | 16/80 | 80/80 | 14/80 | 80/80 | 76/80 |
 | 2× | 16/80 | 80/80 | 14/80 | 80/80 | 75/80 |
 
+## Isolated desktop documents
+
+Run `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 ./bin/crimson-browser --renderer-check` after a release build. The offscreen check runs a synthetic stylesheet through the broker, opens two simultaneous document processes, and checks JavaScript, a link click, editing, form submission, viewport resize, Reader mode, scrolling, idle output, a rejected load and recovery. It neither opens a native window nor submits a real form.
+
+In the macOS check, a 16 px scroll at 480 × 260 sent 30,720 pixel bytes instead of a full 499,200. An idle turn sent zero pixel bytes. A separate comparison at 592 × 344 checked 16 scrolls in each combination of 1× or 2× scale, RGBA or BGRA and ordinary or fixed-header content. All 128 reconstructions matched a full transfer of the same Crimson framebuffer. The test covers transport fidelity. The broader Chromium comparisons below measure page rendering.
+
+The window currently supports the console and history for isolated documents. Other inspector panels and extension edits need a brokered document interface. Subresource requests have no profile cookies. See [desktop process ownership](../ARCHITECTURE.md#desktop-process-boundary) and [security limits](../SECURITY.md).
+
 ## Local verification
 
-All 1,760 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
+All 1,767 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
