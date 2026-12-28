@@ -51,7 +51,7 @@ priv fn has_non_ws_inline_items(items: Vec<InlineItem>) -> bool {
 }
 
 priv fn establishes_new_bfc(st: crimson.css.ComputedStyle, depth: u64) -> bool {
-    if depth == 0u64 { return true }
+    if depth == 0u64 || st.flow_root { return true }
     if st.overflow.is_scrollable() { return true }
     if !(st.float_mode is .None) { return true }
     if is_out_of_flow(st) { return true }
@@ -93,6 +93,40 @@ priv fn MarginStrut.overlap(mut strut: MarginStrut, value: f32) -> f32 {
         let overlap = crimson.core.max_f32(value, strut.negative)
         strut.negative = crimson.core.min_f32(value, strut.negative)
         overlap
+    }
+}
+
+priv fn MarginStrut.sum(strut: MarginStrut) -> f32 {
+    strut.positive + strut.negative
+}
+
+priv fn MarginStrut.include(mut strut: MarginStrut, other: MarginStrut) {
+    strut.positive = crimson.core.max_f32(strut.positive, other.positive)
+    strut.negative = crimson.core.min_f32(strut.negative, other.negative)
+}
+
+// Local to the layout stack. Preserve both extrema until all adjoining
+// margins are known, including those brought out by a nested empty block.
+@derive(Copy)
+priv struct BlockMargins {
+    join: bool = false
+    auto_height: bool = false
+    minimum: f32 = 0.0
+    start: MarginStrut = MarginStrut {}
+    end: MarginStrut = MarginStrut {}
+    through: bool = false
+}
+
+priv fn resolve_body_margins(mut boxes: Vec<LayoutBox>, root: crimson.core.BoxId, margins: BlockMargins) {
+    let edges = margins
+    if root.is_some() && edges.join {
+        let top = boxes[root.index()].style.margin_top
+        let bottom = boxes[root.index()].style.margin_bottom
+        let _ = edges.start.overlap(top)
+        let _ = edges.end.overlap(bottom)
+        shift_subtree(mut boxes, root, 0.0, edges.start.sum() - top, true)
+        boxes[root.index()].margin_rect.y = 0.0
+        boxes[root.index()].margin_rect.h = boxes[root.index()].border_rect.bottom() + edges.end.sum()
     }
 }
 
@@ -417,7 +451,10 @@ priv fn layout_block_flow(
     mut abs_kids: Vec<crimson.core.NodeId>
     mut active_floats: Vec<FloatRect>
     depth: u64
+    mut edges: BlockMargins
 ) -> (f32, f32) {
+    let start_open = edges.join && st.padding_top == 0.0 && st.border_top == 0.0
+    let end_open = edges.join && st.padding_bottom == 0.0 && st.border_bottom == 0.0
     let cursor_y = cy
     let max_used_w: f32 = 0.0
     let pending_inline: Vec<InlineItem> = []
@@ -454,7 +491,14 @@ priv fn layout_block_flow(
                     }
                 } else if pseudo_is_block_level(bst) {
                     let cleared_y = clear_floats_y(active_floats, cursor_y, bst.clear_mode)
-                    if cleared_y > cursor_y { cursor_y = cleared_y }
+                    if cleared_y > cursor_y {
+                        start_open = false
+                        cursor_y = cleared_y
+                    }
+                    if start_open {
+                        let _ = edges.start.overlap(bst.margin_top)
+                        cursor_y -= bst.margin_top
+                    }
                     let pb = layout_pseudo_box(doc, styles, fonts, mut boxes, node_id, "::before", bst, bcont, cx, cursor_y, cw, avail_h, ShrinkMode.Fill, child_ctx, LayoutOverrides {}, depth + 1u64)
                     if pb.is_some() {
                         let mh = boxes[pb.index()].margin_rect.h
@@ -462,6 +506,7 @@ priv fn layout_block_flow(
                         if mw > max_used_w { max_used_w = mw }
                         cursor_y += mh
                         boxes[box_id.index()].children.push(pb)
+                        start_open = false
                         if collapses_vertical_margin(bst) {
                             let _ = margins.overlap(bst.margin_bottom)
                         }
@@ -529,6 +574,7 @@ priv fn layout_block_flow(
                 for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
                 if res.height > 0.0 {
                     cursor_y += res.height
+                    start_open = false
                     margins = MarginStrut {}
                     for r in move runs { boxes[box_id.index()].text_runs.push(move r) }
                     for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
@@ -548,13 +594,17 @@ priv fn layout_block_flow(
             let cleared_y = clear_floats_y(active_floats, cursor_y, kst.clear_mode)
             let clearance = cleared_y > cursor_y
             if clearance {
+                start_open = false
                 cursor_y = cleared_y
                 margins = MarginStrut {}
             }
 
-            // Vertical margin collapsing between adjacent in-flow block siblings in BFC
             let can_collapse = collapses_vertical_margin(kst)
-            if can_collapse {
+            let adjoining = start_open && can_collapse
+            if adjoining {
+                let _ = edges.start.overlap(kst.margin_top)
+                cursor_y -= kst.margin_top
+            } else if can_collapse {
                 cursor_y -= margins.overlap(kst.margin_top)
             }
 
@@ -579,19 +629,43 @@ priv fn layout_block_flow(
             }
 
             let child_shrink = shrink_children && kst.width.is_auto()
-            let kb = layout_node_with_floats(doc, styles, fonts, mut boxes, k, child_x, cursor_y, child_w, avail_h, child_shrink, child_ctx, LayoutOverrides {}, mut active_floats, depth + 1u64)
+            let child_edges = BlockMargins { join: can_collapse }
+            let float_start = active_floats.len()
+            let kb = layout_flow_node(doc, styles, fonts, mut boxes, k, child_x, cursor_y, child_w, avail_h,
+                child_shrink, child_ctx, LayoutOverrides {}, mut active_floats, depth + 1u64, mut child_edges)
             if kb.is_some() {
-                let mh = boxes[kb.index()].margin_rect.h
                 let mw = boxes[kb.index()].margin_rect.w
                 if mw > max_used_w { max_used_w = mw }
-                cursor_y += mh
                 boxes[box_id.index()].children.push(kb)
-                let child = boxes[kb.index()]
-                let through = (kst.display is .Block) && child.border_rect.h == 0.0
-                    && child.text_runs.is_empty() && child.children.is_empty()
-                    && !establishes_new_bfc(kst, depth + 1u64) && !clearance
-                if !through { margins = MarginStrut {} }
-                if can_collapse { cursor_y -= margins.overlap(kst.margin_bottom) }
+                let through = child_edges.through && !clearance && boxes[kb.index()].border_rect.h == 0.0
+                if adjoining {
+                    edges.start.include(child_edges.start)
+                } else if can_collapse {
+                    let prior = margins.sum()
+                    margins.include(child_edges.start)
+                    let delta = margins.sum() - prior
+                    if delta != 0.0 {
+                        shift_subtree(mut boxes, kb, 0.0, delta, true)
+                        for f in float_start..active_floats.len() { active_floats[f].y += delta }
+                        cursor_y += delta
+                    }
+                }
+                cursor_y += kst.margin_top + boxes[kb.index()].border_rect.h
+                if !through {
+                    start_open = false
+                    margins = MarginStrut {}
+                }
+                if through && adjoining {
+                    let _ = edges.start.overlap(kst.margin_bottom)
+                    edges.start.include(child_edges.end)
+                } else if can_collapse {
+                    let prior = margins.sum()
+                    let _ = margins.overlap(kst.margin_bottom)
+                    margins.include(child_edges.end)
+                    cursor_y += margins.sum() - prior
+                } else {
+                    cursor_y += kst.margin_bottom
+                }
             }
         } else {
             collect_inline_items(doc, styles, k, mut pending_inline, mut abs_kids, mut pending_floats, 0u64)
@@ -620,6 +694,7 @@ priv fn layout_block_flow(
                         for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
                         if res.height > 0.0 {
                             cursor_y += res.height
+                            start_open = false
                             margins = MarginStrut {}
                             for r in move runs { boxes[box_id.index()].text_runs.push(move r) }
                             for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
@@ -640,6 +715,7 @@ priv fn layout_block_flow(
                         for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
                         if res.height > 0.0 {
                             cursor_y += res.height
+                            start_open = false
                             margins = MarginStrut {}
                             for r in move runs { boxes[box_id.index()].text_runs.push(move r) }
                             for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
@@ -647,10 +723,14 @@ priv fn layout_block_flow(
                     }
                     let cleared_y = clear_floats_y(active_floats, cursor_y, ast.clear_mode)
                     if cleared_y > cursor_y {
+                        start_open = false
                         cursor_y = cleared_y
                         margins = MarginStrut {}
                     }
-                    if collapses_vertical_margin(ast) {
+                    if start_open {
+                        let _ = edges.start.overlap(ast.margin_top)
+                        cursor_y -= ast.margin_top
+                    } else if collapses_vertical_margin(ast) {
                         cursor_y -= margins.overlap(ast.margin_top)
                     }
                     let pb = layout_pseudo_box(doc, styles, fonts, mut boxes, node_id, "::after", ast, acont, cx, cursor_y, cw, avail_h, ShrinkMode.Fill, child_ctx, LayoutOverrides {}, depth + 1u64)
@@ -660,6 +740,9 @@ priv fn layout_block_flow(
                         if mw > max_used_w { max_used_w = mw }
                         cursor_y += mh
                         boxes[box_id.index()].children.push(pb)
+                        margins = MarginStrut {}
+                        start_open = false
+                        let _ = margins.overlap(ast.margin_bottom)
                     }
                 } else {
                     push_inline_pseudo_item(node_id, "::after", ast, acont, mut pending_inline)
@@ -676,10 +759,21 @@ priv fn layout_block_flow(
         for fb in res.float_children { boxes[box_id.index()].children.push(fb) }
         if res.height > 0.0 {
             cursor_y += res.height
+            start_open = false
+            margins = MarginStrut {}
             for r in move runs { boxes[box_id.index()].text_runs.push(move r) }
             for ab in res.atomic_children { boxes[box_id.index()].children.push(ab) }
         }
     }
 
-    (cursor_y - cy, max_used_w)
+    let height = cursor_y - cy
+    if end_open && edges.auto_height {
+        height -= margins.sum()
+        // When a minimum stretches this box the last child no longer
+        // touches the bottom edge. Its margin stays inside the parent.
+        if height >= edges.minimum { edges.end = margins }
+    }
+    edges.through = start_open && end_open && edges.minimum <= 0.0 &&
+        (edges.auto_height || st.height.resolve_px(avail_h, -1.0) == 0.0)
+    (crimson.core.max_f32(0.0, height), max_used_w)
 }
