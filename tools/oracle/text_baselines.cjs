@@ -7,6 +7,10 @@ const fs = require('node:fs')
 const { pathToFileURL } = require('node:url')
 const os = require('node:os')
 const path = require('node:path')
+// --families also exercises the host's generic families, ordered lists
+// and style selection. Keep the original named-face checks as a subset.
+const expanded = process.argv.includes('--families')
+const output = process.argv.slice(2).find(arg => arg !== '--families')
 const cli = process.env.CRIMSON_CLI || path.resolve(__dirname, '../../bin/crimson-cli')
 const sizes = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 24, 28, 32]
 const viewport = { width: 190, height: 572 }
@@ -41,12 +45,12 @@ async function inkBottom(page, png, scale) {
   }, { png: png.toString('base64'), scale })
 }
 
-async function measure(pages, file, family, size) {
+async function measure(pages, file, family, size, style) {
   // An empty inline-block aligns its bottom edge with the line baseline.
   // Fixed row heights keep a failure in one row from affecting later rows.
   const heights = ['normal', 18, 19, 20, 21, 24, 25, 28, 30, 31, size + 4.75]
-  const markup = '<!doctype html><style>body{margin:0;color:black;background:white}div{height:44px;padding-top:8px;font:' + size + 'px "' + family +
-    '"}span{display:inline-block;width:2px;height:2px}</style>' + heights.map(h =>
+  const markup = '<!doctype html><style>body{margin:0;color:black;background:white}div{height:44px;padding-top:8px;font:' + style + ' ' + size + 'px ' + family +
+    '}span{display:inline-block;width:2px;height:2px}</style>' + heights.map(h =>
       '<div style="line-height:' + (h === 'normal' ? h : h + 'px') + '">H<span></span></div>').join('')
   fs.writeFileSync(file, markup)
   const paint = []
@@ -72,7 +76,7 @@ async function measure(pages, file, family, size) {
     if (box?.tag !== 'span' || box.h !== 2) throw new Error('Missing baseline marker')
     const bottom = box.y + box.h
     const ink = paint.map(p => ({ scale: p.scale, expected: p.expected[i], actual: p.actual[i] }))
-    return { family, size, height, expected: expected[i], actual: bottom, match: bottom === expected[i], ink }
+    return { family, style, size, height, expected: expected[i], actual: bottom, match: bottom === expected[i], ink }
   })
 }
 
@@ -85,15 +89,19 @@ async function main() {
       pages.set(scale, await browser.newPage({ viewport, offline: true, deviceScaleFactor: scale }))
     }
     const rows = []
-    for (const family of ['Arial', 'Times New Roman']) {
-      for (const size of sizes) rows.push(...await measure(pages, path.join(dir, 'lines.html'), family, size))
+    const families = ['Arial', 'Times New Roman']
+    if (expanded) families.push('sans-serif', 'serif', 'monospace', 'Helvetica, Arial', 'Arial, monospace')
+    for (const family of families) {
+      for (const style of expanded ? ['normal', 'bold', 'italic', 'bold italic'] : ['normal']) {
+        for (const size of sizes) rows.push(...await measure(pages, path.join(dir, 'lines.html'), family, size, style))
+      }
     }
     const matched = rows.filter(r => r.match).length
     const binary = createHash('sha256').update(fs.readFileSync(cli)).digest('hex')
     const ink = rows.flatMap(row => row.ink)
     const painted = ink.filter(p => p.expected === p.actual).length
     const report = { painted, rasterTotal: ink.length, browser: browser.version(), binary, platform: process.platform, matched, total: rows.length, rows }
-    if (process.argv[2]) fs.writeFileSync(process.argv[2], JSON.stringify(report, null, 2) + '\n')
+    if (output) fs.writeFileSync(output, JSON.stringify(report, null, 2) + '\n')
     console.log(matched + '/' + rows.length + ' baseline markers matched Chromium ' + report.browser)
     console.log(painted + '/' + ink.length + ' ink positions matched at 1× and 2×')
     if (matched !== rows.length || painted !== ink.length) process.exitCode = 1
