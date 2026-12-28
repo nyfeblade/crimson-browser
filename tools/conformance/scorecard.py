@@ -109,7 +109,6 @@ def main() -> int:
     print("  CRIMSON BROWSER ENGINE — LIVE ENGINEERING SCORECARD")
     print("=" * 68)
     print(f"Pure Blood LOC      : {total_loc:,} lines across {total_files} files ({len(per_pkg)} packages)")
-    print(f"Target (7-day goal) : {total_loc:,} / 1,200,000 ({100.0 * total_loc / 1_200_000:.2f}%)")
     print(f"Static source checks: unsafe={unsafe_hits} | caps:[] violations={len(cap_violations)}")
     if cap_violations:
         print(f"  VIOLATIONS: {cap_violations}")

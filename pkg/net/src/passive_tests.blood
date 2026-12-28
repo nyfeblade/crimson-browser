@@ -166,3 +166,63 @@ test "document policy revalidates passive assets and rejects cached redirect ali
         assert requests[1u64].headers.get("if-none-match").is_none()
     }
 }
+
+priv fn module_response(path: str, allow: str, mime: str) -> http.StubRoute {
+    let headers = make_stub_headers([
+        HeaderPair { name: "Content-Type", value: mime.clone() },
+        HeaderPair { name: "Access-Control-Allow-Origin", value: allow.clone() },
+        HeaderPair { name: "Set-Cookie", value: "received=yes; Secure; SameSite=None" }
+    ])
+    http.StubRoute {
+        method: .Some(http.Method.Get)
+        matcher: http.StubMatch.Exact { path: path.clone() }
+        reply: http.StubReply.Ok { status: 200u16, headers: move headers, body: std.bytes.of_str("export const label = 1") }
+    }
+}
+
+test "anonymous HTTPS modules require one matching CORS origin and JavaScript MIME without sharing credentials" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.new("https://app.example.org:8443/start")
+        let jar = CookieJar.new()
+        let cdn = "https://assets.example.net"
+        jar.store_set_cookie("$cdn/", "session=yes; Secure; SameSite=None")
+        http.ClientStubCtrl.add_route(module_response("/ok", "https://app.example.org:8443", "text/javascript"))
+        http.ClientStubCtrl.add_route(module_response("/public", "*", "application/javascript"))
+        http.ClientStubCtrl.add_route(module_response("/wrong", "https://app.example.org", "text/javascript"))
+        http.ClientStubCtrl.add_route(module_response("/list", "*, https://app.example.org:8443", "text/javascript"))
+        http.ClientStubCtrl.add_route(module_response("/plain", "*", "text/plain"))
+        http.ClientStubCtrl.on_get("/missing", 200u16, "no CORS header")
+        assert ctx.fetch_module("$cdn/ok", mut jar).body_text() == "export const label = 1"
+        assert ctx.fetch_module("$cdn/public", mut jar).status == 200u16
+        for name in ["wrong", "list", "plain", "missing"] {
+            let response = ctx.fetch_module("$cdn/$name", mut jar)
+            assert response.status == 403u16 && response.body.is_empty() && response.error.is_some()
+        }
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 6u64
+        for req in requests {
+            assert req.headers.get("cookie").is_none()
+            assert req.headers.get("origin") == .Some("https://app.example.org:8443")
+        }
+        assert jar.cookie_header_for("$cdn/") == "session=yes"
+    }
+}
+
+test "module CORS path preserves CSP, private target, credential and redirect restrictions" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.new("https://example.org/")
+        let locked = SecurityContext.for_child("https://example.org/", "script-src 'self'")
+        let jar = CookieJar.new()
+        let url = "https://cdn.example.net/bundle.js"
+        assert locked.fetch_module(url, mut jar).error.is_some()
+        assert ctx.fetch_module(url, mut jar, true).error.is_some()
+        assert ctx.fetch_module("https://127.0.0.1/b.js", mut jar).error.is_some()
+        assert ctx.fetch_module("http://cdn.example.net/b.js", mut jar).error.is_some()
+        assert ctx.prepare_resource(url, .Connect).is_err()
+        assert ctx.prepare_resource(url, .Worker).is_err()
+        assert http.ClientStubCtrl.request_count() == 0u64
+        http.ClientStubCtrl.add_route(policy_redirect("/bundle.js", "https://example.org/next"))
+        assert ctx.fetch_module(url, mut jar).error.is_some()
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}

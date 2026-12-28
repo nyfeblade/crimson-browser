@@ -17,7 +17,7 @@ The separate WPT sample checks 184 HTML trees from `blocks`, `comments01`, `enti
 
 ## Browser behavior and limits
 
-- The shared host loads classic, deferred, asynchronous and dynamic scripts, resolves same-origin module dependencies and dispatches load/error events. It checks policy on redirects. I/O within a host turn is synchronous. The loader bounds distinct parser URLs at 16 and dynamic requests at eight. XHR supports asynchronous text and JSON responses, cancellation and same-origin policy.
+- The shared host loads classic, deferred, asynchronous and dynamic scripts, resolves bounded module graphs and dispatches load/error events. Cross-origin modules require anonymous HTTPS, a permitted CORS response and a JavaScript MIME type. Cross-origin redirects and credentialed cross-origin modules are blocked. I/O within a host turn is synchronous. The loader bounds distinct parser URLs at 16 and dynamic requests at eight. XHR supports asynchronous text and JSON responses, cancellation and same-origin policy.
 - Nested browsing contexts support rendered child documents, navigation, input, script execution, sandbox checks and origin-checked messages. The limit is 32 slots and eight levels. Run `./bin/crimson-cli frames <url>` to inspect the frame tree.
 - Up to eight dedicated workers use separate JS heaps, cooperative turns and JSON-compatible messages. Shared workers, transferable objects and parallel OS threads remain outside this implementation.
 - Layout drives observer delivery and computed style updates. CSSOM edits trigger restyling. Computed-property coverage remains partial. Flex alignment, baseline layout, named colors, SVG sizing and child clipping have regression tests.
@@ -25,9 +25,30 @@ The separate WPT sample checks 184 HTML trees from `blocks`, `comments01`, `enti
 - The numeric loop tier specializes eligible hot loops and falls back to the interpreter. In 21 alternating release CLI pairs including startup, the median numeric `for` case fell from 23.925 ms to 6.805 ms, and the numeric `while` case fell from 13.261 ms to 6.459 ms. A callback fallback rose from 16.372 ms to 16.738 ms. These are isolated workloads.
 - IndexedDB and localStorage exist in the JavaScript session. The HTTP resource cache is in memory. A disk-backed storage component exists, but ordinary desktop browsing does not yet restore these stores after restart. Cache Storage and sessionStorage remain future work.
 
+## Generated rendering cases
+
+Build the release CLI and set `CHROME` to a local Chromium executable. Each run needs a fresh output directory.
+
+```sh
+python3 -B tools/oracle/combinations.py --out out/quick --pairwise
+python3 -B tools/oracle/combinations.py --out out/full --jobs 3
+python3 -B tools/oracle/combinations.py --out out/replay --case plain-grid-class-wide
+python3 -B tools/oracle/combinations.py --out out/next --baseline out/full/report.json
+```
+
+Five HTML structures, six CSS variants, four script modes and two viewport sizes produce 240 standalone pages. The quick run covers all 104 pairs of settings in 30 pages. Keep the full run for interactions across three or more factors. Each case saves HTML and both PNGs. A match allows up to eight levels per channel at every pixel by default. A lost baseline match, an execution error or a timeout fails the run. Use `--strict` to fail on any out-of-tolerance difference. Compare on the same machine with the same fonts, browser and tolerance. A `smallestMismatch` points to a measured simpler variant at that viewport. It may have a different cause.
+
+On macOS arm64 with Chrome for Testing 161.0.8219.4, 81 were pixel exact and four more matched within tolerance. The other 155 differed. No cases errored. These results only cover the generated pages at their initial render. They do not estimate live site compatibility. Animation timing, viewport-based lazy image loading and interaction after load need separate tests.
+
+To profile a single case with Blood 0.0.25, run the command below. It measures the entire CLI process including startup, rasterization and PNG encoding.
+
+```sh
+blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render out/replay/plain-grid-class-wide/case.html out/profile.png 960 480 1
+```
+
 ## Local verification
 
-All 1,575 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks and 10 offline host tests passed. Type checking, zero-finding lint, both release builds, the sandboxed renderer round trip and a one-frame desktop launch passed. The 11 Crimson images at 960 × 600 match the baseline. All 11 still differ from Chromium at tolerance 8. The reference images in the upstream sample exercise different cases.
+All 1,677 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. The 11 Crimson images at 960 × 600 match the baseline. All 11 still differ from Chromium at tolerance 8. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
