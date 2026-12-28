@@ -134,26 +134,45 @@ priv fn sort_crossings(mut xs: Vec<Cross>) {
 pub struct RasterStyle {
     pub fake_bold: bool = false
     pub fake_italic: bool = false
+    /// Horizontal shift in quarter pixels, measured from the integer origin.
+    pub x_phase: u8 = 0u8
+}
+
+@inline
+priv fn glyph_floor(value: f32) -> i64 {
+    let i = value.to_i64()
+    if value < i.to_f32() { i - 1i64 } else { i }
+}
+
+/// Quantize the pen once, rounding ties toward positive infinity even if a
+/// tile origin makes the local coordinate negative.
+@inline
+pub fn glyph_origin(x: f32) -> (i64, u8) {
+    let quarter = glyph_floor(x * 4.0 + 0.5)
+    let phase = (quarter & 3i64).to_u8()
+    ((quarter - phase.to_i64()) / 4i64, phase)
 }
 
 /// Rasterize a `GlyphOutline` with explicit `scale` and `adv` px using 4x vertical supersampling
 /// and exact horizontal fractional coverage anti-aliasing (non-zero winding rule).
 pub fn rasterize_outline(outline: GlyphOutline, adv: f32, scale: f32, style: RasterStyle) -> GlyphBitmap {
+    // Keep scaled i16 bounds representable before rounding or subtracting.
+    if !(scale > 0.0 && scale <= 32768.0) {
+        return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
+    }
     let fake_bold = style.fake_bold
     let fake_italic = style.fake_italic
     let shear: f32 = if fake_italic { 0.2 } else { 0.0 }
 
-    let raw_x0 = outline.x_min.to_f32() * scale
-    let raw_x1 = outline.x_max.to_f32() * scale
-        + (if fake_italic { outline.y_max.to_f32() * scale * shear } else { 0.0 })
-        + (if fake_bold { 1.0 } else { 0.0 })
-    let raw_y0 = -outline.y_max.to_f32() * scale
-    let raw_y1 = -outline.y_min.to_f32() * scale
-
-    let ix0 = (raw_x0 - 1.5).to_i64()
-    let iy0 = (raw_y0 - 1.5).to_i64()
-    let ix1 = (raw_x1 + 2.5).to_i64()
-    let iy1 = (raw_y1 + 2.5).to_i64()
+    // Enclose the transformed outline, including horizontal phase and the
+    // one additional column used by synthetic bold. No transparent gutter.
+    let dx = (style.x_phase & 3u8).to_f32() * 0.25
+    let raw_x0 = (outline.x_min.to_f32() + outline.y_min.to_f32() * shear) * scale + dx
+    let raw_x1 = (outline.x_max.to_f32() + outline.y_max.to_f32() * shear) * scale + dx
+    let ix0 = glyph_floor(raw_x0)
+    let iy0 = glyph_floor(-outline.y_max.to_f32() * scale)
+    let ix1 = -glyph_floor(-raw_x1) + (if fake_bold { 1i64 } else { 0i64 })
+    let iy1 = -glyph_floor(outline.y_min.to_f32() * scale)
     if ix1 <= ix0 || iy1 <= iy0 {
         return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
     }
@@ -163,7 +182,7 @@ pub fn rasterize_outline(outline: GlyphOutline, adv: f32, scale: f32, style: Ras
         return GlyphBitmap { w: 0u32, h: 0u32, offset_x: 0, offset_y: 0, advance_px: adv, alpha: [] }
     }
 
-    let shift_x = ix0.to_f32()
+    let shift_x = ix0.to_f32() - dx
     let shift_y = -iy0.to_f32()
 
     let edges: Vec<Edge> = Vec.with_capacity<Edge>(64u64)
@@ -664,37 +683,37 @@ pub fn FontSet.measure_text(fs: FontSet, text: str, spec: crimson.core.FontSpec)
     }
 }
 
-priv fn rasterize_with_fallback_chain(fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32) -> Option<GlyphBitmap> {
+priv fn rasterize_with_fallback_chain(fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32, phase: u8) -> Option<GlyphBitmap> {
+    let style = RasterStyle { x_phase: phase, fake_bold: spec.bold, fake_italic: spec.italic }
+    let bold = RasterStyle { x_phase: phase, fake_bold: false, fake_italic: spec.italic }
+    let italic = RasterStyle { x_phase: phase, fake_bold: spec.bold, fake_italic: false }
     if spec.serif && fs.serif is .Some(f) && f.glyph_id(cp) != 0u16 {
-        return .Some(f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: spec.italic }))
+        return .Some(f.rasterize_glyph(cp, phys_size_px, style))
     }
     if spec.monospace && fs.mono is .Some(f) {
-        let style = RasterStyle { fake_bold: spec.bold, fake_italic: spec.italic }
         if f.glyph_id(cp) != 0u16 { return .Some(f.rasterize_glyph(cp, phys_size_px, style)) }
         if fs.regular is .Some(r) && r.glyph_id(cp) != 0u16 { return .Some(r.rasterize_glyph(cp, phys_size_px, style)) }
         if fs.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, style)) }
         return .Some(rasterize_missing_glyph(f, cp, phys_size_px, style))
     }
     if spec.bold && fs.bold is .Some(f) {
-        if f.glyph_id(cp) != 0u16 { return .Some(f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: false, fake_italic: spec.italic })) }
-        if fs.regular is .Some(r) && r.glyph_id(cp) != 0u16 { return .Some(r.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: true, fake_italic: spec.italic })) }
-        if fs.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: true, fake_italic: spec.italic })) }
-        return .Some(rasterize_missing_glyph(f, cp, phys_size_px, RasterStyle { fake_bold: false, fake_italic: spec.italic }))
+        if f.glyph_id(cp) != 0u16 { return .Some(f.rasterize_glyph(cp, phys_size_px, bold)) }
+        if fs.regular is .Some(r) && r.glyph_id(cp) != 0u16 { return .Some(r.rasterize_glyph(cp, phys_size_px, style)) }
+        if fs.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, style)) }
+        return .Some(rasterize_missing_glyph(f, cp, phys_size_px, bold))
     }
     if spec.italic && fs.italic is .Some(f) {
-        if f.glyph_id(cp) != 0u16 { return .Some(f.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: false })) }
-        if fs.regular is .Some(r) && r.glyph_id(cp) != 0u16 { return .Some(r.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: true })) }
-        if fs.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: true })) }
-        return .Some(rasterize_missing_glyph(f, cp, phys_size_px, RasterStyle { fake_bold: spec.bold, fake_italic: false }))
+        if f.glyph_id(cp) != 0u16 { return .Some(f.rasterize_glyph(cp, phys_size_px, italic)) }
+        if fs.regular is .Some(r) && r.glyph_id(cp) != 0u16 { return .Some(r.rasterize_glyph(cp, phys_size_px, style)) }
+        if fs.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, style)) }
+        return .Some(rasterize_missing_glyph(f, cp, phys_size_px, italic))
     }
     if fs.regular is .Some(f) {
-        let style = RasterStyle { fake_bold: spec.bold, fake_italic: spec.italic }
         if f.glyph_id(cp) != 0u16 { return .Some(f.rasterize_glyph(cp, phys_size_px, style)) }
         if fs.fallback is .Some(fb) && fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, style)) }
         return .Some(rasterize_missing_glyph(f, cp, phys_size_px, style))
     }
     if fs.fallback is .Some(fb) {
-        let style = RasterStyle { fake_bold: spec.bold, fake_italic: spec.italic }
         if fb.glyph_id(cp) != 0u16 { return .Some(fb.rasterize_glyph(cp, phys_size_px, style)) }
         return .Some(rasterize_missing_glyph(fb, cp, phys_size_px, style))
     }
@@ -704,14 +723,15 @@ priv fn rasterize_with_fallback_chain(fs: FontSet, cp: u32, spec: crimson.core.F
 /// Look up or rasterize a cached anti-aliased glyph bitmap at `phys_size_px` (CSS size * dpi_scale).
 /// Returns the cache slot index inside `fs.cache_vals` in O(1) time via `fs.cache_index` with
 /// ZERO heap allocations on warmed cache hits.
-pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32) -> Option<u64> {
+pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32, x_phase: u8 = 0u8) -> Option<u64> {
     if !fs.has_fonts() { return .None }
     let style_bits: u64 = (if spec.serif { 8u64 } else { 0u64 })
         | (if spec.monospace { 4u64 } else { 0u64 })
         | (if spec.bold { 2u64 } else { 0u64 })
         | (if spec.italic { 1u64 } else { 0u64 })
     let sz_q = (phys_size_px * 2.0 + 0.5).to_u64()
-    let key = (style_bits << 56u64) | ((sz_q & 0xFFFFu64) << 32u64) | cp.to_u64()
+    let phase = x_phase & 3u8
+    let key = (style_bits << 50u64) | ((sz_q & 0xFFFFu64) << 34u64) | (cp.to_u64() << 2u64) | phase.to_u64()
 
     if fs.cache_index.lookup(key) is .Some(slot) {
         fs.cache_clock += 1u64
@@ -721,7 +741,7 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
         return .Some(slot)
     }
 
-    let .Some(bmp) = rasterize_with_fallback_chain(fs, cp, spec, phys_size_px) else {
+    let .Some(bmp) = rasterize_with_fallback_chain(fs, cp, spec, phys_size_px, phase) else {
         return .None
     }
 

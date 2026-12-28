@@ -46,7 +46,9 @@ On macOS arm64 with Chrome for Testing 161.0.8219.4, **192 of 240** pages matche
 | Automatic grid tracks (`93b3365`) | 101 | 139 |
 | Inline baselines, margins, font metrics and paint edges | 192 | 48 |
 
-The default serif face now has separate measurements and glyph cache entries. Text runs still differ in rasterization. The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing and interaction after load still need broader comparisons.
+The default serif face has separate measurements and glyph cache entries. The software renderer positions outline glyphs at quarter-pixel horizontal intervals. The glyph cache includes that position in its key and retains its 2,048-entry default limit. Compared with `5ee8b6e`, pixels outside tolerance fell from 15,372 to 11,042 across the 48 text pages and from 477,582 to 445,580 across the 11 broader fixtures. All 59 improved at the same tolerance. None became a match.
+
+The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing and interaction after load still need broader comparisons.
 
 To check grid item positions independently of text rasterization, run the following command.
 
@@ -78,7 +80,7 @@ Run the offline regressions with `BLOOD_RT_SCRUB=1 blood test pkg/engine/ apps/c
 
 ## Local verification
 
-All 1,699 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 477,582 across those 11 images. The reference images in the upstream sample exercise different cases.
+All 1,702 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 477,582 across those 11 images. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
