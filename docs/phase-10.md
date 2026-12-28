@@ -46,7 +46,7 @@ On macOS arm64 with Chrome for Testing 161.0.8219.4, **192 of 240** pages matche
 | Automatic grid tracks (`93b3365`) | 101 | 139 |
 | Inline baselines, margins, font metrics and paint edges | 192 | 48 |
 
-The default serif face now has separate measurements and glyph cache entries. Text runs still differ in rasterization. The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing, viewport-based lazy image loading and interaction after load need separate tests.
+The default serif face now has separate measurements and glyph cache entries. Text runs still differ in rasterization. The generated pages only cover initial rendering. They do not estimate live site compatibility. Animation timing and interaction after load still need broader comparisons.
 
 To check grid item positions independently of text rasterization, run the following command.
 
@@ -70,9 +70,15 @@ To profile a single case with Blood 0.0.25, run the command below. It measures t
 blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render out/replay/plain-grid-class-wide/case.html out/profile.png 960 480 1
 ```
 
+## Image loading
+
+The CLI and desktop load ordinary images and CSS backgrounds eagerly. For `<img loading="lazy">`, Crimson looks ahead one viewport beyond each edge. The desktop checks again after scrolling, resizing and live layout changes. The 48-attempt limit covers the whole document, including blocked and failed requests. In the desktop loop, each turn can fetch one additional image. A slow request can still block input. The CLI captures the initial viewport.
+
+Run the offline regressions with `BLOOD_RT_SCRUB=1 blood test pkg/engine/ apps/crimson-host/ apps/crimson-browser/`. They check both directions of scrolling, fixed ancestors, shared sources, `srcset`, changes to page styles and sources, the request limit, policy denial and the pixels painted after a late decode. These checks cover native images. They do not measure script-driven galleries or lazy iframes. Candidate selection still uses a fixed density preference and does not evaluate `sizes` or `<picture>` media queries.
+
 ## Local verification
 
-All 1,689 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 477,582 across those 11 images. The reference images in the upstream sample exercise different cases.
+All 1,699 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 477,582 across those 11 images. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

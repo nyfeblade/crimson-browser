@@ -1,0 +1,98 @@
+/// Pure request selection. Hosts own all I/O and response policy.
+namespace crimson.engine
+
+pub const IMAGE_LIMIT: u64 = 48u64
+
+priv struct ImageSchedule {
+    priv attempted: Vec<str> = []
+    priv revision: u64 = 0u64
+    priv above: f32 = -1.0
+    priv below: f32 = 0.0
+    priv pending: bool = false
+}
+
+priv fn network_image(b: crimson.layout.LayoutBox) -> bool {
+    b.tag == "img" && !b.img_src.is_empty() &&
+        !b.img_src.starts_with("crimson-canvas:") && !b.img_src.starts_with("crimson-frame:")
+}
+
+// One viewport of lookahead. A fixed or sticky ancestor can reduce the
+// displacement during a scroll, so these distances are safe lower bounds.
+priv fn near_image(page: Page, rect: crimson.core.Rect, offset: f32, mut plan: ImageSchedule) -> bool {
+    let w = page.viewport_w
+    let h = page.viewport_h
+    if rect.x > 2.0 * w || rect.right() < -w { return false }
+    let top = rect.y - offset
+    let bottom = rect.bottom() - offset
+    if top > 2.0 * h {
+        plan.below = crimson.core.min_f32(plan.below, page.scroll_y + (top - 2.0 * h))
+        return false
+    }
+    if bottom < -h {
+        plan.above = crimson.core.max_f32(plan.above, page.scroll_y + (bottom + h))
+        return false
+    }
+    true
+}
+
+priv fn schedule_image(
+    base: str, key: str, batch: u64, mut plan: ImageSchedule, mut out: Vec<(str, str)>
+) {
+    if plan.attempted.len() >= IMAGE_LIMIT { return }
+    for previous in plan.attempted {
+        if key == previous { return }
+    }
+    let resolved = resolve_href_against(base, key)
+    if resolved.is_empty() { return }
+    if out.len() >= batch {
+        plan.pending = true
+        return
+    }
+    plan.attempted.push(key.clone())
+    out.push((key.clone(), move resolved))
+}
+
+priv fn collect_images(
+    page: Page, id: crimson.core.BoxId, scroll: f32, base: str, batch: u64
+    mut plan: ImageSchedule, mut out: Vec<(str, str)>, depth: u64
+) {
+    if id.is_none() || id.index() >= page.layout.boxes.len() || depth > 256u64 { return }
+    let b = page.layout.boxes[id.index()]
+    let offset = crimson.paint.box_scroll_offset(b, page.viewport_h, scroll)
+    if network_image(b) {
+        let lazy = page.doc.is_valid(b.node) && crimson.core.ascii_lower(page.doc.get_attr(b.node, "loading") ?? "") == "lazy"
+        if !lazy || near_image(page, b.border_rect, offset, mut plan) {
+            schedule_image(base, b.img_src, batch, mut plan, mut out)
+        }
+    }
+    if !b.bg_img_src.is_empty() {
+        schedule_image(base, b.bg_img_src, batch, mut plan, mut out)
+    }
+    for kid in b.children {
+        if plan.pending || plan.attempted.len() >= IMAGE_LIMIT { break }
+        collect_images(page, kid, offset, base, batch, mut plan, mut out, depth + 1u64)
+    }
+}
+
+/// Consume new (paint key, URL) pairs for the current viewport. Failed or
+/// blocked requests still count toward the shared per-document budget.
+pub fn Page.take_image_requests(mut page: Page, batch: u64 = IMAGE_LIMIT) -> Vec<(str, str)> {
+    if batch == 0u64 || page.image_schedule.attempted.len() >= IMAGE_LIMIT { return [] }
+    if page.image_schedule.revision == page.layout_revision && !page.image_schedule.pending
+        && page.scroll_y > page.image_schedule.above && page.scroll_y < page.image_schedule.below {
+        return []
+    }
+    let plan = std.mem.replace(mut page.image_schedule, ImageSchedule {})
+    plan.above = -1.0
+    plan.below = 1.0e30
+    plan.revision = page.layout_revision
+    plan.pending = false
+    let out: Vec<(str, str)> = []
+    collect_images(page, page.layout.root, page.scroll_y, effective_base_url(page), batch, mut plan, mut out, 0u64)
+    page.image_schedule = move plan
+    move out
+}
+
+pub fn Page.has_pending_images(page: Page) -> bool {
+    page.image_schedule.pending
+}

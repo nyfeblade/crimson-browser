@@ -417,34 +417,8 @@ priv fn fetch_human_cached(
     } else {
         fetch_browser_document(target, mut cache, mut jar)
     }
-    record_network_response(target, resp, t0, mut net_log)
+    crimson.host.record_network_response(target, resp, t0, mut net_log)
     resp
-}
-
-priv fn passive_resource(
-    policy: crimson.net.SecurityContext
-    target: str
-    purpose: crimson.net.ResourcePurpose
-    mut cache: crimson.net.ResourceCache
-    mut jar: crimson.net.CookieJar
-    mut net_log: crimson.devtools.NetworkLog
-) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client, std.sys.Clock } {
-    let start = std.sys.Clock.now()
-    let response = policy.fetch_passive(target, purpose, mut cache, mut jar)
-    record_network_response(target, response, start, mut net_log)
-    move response
-}
-
-priv fn record_network_response(target: str, resp: crimson.net.FetchResponse, t0: u64, mut net_log: crimson.devtools.NetworkLog) needs { std.sys.Clock } {
-    let t1 = std.sys.Clock.now()
-    let dur_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
-    net_log.record(crimson.devtools.NetworkLogEntry {
-        url: target.clone()
-        status: resp.status
-        bytes: resp.body.len()
-        from_cache: resp.from_cache
-        duration_us: dur_us
-    })
 }
 
 priv fn resolve_resource_url(base_url: str, raw: str) -> str {
@@ -491,7 +465,7 @@ priv fn load_web_fonts_from_css(
             if already_seen { continue }
             seen_urls.push(resolved_url.clone())
 
-            let fr = passive_resource(policy, resolved_url, .Font, mut cache, mut jar, mut net_log)
+            let fr = crimson.host.passive_resource(policy, resolved_url, .Font, mut cache, mut jar, mut net_log)
             if fr.error.is_some() || fr.status < 200u16 || fr.status >= 400u16 || fr.body.is_empty() {
                 continue
             }
@@ -534,7 +508,7 @@ priv fn load_response_into_page(
     let css_sources: Vec<CssSourcePair> = []
     let ext_css: Vec<str> = []
     for url in source.stylesheets {
-        let cr = passive_resource(policy, url, .Stylesheet, mut cache, mut jar, mut net_log)
+        let cr = crimson.host.passive_resource(policy, url, .Stylesheet, mut cache, mut jar, mut net_log)
         if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
             let body_css = policy.inline_css_imports(cr.url, cr.body_text(), 4u64, mut cache, mut jar)
             css_sources.push(CssSourcePair { base_url: cr.url.clone(), css_text: body_css.clone() })
@@ -559,21 +533,7 @@ priv fn load_response_into_page(
         let _ = page.rerender_canvases(mut sys_fonts)
     }
 
-    let img_reqs = page.image_requests()
-    let img_limit = if img_reqs.len() > 48u64 { 48u64 } else { img_reqs.len() }
-    for i in 0..img_limit {
-        let (raw_key, img_url) = img_reqs[i]
-        let ir = passive_resource(policy, img_url, .Image, mut cache, mut jar, mut net_log)
-        if ir.error.is_none() && ir.status >= 200u16 && ir.status < 400u16 && !ir.body.is_empty() {
-            let ct = crimson.core.ascii_lower(ir.content_type)
-            let lu = crimson.core.ascii_lower(img_url)
-            if ct.contains("svg") || lu.ends_with(".svg") || lu.starts_with("data:image/svg+xml") {
-                let _ = page.add_svg_image(raw_key, ir.body.view_of())
-            } else {
-                let _ = page.add_image_bytes(raw_key, ir.body.view_of())
-            }
-        }
-    }
+    let _ = crimson.host.dispatch_images(mut page, policy, mut cache, mut jar, mut net_log)
 
     let hsts_on = !resp.hsts_header.trim().is_empty()
     let csp_on = !resp.csp_header.trim().is_empty()
@@ -1681,6 +1641,18 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
     move cmds
 }
 
+// Recheck after input, resize, script mutations or animated layout. Give
+// input a turn between late fetches, including when a decode fails.
+priv fn refresh_images(mut s: BrowserState) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let ti = s.active_tab
+    if s.tabs[ti].reader_mode || (!s.frame_dirty && !s.tabs[ti].page.has_pending_images()) { return }
+    let .Some(policy) = s.tabs[ti].script_policy else { return }
+    if crimson.host.dispatch_images(mut s.tabs[ti].page, policy, mut s.cache, mut s.jar, mut s.net_log, 1u64) {
+        s.compositor.invalidate()
+        s.frame_dirty = true
+    }
+}
+
 priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Clock } {
     let ti = s.active_tab
     if is_start(s.tabs[ti]) {
@@ -2014,6 +1986,7 @@ pub fn run_browser(
         if !hosts.is_empty() && visit_extension(mut state, mut hosts[0u64], false) {
             scene.invalidate()
         }
+        refresh_images(mut state)
         if state.frame_dirty {
             upload_page_frame(mut state, mut sh)
             scene.invalidate()

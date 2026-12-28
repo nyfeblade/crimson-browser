@@ -12,6 +12,7 @@ pub struct Page {
     pub layout: crimson.layout.LayoutTree
     pub layout_revision: u64 = 0u64
     pub images: crimson.paint.ImageBank
+    priv image_schedule: ImageSchedule = ImageSchedule {}
     pub js_session: crimson.js.JsSession
     priv script_queue: ScriptQueue = ScriptQueue {}
     priv realms: RealmRuntime = RealmRuntime {}
@@ -508,37 +509,6 @@ priv fn resolve_href_against(base_url: str, raw: str) -> str {
     trimmed
 }
 
-priv fn pick_srcset_candidate(srcset: str) -> Option<str> {
-    let best_url = ""
-    let best_score: f32 = -1.0
-    for part in srcset.split(",") {
-        let p = part.trim()
-        if p.is_empty() { continue }
-        let sp = try { p.find(" ")? }
-        let (u, desc) = match sp {
-            .Ok(si) => (p[0..si].trim(), crimson.core.ascii_lower(p[si + 1..p.len()].trim()))
-            .Err(_) => (p, "")
-        }
-        if u.is_empty() { continue }
-        let score: f32 = if desc.ends_with("x") {
-            let d = (std.num.parse_f64(desc[0..desc.len() - 1u64].trim()) ?? 1.0).to_f32()
-            // Prefer 2x Retina candidates closely
-            let diff = if d > 2.0 { d - 2.0 } else { 2.0 - d }
-            100.0 - diff * 20.0
-        } else if desc.ends_with("w") {
-            let w = (std.num.parse_f64(desc[0..desc.len() - 1u64].trim()) ?? 0.0).to_f32()
-            if w > 0.0 && w <= 2048.0 { w * 0.05 } else { 1.0 }
-        } else {
-            50.0
-        }
-        if score > best_score {
-            best_score = score
-            best_url = u
-        }
-    }
-    if best_url.is_empty() { .None } else { .Some(best_url) }
-}
-
 priv fn effective_base_url(page: Page) -> str {
     if !page.doc.base_url.is_empty() { page.doc.base_url.clone() } else { page.url.clone() }
 }
@@ -579,7 +549,9 @@ pub fn Page.script_urls(page: Page) -> Vec<str> {
     document_script_urls(page.doc)
 }
 
-/// Return deduplicated `(raw_src_key, resolved_url)` pairs for every `<img>` (honoring `srcset`)
+/// Inventory of all images, including offscreen lazy images. Hosts should
+/// use take_image_requests() to schedule actual loads. Keys are the selected
+/// raw source for every `<img>` (honoring `srcset`)
 /// and CSS `background-image: url(...)` in the laid-out document.
 pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
     let base = effective_base_url(page)
@@ -588,18 +560,9 @@ pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
     let n = page.layout.boxes.len()
     for i in 0..n {
         let bx = page.layout.boxes[i]
-        if !bx.is_canvas && !bx.img_src.is_empty() && !bx.img_src.starts_with("crimson-canvas:") && !bx.img_src.starts_with("crimson-frame:") && seen.lookup(bx.img_src).is_none() {
+        if network_image(bx) && seen.lookup_str(bx.img_src).is_none() {
             seen.insert(bx.img_src.clone(), true)
-            let fetch_raw = if page.doc.is_valid(bx.node) {
-                if page.doc.get_attr(bx.node, "srcset") is .Some(ss) {
-                    pick_srcset_candidate(ss) ?? bx.img_src.clone()
-                } else {
-                    bx.img_src.clone()
-                }
-            } else {
-                bx.img_src.clone()
-            }
-            let resolved = resolve_href_against(base, fetch_raw)
+            let resolved = resolve_href_against(base, bx.img_src)
             if !resolved.is_empty() {
                 out.push((bx.img_src.clone(), resolved))
             }
@@ -617,11 +580,19 @@ pub fn Page.image_requests(page: Page) -> Vec<(str, str)> {
 
 /// Decode encoded PNG/JPEG/GIF/WebP bytes for `raw_src` into the page's `ImageBank`.
 pub fn Page.add_image_bytes(mut page: Page, raw_src: str, bytes: [u8]) -> bool {
-    page.images.add_encoded(raw_src, bytes)
+    let decoded = page.images.add_encoded(raw_src, bytes)
+    if decoded { page.last_dl = .None }
+    decoded
 }
 
 /// Decode an external or `data:image/svg+xml` SVG into `page.images`, sized & tinted from matching box.
 pub fn Page.add_svg_image(mut page: Page, raw_src: str, svg_bytes: [u8]) -> bool {
+    let decoded = decode_svg_image(mut page, raw_src, svg_bytes)
+    if decoded { page.last_dl = .None }
+    decoded
+}
+
+priv fn decode_svg_image(mut page: Page, raw_src: str, svg_bytes: [u8]) -> bool {
     let tw: u32 = 96u32
     let th: u32 = 96u32
     let tint = crimson.core.Color.black()
