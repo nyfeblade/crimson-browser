@@ -4,7 +4,7 @@
 
 **A cross-platform browser engine written from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**200,281 lines of Blood** across **328 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
+**200,509 lines of Blood** across **329 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
 
 The engine and its optional [extension host](docs/extensions.md) are written in Blood. The native browser and headless CLI are reference applications. **For development only.** See [security limits](SECURITY.md) before browsing.
 
@@ -13,9 +13,9 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 [Generated rendering cases](docs/phase-10.md#generated-rendering-cases) matched Chromium on **192/240** pages at tolerance 8. General browsing readiness remains unmeasured.
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-200.3K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-200.5K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C708%2F1%2C708-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C714%2F1%2C714-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![Built-in checks](https://img.shields.io/badge/built--in%20checks-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(24%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
@@ -138,16 +138,16 @@ The desktop browser and headless CLI share the same engine. The following sectio
 
 ## Local benchmarks
 
-Apple Silicon release build. The table shows the median run by total time across five batches of 100 iterations on `about:crimson` with concurrent development activity. These are local timings for a single page. Network, startup and display presentation are outside the measurement.
+Apple Silicon release build. The table shows the median run by total time across 15 batches of 100 iterations on `about:crimson` with concurrent development activity. These are local timings for a single page. Network, startup and display presentation are outside the measurement.
 
 | Pipeline stage | Mean per operation |
 |---|---:|
 | HTML parse | 61 µs |
 | Markdown extraction | 11 µs |
-| Parse, JavaScript, CSS and layout | 730 µs |
-| Software paint 1× (1024 × 680) | 1,184 µs |
-| Software paint 2× (2048 × 1360) | 3,918 µs |
-| Layout pipeline and 1× paint | 1,914 µs |
+| Parse, JavaScript, CSS and layout | 762 µs |
+| Software paint 1× (1024 × 680) | 1,246 µs |
+| Software paint 2× (2048 × 1360) | 4,085 µs |
+| Layout pipeline and 1× paint | 2,008 µs |
 
 Reproduce locally anytime:
 
@@ -169,7 +169,7 @@ cd crimson-browser
 # For this development checkpoint
 git switch phase10/integration
 
-# Verify typecheck, 1,708 memory-scrubbed tests, and zero-finding lint
+# Verify typecheck, 1,714 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
 git diff --exit-code -- package.lock
 blood pkg fetch --frozen

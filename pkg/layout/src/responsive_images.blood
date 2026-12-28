@@ -1,0 +1,140 @@
+/// Responsive image selection. Layout chooses a single paint key, shared
+/// with discovery so unused picture sources never enter the request queue.
+namespace crimson.layout
+
+// The host currently requests Retina resources independently of raster scale.
+priv const IMAGE_DENSITY: f32 = 2.0
+
+// A gallery usually repeats the same conditions. Reuse the last result for
+// this layout only. A resize or a different automatic width gets a new result.
+priv struct ImageSelection {
+    vp_w: f32
+    vp_h: f32
+    media: str = ""
+    matches: bool = true
+    sizes: str = ""
+    auto_width: f32 = -1.0
+    slot: f32 = 0.0
+}
+
+priv fn source_width(mut images: ImageSelection, sizes: str, auto_width: f32) -> f32 {
+    if sizes.is_empty() { return images.vp_w }
+    if images.sizes != sizes || images.auto_width != auto_width {
+        images.sizes = sizes.clone()
+        images.auto_width = auto_width
+        images.slot = crimson.css.image_source_size(sizes, images.vp_w, images.vp_h, auto_width)
+    }
+    images.slot
+}
+
+priv fn pick_srcset_candidate(srcset: str, sizes: str, mut images: ImageSelection, auto_width: f32, implicit_src: bool) -> Option<str> {
+    let url_start = 0u64
+    let url_end = 0u64
+    let embedded = false
+    let best = 0.0f32
+    let slot = -1.0f32
+    let i = 0u64
+    while i < srcset.len() {
+        let c = srcset.byte(i)
+        if c == 44u8 || crimson.core.is_ascii_whitespace(c) {
+            i += 1u64
+            continue
+        }
+        // Commas inside URL tokens (especially data: images) are not delimiters.
+        let start = i
+        while i < srcset.len() && !crimson.core.is_ascii_whitespace(srcset.byte(i)) { i += 1u64 }
+        let end = i
+        while end > start && srcset.byte(end - 1u64) == 44u8 { end -= 1u64 }
+        let density = 1.0f32
+        if end == i {
+            while i < srcset.len() && crimson.core.is_ascii_whitespace(srcset.byte(i)) { i += 1u64 }
+            let first = i
+            while i < srcset.len() && srcset.byte(i) != 44u8 { i += 1u64 }
+            let stop = i
+            while stop > first && crimson.core.is_ascii_whitespace(srcset.byte(stop - 1u64)) { stop -= 1u64 }
+            if stop > first {
+                let unit = srcset.byte(stop - 1u64)
+                if unit == 119u8 { // w
+                    let width = 0.0f32
+                    for j in first..(stop - 1u64) {
+                        let digit = srcset.byte(j)
+                        if !crimson.core.is_ascii_digit(digit) {
+                            width = 0.0
+                            break
+                        }
+                        width = width * 10.0 + (digit - 48u8).to_f32()
+                    }
+                    if width == 0.0 || !std.f32.is_finite(width) { continue }
+                    if slot < 0.0 {
+                        slot = source_width(mut images, sizes, auto_width)
+                    }
+                    density = width / crimson.core.max_f32(slot, 0.001)
+                } else if unit == 120u8 { // x
+                    let number = srcset[first..stop - 1u64]
+                    if number.starts_with("+") || number.ends_with(".") || number.trim() != number { continue }
+                    density = (std.num.parse_f64(number) ?? 0.0).to_f32()
+                    if density <= 0.0 { continue }
+                } else { continue }
+                if !std.f32.is_finite(density) { continue }
+            }
+        }
+        // Keep the smallest sufficient density or, failing that, the largest available.
+        // A denser embedded resource is already available without another fetch.
+        let ready = density > IMAGE_DENSITY && srcset.byte(start) == 100u8 && srcset[start..end].starts_with("data:")
+        let better = (best < IMAGE_DENSITY && density > best) || (density >= IMAGE_DENSITY && density < best)
+        if (ready && (!embedded || density > best)) || (!embedded && better) {
+            embedded = ready
+            url_start = start
+            url_end = end
+            best = density
+        }
+    }
+    // An img src is an implicit 1x candidate only for density descriptors.
+    if url_start == url_end || (implicit_src && slot < 0.0 && best < 1.0) { return .None }
+    .Some(srcset[url_start..url_end].clone())
+}
+
+priv fn supported_picture_type(raw: str) -> bool {
+    let end = 0u64
+    while end < raw.len() && raw.byte(end) != 59u8 { end += 1u64 }
+    let mime = crimson.core.ascii_lower(raw[0..end].trim())
+    mime.is_empty() || mime == "image/png" || mime == "image/jpeg" ||
+        mime == "image/gif" || mime == "image/webp" || mime == "image/svg+xml"
+}
+
+priv fn selected_source(
+    doc: crimson.dom.Document, id: crimson.core.NodeId, img: crimson.core.NodeId, mut images: ImageSelection, width: f32
+) -> Option<str> {
+    let .Some(index) = doc.attr_index(id, "srcset") else { return .None }
+    let set = doc.nodes[id.index()].attrs[index].value
+    let implicit = id == img && doc.has_attribute(id, "src")
+    if doc.attr_index(id, "sizes") is .Some(at) {
+        let sizes = doc.nodes[id.index()].attrs[at].value
+        let lazy = doc.get_attr(img, "loading") is .Some(mode) && crimson.core.ascii_lower(mode) == "lazy"
+        return pick_srcset_candidate(set, sizes, mut images, if lazy { width } else { -1.0 }, implicit)
+    }
+    pick_srcset_candidate(set, "", mut images, -1.0, implicit)
+}
+
+priv fn image_source(doc: crimson.dom.Document, id: crimson.core.NodeId, mut images: ImageSelection, width: f32) -> str {
+    let parent = doc.nodes[id.index()].parent
+    if doc.is_valid(parent) && doc.nodes[parent.index()].tag == "picture" {
+        let sibling = doc.nodes[parent.index()].first_child
+        while doc.is_valid(sibling) && sibling != id {
+            let candidate = sibling
+            sibling = doc.nodes[candidate.index()].next_sibling
+            if doc.nodes[candidate.index()].tag != "source" { continue }
+            if doc.get_attr(candidate, "type") is .Some(mime) && !supported_picture_type(mime) { continue }
+            if doc.attr_index(candidate, "media") is .Some(at) {
+                let media = doc.nodes[candidate.index()].attrs[at].value
+                if media != images.media {
+                    images.matches = crimson.css.eval_media_query(media, images.vp_w, images.vp_h)
+                    images.media = media.clone()
+                }
+                if !images.matches { continue }
+            }
+            if move selected_source(doc, candidate, id, mut images, width) is .Some(url) { return move url }
+        }
+    }
+    selected_source(doc, id, id, mut images, width) ?? (doc.get_attr(id, "src") ?? "")
+}
