@@ -65,10 +65,27 @@ node tools/oracle/scroll.cjs out/next-scroll out/scroll/report.json
 | Chromium 161, tolerance 8 | Previous matches | Current matches | Pixels outside tolerance, before → after |
 | --- | ---: | ---: | ---: |
 | 14 focused layouts × 2 widths × 5 positions | 92/140 | 140/140 | 1,168,166 → 0 |
-| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 1,218,302 |
-| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 939,029 |
+| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 1,127,833 |
+| Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 860,798 |
 
-The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Sixteen broader views improved, 49 were unchanged and one modern color view at 768 px had 37 additional pixels outside tolerance. At 320 px the same page stopped at 222 px while Chromium reached 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Against that baseline 26 broader views improved, 34 were unchanged and six worsened. The largest increase was 863 pixels on the narrow flex page. At 320 px the modern colors page stopped at 260 px while Chromium reached 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+
+### Text wrapping
+
+The [shared line breaker](../ARCHITECTURE.md#line-breaking) uses the same opportunities for minimum widths and final layout. Run `BLOOD_RT_SCRUB=1 blood test pkg/layout/` for the compound word, negative number, no-wrap and spacing regressions.
+
+The local comparison used 40 short ASCII strings in 16 px Arial at 1, 48, 76, 112, 156 and 340 px wide. It compared the trimmed text on each nonempty line with Chromium 161. Normal wrapping went from 186/240 at `7df1a42` to 240/240. No-wrap stayed at 240/240. This checks where lines break. It does not check glyph positions or full Unicode behavior.
+
+Compared with `7df1a42`, 15 broader scroll views improved, 44 were unchanged and seven worsened. The increases were on flex, nesting and typography. Together the 66 views went from 1,218,302 pixels outside tolerance to 1,127,833. The 44 views below the top went from 939,029 to 860,798. The shortfall at the end of the modern colors page narrowed from 53 to 15 px at 320 px wide.
+
+| Warm 1× render | Prior median | Current median | Paired change | Middle half of changes |
+| --- | ---: | ---: | ---: | ---: |
+| about:crimson | 1,640.5 µs | 1,647.5 µs | -0.09% | -2.77% to +2.52% |
+| Typography article | 828.5 µs | 821.5 µs | +0.37% | -3.24% to +2.72% |
+| Compound words | 1,847.0 µs | 1,842.0 µs | +0.02% | -1.82% to +2.34% |
+| Ordinary words | 1,760.5 µs | 1,771.0 µs | +0.01% | -1.84% to +3.76% |
+
+Each workload used 40 pairs of local release runs against `7df1a42` with alternating build order. The word pages repeated a short line in 160 blocks, 820 px wide with 14 px Arial and an 18 px line height. Each word sample averaged three iterations. The paired percentages and quartiles reflect run-to-run variation. These timings exclude startup and networking.
 
 ### List layout and numbering
 
@@ -76,7 +93,7 @@ The [list-item path](../ARCHITECTURE.md#list-items) handles nested lists, revers
 
 Run the deterministic regressions with `BLOOD_RT_SCRUB=1 blood test pkg/css/ pkg/cssom/ pkg/layout/ pkg/engine/`. They include JavaScript edits, hidden items, marker suppression and empty items.
 
-A separate local comparison used 26 short documents at widths of 220, 360 and 720 px, all 360 px tall, with 16 px Arial and a 20 px line height by default. A case passes geometry only when every visible list item matches Chromium 161 in x, y, width and height, and every direct text start matches in x, within 0.05 CSS px. Across 222 items and 213 text starts, the result went from 0/78 at `f0bd07f` to 78/78. Marker shape and glyph pixels are measured separately. All 78 screenshots improved at tolerance 8. Differing pixels fell from 257,974 to 133,550, with 0/78 full screenshot matches. Compared with the same prior build, seven of the 66 broader scroll views improved and 59 were unchanged.
+At `7df1a42` a separate local comparison used 26 short documents at widths of 220, 360 and 720 px, all 360 px tall, with 16 px Arial and a 20 px line height by default. A case passes geometry only when every visible list item matches Chromium 161 in x, y, width and height, and every direct text start matches in x, within 0.05 CSS px. Across 222 items and 213 text starts, the result went from 0/78 at `f0bd07f` to 78/78. Marker shape and glyph pixels are measured separately. All 78 screenshots improved at tolerance 8. Differing pixels fell from 257,974 to 133,550, with 0/78 full screenshot matches. Compared with the same prior build, seven of the 66 broader scroll views improved and 59 were unchanged.
 
 | Ordered list items | Prior median | Current median | Median change within pairs | Faster pairs |
 | ---: | ---: | ---: | ---: | ---: |
@@ -171,7 +188,7 @@ An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing 
 
 ## Local verification
 
-All 1,758 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
+All 1,760 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

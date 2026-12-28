@@ -74,6 +74,10 @@ The style cascade resolves animation targets to their base computed style and wi
 
 Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport.
 
+#### Line breaking
+
+Intrinsic sizing and final layout share a `WrapCursor`. It scans ASCII text for spaces and breakable hyphens and uses the shaper’s boundary table for Unicode and keep-all text. The same loop fits both kinds of text around floats and handles overflow. Each segment borrows its range from the line until layout appends it to a text fragment. A break after a hyphen preserves the hyphen without inserting a space.
+
 #### List items
 
 The cascade resolves direction before logical spacing. It records each list item on entry and numbers the group when its parent finishes. Nested groups finish first. Even a reversed list without an explicit start needs only a scan of the completed group. Layout can reuse each ordinal across line breaks and resizes.

@@ -4,7 +4,7 @@
 
 **A cross-platform browser engine written from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**202,188 lines of Blood** across **343 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
+**202,173 lines of Blood** across **344 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
 
 The engine and its optional [extension host](docs/extensions.md) are written in Blood. The native browser and headless CLI are reference applications. **For development only.** See [security limits](SECURITY.md) before browsing.
 
@@ -15,7 +15,7 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
 [![Pure Blood LOC](https://img.shields.io/badge/LOC-202.2K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C758%2F1%2C758-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C760%2F1%2C760-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![Built-in checks](https://img.shields.io/badge/built--in%20checks-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(24%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
@@ -142,16 +142,16 @@ Apple Silicon release build. The table shows the median run by total time across
 
 | Pipeline stage | Mean per operation |
 |---|---:|
-| HTML parse | 50 µs |
+| HTML parse | 51 µs |
 | Markdown extraction | 10 µs |
-| Parse, JavaScript, CSS and layout | 652 µs |
-| Software paint 1× (1024 × 680) | 1,052 µs |
-| Software paint 2× (2048 × 1360) | 4,275 µs |
-| Layout pipeline and 1× paint | 1,704 µs |
+| Parse, JavaScript, CSS and layout | 623 µs |
+| Software paint 1× (1024 × 680) | 979 µs |
+| Software paint 2× (2048 × 1360) | 3,288 µs |
+| Layout pipeline and 1× paint | 1,602 µs |
 
-The five batches ranged from 1,646 to 1,826 µs for the layout pipeline and 1× paint. Against `f0bd07f`, the [ordered list benchmark](docs/phase-10.md#list-layout-and-numbering) went from 8.19 to 3.94 ms at 1,000 items. The new build was faster in all 16 pairs at that size. At 100 items the difference was inconclusive.
+The five batches ranged from 1,590 to 1,626 µs for the layout pipeline and 1× paint. The [text wrapping measurements](docs/phase-10.md#text-wrapping) compare this build with `7df1a42` across 40 alternating pairs per workload.
 
-On eight other local workloads, median paired changes ranged from −2.84% for a grid stress test to +2.07% for `about:crimson`. Each ran for 40 alternating pairs. All eight interquartile ranges included zero.
+The earlier [ordered list benchmark](docs/phase-10.md#list-layout-and-numbering) went from 8.19 ms at `f0bd07f` to 3.94 ms at `7df1a42` for 1,000 items. All 16 pairs improved at that size. At 100 items the difference was inconclusive.
 
 The [scroll measurements](docs/phase-10.md#reusing-pixels-on-scroll) compare complete repaints with retained frames, including local workloads, the live page sample and the limits of the comparison.
 
@@ -175,7 +175,7 @@ cd crimson-browser
 # For this development checkpoint
 git switch phase10/integration
 
-# Verify typecheck, 1,758 memory-scrubbed tests, and zero-finding lint
+# Verify typecheck, 1,760 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
 git diff --exit-code -- package.lock
 blood pkg fetch --frozen

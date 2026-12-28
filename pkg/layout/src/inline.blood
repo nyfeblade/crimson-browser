@@ -12,6 +12,60 @@ priv fn is_ascii_only(s: str) -> bool {
     true
 }
 
+// Both intrinsic sizing and line layout use these ASCII boundaries.
+// The end offset includes a wrapping hyphen but excludes the next space.
+// A minus sign is part of a number unless it follows a letter or digit.
+priv fn ascii_word_end(line: str, start: u64, wrap: bool) -> u64 {
+    let n = line.len()
+    let i = start
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 { break }
+        i += 1u64
+        if b == 45u8 && wrap && i < n {
+            let next = line.byte(i)
+            if crimson.core.is_ascii_digit(next) {
+                if i > 1u64 && crimson.core.is_ascii_alnum(line.byte(i - 2u64)) { break }
+            } else {
+                // Reuse the shaper's classes for punctuation and opening quotes.
+                let kind = crimson.shaper.line_break_class(next.to_u32())
+                if kind is .AL || kind is .HY || kind is .OP || kind is .QU || kind is .PO { break }
+            }
+        }
+    }
+    i
+}
+
+priv struct WrapCursor {
+    boundaries: Vec<crimson.shaper.LineBreakOpportunity>
+    index: u64 = 0u64
+    offset: u64 = 0u64
+    wrap: bool
+}
+
+priv fn wrap_cursor(text: str, st: crimson.css.ComputedStyle, wrap: bool) -> WrapCursor {
+    let boundaries: Vec<crimson.shaper.LineBreakOpportunity> = if !is_ascii_only(text) || st.word_break_keep_all {
+        crimson.shaper.find_line_breaks_with_mode(text, shaper_word_break_mode(st))
+    } else { [] }
+    WrapCursor { boundaries: move boundaries, wrap }
+}
+
+// Advance past the separator as well, but keep it out of the measured
+// segment so a space at the end of a line never forces another line.
+priv fn next_word_end(mut cursor: WrapCursor, text: str) -> u64 {
+    if cursor.boundaries.is_empty() {
+        let end = ascii_word_end(text, cursor.offset, cursor.wrap)
+        cursor.offset = if end < text.len() && text.byte(end) == 32u8 { end + 1u64 } else { end }
+        return end
+    }
+    let start = cursor.offset
+    cursor.offset = cursor.boundaries[cursor.index].byte_offset
+    cursor.index += 1u64
+    let end = cursor.offset
+    while end > start && text.byte(end - 1u64) == 32u8 { end -= 1u64 }
+    end
+}
+
 priv fn effective_text_align(st: crimson.css.ComputedStyle) -> crimson.css.TextAlign {
     if st.has_explicit_text_align {
         if st.text_align_is_end {
@@ -984,7 +1038,7 @@ priv fn emit_text_chunk(
     mut runs: Vec<TextFragment>
     line_start_idx: u64
     node: crimson.core.NodeId
-    text: str
+    text: str, start: u64, end: u64
     x: f32
     y: f32
     w: f32
@@ -1007,14 +1061,14 @@ priv fn emit_text_chunk(
                 runs[last_idx].text.push(" ")
                 runs[last_idx].w += space_w
             }
-            runs[last_idx].text.push(text)
+            runs[last_idx].text.push(text[start..end])
             runs[last_idx].w += w
             return
         }
     }
     runs.push(TextFragment {
         node
-        text: text.clone()
+        text: text[start..end].clone()
         x
         y
         w
@@ -1314,7 +1368,7 @@ priv fn layout_inline_items(
                         line_h = 0.0
                         line_start_idx = runs.len()
                     }
-                    emit_text_chunk(mut runs, line_start_idx, item.node, tok, cur_x, cur_y, tw, lh, item.style, font, false, 0.0)
+                    emit_text_chunk(mut runs, line_start_idx, item.node, tok, 0u64, tok.len(), cur_x, cur_y, tw, lh, item.style, font, false, 0.0)
                     cur_x += tw
                     if lh > line_h { line_h = lh }
                     any_content = true
@@ -1347,131 +1401,23 @@ priv fn layout_inline_items(
             move single_nl
         }
         let nlc = nl_lines.len()
-
-        for nli in 0..nlc {
-            let line_txt = nl_lines[nli]
-            let use_unicode_lb = !is_ascii_only(line_txt) || item.style.word_break_keep_all
-            if use_unicode_lb {
-                // Live UAX #14 CJK / Kinsoku / Emoji ZWJ / Flag / word-break wrapping
-                let wb_mode = shaper_word_break_mode(item.style)
-                let breaks = crimson.shaper.find_line_breaks_with_mode(line_txt, wb_mode)
-                let seg_start: u64 = 0u64
-                let pending_sp = false
-                for bi in 0..breaks.len() {
-                    let seg_end = breaks[bi].byte_offset
-                    if seg_end <= seg_start { continue }
-                    let raw_seg = line_txt[seg_start..seg_end].clone()
-                    seg_start = seg_end
-
-                    // Trim trailing ASCII spaces into `has_trail_sp` so trailing space doesn't trigger false wrap
-                    let core_end = raw_seg.len()
-                    while core_end > 0u64 && raw_seg.byte(core_end - 1u64) == 32u8 {
-                        core_end -= 1u64
-                    }
-                    let has_trail_sp = core_end < raw_seg.len()
-                    let seg = raw_seg[0..core_end].clone()
-
-                    if seg.is_empty() {
-                        if has_trail_sp && cur_x > line_x && (no_wrap || cur_x + space_w <= line_right) {
-                            let prev_ends_space = runs.len() > line_start_idx && runs[runs.len() - 1u64].text.ends_with(" ")
-                            if !prev_ends_space {
-                                cur_x += space_w
-                            }
-                        }
-                        continue
-                    }
-
-                    let seg_w = measure_text_ls(fonts, seg, font, ls)
-                    let prefix_w: f32 = if pending_sp && cur_x > line_x { space_w } else { 0.0 }
-
-                    if !no_wrap && cur_x > line_x && cur_x + prefix_w + seg_w > line_right + 0.5 {
-                        let (used_w, fin_lh) = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
-                        if used_w > max_line_w { max_line_w = used_w }
-                        cur_y += if fin_lh > 0.0 { fin_lh } else { lh }
-                        let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
-                        line_x = nx
-                        line_right = nr
-                        line_max_w = crimson.core.max_f32(0.0, line_right - line_x)
-                        cur_x = line_x
-                        line_h = 0.0
-                        line_start_idx = runs.len()
-                        prefix_w = 0.0
-                        pending_sp = false
-                    }
-
-                    let drop_guard: u64 = 0u64
-                    while !no_wrap && cur_x == line_x && seg_w > line_max_w + 0.5 && (line_x > container_x + 0.5 || line_right < container_x + container_w - 0.5) && drop_guard < 16u64 {
-                        let .Some(next_y) = next_float_drop_y(floats, cur_y) else { break }
-                        cur_y = next_y
-                        let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
-                        line_x = nx
-                        line_right = nr
-                        line_max_w = crimson.core.max_f32(0.0, line_right - line_x)
-                        cur_x = line_x
-                        drop_guard += 1u64
-                    }
-
-                    if !no_wrap && ((item.style.word_break is .BreakAll) || (item.style.word_break is .BreakWord)) && seg_w > line_max_w + 0.5 && line_max_w > 1.0 {
-                        let rem = seg.clone()
-                        let break_guard: u64 = 0u64
-                        while !rem.is_empty() && break_guard < 256u64 {
-                            let rem_w = measure_text_ls(fonts, rem, font, ls)
-                            if cur_x + rem_w <= line_right + 0.5 {
-                                emit_text_chunk(mut runs, line_start_idx, item.node, rem, cur_x, cur_y, rem_w, lh, item.style, font, false, space_w)
-                                cur_x += rem_w
-                                if lh > line_h { line_h = lh }
-                                any_content = true
-                                break
-                            }
-                            let (head, tail, hw) = split_word_prefix(fonts, rem, font, ls, crimson.core.max_f32(1.0, line_right - cur_x), cur_x == line_x)
-                            if !head.is_empty() {
-                                emit_text_chunk(mut runs, line_start_idx, item.node, head, cur_x, cur_y, hw, lh, item.style, font, false, space_w)
-                                cur_x += hw
-                                if lh > line_h { line_h = lh }
-                                any_content = true
-                            }
-                            if tail.is_empty() { break }
-                            let (used_w, fin_lh) = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
-                            if used_w > max_line_w { max_line_w = used_w }
-                            cur_y += if fin_lh > 0.0 { fin_lh } else { lh }
-                            let (nx, nr) = float_band_bounds(floats, cur_y, lh, container_x, container_w)
-                            line_x = nx
-                            line_right = nr
-                            line_max_w = crimson.core.max_f32(0.0, line_right - line_x)
-                            cur_x = line_x
-                            line_h = 0.0
-                            line_start_idx = runs.len()
-                            rem = tail
-                            break_guard += 1u64
-                        }
-                        pending_sp = has_trail_sp
-                        continue
-                    }
-
-                    cur_x += prefix_w
-                    let allow_coalesce = prefix_w > 0.0 && !(effective_text_align(container_st) is .Justify)
-                    emit_text_chunk(mut runs, line_start_idx, item.node, seg, cur_x, cur_y, seg_w, lh, item.style, font, allow_coalesce, space_w)
-                    cur_x += seg_w
-                    if lh > line_h { line_h = lh }
-                    any_content = true
-                    pending_sp = has_trail_sp
-                }
-            } else {
-            let words = line_txt.split(" ")
-            let wn = words.len()
-            for wi in 0..wn {
-                let word = words[wi].clone()
-                let need_leading_space = wi > 0u64 && cur_x > line_x
-                if word.is_empty() {
-                    if wi == 0u64 && wn > 1u64 && cur_x > line_x && (no_wrap || cur_x + space_w <= line_right) {
+        let nli = 0u64
+        for line_txt in move nl_lines {
+            nli += 1u64
+            let cursor = wrap_cursor(line_txt, item.style, !no_wrap)
+            while cursor.offset < line_txt.len() {
+                let start = cursor.offset
+                let end = next_word_end(mut cursor, line_txt)
+                if end == start {
+                    if start == 0u64 && cur_x > line_x && (no_wrap || cur_x + space_w <= line_right) {
                         let prev_ends_space = runs.len() > line_start_idx && runs[runs.len() - 1u64].text.ends_with(" ")
-                        if !prev_ends_space {
-                            cur_x += space_w
-                        }
+                        if !prev_ends_space { cur_x += space_w }
                     }
                     continue
                 }
-                let word_w = measure_text_ls(fonts, word, font, ls)
+                // Leading whitespace was consumed above. A break after a hyphen adds no gap.
+                let need_leading_space = start > 1u64 && line_txt.byte(start - 1u64) == 32u8 && cur_x > line_x
+                let word_w = measure_text_ls(fonts, line_txt[start..end], font, ls)
                 let prefix_w: f32 = if need_leading_space { space_w } else { 0.0 }
 
                 // Check if word needs wrapping or float-drop or mid-word breaking
@@ -1479,20 +1425,20 @@ priv fn layout_inline_items(
                     if item.style.word_break is .BreakAll {
                         let rem_w = line_right - (cur_x + prefix_w)
                         if rem_w > fonts.glyph_advance_px(109u32, font) {
-                            let (head, tail, hw) = split_word_prefix(fonts, word, font, ls, rem_w, false)
+                            let (head, tail, hw) = split_word_prefix(fonts, line_txt[start..end], font, ls, rem_w, false)
                             if !head.is_empty() {
                                 cur_x += prefix_w
-                                emit_text_chunk(mut runs, line_start_idx, item.node, head, cur_x, cur_y, hw, lh, item.style, font, prefix_w > 0.0, space_w)
+                                emit_text_chunk(mut runs, line_start_idx, item.node, head, 0u64, head.len(), cur_x, cur_y, hw, lh, item.style, font, prefix_w > 0.0, space_w)
                                 cur_x += hw
                                 if lh > line_h { line_h = lh }
                                 any_content = true
-                                word = tail
-                                word_w = measure_text_ls(fonts, word, font, ls)
+                                start = end - tail.len()
+                                word_w = measure_text_ls(fonts, tail, font, ls)
                                 prefix_w = 0.0
                             }
                         }
                     }
-                    if !word.is_empty() {
+                    if start < end {
                         let (used_w, fin_lh) = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .SoftWrap)
                         if used_w > max_line_w { max_line_w = used_w }
                         cur_y += if fin_lh > 0.0 { fin_lh } else { lh }
@@ -1521,13 +1467,13 @@ priv fn layout_inline_items(
                 }
 
                 // Handle mid-word breaks when word_break is BreakAll or BreakWord and word exceeds line_max_w
-                if !no_wrap && !word.is_empty() && ((item.style.word_break is .BreakAll) || (item.style.word_break is .BreakWord)) && word_w > line_max_w + 0.5 && line_max_w > 1.0 {
-                    let rem = word.clone()
+                if !no_wrap && start < end && ((item.style.word_break is .BreakAll) || (item.style.word_break is .BreakWord)) && word_w > line_max_w + 0.5 && line_max_w > 1.0 {
+                    let rem = line_txt[start..end].clone()
                     let break_guard: u64 = 0
                     while !rem.is_empty() && break_guard < 256u64 {
                         let rem_w = measure_text_ls(fonts, rem, font, ls)
                         if cur_x + rem_w <= line_right + 0.5 {
-                            emit_text_chunk(mut runs, line_start_idx, item.node, rem, cur_x, cur_y, rem_w, lh, item.style, font, false, space_w)
+                            emit_text_chunk(mut runs, line_start_idx, item.node, rem, 0u64, rem.len(), cur_x, cur_y, rem_w, lh, item.style, font, false, space_w)
                             cur_x += rem_w
                             if lh > line_h { line_h = lh }
                             any_content = true
@@ -1535,7 +1481,7 @@ priv fn layout_inline_items(
                         }
                         let (head, tail, hw) = split_word_prefix(fonts, rem, font, ls, crimson.core.max_f32(1.0, line_right - cur_x), cur_x == line_x)
                         if !head.is_empty() {
-                            emit_text_chunk(mut runs, line_start_idx, item.node, head, cur_x, cur_y, hw, lh, item.style, font, false, space_w)
+                            emit_text_chunk(mut runs, line_start_idx, item.node, head, 0u64, head.len(), cur_x, cur_y, hw, lh, item.style, font, false, space_w)
                             cur_x += hw
                             if lh > line_h { line_h = lh }
                             any_content = true
@@ -1557,17 +1503,16 @@ priv fn layout_inline_items(
                     continue
                 }
 
-                if !word.is_empty() {
+                if start < end {
                     cur_x += prefix_w
                     let allow_coalesce = prefix_w > 0.0 && !(effective_text_align(container_st) is .Justify)
-                    emit_text_chunk(mut runs, line_start_idx, item.node, word, cur_x, cur_y, word_w, lh, item.style, font, allow_coalesce, space_w)
+                    emit_text_chunk(mut runs, line_start_idx, item.node, line_txt, start, end, cur_x, cur_y, word_w, lh, item.style, font, allow_coalesce, space_w)
                     cur_x += word_w
                     if lh > line_h { line_h = lh }
                     any_content = true
                 }
             }
-            }
-            if nli + 1u64 < nlc {
+            if nli < nlc {
                 let (used_w, fin_lh) = finalize_inline_line(fonts, mut boxes, mut runs, mut line_atomics, line_start_idx, line_x, line_max_w, cur_x - line_x, line_h, container_st, .HardOrFinal)
                 if used_w > max_line_w { max_line_w = used_w }
                 cur_y += if fin_lh > 0.0 { fin_lh } else { lh }
