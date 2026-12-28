@@ -43,14 +43,16 @@ def audit_security() -> tuple[int, list[str]]:
             if f.name == "package.blood":
                 pkg_dir = f.parent.name
                 if base.name == "pkg" and pkg_dir != "net":
-                    if "caps: []" not in txt:
+                    manifest = re.sub(r"//.*", "", txt)
+                    if not re.search(r"^\s*caps:\s*\[\s*\]", manifest, re.MULTILINE) or re.search(
+                            r"\ballow_ffi:\s*true|\bsource:\s*[.]Local", manifest):
                         cap_violations.append(str(f.relative_to(ROOT)))
             else:
                 for line in txt.splitlines():
                     stripped = line.lstrip()
                     if stripped.startswith("//"):
                         continue
-                    if re.search(r'\bunsafe\s*\{|\bunsafe\s+fn\b|extern\s+"C"', stripped):
+                    if re.search(r'\bunsafe\s*\{|\bunsafe\s+fn\b|extern\s+"C"|\bstd[.]Unsafe\b', stripped):
                         unsafe_hits += 1
     return unsafe_hits, cap_violations
 
@@ -108,7 +110,7 @@ def main() -> int:
     print("=" * 68)
     print(f"Pure Blood LOC      : {total_loc:,} lines across {total_files} files ({len(per_pkg)} packages)")
     print(f"Target (7-day goal) : {total_loc:,} / 1,200,000 ({100.0 * total_loc / 1_200_000:.2f}%)")
-    print(f"Security Audit      : unsafe={unsafe_hits} | caps:[] violations={len(cap_violations)}")
+    print(f"Static source checks: unsafe={unsafe_hits} | caps:[] violations={len(cap_violations)}")
     if cap_violations:
         print(f"  VIOLATIONS: {cap_violations}")
     print(f"Binary Sizes        : crimson-browser={fmt_mb(ROOT / 'bin/crimson-browser')} | crimson-cli={fmt_mb(ROOT / 'bin/crimson-cli')}")

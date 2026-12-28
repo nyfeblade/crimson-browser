@@ -1,0 +1,159 @@
+/// Exercise native event routing and policy decisions without network I/O.
+namespace crimson.browser
+
+priv fn click_first_link(mut s: BrowserState) {
+    let runs = reading_order(s.tabs[0u64].page)
+    if runs.is_empty() { return }
+    let r = runs[0u64].bounds
+    viewport_send(mut s, .ViewportPress { x: r.x + 1.0, y: r.y + 1.0 })
+    viewport_send(mut s, .ViewportRelease { x: r.x + 1.0, y: r.y + 1.0 })
+}
+
+test "desktop page links cannot enter local, internal, or active schemes" {
+    for target in ["file:///tmp/example.txt", "about:crimson", "data:text/plain,untrusted", "http://localhost/",
+        "https://127.0.0.1/", "https://[::1]/", "http://192.168.0.1/", "https://service.internal/"] {
+        let s = selection_fixture("<a href='$target'>Blocked target</a>")
+        click_first_link(mut s)
+        assert s.pending_nav.is_none() && s.pending_post.is_none() && s.pending_request.is_none()
+        assert s.tabs[0u64].status_msg.contains("blocked")
+        assert s.tabs[0u64].url_input == "https://example.org/"
+    }
+    let s = selection_fixture("<title>Original</title><a href=\"JaVaScRiPt:document.title='Changed'\">Click</a>")
+    click_first_link(mut s)
+    assert s.tabs[0u64].page.title == "Original"
+    assert s.pending_nav.is_none()
+}
+
+test "desktop public clicks carry their policy and typed local paths retain browser authority" {
+    let s = selection_fixture("<a href='https://example.com/go'>Go</a>")
+    click_first_link(mut s)
+    assert s.pending_request is .Some(req) && req.purpose is .Navigation && req.policy.page_url == "https://example.org/"
+    assert s.pending_nav == .Some("https://example.com/go")
+    viewport_send(mut s, .UrlEdited { text: "/tmp/local-fixture.html" })
+    viewport_send(mut s, .NavigateSubmit)
+    assert s.pending_nav == .Some("file:///tmp/local-fixture.html")
+    assert s.pending_request.is_none()
+    viewport_send(mut s, .UrlEdited { text: "localhost:8080" })
+    viewport_send(mut s, .EnterPressed)
+    assert s.pending_nav == .Some("http://localhost:8080")
+    assert s.pending_request.is_none()
+}
+
+test "desktop forms reject private and internal destinations on Enter for GET and POST" {
+    for method in ["get", "post"] {
+        for target in ["file:///tmp/local", "about:blank", "http://localhost:80/", "javascript:void(0)", "data:text/html,test"] {
+            let s = selection_fixture("<form action='$target' method='$method'><input id='q' name='q' value='test'></form>")
+            let .Some(node) = s.tabs[0u64].page.doc.find_by_id("q") else { assert false; return }
+            s.tabs[0u64].page.doc.set_focused(node)
+            s.active_input = .PageControl
+            viewport_send(mut s, .EnterPressed)
+            assert s.pending_nav.is_none() && s.pending_post.is_none() && s.pending_request.is_none()
+            assert s.tabs[0u64].status_msg.contains("blocked")
+        }
+    }
+}
+
+test "desktop form controls and Enter both enforce the document form-action directive" {
+    for method in ["get", "post"] {
+        let s = selection_fixture("<form action='https://example.com/search' method='$method'><input id='q' name='q' value='test'><button id='send'>Send</button></form>")
+        let .Some(button) = s.tabs[0u64].page.doc.find_by_id("send") else { assert false; return }
+        let .Some(r) = s.tabs[0u64].page.layout.get_bounding_client_rect(button) else { assert false; return }
+        s.tabs[0u64].script_policy = .Some(crimson.net.SecurityContext.for_child("https://example.org/", "form-action 'self'"))
+        viewport_send(mut s, .ViewportPress { x: r.x + 3.0, y: r.y + 3.0 })
+        viewport_send(mut s, .ViewportRelease { x: r.x + 3.0, y: r.y + 3.0 })
+        assert s.pending_nav.is_none() && s.pending_post.is_none()
+        assert s.tabs[0u64].status_msg.contains("blocked")
+        let .Some(field) = s.tabs[0u64].page.doc.find_by_id("q") else { assert false; return }
+        s.tabs[0u64].page.doc.set_focused(field)
+        s.active_input = .PageControl
+        viewport_send(mut s, .EnterPressed)
+        assert s.pending_nav.is_none() && s.pending_post.is_none()
+        s.tabs[0u64].script_policy = .Some(crimson.net.SecurityContext.new("https://example.org/"))
+        viewport_send(mut s, .EnterPressed)
+        assert s.pending_request is .Some(req) && req.purpose is .Form
+        if method == "post" {
+            assert s.pending_post is .Some(post) && post.body == "q=test"
+        } else {
+            assert s.pending_nav == .Some("https://example.com/search?q=test")
+        }
+    }
+}
+
+test "desktop cached redirect results must satisfy the current destination policy" {
+    let s = selection_fixture("<p>Ready</p>")
+    let request = document_request(s.tabs[0u64], .Navigation)
+    for url in ["file:///tmp/file", "about:crimson", "https://localhost/", "http://example.org/plain", "data:text/html,x", "javascript:void(0)"] {
+        let response = crimson.net.FetchResponse {
+            url: url.clone()
+            status: 200u16
+            content_type: "text/html"
+            body: []
+            from_cache: true
+            error: .None
+        }
+        assert checked_document(request, "https://example.org/", move response).error.is_some()
+    }
+    let allowed = crimson.net.FetchResponse {
+        url: "https://example.com/docs"
+        status: 200u16
+        content_type: "text/html"
+        body: []
+        from_cache: true
+        error: .None
+    }
+    assert checked_document(request, "https://example.org/", move allowed).error.is_none()
+}
+
+test "desktop error documents escape both strings and cannot inherit the failed site's origin" {
+    let fonts = crimson.font.FontSet.empty()
+    let loaded = navigation_error("https://example.org/<script>document.title='bad'</script>", "</p><img src='file:///tmp/file'><p>&error", fonts, 520.0, 300.0)
+    assert loaded.page.url == "about:neterror"
+    assert loaded.page.title == "Unable to load page"
+    assert loaded.script_policy.is_none()
+    assert loaded.page.doc.find_first_tag("script").is_none() && loaded.page.doc.find_first_tag("img").is_none()
+    assert loaded.page.image_requests().is_empty()
+    let body = loaded.page.doc.text_content(loaded.page.doc.root)
+    assert body.contains("<script>") && body.contains("<img") && body.contains("&error")
+    let tab = make_tab(move loaded, "about:neterror", "Failed")
+    assert allowed_click(tab, "about:crimson")
+    assert !allowed_click(tab, "file:///tmp/web")
+}
+
+test "desktop chrome exposes the process sandbox warning outside page content" {
+    let s = selection_fixture("<title>Example</title>")
+    let scene = ui.Scene.open<Msg>(128u64, INIT_W, INIT_H)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_browser)
+    let root = ui.key("browser_root")
+    let .Some(label) = scene.rect_of(root.child("status").child("sandbox_warning")) else { assert false; return }
+    let .Some(viewport) = scene.rect_of(root.child("viewport")) else { assert false; return }
+    assert label.w >= 150.0 && label.y >= viewport.y + viewport.h
+}
+
+test "desktop switching tabs discards unsent page navigation and form bodies" {
+    let s = selection_fixture("<a href='/docs'>Docs</a>")
+    click_first_link(mut s)
+    assert s.pending_request.is_some()
+    viewport_send(mut s, .NewTab)
+    assert s.pending_nav.is_none() && s.pending_request.is_none()
+    assert s.tabs[0u64].url_input == "https://example.org/"
+    viewport_send(mut s, .SelectTab { idx: 0u64 })
+    queue_page_action(mut s, .SubmitForm {
+        url: "https://example.org/save"
+        method: "POST"
+        content_type: "application/x-www-form-urlencoded"
+        body: "q=test"
+    }, false)
+    assert s.pending_post.is_some()
+    viewport_send(mut s, .CloseActiveTab)
+    assert s.pending_post.is_none() && s.pending_request.is_none()
+}
+
+test "desktop deliberate local address parsing rejects ambiguous authorities" {
+    assert direct_address("HTTP://localhost:8080/page") == .Some("http://localhost:8080/page")
+    assert direct_address("http://[::1]/test") == .Some("http://[::1]/test")
+    assert direct_address("http://example.org/page?q=some%20text").is_some()
+    for input in ["https://", "http://name@host/", "http://host\\page", "https://a b/", "https://%61.example/", "data:test"] {
+        assert direct_address(input).is_none()
+    }
+}

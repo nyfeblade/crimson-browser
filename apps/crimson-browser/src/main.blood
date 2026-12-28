@@ -177,6 +177,7 @@ pub struct BrowserState {
     priv extension_ui: ExtensionUi = ExtensionUi {}
     priv reading: ReadingSelection = ReadingSelection {}
     priv clipboard_request: Option<ClipboardRequest> = .None
+    priv pending_request: Option<PageRequest> = .None
     pub pending_nav: Option<str>
     pub pending_post: Option<PendingPost> = .None
     pub frame_dirty: bool
@@ -422,35 +423,33 @@ priv fn fetch_human_cached(
     mut cache: crimson.net.ResourceCache
     mut jar: crimson.net.CookieJar
     mut net_log: crimson.devtools.NetworkLog
+    source: Option<PageRequest> = .None
 ) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
-    let resp = if target.starts_with("file://") || target.starts_with("/") || target.starts_with("data:") {
-        crimson.net.fetch_cached(target, mut cache)
-    } else if cache.get(target) is .Some(hit) {
-        hit
+    let resp = if source is .Some(request) {
+        fetch_web_document(request, target, crimson.net.RequestOptions {}, mut cache, mut jar)
     } else {
-        let etag = cache.get_etag(target) ?? ""
-        let opts = crimson.net.RequestOptions {
-            if_none_match: etag
-            block_private: false
-        }
-        let fetched = crimson.net.fetch_with_options(target, opts, mut jar)
-        if fetched.status == 304u16 {
-            if cache.get(target) is .Some(cached) {
-                cached
-            } else {
-                fetched
-            }
-        } else {
-            if fetched.error.is_none() && fetched.status >= 200u16 && fetched.status < 400u16 {
-                cache.put(target, fetched)
-                if fetched.url != target {
-                    cache.put(fetched.url, fetched)
-                }
-            }
-            fetched
-        }
+        fetch_browser_document(target, mut cache, mut jar)
     }
+    record_network_response(target, resp, t0, mut net_log)
+    resp
+}
+
+priv fn passive_resource(
+    policy: crimson.net.SecurityContext
+    target: str
+    purpose: crimson.net.ResourcePurpose
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+    mut net_log: crimson.devtools.NetworkLog
+) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let response = policy.fetch_passive(target, purpose, mut cache, mut jar)
+    record_network_response(target, response, start, mut net_log)
+    move response
+}
+
+priv fn record_network_response(target: str, resp: crimson.net.FetchResponse, t0: u64, mut net_log: crimson.devtools.NetworkLog) needs { std.sys.Clock } {
     let t1 = std.sys.Clock.now()
     let dur_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
     net_log.record(crimson.devtools.NetworkLogEntry {
@@ -460,7 +459,6 @@ priv fn fetch_human_cached(
         from_cache: resp.from_cache
         duration_us: dur_us
     })
-    resp
 }
 
 priv fn resolve_resource_url(base_url: str, raw: str) -> str {
@@ -482,6 +480,7 @@ priv fn resolve_resource_url(base_url: str, raw: str) -> str {
 /// Extract `@font-face` rules from stylesheets, fetch `.woff2`/`.woff`/`.ttf`/`.otf` payloads,
 /// decode them via `crimson.woff2.decode_web_font`, and build a page `FontSet` with system fallback.
 priv fn load_web_fonts_from_css(
+    policy: crimson.net.SecurityContext
     css_sources: Vec<CssSourcePair>
     mut cache: crimson.net.ResourceCache
     mut jar: crimson.net.CookieJar
@@ -506,7 +505,7 @@ priv fn load_web_fonts_from_css(
             if already_seen { continue }
             seen_urls.push(resolved_url.clone())
 
-            let fr = fetch_human_cached(resolved_url, mut cache, mut jar, mut net_log)
+            let fr = passive_resource(policy, resolved_url, .Font, mut cache, mut jar, mut net_log)
             if fr.error.is_some() || fr.status < 200u16 || fr.status >= 400u16 || fr.body.is_empty() {
                 continue
             }
@@ -544,27 +543,21 @@ priv fn load_response_into_page(
     h: f32
 ) -> LoadedPageResult needs { std.sys.Fs, http.Client, std.sys.Clock } {
     if resp.error is .Some(err) {
-        let html_src = "<!DOCTYPE html><html><head><title>Error</title><style>body{padding:32px;background:#fff;color:#111;}h1{color:#dc143c;}</style></head><body><h1>Unable to load page</h1><p><strong>URL:</strong> $target</p><p>$err</p><p><a href=\"about:crimson\">Return to about:crimson</a></p></body></html>"
-        let p = crimson.engine.Page.load_full(target, html_src, [], [], sys_fonts, w, h)
-        return LoadedPageResult {
-            page: move p
-            has_web_fonts: false
-            web_fonts: crimson.font.FontSet.empty()
-            web_font_count: 0u64
-        }
+        return navigation_error(target, err, sys_fonts, w, h)
     }
     let raw_bytes = std.bytes.Bytes.from_vec(resp.body.clone())
     let html_src = crimson.html.decode_html_bytes(raw_bytes, resp.content_type)
     let source = crimson.engine.PreparedDocument.parse(resp.url, html_src)
+    source.set_content_security_policy(resp.csp_header)
     source.use_host_tasks()
     let policy = crimson.net.SecurityContext.for_response(resp)
     let css_sources: Vec<CssSourcePair> = []
     let ext_css: Vec<str> = []
     for url in source.stylesheets {
-        let cr = fetch_human_cached(url, mut cache, mut jar, mut net_log)
+        let cr = passive_resource(policy, url, .Stylesheet, mut cache, mut jar, mut net_log)
         if cr.error.is_none() && cr.status >= 200u16 && cr.status < 400u16 {
-            let body_css = crimson.net.inline_css_imports(url, cr.body_text(), 4u64, mut cache)
-            css_sources.push(CssSourcePair { base_url: url.clone(), css_text: body_css.clone() })
+            let body_css = policy.inline_css_imports(cr.url, cr.body_text(), 4u64, mut cache, mut jar)
+            css_sources.push(CssSourcePair { base_url: cr.url.clone(), css_text: body_css.clone() })
             ext_css.push(body_css)
         }
     }
@@ -578,7 +571,7 @@ priv fn load_response_into_page(
         css_sources.push(CssSourcePair { base_url: resp.url.clone(), css_text: inline_css.clone() })
     }
 
-    let (has_wf, web_fonts, wf_count) = load_web_fonts_from_css(css_sources, mut cache, mut jar, mut net_log)
+    let (has_wf, web_fonts, wf_count) = load_web_fonts_from_css(policy, css_sources, mut cache, mut jar, mut net_log)
     if has_wf {
         page.resize_with_fonts(w, h, web_fonts)
         let _ = page.rerender_canvases(mut web_fonts)
@@ -590,7 +583,7 @@ priv fn load_response_into_page(
     let img_limit = if img_reqs.len() > 48u64 { 48u64 } else { img_reqs.len() }
     for i in 0..img_limit {
         let (raw_key, img_url) = img_reqs[i]
-        let ir = fetch_human_cached(img_url, mut cache, mut jar, mut net_log)
+        let ir = passive_resource(policy, img_url, .Image, mut cache, mut jar, mut net_log)
         if ir.error.is_none() && ir.status >= 200u16 && ir.status < 400u16 && !ir.body.is_empty() {
             let ct = crimson.core.ascii_lower(ir.content_type)
             let lu = crimson.core.ascii_lower(img_url)
@@ -625,8 +618,9 @@ priv fn load_url_into_page(
     mut net_log: crimson.devtools.NetworkLog
     w: f32
     h: f32
+    source: Option<PageRequest> = .None
 ) -> LoadedPageResult needs { std.sys.Fs, http.Client, std.sys.Clock } {
-    if target.starts_with("about:") {
+    if source.is_none() && target.starts_with("about:") {
         let p = crimson.engine.Page.load_about_with_fonts(target, sys_fonts, w, h)
         let _ = p.rerender_canvases(mut sys_fonts)
         return LoadedPageResult {
@@ -636,12 +630,13 @@ priv fn load_url_into_page(
             web_font_count: 0u64
         }
     }
-    let resp = fetch_human_cached(target, mut cache, mut jar, mut net_log)
+    let resp = fetch_human_cached(target, mut cache, mut jar, mut net_log, source)
     load_response_into_page(target, resp, mut sys_fonts, mut cache, mut jar, mut net_log, w, h)
 }
 
 priv fn post_form_into_page(
     post: PendingPost
+    source: Option<PageRequest>
     mut sys_fonts: crimson.font.FontSet
     mut cache: crimson.net.ResourceCache
     mut jar: crimson.net.CookieJar
@@ -649,20 +644,19 @@ priv fn post_form_into_page(
     w: f32
     h: f32
 ) -> LoadedPageResult needs { std.sys.Fs, http.Client, std.sys.Clock } {
-    let t0 = std.sys.Clock.now()
-    let payload = crimson.net.RequestBody.new(post.body, post.content_type)
-    let res = crimson.net.fetch_method(post.method, post.url, payload, mut jar)
-    let resp = match move res {
-        .Ok(r) => move r
-        .Err(err) => crimson.net.FetchResponse {
-            url: post.url.clone()
-            status: 0u16
-            content_type: ""
-            body: []
-            from_cache: false
-            error: .Some(err)
-        }
+    let .Some(request) = source else {
+        return navigation_error(post.url, "Missing form policy", sys_fonts, w, h)
     }
+    if !(request.purpose is .Form) || post.method != "POST" {
+        return navigation_error(post.url, "Invalid form request", sys_fonts, w, h)
+    }
+    let t0 = std.sys.Clock.now()
+    let options = crimson.net.RequestOptions {
+        method: "POST"
+        body: std.bytes.of_str(post.body)
+        content_type: post.content_type.clone()
+    }
+    let resp = fetch_web_document(request, post.url, options, mut cache, mut jar)
     let t1 = std.sys.Clock.now()
     let dur_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
     net_log.record(crimson.devtools.NetworkLogEntry {
@@ -935,7 +929,7 @@ priv fn draw_devtools_drawer(
                     dirty_tiles: s.last_comp_stats.dirty_tiles
                     repainted_tiles: s.last_comp_stats.dirty_tiles
                     active_animations: if cur_tab.page.has_active_animations { 1u32 } else { 0u32 }
-                    worker_sandbox_mode: "caps:[]+gpu-tiled"
+                    worker_sandbox_mode: "none (in process)"
                     wasm_instances: 0u32
                     frame_time_us: s.perf.last_us
                 })
@@ -1207,6 +1201,11 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
 
         // Bottom Status Bar with Live Paint Latency Telemetry
         v.row("status", ui.Box { w: .Fill, h: .Fixed(STATUS_H), align: .Center, style: status_style }) { mut v =>
+            let warning = v.style(ui.Style {
+                color: .Some(ui.Color.srgb(250u8, 191u8, 98u8, 1.0))
+                font: ui.Font.sized(12.0, ui.FACE_MONO)
+            })
+            v.text_box("sandbox_warning", "No process sandbox", .Fixed(160.0), .Fixed(18.0), warning)
             let dpi_pct = (s.dpi_scale * 100.0 + 0.5).to_u32()
             let font_tag = if cur_tab.has_web_fonts && !cur_tab.reader_mode {
                 "WebFont(${cur_tab.web_font_count}) ${dpi_pct}%"
@@ -1240,6 +1239,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
     let ti = s.active_tab
     match move msg {
         .UrlEdited { text } => {
+            discard_page_request(mut s)
             s.tabs[ti].url_input = text
             s.active_input = .UrlBar
         }
@@ -1247,15 +1247,13 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             let raw = s.tabs[ti].url_input.trim()
             if !raw.is_empty() {
                 let resolved = crimson.devtools.resolve_omnibox_input(raw)
-                s.tabs[ti].url_input = resolved.clone()
-                s.pending_nav = .Some(resolved)
+                queue_browser_navigation(mut s, resolved)
             }
         }
         .NavigateDirect { url } => {
             let trimmed = url.trim()
             if !trimmed.is_empty() {
-                s.tabs[ti].url_input = trimmed.clone()
-                s.pending_nav = .Some(trimmed)
+                queue_browser_navigation(mut s, trimmed)
             }
         }
         .EnterPressed => {
@@ -1294,24 +1292,12 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 } else {
                     s.tabs[ti].page.submit_focused_form(s.fonts)
                 }
-                match act {
-                    .Navigate { url } => {
-                        s.tabs[ti].url_input = url.clone()
-                        s.pending_nav = .Some(url)
-                    }
-                    .SubmitForm { url, method, content_type, body } => {
-                        s.tabs[ti].url_input = url.clone()
-                        s.pending_post = .Some(PendingPost { url, method, content_type, body })
-                    }
-                    .Mutated => { s.frame_dirty = true }
-                    .None => ()
-                }
+                queue_page_action(mut s, move act, false)
             } else if !(s.active_input is .DomFilter) && !(s.active_input is .HistoryFilter) {
                 let raw = s.tabs[ti].url_input.trim()
                 if !raw.is_empty() {
                     let resolved = crimson.devtools.resolve_omnibox_input(raw)
-                    s.tabs[ti].url_input = resolved.clone()
-                    s.pending_nav = .Some(resolved)
+                    queue_browser_navigation(mut s, resolved)
                 }
             }
         }
@@ -1351,25 +1337,23 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             if s.tabs[ti].history_idx > 0u64 {
                 s.tabs[ti].history_idx -= 1u64
                 let prev_url = s.tabs[ti].history[s.tabs[ti].history_idx].clone()
-                s.tabs[ti].url_input = prev_url.clone()
-                s.pending_nav = .Some(prev_url)
+                queue_browser_navigation(mut s, prev_url)
             }
         }
         .Forward => {
             if s.tabs[ti].history_idx + 1u64 < s.tabs[ti].history.len() {
                 s.tabs[ti].history_idx += 1u64
                 let next_url = s.tabs[ti].history[s.tabs[ti].history_idx].clone()
-                s.tabs[ti].url_input = next_url.clone()
-                s.pending_nav = .Some(next_url)
+                queue_browser_navigation(mut s, next_url)
             }
         }
         .Reload => {
             s.cache.clear()
-            s.pending_nav = .Some(s.tabs[ti].page.url.clone())
+            let url = s.tabs[ti].page.url.clone()
+            queue_browser_navigation(mut s, url)
         }
         .Home => {
-            s.tabs[ti].url_input = "about:crimson"
-            s.pending_nav = .Some("about:crimson")
+            queue_browser_navigation(mut s, "about:crimson")
         }
         .ToggleDevTools => {
             s.show_devtools = !s.show_devtools
@@ -1444,6 +1428,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             reflow_active_tab(mut s)
         }
         .ToggleReaderMode => {
+            discard_page_request(mut s)
             reset_viewport_input(mut s)
             let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
             if s.tabs[ti].reader_mode {
@@ -1541,6 +1526,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .NewTab => {
             if s.tabs.len() < 8u64 {
+                discard_page_request(mut s)
                 reset_viewport_input(mut s)
                 let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
                 let page = crimson.engine.Page.load_about_with_fonts("about:crimson", s.fonts, css_w, css_h)
@@ -1560,17 +1546,22 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
         }
         .SelectTab { idx } => {
             if idx < s.tabs.len() && idx != s.active_tab {
+                discard_page_request(mut s)
                 s.active_tab = idx
                 s.dom_scroll = 0u64
                 s.styles_scroll = 0u64
                 reflow_active_tab(mut s)
             }
         }
-        .CloseTab { idx } => { close_tab(mut s, idx) }
+        .CloseTab { idx } => {
+            if idx == s.active_tab { discard_page_request(mut s) }
+            close_tab(mut s, idx)
+        }
         .CloseActiveTab => {
             if s.tabs.len() == 1u64 {
                 cmds.quit()
             } else {
+                discard_page_request(mut s)
                 close_tab(mut s, ti)
             }
         }
@@ -1607,6 +1598,11 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 s.tabs[ti].selected_node = crimson.devtools.resolve_element_node(s.tabs[ti].page.doc, hit_node) ?? hit_node
                 s.styles_scroll = 0u64
             }
+            let link = s.tabs[ti].page.hit_link_at(vx, vy)
+            if link is .Some(url) && !allowed_click(s.tabs[ti], url) {
+                blocked_navigation(mut s)
+                return move cmds
+            }
             let act = if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
                 let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
                 let r = s.tabs[ti].page.interact_click(vx, vy, wf)
@@ -1615,23 +1611,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             } else {
                 s.tabs[ti].page.interact_click(vx, vy, s.fonts)
             }
-            match act {
-                .Navigate { url } => {
-                    s.tabs[ti].url_input = url.clone()
-                    s.pending_nav = .Some(url)
-                }
-                .SubmitForm { url, method, content_type, body } => {
-                    s.tabs[ti].url_input = url.clone()
-                    s.pending_post = .Some(PendingPost { url, method, content_type, body })
-                }
-                .Mutated => {
-                    if s.tabs[ti].page.doc.focused_node.is_some() {
-                        s.active_input = .PageControl
-                    }
-                    s.frame_dirty = true
-                }
-                .None => ()
-            }
+            queue_page_action(mut s, move act, link.is_some())
         }
         .ViewportCopy => {
             let selected = selection_text(s.reading, s.tabs[ti].page)
@@ -1796,7 +1776,8 @@ pub fn run_browser(
     let init_loaded = load_url_into_page(resolved_start, mut fonts, mut cache, mut jar, mut net_log, vp_w, vp_h)
     history_log.record(init_loaded.page.title, init_loaded.page.url)
     let tabs: Vec<Tab> = []
-    tabs.push(make_tab(move init_loaded, resolved_start, "Ready"))
+    let displayed_url = init_loaded.page.url.clone()
+    tabs.push(make_tab(move init_loaded, displayed_url, "Ready"))
 
     // Auto-detect display DPI scale across macOS Retina (2x), Windows HiDPI (1.25x-2x), and Linux (1x-2x)
     let init_px = sh.pixel_size()
@@ -1896,7 +1877,8 @@ pub fn run_browser(
             let ti = state.active_tab
             state.tabs[ti].status_msg = "Loading $next_url..."
             let (css_w, css_h) = css_viewport_size(state.vp_w, state.vp_h, state.zoom)
-            let loaded = load_url_into_page(next_url, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h)
+            let source = std.mem.replace(mut state.pending_request, .None)
+            let loaded = load_url_into_page(next_url, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h, source)
             let final_url = loaded.page.url.clone()
             let final_title = loaded.page.title.clone()
             state.history_log.record(final_title, final_url)
@@ -1917,7 +1899,7 @@ pub fn run_browser(
             state.tabs[ti].cross_origin_isolated = loaded.cross_origin_isolated
             state.tabs[ti].url_input = final_url.clone()
             state.tabs[ti].hover_url = ""
-            state.tabs[ti].status_msg = "Loaded"
+            state.tabs[ti].status_msg = if final_url == "about:neterror" { "Load failed" } else { "Loaded" }
             state.dom_scroll = 0u64
             state.styles_scroll = 0u64
             if state.tabs[ti].history[state.tabs[ti].history_idx] != final_url {
@@ -1942,7 +1924,8 @@ pub fn run_browser(
             let ti = state.active_tab
             state.tabs[ti].status_msg = "Submitting ${post_req.method} ${post_req.url}..."
             let (css_w, css_h) = css_viewport_size(state.vp_w, state.vp_h, state.zoom)
-            let loaded = post_form_into_page(post_req, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h)
+            let source = std.mem.replace(mut state.pending_request, .None)
+            let loaded = post_form_into_page(post_req, source, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h)
             let final_url = loaded.page.url.clone()
             let final_title = loaded.page.title.clone()
             state.history_log.record(final_title, final_url)
@@ -1963,7 +1946,7 @@ pub fn run_browser(
             state.tabs[ti].cross_origin_isolated = loaded.cross_origin_isolated
             state.tabs[ti].url_input = final_url.clone()
             state.tabs[ti].hover_url = ""
-            state.tabs[ti].status_msg = "Loaded"
+            state.tabs[ti].status_msg = if final_url == "about:neterror" { "Load failed" } else { "Loaded" }
             state.dom_scroll = 0u64
             state.styles_scroll = 0u64
             state.compositor.invalidate()

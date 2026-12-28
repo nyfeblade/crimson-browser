@@ -100,7 +100,11 @@ High-throughput agent swarms only converge when gated by automated, unforgiving 
 
 ---
 
-## 5. Security Posture (Honest Boundaries)
+## 5. Security posture
+
+The engine accepts an enforcing CSP header before script discovery. It evaluates script, handler and string-compilation permissions in each document. The host applies resource policy before network dispatch and on redirects. Cookie scope and site keys use the same pinned public suffix table. Explicit browser navigation and page-initiated requests follow separate paths. See [security requirements](SECURITY.md) for the limits that remain before authenticated use.
+
+The CLI worker demonstrates process isolation on macOS. The desktop renderer and the optional extension runtime currently share the embedding process.
 
 Crimson is engineered first as a **fast, enjoyable, portable human browsing experiment**:
 * Blood's `pkg/http` / `pkg/tls` are explicitly **early pre-alpha and unaudited**. Do **not** enter banking credentials or sensitive secrets into Crimson until audited TLS and OS process sandboxing land.

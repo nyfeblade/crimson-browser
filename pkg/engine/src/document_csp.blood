@@ -1,0 +1,241 @@
+/// Compile response policies once per document. No host capabilities. The
+/// sandbox evaluator handles source lists and nonce case sensitivity. The
+/// engine selects the sink-specific directive and validates source hashes.
+namespace crimson.engine
+
+priv struct ScriptRule {
+    sources: crimson.sandbox.CspPolicy
+    hashes: Vec<str> = []
+    hash_attributes: bool = false
+    strict_dynamic: bool = false
+}
+
+priv struct DocumentScriptPolicy {
+    elements: Vec<ScriptRule> = []
+    attributes: Vec<ScriptRule> = []
+    allow_eval: bool = true
+}
+
+@derive(Copy)
+priv enum InlineSink {
+    Element
+    Attribute
+    Navigation
+}
+
+/// Use the final enforcing response header, before Page.from_document. Multiple
+/// policies may be comma-joined. A report-only header must not be supplied here.
+pub fn PreparedDocument.set_content_security_policy(mut source: PreparedDocument, header: str) {
+    if header.trim().is_empty() { return }
+    if !source.response_csp.is_empty() { source.response_csp.push(",") }
+    source.response_csp.push(header)
+    // Filter discovery before the host makes blocking requests. Tags sharing
+    // one URL are still authorized separately at execution time.
+    if source.scripts.is_empty() { return }
+    let slot = FrameSlot {
+        id: FrameId.root(), parent: FrameId {}, owner: crimson.core.NodeId.none()
+        depth: 0u64, url: source.url.clone()
+    }
+    install_script_policy(mut slot, source.response_csp)
+    if !slot.restrict_origin && frame_http_url(source.url) is .Some(parsed) { slot.origin = parsed.origin() }
+    let allowed: Vec<str> = []
+    for node in source.doc.find_all_tag("script") {
+        if !executable_script(source.doc, node) || (source.host_tasks && late_script(source.doc, node)) { continue }
+        let .Some(src) = source.doc.get_attr(node, "src") else { continue }
+        let url = resolve_href_against(source.doc.base_url, src)
+        if resource_slot(source.scripts, url).is_none() || resource_slot(allowed, url).is_some() { continue }
+        if external_script_allowed(slot, url, source.doc.get_attr(node, "nonce") ?? "") { allowed.push(url) }
+    }
+    source.scripts = move allowed
+}
+
+priv fn valid_script_nonce(s: str) -> bool {
+    let pad = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 61u8 { pad += 1u64; continue }
+        if pad > 0u64 { return false }
+        if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 43u8 || b == 47u8 || b == 45u8 || b == 95u8 { continue }
+        return false
+    }
+    pad <= 2u64 && s.len() > pad
+}
+
+priv fn make_script_rule(directive: str) -> ScriptRule {
+    let tokens = directive.split(" ")
+    let hashes: Vec<str> = []
+    let hash_attributes = false
+    let strict_dynamic = false
+    let unsafe_inline = false
+    let list = "script-src"
+    for i in 1u64..tokens.len() {
+        let token = tokens[i]
+        let lower = crimson.core.ascii_lower(token)
+        if lower == "'unsafe-inline'" { unsafe_inline = true; continue }
+        if lower == "'unsafe-hashes'" { hash_attributes = true; continue }
+        if lower == "'strict-dynamic'" { strict_dynamic = true; continue }
+        if lower.starts_with("'sha256-") || lower.starts_with("'sha384-") || lower.starts_with("'sha512-") {
+            if token.ends_with("'") && token.len() > 9u64 {
+                let alg = lower[1..7].clone()
+                let value = token[8..token.len() - 1u64].clone().replace("-", "+").replace("_", "/")
+                hashes.push("$alg-$value")
+            }
+            continue
+        }
+        list.push(" ")
+        list.push(token)
+    }
+    // The presence of a hash source or strict-dynamic also suppresses
+    // unsafe-inline. Nonces are handled by CspPolicy.evaluate.
+    if unsafe_inline && hashes.is_empty() && !strict_dynamic { list.push(" 'unsafe-inline'") }
+    ScriptRule {
+        sources: crimson.sandbox.CspPolicy.parse(list)
+        hashes: move hashes
+        hash_attributes
+        strict_dynamic
+    }
+}
+
+priv fn install_script_policy(mut slot: FrameSlot, header: str) {
+    if header.is_empty() { return }
+    slot.csp = header.clone()
+    if header.len() > 65536u64 {
+        slot.restrict_scripts = true
+        slot.script_policy.allow_eval = false
+        return
+    }
+    for policy in header.split(",") {
+        let fallback = ""
+        let scripts = ""
+        let elements = ""
+        let attributes = ""
+        let sandbox = false
+        for part in policy.split(";") {
+            let raw = crimson.core.collapse_whitespace(part).trim()
+            if raw.is_empty() { continue }
+            let fields = raw.split(" ")
+            let key = crimson.core.ascii_lower(fields[0u64])
+            // Duplicate directives use their first occurrence even when empty.
+            if key == "default-src" && fallback.is_empty() { fallback = raw.clone() }
+            if key == "script-src" && scripts.is_empty() { scripts = raw.clone() }
+            if key == "script-src-elem" && elements.is_empty() { elements = raw.clone() }
+            if key == "script-src-attr" && attributes.is_empty() { attributes = raw.clone() }
+            if key == "sandbox" && !sandbox {
+                sandbox = true
+                let scripts_allowed = false
+                let origin_allowed = false
+                for field in fields {
+                    let lower = crimson.core.ascii_lower(field)
+                    if lower == "allow-scripts" { scripts_allowed = true }
+                    if lower == "allow-same-origin" { origin_allowed = true }
+                }
+                slot.sandboxed = true
+                if !scripts_allowed { slot.restrict_scripts = true }
+                if !origin_allowed { slot.restrict_origin = true }
+            }
+        }
+        if scripts.is_empty() { scripts = move fallback }
+        if !scripts.is_empty() {
+            let allows = for token in scripts.split(" ") {
+                if crimson.core.ascii_lower(token) == "'unsafe-eval'" { break true }
+            } else { false }
+            if !allows { slot.script_policy.allow_eval = false }
+        }
+        if elements.is_empty() { elements = scripts.clone() }
+        if attributes.is_empty() { attributes = move scripts }
+        if !elements.is_empty() { slot.script_policy.elements.push(make_script_rule(elements)) }
+        if !attributes.is_empty() { slot.script_policy.attributes.push(make_script_rule(attributes)) }
+    }
+}
+
+priv fn encode_script_digest(alg: str, bytes: [u8]) -> str {
+    let out: [u8; 88] = [0u8; 88]
+    if std.enc.base64_encoded_len(bytes.len(), .Standard) > out.len() { return "" }
+    let n = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    let text = std.bytes.Bytes.new()
+    text.push_str(alg)
+    text.push_str("-")
+    for i in 0..n { text.push_byte(out[i]) }
+    text.to_str() ?? ""
+}
+
+priv fn script_hash_matches(hashes: Vec<str>, code: str) -> bool {
+    if hashes.is_empty() { return false }
+    let bytes = std.bytes.of_str(code)
+    let h256 = ""
+    let h384 = ""
+    let h512 = ""
+    for expected in hashes {
+        if expected.starts_with("sha256-") {
+            if h256.is_empty() {
+                let digest = std.crypto.sha256(bytes.view_of())
+                h256 = encode_script_digest("sha256", digest)
+            }
+            if expected == h256 { return true }
+        } else if expected.starts_with("sha384-") {
+            if h384.is_empty() {
+                let digest = std.crypto.sha384(bytes.view_of())
+                h384 = encode_script_digest("sha384", digest)
+            }
+            if expected == h384 { return true }
+        } else if expected.starts_with("sha512-") {
+            if h512.is_empty() {
+                let digest = std.crypto.sha512(bytes.view_of())
+                h512 = encode_script_digest("sha512", digest)
+            }
+            if expected == h512 { return true }
+        }
+    }
+    false
+}
+
+priv fn inline_script_allowed(slot: FrameSlot, sink: InlineSink, nonce: str, code: str) -> bool {
+    if slot.restrict_scripts { return false }
+    if slot.csp.is_empty() { return true }
+    let element = sink is .Element
+    let rules = if sink is .Attribute { slot.script_policy.attributes.view_of() }
+        else { slot.script_policy.elements.view_of() }
+    let request = crimson.sandbox.CspCheckRequest {
+        document_url: slot.url.clone()
+        directive: .ScriptSrc
+        inline_content: true
+        nonce: if element && valid_script_nonce(nonce) { nonce.clone() } else { "" }
+    }
+    for rule in rules {
+        if rule.sources.evaluate(request) is .Allow { continue }
+        if (element || rule.hash_attributes) && script_hash_matches(rule.hashes, code) { continue }
+        return false
+    }
+    true
+}
+
+priv fn external_script_allowed(slot: FrameSlot, url: str, nonce: str) -> bool {
+    if slot.restrict_scripts { return false }
+    if slot.csp.is_empty() { return true }
+    let request = crimson.sandbox.CspCheckRequest {
+        document_url: slot.origin.clone()
+        directive: .ScriptSrc
+        target_url: url.clone()
+        nonce: if valid_script_nonce(nonce) { nonce.clone() } else { "" }
+    }
+    for rule in slot.script_policy.elements {
+        // No trust propagation for dynamic scripts. Under strict-dynamic a
+        // source URL alone cannot authorize a parser-inserted script.
+        if rule.strict_dynamic {
+            let trusted = crimson.sandbox.CspCheckRequest {
+                document_url: slot.origin.clone()
+                directive: .ScriptSrc
+                inline_content: true
+                nonce: request.nonce.clone()
+            }
+            if !(rule.sources.evaluate(trusted) is .Allow) { return false }
+        } else if !(rule.sources.evaluate(request) is .Allow) { return false }
+    }
+    true
+}
+
+priv fn inline_node_allowed(slot: FrameSlot, doc: crimson.dom.Document, node: crimson.core.NodeId, code: str) -> bool {
+    if doc.has_attribute(node, "src") { return false }
+    inline_script_allowed(slot, .Element, doc.get_attr(node, "nonce") ?? "", code)
+}

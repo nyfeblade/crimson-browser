@@ -1,0 +1,168 @@
+/// Request-count assertions prove blocked destinations receive no HTTP requests.
+namespace crimson.net
+
+priv fn policy_redirect(path: str, destination: str) -> http.StubRoute {
+    let headers = make_stub_headers([HeaderPair { name: "Location", value: destination.clone() }])
+    http.StubRoute {
+        method: .Some(http.Method.Get)
+        matcher: http.StubMatch.Exact { path: path.clone() }
+        reply: http.StubReply.Ok { status: 302u16, headers: move headers, body: [] }
+    }
+}
+
+test "document policy blocks local targets before any request and keeps public cross-origin assets" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.new("https://docs.example.org/page")
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        for url in ["file:///fixture", "https://localhost/", "https://desk.lan/", "https://printer/",
+            "https://127.0.0.1/", "https://[::1]/", "https://192.0.2.1/", "https://[2001:db8::1]/",
+            "https://10.0.0.2/", "https://app.example.org@docs.example.org/", "https://example.org:99999/"] {
+            for kind in [ResourcePurpose.Image, ResourcePurpose.Font, ResourcePurpose.Stylesheet] {
+                assert ctx.fetch_passive(url, kind, mut cache, mut jar).status == 403u16
+            }
+            for kind in [ResourcePurpose.Navigation, ResourcePurpose.Form] {
+                assert ctx.request_resource(url, kind, RequestOptions.default(), mut jar).status == 403u16
+            }
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+        for kind in [ResourcePurpose.Image, ResourcePurpose.Font, ResourcePurpose.Stylesheet] {
+            assert ctx.prepare_resource("https://assets.example.net/logo", kind).is_ok()
+        }
+        assert ctx.prepare_resource("http://assets.example.net/style", .Stylesheet).is_err()
+        assert ctx.prepare_resource("http://assets.example.net/font", .Font).is_err()
+        assert ctx.prepare_resource("http://assets.example.net/logo", .Image) == .Ok("https://assets.example.net/logo")
+    }
+}
+
+test "document policy applies destination-specific CSP before a cache hit or data decode" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.for_child("https://app.example.org/",
+            "default-src 'none'; img-src data: https://assets.example.net; style-src 'self'")
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        http.ClientStubCtrl.on_get("/image", 200u16, "image")
+        let url = "https://assets.example.net/image"
+        assert ctx.fetch_passive(url, .Image, mut cache, mut jar).body_text() == "image"
+        assert ctx.fetch_passive(url, .Image, mut cache, mut jar).from_cache
+        assert ctx.fetch_passive(url, .Font, mut cache, mut jar).status == 403u16
+        assert ctx.fetch_passive(url, .Stylesheet, mut cache, mut jar).status == 403u16
+        assert ctx.fetch_passive("data:image/png,abc", .Image, mut cache, mut jar).body_text() == "abc"
+        assert ctx.fetch_passive("data:text/css,body", .Stylesheet, mut cache, mut jar).status == 403u16
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "document policy checks every stylesheet redirect and resolves nested imports against final URLs" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.for_child("https://app.example.org/",
+            "style-src 'self' https://public.example.net")
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        http.ClientStubCtrl.add_route(policy_redirect("/root.css", "https://public.example.net/styles/theme.css"))
+        http.ClientStubCtrl.on_get("/styles/theme.css", 200u16, "@import 'child.css';a{}")
+        http.ClientStubCtrl.on_get("/styles/child.css", 200u16, "@import 'deny.css';@import 'local.css';b{}")
+        http.ClientStubCtrl.add_route(policy_redirect("/styles/deny.css", "https://other.example.net/final.css"))
+        http.ClientStubCtrl.add_route(policy_redirect("/styles/local.css", "https://127.0.0.1/local.css"))
+        let result = ctx.fetch_stylesheet_with_imports("https://app.example.org/root.css", 4u64, mut cache, mut jar)
+        assert result == .Ok("b{}\na{}")
+        assert http.ClientStubCtrl.request_count() == 5u64
+        let restricted = SecurityContext.for_child("https://app.example.org/", "style-src 'self'")
+        assert restricted.fetch_stylesheet_with_imports("https://app.example.org/root.css", 4u64, mut cache, mut jar).is_err()
+        assert http.ClientStubCtrl.request_count() == 6u64
+    }
+}
+
+test "document policy keeps local fixtures and prevents web or data sheets from reading local files" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let local = SecurityContext.new("file:///index.html")
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        std.sys.Fs.write("/index.css", std.bytes.of_str("@import 'base.css';a{}"))?
+        std.sys.Fs.write("/base.css", std.bytes.of_str("b{}"))?
+        assert local.fetch_stylesheet_with_imports("file:///index.css", 4u64, mut cache, mut jar) == .Ok("b{}\na{}")
+        for base in ["https://assets.example.net/theme.css", "data:text/css,abc"] {
+            let css = local.inline_css_imports(base, "@import 'file:///base.css';a{}", 4u64, mut cache, mut jar)
+            assert css == "a{}"
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "document policy separates form-action from navigation and checks each form redirect" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.for_child("https://app.example.org/", "default-src 'none'; form-action 'self'")
+        let jar = CookieJar.new()
+        assert ctx.prepare_resource("https://other.example.net/path", .Navigation).is_ok()
+        assert ctx.prepare_resource("https://other.example.net/path", .Form).is_err()
+        assert ctx.prepare_resource("https://app.example.org/send", .Form).is_ok()
+        assert ctx.prepare_resource("http://app.example.org/send", .Form).is_err()
+        assert ctx.prepare_resource("data:text/html,ok", .Navigation).is_err()
+        assert ctx.prepare_resource("about:blank", .Form).is_err()
+        let open = SecurityContext.for_child("https://app.example.org/", "default-src 'none'")
+        assert open.prepare_resource("https://other.example.net/path", .Form).is_ok()
+        http.ClientStubCtrl.add_route(policy_redirect("/send", "/middle"))
+        http.ClientStubCtrl.add_route(policy_redirect("/middle", "https://other.example.net/final"))
+        let response = ctx.request_resource("https://app.example.org/send", .Form, RequestOptions.default(), mut jar)
+        assert response.status == 403u16
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "document policy carries SameSite restrictions through a redirect back to the first site" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.new("https://app.example.org/page")
+        let jar = CookieJar.new()
+        let cache = ResourceCache.default()
+        for origin in ["https://app.example.org/", "https://img.example.net/"] {
+            jar.store_set_cookie(origin, "strict=yes; Secure; SameSite=Strict")
+            jar.store_set_cookie(origin, "lax=yes; Secure; SameSite=Lax")
+            jar.store_set_cookie(origin, "shared=yes; Secure; SameSite=None")
+        }
+        http.ClientStubCtrl.add_route(policy_redirect("/start", "https://img.example.net/hop"))
+        http.ClientStubCtrl.add_route(policy_redirect("/hop", "https://app.example.org/finish"))
+        http.ClientStubCtrl.on_get("/finish", 200u16, "image")
+        let image = ctx.fetch_passive("https://app.example.org/start", .Image, mut cache, mut jar)
+        assert image.status == 200u16
+        let navigation = ctx.request_resource("https://img.example.net/finish", .Navigation, RequestOptions.default(), mut jar)
+        assert navigation.status == 200u16
+        let _ = ctx.request_resource("https://img.example.net/submit", .Form, RequestOptions.post_form("ok=1"), mut jar)
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 5u64
+        assert (requests[0u64].headers.get("cookie") ?? "").contains("strict=yes")
+        assert (requests[1u64].headers.get("cookie") ?? "") == "shared=yes"
+        assert (requests[2u64].headers.get("cookie") ?? "") == "shared=yes"
+        let nav_cookie = requests[3u64].headers.get("cookie") ?? ""
+        assert nav_cookie.contains("shared=yes") && nav_cookie.contains("lax=yes")
+        assert !nav_cookie.contains("strict=yes")
+        assert (requests[4u64].headers.get("cookie") ?? "") == "shared=yes"
+    }
+}
+
+test "document policy revalidates passive assets and rejects cached redirect aliases" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.new("https://app.example.org/page")
+        let jar = CookieJar.new()
+        let cache = ResourceCache.default()
+        let url = "https://img.example.net/font"
+        let stored = FetchResponse {
+            url: url.clone(), status: 200u16, content_type: "font/woff2"
+            body: std.bytes.of_str("font"), error: .None
+            cache_control: "no-cache", etag: "asset", last_modified: "date"
+        }
+        cache.put(url, stored)
+        http.ClientStubCtrl.on_get("/font", 304u16, "")
+        let response = ctx.fetch_passive(url, .Font, mut cache, mut jar)
+        assert response.from_cache && response.not_modified && response.body_text() == "font"
+        let alias = "https://img.example.net/alias"
+        stored.cache_control = ""
+        cache.put(alias, stored)
+        http.ClientStubCtrl.add_route(policy_redirect("/alias", "file:///fixture"))
+        assert ctx.fetch_passive(alias, .Font, mut cache, mut jar).status == 403u16
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 2u64
+        assert (requests[0u64].headers.get("if-none-match") ?? "") == "asset"
+        assert (requests[0u64].headers.get("if-modified-since") ?? "") == "date"
+        assert requests[1u64].headers.get("if-none-match").is_none()
+    }
+}

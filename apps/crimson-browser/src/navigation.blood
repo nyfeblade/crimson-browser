@@ -1,0 +1,189 @@
+/// Page requests carry their originating document policy to the final network
+/// hop. A user address-bar or browser history action has no page authority.
+namespace crimson.browser
+
+priv struct PageRequest {
+    priv policy: crimson.net.SecurityContext
+    priv purpose: crimson.net.ResourcePurpose
+}
+
+priv fn internal_link(tab: Tab, target: str) -> bool {
+    if tab.script_policy.is_some() || tab.reader_mode { return false }
+    let source = tab.page.url
+    if source != "about:crimson" && source != "about:neterror" && source != "about:test" { return false }
+    target == "about:crimson" || target == "about:test" || target == "about:blank"
+}
+
+priv fn document_request(tab: Tab, purpose: crimson.net.ResourcePurpose) -> PageRequest {
+    let policy = if tab.script_policy is .Some(ctx) { ctx.clone() } else { crimson.net.SecurityContext.new(tab.page.url) }
+    PageRequest { policy: move policy, purpose }
+}
+
+priv fn queue_browser_navigation(mut s: BrowserState, url: str) {
+    s.pending_request = .None
+    s.pending_post = .None
+    s.pending_nav = .Some(url.clone())
+    s.tabs[s.active_tab].url_input = url.clone()
+}
+
+/// A request that has not left the originating tab must not be delivered
+/// to another tab that becomes active within the same window event batch.
+priv fn discard_page_request(mut s: BrowserState) {
+    if s.pending_request.is_none() { return }
+    s.pending_request = .None
+    s.pending_nav = .None
+    s.pending_post = .None
+    let ti = s.active_tab
+    s.tabs[ti].url_input = s.tabs[ti].page.url.clone()
+}
+
+priv fn blocked_navigation(mut s: BrowserState) {
+    let ti = s.active_tab
+    s.tabs[ti].hover_url = ""
+    s.tabs[ti].status_msg = "Navigation blocked by browser policy"
+}
+
+priv fn queue_page_action(mut s: BrowserState, move act: crimson.engine.ClickAction, link: bool) {
+    let ti = s.active_tab
+    match move act {
+        .Navigate { url } => {
+            if link && internal_link(s.tabs[ti], url) {
+                queue_browser_navigation(mut s, url)
+                return
+            }
+            let request = document_request(s.tabs[ti], if link { .Navigation } else { .Form })
+            let .Ok(target) = request.policy.prepare_resource(url, request.purpose) else {
+                blocked_navigation(mut s)
+                return
+            }
+            s.pending_post = .None
+            s.pending_request = .Some(move request)
+            s.tabs[ti].url_input = target.clone()
+            s.pending_nav = .Some(move target)
+        }
+        .SubmitForm { url, method, content_type, body } => {
+            let request = document_request(s.tabs[ti], .Form)
+            let .Ok(target) = request.policy.prepare_resource(url, .Form) else {
+                blocked_navigation(mut s)
+                return
+            }
+            s.pending_nav = .None
+            s.pending_request = .Some(move request)
+            s.tabs[ti].url_input = target.clone()
+            s.pending_post = .Some(PendingPost { url: move target, method, content_type, body })
+        }
+        .Mutated => {
+            if s.tabs[ti].page.doc.focused_node.is_some() { s.active_input = .PageControl }
+            s.frame_dirty = true
+        }
+        .None => ()
+    }
+}
+
+/// Check the actual target before the engine's click default action. This
+/// includes script URLs, which the engine can otherwise evaluate inline.
+priv fn allowed_click(tab: Tab, target: str) -> bool {
+    if internal_link(tab, target) { return true }
+    if tab.script_policy is .Some(ctx) { return ctx.prepare_resource(target, .Navigation).is_ok() }
+    crimson.net.SecurityContext.new(tab.page.url).prepare_resource(target, .Navigation).is_ok()
+}
+
+priv fn failed_document(url: str, reason: str) -> crimson.net.FetchResponse {
+    crimson.net.FetchResponse {
+        url: url.clone()
+        status: 0u16
+        content_type: "text/plain"
+        body: []
+        error: .Some(reason.clone())
+    }
+}
+
+/// A cached response may be keyed by the original URL of a redirect. Its
+/// final URL must pass the requesting document's current policy as well.
+priv fn checked_document(request: PageRequest, initial: str, move response: crimson.net.FetchResponse) -> crimson.net.FetchResponse {
+    if response.error.is_some() { return move response }
+    let .Ok(final_url) = request.policy.prepare_resource(response.url, request.purpose) else {
+        return failed_document(initial, "Blocked document destination")
+    }
+    if final_url != response.url || (initial.starts_with("https://") && final_url.starts_with("http://")) {
+        return failed_document(initial, "Blocked unsafe document redirect")
+    }
+    move response
+}
+
+priv fn fetch_web_document(
+    request: PageRequest
+    target: str
+    options: crimson.net.RequestOptions
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client } {
+    let .Ok(url) = request.policy.prepare_resource(target, request.purpose) else {
+        return failed_document(target, "Blocked document destination")
+    }
+    if request.purpose is .Navigation && cache.get(url) is .Some(hit) {
+        return checked_document(request, url, move hit)
+    }
+    let raw = request.policy.request_resource(url, request.purpose, options, mut jar)
+    let response = checked_document(request, url, move raw)
+    if request.purpose is .Navigation && response.error.is_none() {
+        cache.put(url, response)
+        if response.url != url { cache.put(response.url, response) }
+    }
+    move response
+}
+
+/// The private-target filter also reports malformed authorities. An explicit
+/// local address must not turn those malformed inputs into unguarded requests.
+priv fn direct_address(raw: str) -> Option<str> {
+    let .Ok(sep) = try { raw.find("://")? } else { return .None }
+    let scheme = crimson.core.ascii_lower(raw[0..sep].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let rest = raw[sep + 3u64..raw.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 { return .None }
+        if end == rest.len() && (b == 47u8 || b == 35u8 || b == 63u8) { end = i }
+    }
+    let authority = rest[0..end]
+    if authority.is_empty() || authority.contains("@") || authority.contains("%") { return .None }
+    .Some("$scheme://$rest")
+}
+
+/// Only a deliberate browser navigation can load a local file, data URL, or
+/// loopback development server. Never extend that exception through a redirect.
+priv fn fetch_browser_document(
+    target: str
+    mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar
+) -> crimson.net.FetchResponse needs { std.sys.Fs, http.Client } {
+    if target.starts_with("file://") || target.starts_with("/") || target.starts_with("data:") {
+        return crimson.net.fetch_cached(target, mut cache)
+    }
+    let .Some(url) = direct_address(target) else { return failed_document(target, "Unsupported address") }
+    if crimson.net.is_private_target(url) {
+        let direct = crimson.net.RequestOptions { block_private: false, max_redirects: 0u32 }
+        return crimson.net.fetch_with_options(url, direct, mut jar)
+    }
+    let request = PageRequest { policy: crimson.net.SecurityContext.new(url), purpose: .Navigation }
+    fetch_web_document(request, url, crimson.net.RequestOptions {}, mut cache, mut jar)
+}
+
+/// Error pages are browser documents, never members of the failed origin.
+priv fn navigation_error(target: str, reason: str, fonts: crimson.font.FontSet, w: f32, h: f32) -> LoadedPageResult {
+    let url = escape_html(extension_label(target))
+    let detail = escape_html(extension_label(reason))
+    let html = """
+        <!doctype html><html><head><title>Unable to load page</title>
+        <style>body{padding:32px;background:#fff;color:#111;}h1{color:#dc143c;}</style></head>
+        <body><h1>Unable to load page</h1><p>$url</p><p>$detail</p>
+        <p><a href="about:crimson">Return to Crimson</a></p></body></html>
+    """
+    LoadedPageResult {
+        page: crimson.engine.Page.load_full("about:neterror", html, [], [], fonts, w, h)
+        has_web_fonts: false
+        web_fonts: crimson.font.FontSet.empty()
+        web_font_count: 0u64
+    }
+}

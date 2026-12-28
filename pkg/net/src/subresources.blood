@@ -10,6 +10,31 @@ pub enum ResourcePurpose {
     Frame
     NestedFrame
     Connect
+    Stylesheet
+    Font
+    Image
+    Navigation
+    Form
+}
+
+priv fn is_passive_resource(purpose: ResourcePurpose) -> bool {
+    purpose is .Stylesheet || purpose is .Font || purpose is .Image
+}
+
+priv fn is_top_level_request(purpose: ResourcePurpose) -> bool {
+    purpose is .Navigation || purpose is .Form
+}
+
+/// Top-level links are not subresource requests. Follow transport upgrades
+/// without applying default-src or form-action to ordinary links.
+priv fn prepare_navigation(ctx: SecurityContext, url: str) -> Result<str, str> {
+    let upgraded = match ctx.hsts.upgrade_url(url, 0u64) {
+        .Upgraded(u) | .Unchanged(u) => u
+    }
+    if ctx.csp is .Some(policy) && policy.upgrade_insecure_requests {
+        return .Ok(upgrade_insecure_scheme_url(upgraded))
+    }
+    .Ok(upgraded)
 }
 
 /// A network child enforces its own response policy on every redirect hop.
@@ -20,6 +45,9 @@ pub fn SecurityContext.for_child(origin: str, header: str) -> SecurityContext {
 }
 
 pub fn SecurityContext.prepare_resource(ctx: SecurityContext, url: str, purpose: ResourcePurpose) -> Result<str, str> {
+    if is_top_level_request(purpose) && !url.starts_with("https://") && !url.starts_with("http://") {
+        return .Err("Only HTTP(S) destinations are permitted")
+    }
     if purpose is .Script { return ctx.prepare_script(url) }
     if url.starts_with("file://") {
         if !ctx.page_url.starts_with("file://") || purpose is .Connect { return .Err("Refused local target") }
@@ -28,23 +56,30 @@ pub fn SecurityContext.prepare_resource(ctx: SecurityContext, url: str, purpose:
     if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("data:") {
         return .Err("Unsupported URL scheme")
     }
+    // Validate before any URL rewriting can discard components of an authority.
+    if !url.starts_with("data:") && is_private_target(url) { return .Err("Blocked private target") }
     let result = match purpose {
         .Module => ctx.prepare_request_url(url, .Script)
         .Frame | .NestedFrame => ctx.prepare_request_url(url, .Iframe)
         .Worker => ctx.prepare_request_url(url, .Worker)
         .Connect => ctx.prepare_request_url(url, .Fetch)
         .Script => ctx.prepare_script(url)
+        .Stylesheet => ctx.prepare_request_url(url, .Stylesheet)
+        .Image => ctx.prepare_request_url(url, .Image)
+        .Font => ctx.prepare_request_url(url, .Font)
+        .Navigation => prepare_navigation(ctx, url)
+        .Form => ctx.prepare_request_url(url, .FormAction)
     }
     let target = match result {
         .Ok(u) => u
         .Err(reason) => return .Err(reason)
     }
     if target.starts_with("data:") {
-        if purpose is .Connect { return .Ok(target) }
+        if purpose is .Connect || is_passive_resource(purpose) { return .Ok(target) }
         return .Err("Opaque subdocument origin")
     }
     if is_private_target(target) { return .Err("Blocked private target") }
-    if !(purpose is .Frame) {
+    if !(purpose is .Frame) && !is_passive_resource(purpose) && !is_top_level_request(purpose) {
         let origin = url_origin_key(ctx.page_url)
         if origin.is_empty() || origin != url_origin_key(target) { return .Err("Cross-origin resource denied") }
     }
@@ -76,6 +111,12 @@ pub fn SecurityContext.request_resource(
         .Err(why) => return refused_script(url, why)
     }
     let .Some((_, method)) = parse_http_method(options.method) else { return refused_script(url, "Unsupported method") }
+    if (is_passive_resource(purpose) || purpose is .Navigation) && method != "GET" {
+        return refused_script(url, "Only GET is supported for this resource")
+    }
+    if purpose is .Form && method != "GET" && method != "POST" {
+        return refused_script(url, "Unsupported form method")
+    }
     if approved.starts_with("file://") || approved.starts_with("data:") {
         if method != "GET" { return refused_script(url, "Only GET is supported for this URL") }
         return fetch(approved)
@@ -85,6 +126,7 @@ pub fn SecurityContext.request_resource(
         body: options.body.clone()
         content_type: options.content_type.clone()
         timeout_ms: options.timeout_ms
+        max_redirects: if options.max_redirects > 10u32 { 10u32 } else { options.max_redirects }
     }
     for h in options.headers {
         let name = crimson.core.ascii_lower(h.name.trim())

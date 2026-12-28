@@ -11,6 +11,7 @@ pub struct PreparedDocument {
     pub stylesheets: Vec<str>
     pub scripts: Vec<str>
     priv host_tasks: bool = false
+    priv response_csp: str = ""
 }
 
 pub fn PreparedDocument.parse(url: str, html_src: str) -> PreparedDocument {
@@ -159,7 +160,7 @@ priv fn late_script(doc: crimson.dom.Document, node: crimson.core.NodeId) -> boo
     doc.has_attribute(node, "src") && (doc.has_attribute(node, "async") || doc.has_attribute(node, "defer"))
 }
 
-priv fn schedule_host_scripts(doc: crimson.dom.Document, mut queue: ScriptQueue) {
+priv fn schedule_host_scripts(doc: crimson.dom.Document, root: FrameSlot, mut queue: ScriptQueue) {
     let urls = document_script_urls(doc)
     for node in doc.find_all_tag("script") {
         if queue.scheduled.len() >= 64u64 { break }
@@ -169,9 +170,12 @@ priv fn schedule_host_scripts(doc: crimson.dom.Document, mut queue: ScriptQueue)
         let src = doc.get_attr(node, "src") ?? ""
         let url = if inline { doc.base_url.clone() } else { resolve_href_against(doc.base_url, src) }
         if !inline && (src.trim().is_empty() || resource_slot(urls, url).is_none()) { continue }
+        let source = if inline { doc.text_content(node) } else { "" }
+        if inline && !inline_node_allowed(root, doc, node, source) { continue }
+        if !inline && !external_script_allowed(root, url, doc.get_attr(node, "nonce") ?? "") { continue }
         queue.scheduled.push(ScriptTask {
             node, url, is_module: module, is_inline: inline
-            source: if inline { doc.text_content(node) } else { "" }
+            source
             asynchronous: doc.has_attribute(node, "async")
         })
     }
@@ -193,7 +197,7 @@ pub fn Page.take_script_tasks(mut page: Page) -> Vec<ScriptTask> {
             continue
         }
         let url = resolve_href_against(effective_base_url(page), src)
-        if !url.is_empty() {
+        if !url.is_empty() && external_script_allowed(page.realms.tree.frames[0u64], url, page.doc.get_attr(node, "nonce") ?? "") {
             let key = page.js_session.created_node_key(node.index()) ?? node_js_key(page.doc, node)
             ordered.push(ScriptTask {
                 node, url
@@ -220,11 +224,15 @@ pub fn Page.take_script_requests(mut page: Page) -> Vec<str> {
 
 pub fn Page.current_script_task(page: Page, task: ScriptTask) -> bool {
     if !page.doc.is_valid(task.node) || !executable_script(page.doc, task.node) { return false }
-    if task.is_inline { return !page.doc.has_attribute(task.node, "src") }
+    let module = crimson.core.ascii_lower((page.doc.get_attr(task.node, "type") ?? "").trim()) == "module"
+    if module != task.is_module { return false }
+    if task.is_inline {
+        return page.doc.text_content(task.node) == task.source
+            && inline_node_allowed(page.realms.tree.frames[0u64], page.doc, task.node, task.source)
+    }
     let .Some(src) = page.doc.get_attr(task.node, "src") else { return false }
     if resolve_href_against(effective_base_url(page), src) != task.url { return false }
-    let module = crimson.core.ascii_lower((page.doc.get_attr(task.node, "type") ?? "").trim()) == "module"
-    module == task.is_module
+    external_script_allowed(page.realms.tree.frames[0u64], task.url, page.doc.get_attr(task.node, "nonce") ?? "")
 }
 
 priv fn apply_script_turn(mut page: Page, move result: crimson.js.EvalResult, fonts: crimson.font.FontSet) {
@@ -244,6 +252,18 @@ pub fn Page.complete_script(
     fonts: crimson.font.FontSet
 ) {
     if !page.current_script_task(task) { return }
+    if task.is_inline && fetched {
+        if code != task.source { return }
+        if task.is_module {
+            let matched = false
+            for record in sources {
+                if record.specifier != entry { continue }
+                if matched || record.source != task.source { return }
+                matched = true
+            }
+            if !matched { return }
+        }
+    }
     let success = fetched
     let seen = task.is_module && !task.is_inline && resource_slot(page.script_queue.modules, task.url).is_some()
     if fetched && !seen {

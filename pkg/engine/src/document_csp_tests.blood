@@ -1,0 +1,227 @@
+/// All fixtures are in-memory. Script bodies stand in for host-supplied
+/// responses and no external resources are fetched.
+namespace crimson.engine
+
+priv fn policy_page(header: str, html: str) -> Page {
+    let source = PreparedDocument.parse("https://policy.test/article", html)
+    source.set_content_security_policy(header)
+    Page.from_document(move source, [], [], crimson.font.FontSet.empty(), 480.0, 320.0)
+}
+
+priv fn policy_click(mut page: Page, key: str) -> bool {
+    let .Some(id) = page.doc.find_by_id(key) else { return false }
+    let .Some(rect) = page.layout.get_bounding_client_rect(id) else { return false }
+    let _ = page.interact_click(rect.x + 8.0, rect.y + 8.0, crimson.font.FontSet.empty())
+    true
+}
+
+test "document CSP applies before classic and module execution, including default and stacked policies" {
+    let html = """
+        <title>initial</title>
+        <script>document.title = 'classic';</script>
+        <script type="module">document.title = document.title + '/module';</script>
+    """
+    for policy in ["script-src 'none'", "default-src 'self'", "script-src", "script-src 'self'; script-src 'unsafe-inline'",
+        "script-src 'unsafe-inline', default-src 'none'", "script-src 'unsafe-inline' 'strict-dynamic'",
+        "sandbox", "script-src-elem 'none'; script-src 'unsafe-inline'"] {
+        let p = policy_page(policy, html)
+        assert p.title == "initial"
+        assert p.js_errors.is_empty()
+    }
+    for policy in ["", "img-src 'none'", "default-src 'none'; SCRIPT-SRC 'unsafe-inline'",
+        "default-src 'none'; script-src-elem 'unsafe-inline'", "sandbox allow-scripts; script-src 'unsafe-inline'"] {
+        let p = policy_page(policy, html)
+        assert p.title == "classic/module"
+        assert p.js_errors.is_empty()
+    }
+}
+
+test "document CSP accepts only case-sensitive nonces, never nonce attributes on event handlers" {
+    let page = policy_page("default-src 'none'; script-src 'unsafe-inline' 'nonce-RaNd0m=='", """
+        <title>initial</title>
+        <button id="go" nonce="RaNd0m==" style="display:block;width:160px;height:40px"
+            onclick="document.title='attribute'">Click</button>
+        <script nonce="RaNd0m==">
+            document.title='allowed';
+            document.getElementById('go').addEventListener('click', () => { document.title='listener'; });
+        </script>
+        <script nonce="rand0m==">document.title='wrong';</script>
+        <script>document.title='missing';</script>
+    """)
+    assert page.title == "allowed"
+    assert policy_click(mut page, "go")
+    assert page.title == "listener"
+}
+
+test "document CSP grants hashes for exact UTF-8 source and suppresses unsafe-inline" {
+    for hash in ["sha256-lDfK4barWErLZA/AddRRMhh6DZ0Jqh4uGyzKZ3IMR8U=",
+        "sha384-iCEu1l0gIrrLMme/iedQNtOxM2Bg8Lv+YjdFvZsOSMzrAHgRqqsPltZaHcXp2FDP",
+        "sha512-79Z3g1I6GT/e0bO/lrOTkmxEwVrgTJ7wHCphS7UguwIRbI9eGUWCUGu+LCpn97C50QO2jbH+5KniAQZOw7KU9g=="] {
+        let p = policy_page("script-src 'unsafe-inline' '$hash'", """
+            <title>initial</title>
+            <script>document.title='ok';</script>
+            <script>document.title='blocked';</script>
+        """)
+        assert p.title == "ok"
+        let changed = policy_page("script-src '$hash'", "<title>initial</title><script> document.title='ok';</script>")
+        assert changed.title == "initial"
+    }
+}
+
+test "document CSP attribute and navigation sinks are independent" {
+    let html = """
+        <title>initial</title>
+        <button style="display:block;width:120px;height:36px" id="go" onclick="document.title='clicked';">Go</button>
+        <a style="display:block;width:120px;height:36px" id="link" href="javascript:document.title='link';">Link</a>
+    """
+    let attr = policy_page("script-src 'none'; script-src-attr 'unsafe-inline'", html)
+    assert policy_click(mut attr, "go") && attr.title == "clicked"
+    assert policy_click(mut attr, "link") && attr.title == "clicked"
+    let nav = policy_page("script-src 'unsafe-inline'; script-src-attr 'none'", html)
+    assert policy_click(mut nav, "go") && nav.title == "initial"
+    assert policy_click(mut nav, "link") && nav.title == "link"
+    let hash = "'sha256-noQEn1/CHjGFZjXPhLOnweMQyoN3fNcVsReTWpN1X38='"
+    let denied = policy_page("script-src $hash", html)
+    assert policy_click(mut denied, "go") && denied.title == "initial"
+    let allowed = policy_page("script-src 'unsafe-hashes' $hash", html)
+    assert policy_click(mut allowed, "go") && allowed.title == "clicked"
+}
+
+test "document CSP string compilation policy protects eval and Function independently of script installation" {
+    let html = """
+        <script nonce="test">
+            let outcome = '';
+            try { eval("outcome += 'e'"); } catch (e) { outcome += e.name; }
+            try { outcome += new Function("return 'f'")(); } catch (e) { outcome += e.name; }
+            document.title = outcome + '/' + eval(3);
+        </script>
+    """
+    let denied = policy_page("script-src 'nonce-test'", html)
+    assert denied.title == "EvalErrorEvalError/3"
+    let allowed = policy_page("script-src 'nonce-test' 'unsafe-eval'", html)
+    assert allowed.title == "ef/3"
+    let stacked = policy_page("script-src 'unsafe-eval' 'unsafe-inline', script-src 'nonce-test'", html)
+    assert stacked.title == "EvalErrorEvalError/3"
+}
+
+test "document CSP filters queued modules and rechecks the nonce before completion" {
+    let fonts = crimson.font.FontSet.empty()
+    let source = PreparedDocument.parse("https://policy.test/", """
+        <title>initial</title>
+        <script type="module">document.title='blocked';</script>
+        <script type="module" nonce="ok" id="late">document.title='late';</script>
+        <script type="module" nonce="ok">document.title='allowed';</script>
+    """)
+    source.set_content_security_policy("script-src 'nonce-ok'")
+    source.use_host_tasks()
+    let page = Page.from_document(move source, [], [], fonts, 320.0, 180.0)
+    let tasks = page.take_script_tasks()
+    assert tasks.len() == 2u64
+    assert page.current_script_task(tasks[0u64])
+    let .Some(late) = page.doc.find_by_id("late") else { assert false; return }
+    let _ = page.doc.remove_attribute(late, "nonce")
+    assert !page.current_script_task(tasks[0u64])
+    for task in tasks {
+        let graph: Vec<crimson.js.ModuleSource> = [crimson.js.ModuleSource { specifier: "/a.js", source: task.source.clone() }]
+        page.complete_script(task, true, task.source, graph, "/a.js", fonts)
+    }
+    assert page.title == "allowed"
+}
+
+test "document CSP propagates to srcdoc and protects dynamic script tasks" {
+    let page = policy_page("script-src 'nonce-key'", """
+        <iframe srcdoc="<script>parent.postMessage('bad','*');</script>
+            <script nonce='key'>try { eval('42'); } catch (e) { parent.postMessage(e.name,'*'); }</script>"></iframe>
+        <script nonce="key">
+            window.onmessage = e => console.log(e.data);
+            let tag = document.createElement('script');
+            tag.src = '/bad.js';
+            document.body.appendChild(tag);
+        </script>
+    """)
+    assert page.take_script_tasks().is_empty()
+    assert page.console_logs.len() == 1u64
+    assert page.console_logs[0u64] == "EvalError"
+}
+
+test "document CSP sandbox and source lists apply to host-supplied scripts" {
+    let source = PreparedDocument.parse("https://policy.test/", """
+        <title>initial</title>
+        <script src="/ok.js"></script>
+        <script src="https://other.test/script.js"></script>
+    """)
+    source.set_content_security_policy("script-src 'self'")
+    assert source.scripts.len() == 1u64 && source.scripts[0u64] == "https://policy.test/ok.js"
+    let page = Page.from_document(move source, [], ["document.title='same'"],
+        crimson.font.FontSet.empty(), 320.0, 180.0)
+    assert page.title == "same"
+    let src = PreparedDocument.parse("https://policy.test/", "<title>initial</title><script src='/x.js'></script>")
+    src.set_content_security_policy("sandbox")
+    assert src.scripts.is_empty()
+    let restricted = Page.from_document(move src, [], ["document.title='blocked'"], crimson.font.FontSet.empty(), 320.0, 180.0)
+    assert restricted.title == "initial"
+}
+
+test "document CSP applied before host task filtering preserves slots for authorized URLs" {
+    let source = PreparedDocument.parse("https://policy.test/", """
+        <title>initial</title>
+        <script src="https://other.test/bad.js"></script>
+        <script src="/classic.js"></script>
+        <script src="/late.js" defer></script>
+        <script type="module">document.title = 'blocked'</script>
+    """)
+    source.set_content_security_policy("script-src-elem 'self'")
+    source.set_content_security_policy("default-src https:")
+    source.use_host_tasks()
+    assert source.scripts.len() == 1u64 && source.scripts[0u64] == "https://policy.test/classic.js"
+    let page = Page.from_document(move source, [], ["document.title='classic'"], crimson.font.FontSet.empty(), 320.0, 180.0)
+    assert page.title == "classic"
+    let late = page.take_script_tasks()
+    assert late.len() == 1u64 && late[0u64].url == "https://policy.test/late.js"
+}
+
+test "document CSP hashes handlers without trimming source or granting arbitrary navigation" {
+    let html = """
+        <title>initial</title>
+        <button style="display:block;width:100px;height:35px" id="go" onclick=" document.title='clicked';">Go</button>
+        <a style="display:block;width:100px;height:35px" id="l" href="javascript:document.title='link';">Link</a>
+    """
+    let page = policy_page("script-src 'unsafe-hashes' 'sha256-noQEn1/CHjGFZjXPhLOnweMQyoN3fNcVsReTWpN1X38='", html)
+    assert policy_click(mut page, "go") && page.title == "initial"
+    assert policy_click(mut page, "l") && page.title == "initial"
+}
+
+test "document CSP child responses enforce separate element and handler rules" {
+    let fonts = crimson.font.FontSet.empty()
+    let page = policy_page("script-src 'unsafe-inline'", """
+        <style>body { margin:0 } iframe { display:block }</style>
+        <iframe src="/child"></iframe>
+        <script>onmessage = e => console.log(e.data);</script>
+    """)
+    let frames = page.take_context_requests()
+    assert frames.len() == 1u64
+    assert page.resolve_frame_response(frames[0u64].id, frames[0u64].url, """
+        <body style="margin:0">
+            <button style="width:100px;height:40px" onclick="parent.postMessage(6, '*')">Go</button>
+            <script>parent.postMessage(2, '*');</script>
+        </body>
+    """, "script-src-elem 'none'; script-src-attr 'unsafe-inline'", fonts)
+    assert page.console_logs.is_empty()
+    assert page.interact_click(10.0, 10.0, fonts) == .Mutated
+    assert page.console_logs.len() == 1u64 && page.console_logs[0u64] == "6"
+}
+
+test "document CSP validates the compiled inline module against the authorized bytes" {
+    let fonts = crimson.font.FontSet.empty()
+    let source = PreparedDocument.parse("https://policy.test/", """
+        <title>initial</title><script type="module">document.title='module';</script>
+    """)
+    source.set_content_security_policy("script-src 'sha256-dXw4vqEW6W/kkCihfhW8vvyEYf2fBYMXd4cJuSd1zHE='")
+    source.use_host_tasks()
+    let page = Page.from_document(move source, [], [], fonts, 320.0, 180.0)
+    let tasks = page.take_script_tasks()
+    assert tasks.len() == 1u64
+    let changed = crimson.js.ModuleSource { specifier: "/main.js", source: "document.title='changed';" }
+    page.complete_script(tasks[0u64], true, tasks[0u64].source, [changed], "/main.js", fonts)
+    assert page.title == "initial"
+}
