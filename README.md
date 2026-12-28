@@ -4,7 +4,7 @@
 
 **A cross-platform browser engine written from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**200,509 lines of Blood** across **329 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
+**200,836 lines of Blood** across **331 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
 
 The engine and its optional [extension host](docs/extensions.md) are written in Blood. The native browser and headless CLI are reference applications. **For development only.** See [security limits](SECURITY.md) before browsing.
 
@@ -13,9 +13,9 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 [Generated rendering cases](docs/phase-10.md#generated-rendering-cases) matched Chromium on **192/240** pages at tolerance 8. General browsing readiness remains unmeasured.
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-200.5K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-200.8K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C714%2F1%2C714-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C722%2F1%2C722-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![Built-in checks](https://img.shields.io/badge/built--in%20checks-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(24%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
@@ -121,7 +121,7 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 
 The desktop browser and headless CLI share the same engine. The following sections describe the subsystems under development.
 
-- **Multi-Tab Desktop Browser (`crimson-browser` — 8.29 MiB):**
+- **Multi-Tab Desktop Browser (`crimson-browser` — 8.31 MiB):**
   - Native GPU presentation on **macOS (Metal)**, **Linux (Vulkan/wgpu + Wayland/XCB)**, and **Windows (Direct3D 12)** with auto-detected `1x`–`3x` HiDPI scaling, stateful 256×256 tiled `FrameCompositor`, live **60 FPS CSS `@keyframes` animation loop** (zero idle CPU on static pages), recursive CSS `@import` stylesheet resolution, `Cmd`/`Ctrl` shortcuts, and multi-distro + `.ttc` + `./fonts/*.ttf` font discovery.
   - **Find-in-Page (`Cmd/Ctrl+F`)**, **Smooth Page Zoom (`Cmd/Ctrl++`/`-`/`0`)**, **Bookmarks bar & star toggle (`Cmd/Ctrl+D`/`B`)**, **One-Click Reader Mode**, **Smart Omnibox**, **live `[HTTPS|HSTS|CSP]` security indicator**, **live `<form>` GET/POST + `multipart/form-data` submission, `<details>`/`<summary>` toggling, `<select>` option cycling, `Tab` focus navigation, persistent `JsSession` (native `WebAssembly.instantiate`, `attachShadow`, `customElements`, `indexedDB`, `WebSocket`, `<canvas>` 2D, `<script type="module">`, `fetch()`, `addEventListener`, `setTimeout`, `localStorage`, live DevTools Console DOM mutations)**, live **`@font-face` WOFF2/WOFF/TTF** web fonts, **`gzip`/`deflate`/`br`** HTTP decompression, `data:` URI & `srcset` Retina images, RFC 6265 cookies, `Cache-Control`/`ETag`/`304`, and **Tabbed Visual DevTools** (`Elements | Styles + Box Model | Live Console ES2025 REPL | Network + Tiled Compositor & JS IC/Shape Profiler & Transport Security | Audit (A11y) | History`).
 - **Engine (24 core packages with `caps: []`):**
@@ -132,22 +132,22 @@ The desktop browser and headless CLI share the same engine. The following sectio
   - **CSS Cascade L5, Color 4, `@import`, `@keyframes` & Layout (`pkg/css`, `pkg/cssom`, `pkg/layout`):** Recursive `@import` parsing (`url()`, media, `layer()`, `supports()`), live W3C cubic-bezier/`steps()` `@keyframes` style evaluator, Shadow DOM `:host` & `<slot>` flat-tree layout, space-separated `rgb(R G B / A)` & Color 4/5 (`oklch`/`oklab`/`color-mix`), `@layer`, CSS Nesting `&`, `@supports`, `@container`, `:has()`, Media Queries L4 `or`/`calc()`, `display: contents`, named Grid lines & `min/max/fit-content` tracks, Flexbox §4.5/`inline-flex`, CSS 2.1 §10.8.1 inline-block baseline alignment, live **UAX #9 BiDi / Arabic / Devanagari / UAX #14 CJK Kinsoku & Emoji ZWJ** shaping (**`120/120`** WPT Layout checks).
   - **Tiled GPU Compositor, Bilinear Paint, Canvas2D, OpenType & Media (`pkg/gpu`, `pkg/paint`, `pkg/canvas`, `pkg/font`, `pkg/woff2`, `pkg/shaper`, `pkg/media`):** Stateful 256×256 tiled `FrameCompositor` + `DamageTracker` + `Mat4` 3D + validated WebGPU Command-Buffer IR, premultiplied 2×2 bilinear image sampling, arbitrary-angle `linear-gradient` & `conic-gradient`, `box-shadow` spread, `TransformOrigin2D` 2D `rotate`/`scale`, `filter`/`backdrop-filter`/`mix-blend-mode`, `COLR`/`CPAL` color emoji + 1000-UPM analytical AA Unicode symbol fallback glyphs (`⚡→←•✓` with zero tofu), Canvas2D `draw_image`/shadows/conic/`ellipse`/`lineDash`, and unified `decode_audio_auto` (WAV/FLAC/QOA/IMA-ADPCM) + WebAudio DSP/FFT + `AnimatedImageTimeline`.
   - **Protocols, Live WebSocket, Persistent Storage & Multi-Process Sandbox (`pkg/http2`, `pkg/net`, `pkg/ipc`, `pkg/sandbox`):** Recursive `@import` stylesheet fetcher, live RFC 6455 `ws://`/`wss://` client, atomic disk-backed `OriginStorageStore` (5 MB/origin quota, separate from the desktop session), GZIP/DEFLATE/Brotli, `POST`/`PUT`/`DELETE` + `multipart/form-data`, per-hop SSRF guard, HPACK+HTTP/2, wired **HSTS / CSP L3 / Mixed-Content L2 / COOP / COEP / CORP**, CRC32 binary `WorkerProtocol` (`WorkerRequest`/`WorkerResponse`), and live OS-sandboxed `--renderer-worker` execution (verified under strict macOS Seatbelt `(deny default)` + Linux/Windows specs).
-- **Headless CLI, Interactive Agent Refs, Multi-Process Worker & Visual Oracle (`crimson-cli` — 7.34 MiB):** **`11 µs`** zero-paint Markdown, Readability `article`, `structured`, `a11y`, `wasm`, `--renderer-worker` + `worker-check`, `refs`/`refs-json` (`@e1..@eN` + diff), `ax` JSON, `chunks`, `tables`, `batch`, **CDP & WebDriver BiDi**, SSRF-hardened **MCP**, and Chromium visual diff oracle.
+- **Headless CLI, Interactive Agent Refs, Multi-Process Worker & Visual Oracle (`crimson-cli` — 7.35 MiB):** **`9 µs`** zero-paint Markdown, Readability `article`, `structured`, `a11y`, `wasm`, `--renderer-worker` + `worker-check`, `refs`/`refs-json` (`@e1..@eN` + diff), `ax` JSON, `chunks`, `tables`, `batch`, **CDP & WebDriver BiDi**, SSRF-hardened **MCP**, and Chromium visual diff oracle.
 
 ---
 
 ## Local benchmarks
 
-Apple Silicon release build. The table shows the median run by total time across 15 batches of 100 iterations on `about:crimson` with concurrent development activity. These are local timings for a single page. Network, startup and display presentation are outside the measurement.
+Apple Silicon release build. The table shows the median run by total time across five batches of 100 iterations on `about:crimson` with concurrent development activity. These are local timings for a single page. Network, startup and display presentation are outside the measurement.
 
 | Pipeline stage | Mean per operation |
 |---|---:|
-| HTML parse | 61 µs |
-| Markdown extraction | 11 µs |
-| Parse, JavaScript, CSS and layout | 762 µs |
-| Software paint 1× (1024 × 680) | 1,246 µs |
-| Software paint 2× (2048 × 1360) | 4,085 µs |
-| Layout pipeline and 1× paint | 2,008 µs |
+| HTML parse | 52 µs |
+| Markdown extraction | 9 µs |
+| Parse, JavaScript, CSS and layout | 617 µs |
+| Software paint 1× (1024 × 680) | 1,036 µs |
+| Software paint 2× (2048 × 1360) | 3,493 µs |
+| Layout pipeline and 1× paint | 1,653 µs |
 
 Reproduce locally anytime:
 
@@ -169,7 +169,7 @@ cd crimson-browser
 # For this development checkpoint
 git switch phase10/integration
 
-# Verify typecheck, 1,714 memory-scrubbed tests, and zero-finding lint
+# Verify typecheck, 1,722 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
 git diff --exit-code -- package.lock
 blood pkg fetch --frozen
@@ -177,7 +177,7 @@ blood check
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood lint
 
-# Build release binaries (7.34 MiB CLI + 8.29 MiB native desktop browser)
+# Build release binaries (7.35 MiB CLI + 8.31 MiB native desktop browser)
 mkdir -p bin
 blood build apps/crimson-cli --release -o bin/crimson-cli
 blood build apps/crimson-browser --release -o bin/crimson-browser

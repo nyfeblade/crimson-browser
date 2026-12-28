@@ -84,9 +84,20 @@ Layout checks preceding `<picture>` sources in order, skipping unsupported MIME 
 
 With Chrome for Testing 161.0.8219.4 at 2×, ten examples at 320, 640 and 1,024 CSS pixels yielded 30/30 matching source choices for local files and 30/30 for embedded SVGs, up from 11/30 and 7/30 at `b85ae03`. Sixteen additional combinations of external and embedded sources also matched. These checks identify the chosen source from the rendered color and Chromium's `currentSrc`. They are separate from the 240 generated pages.
 
+### Image dimensions after decoding
+
+Crimson uses the selected image's natural dimensions and density when CSS leaves a dimension automatic. HTML width and height supply defaults that CSS can override. Before decoding, an image can still occupy a provisional box. For example, a 120 × 40 SVG displayed at a width of 180 CSS pixels previously kept a height of 135. It now takes 60 pixels, moving the next block and its hit target up 75 pixels. Adjacent solid backgrounds and image edges round in CSS pixels before display scaling. Layout keeps fractional coordinates.
+
+An offline comparison against Chrome for Testing 161.0.8219.4 covered 20 sizing examples, PNG and SVG, and viewport widths of 320 and 480 CSS pixels. Each scale uses the same 80 combinations. The geometry check compares the image rectangle and the next block's top edge within 0.05 CSS pixels. The screenshot check allows a maximum difference of 8 per channel. These simple solid-color cases are separate from the generated pages above.
+
+| Display scale | Geometry at `74c9efc` | Geometry now | Screenshots at `74c9efc` | Screenshots now | Exact now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1× | 16/80 | 80/80 | 14/80 | 80/80 | 76/80 |
+| 2× | 16/80 | 80/80 | 14/80 | 80/80 | 75/80 |
+
 ## Local verification
 
-All 1,714 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 across those 11 images. The reference images in the upstream sample exercise different cases.
+All 1,722 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 across those 11 images. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
