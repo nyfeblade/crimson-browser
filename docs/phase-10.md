@@ -74,13 +74,15 @@ blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render
 
 ## Image loading
 
-The CLI and desktop load ordinary images and CSS backgrounds eagerly. For `<img loading="lazy">`, Crimson looks ahead one viewport beyond each edge. The desktop checks again after scrolling, resizing and live layout changes. The 48-attempt limit covers the whole document, including blocked and failed requests. In the desktop loop, each turn can fetch one additional image. A slow request can still block input. The CLI captures the initial viewport.
+The CLI and desktop load ordinary images and CSS backgrounds eagerly. For `<img loading="lazy">`, Crimson looks ahead one viewport beyond each edge. The desktop checks again after scrolling, resizing and live layout changes. The 48-attempt limit covers the whole document, including blocked and failed requests. The CLI processes requests synchronously before capturing the initial viewport.
 
-Run the offline regressions with `BLOOD_RT_SCRUB=1 blood test pkg/engine/ apps/crimson-host/ apps/crimson-browser/`. They check both directions of scrolling, fixed ancestors, shared sources, `srcset`, changes to page styles and sources, the request limit, policy denial and the pixels painted after a late decode. These checks cover native images. They do not measure script-driven galleries or lazy iframes. Candidate selection still uses a fixed density preference and does not evaluate `sizes` or `<picture>` media queries.
+The desktop fetches and decodes images on two Blood workers. The event loop can paint and handle input while both slots are busy. Switching tabs preserves work for the original document. Closing or reloading a tab drops late results, including cookie and cache updates. Those jobs can still occupy their slots until they finish. The initial document, stylesheets, fonts and scripts can still block the UI.
+
+Run the offline regressions with `BLOOD_RT_SCRUB=1 blood test pkg/net/ pkg/engine/ apps/crimson-host/ apps/crimson-browser/`. They check both directions of scrolling, fixed ancestors, shared sources, `srcset`, changes to page styles and sources, the request limit, policy denial, stale replies, the cache byte budget and the pixels painted after a late decode. These checks cover native images. They do not measure script-driven galleries or lazy iframes. Candidate selection still uses a fixed density preference and does not evaluate `sizes` or `<picture>` media queries.
 
 ## Local verification
 
-All 1,702 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 477,582 across those 11 images. The reference images in the upstream sample exercise different cases.
+All 1,708 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 across those 11 images. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 

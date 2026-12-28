@@ -1,48 +1,87 @@
-/// Host-loaded stylesheets, images and fonts. Always authorize the exact URL
-/// before consulting a shared cache or asking the HTTP client for bytes.
+/// Host-loaded stylesheets, images and fonts. Authorize the exact URL
+/// before reading the shared cache. A worker only receives the selected entry.
 namespace crimson.net
 
-pub fn SecurityContext.fetch_passive(
-    ctx: SecurityContext
-    url: str
-    purpose: ResourcePurpose
-    mut cache: ResourceCache
-    mut jar: CookieJar
-) -> FetchResponse needs { std.sys.Fs, http.Client } {
-    if !is_passive_resource(purpose) { return refused_script(url, "Expected a stylesheet, image or font") }
-    let approved = match ctx.prepare_resource(url, purpose) {
-        .Ok(target) => target
-        .Err(reason) => return refused_script(url, reason)
-    }
-    if approved.starts_with("file://") || approved.starts_with("data:") { return fetch(approved) }
+pub struct PassiveRequest {
+    priv policy: SecurityContext
+    priv purpose: ResourcePurpose
+    priv target: str
+    priv denied: Option<str> = .None
+    priv cached: Option<FetchResponse> = .None
+}
 
-    // A cached redirect does not record the policy decisions at intermediate
-    // hops. Never use its body or its validators for the original URL.
-    let opts = RequestOptions.default()
-    if cache.get(approved) is .Some(hit) {
-        if hit.url == approved && hit.status >= 200u16 && hit.status < 300u16 {
-            if !parse_cache_control(hit.cache_control).requires_revalidation() { return hit }
-            opts.if_none_match = hit.etag.clone()
-            opts.if_modified_since = hit.last_modified.clone()
+pub fn SecurityContext.plan_passive(
+    ctx: SecurityContext, url: str, purpose: ResourcePurpose, mut cache: ResourceCache
+) -> PassiveRequest {
+    let plan = PassiveRequest { policy: ctx.clone(), purpose, target: url.clone() }
+    if !is_passive_resource(purpose) {
+        plan.denied = .Some("Expected a stylesheet, image or font")
+        return move plan
+    }
+    match ctx.prepare_resource(url, purpose) {
+        .Ok(target) => plan.target = target
+        .Err(reason) => {
+            plan.denied = .Some(reason)
+            return move plan
         }
     }
-    let response = fetch_http_with_policy(approved, opts, mut jar, ctx, .Some(purpose))
-    if response.status == 304u16 && response.url == approved
-        && (!opts.if_none_match.is_empty() || !opts.if_modified_since.is_empty())
-    {
-        if cache.get(approved) is .Some(cached) {
+    if plan.target.starts_with("https://") || plan.target.starts_with("http://") {
+        // Cached aliases cannot establish policy approval for intermediate hops.
+        if cache.get(plan.target) is .Some(hit) && hit.url == plan.target && hit.status >= 200u16 && hit.status < 300u16 {
+            plan.cached = .Some(move hit)
+        }
+    }
+    move plan
+}
+
+pub fn PassiveRequest.execute(move plan: PassiveRequest, mut jar: CookieJar) -> FetchResponse needs { std.sys.Fs, http.Client } {
+    let approved = move plan.target
+    if plan.denied is .Some(reason) { return refused_script(approved, reason) }
+    if approved.starts_with("file://") || approved.starts_with("data:") { return fetch(approved) }
+    let opts = RequestOptions.default()
+    let prior: Option<FetchResponse> = .None
+    if move plan.cached is .Some(hit) {
+        if !parse_cache_control(hit.cache_control).requires_revalidation() {
+            return move hit
+        }
+        opts.if_none_match = hit.etag.clone()
+        opts.if_modified_since = hit.last_modified.clone()
+        prior = .Some(move hit)
+    }
+    let response = fetch_http_with_policy(approved, opts, mut jar, plan.policy, .Some(plan.purpose))
+    if response.status == 304u16 && response.url == approved &&
+        (!opts.if_none_match.is_empty() || !opts.if_modified_since.is_empty()) {
+        if move prior is .Some(cached) {
             cached.not_modified = true
             if !response.etag.is_empty() { cached.etag = response.etag }
             if !response.last_modified.is_empty() { cached.last_modified = response.last_modified }
             if !response.cache_control.is_empty() { cached.cache_control = response.cache_control }
-            cache.put(approved, cached)
-            return cached
+            return move cached
         }
     }
-    if response.error.is_none() && response.status >= 200u16 && response.status < 300u16 {
-        // Use the final URL as cache key. A future load through an alias must
-        // traverse all of its redirects under the requesting document's CSP.
-        cache.put(response.url, response)
-    }
+    move response
+}
+
+// Store only under the final URL. A new load through an alias must still
+// traverse all redirects under the requesting document's policy.
+priv fn store_passive(cache: ResourceCache, response: FetchResponse) -> bool {
+    (!response.from_cache || response.not_modified) && response.status < 300u16 &&
+        (response.url.starts_with("https://") || response.url.starts_with("http://")) &&
+        cache_accepts(cache, response)
+}
+
+/// Hand a completed worker response to the cache without copying its body.
+pub fn ResourceCache.accept_passive(mut cache: ResourceCache, move response: FetchResponse) {
+    if !store_passive(cache, response) { return }
+    let key = response.url.clone()
+    insert_response(mut cache, key, move response)
+}
+
+pub fn SecurityContext.fetch_passive(
+    ctx: SecurityContext, url: str, purpose: ResourcePurpose, mut cache: ResourceCache, mut jar: CookieJar
+) -> FetchResponse needs { std.sys.Fs, http.Client } {
+    let request = ctx.plan_passive(url, purpose, mut cache)
+    let response = PassiveRequest.execute(move request, mut jar)
+    if store_passive(cache, response) { insert_response(mut cache, response.url, response.clone_resp()) }
     move response
 }

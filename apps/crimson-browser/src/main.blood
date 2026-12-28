@@ -123,6 +123,7 @@ pub enum Msg {
 }
 
 pub struct Tab {
+    priv image_document: u64 = 0u64
     priv extension_doc: crimson.host.ExtensionDocument = crimson.host.ExtensionDocument.new()
     priv extension_action: bool = false
     priv script_policy: Option<crimson.net.SecurityContext> = .None
@@ -146,6 +147,8 @@ pub struct Tab {
 }
 
 pub struct BrowserState {
+    priv image_serial: u64 = 0u64
+    priv image_count: u64 = 0u64
     priv word: ui.ImageId = ui.ImageId.none()
     priv carbon: ui.ImageId = ui.ImageId.none()
     priv carbon_width: u32 = 0u32
@@ -532,8 +535,6 @@ priv fn load_response_into_page(
     } else {
         let _ = page.rerender_canvases(mut sys_fonts)
     }
-
-    let _ = crimson.host.dispatch_images(mut page, policy, mut cache, mut jar, mut net_log)
 
     let hsts_on = !resp.hsts_header.trim().is_empty()
     let csp_on = !resp.csp_header.trim().is_empty()
@@ -1641,18 +1642,6 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
     move cmds
 }
 
-// Recheck after input, resize, script mutations or animated layout. Give
-// input a turn between late fetches, including when a decode fails.
-priv fn refresh_images(mut s: BrowserState) needs { std.sys.Fs, http.Client, std.sys.Clock } {
-    let ti = s.active_tab
-    if s.tabs[ti].reader_mode || (!s.frame_dirty && !s.tabs[ti].page.has_pending_images()) { return }
-    let .Some(policy) = s.tabs[ti].script_policy else { return }
-    if crimson.host.dispatch_images(mut s.tabs[ti].page, policy, mut s.cache, mut s.jar, mut s.net_log, 1u64) {
-        s.compositor.invalidate()
-        s.frame_dirty = true
-    }
-}
-
 priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Clock } {
     let ti = s.active_tab
     if is_start(s.tabs[ti]) {
@@ -1702,12 +1691,65 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
     s.frame_dirty = false
 }
 
+priv fn install_document(mut state: BrowserState, ti: u64, move loaded: LoadedPageResult, final_url: str) {
+    state.tabs[ti].image_document = 0u64
+    let final_title = loaded.page.title.clone()
+    state.history_log.record(final_title, final_url)
+    state.tabs[ti].console = seed_tab_console(loaded.page)
+    state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
+    reset_viewport_input(mut state)
+    state.tabs[ti].extension_doc = crimson.host.ExtensionDocument.new()
+    state.tabs[ti].extension_action = false
+    state.tabs[ti].page = move loaded.page
+    state.tabs[ti].script_policy = move loaded.script_policy
+    state.tabs[ti].saved_page = .None
+    state.tabs[ti].reader_mode = false
+    state.tabs[ti].has_web_fonts = loaded.has_web_fonts
+    state.tabs[ti].web_fonts = move loaded.web_fonts
+    state.tabs[ti].web_font_count = loaded.web_font_count
+    state.tabs[ti].hsts_active = loaded.hsts_active
+    state.tabs[ti].csp_active = loaded.csp_active
+    state.tabs[ti].cross_origin_isolated = loaded.cross_origin_isolated
+    state.tabs[ti].url_input = displayed_address(final_url)
+    state.tabs[ti].start_query = ""
+    state.tabs[ti].hover_url = ""
+    state.tabs[ti].status_msg = if final_url == "about:neterror" { "Load failed" } else { "Loaded" }
+    state.dom_scroll = 0u64
+    state.styles_scroll = 0u64
+}
+
 pub fn run_browser(
     start_url: str
     max_frames: u64
     extension_dir: str = ""
     extension_key: str = ""
     profile: str = ""
+) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
+    let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+    let result = scope {
+        let first = fork { crimson.host.image_worker(jobs, replies) }
+        let second = fork { crimson.host.image_worker(jobs, replies) }
+        let code = browser_loop(jobs, replies, start_url, max_frames, extension_dir, extension_key, profile)
+        jobs.close()
+        replies.close()
+        std.tasks.Task.cancel(move first)
+        std.tasks.Task.cancel(move second)
+        code
+    }
+    jobs.release()
+    replies.release()
+    result
+}
+
+priv fn browser_loop(
+    jobs: std.sync.Channel<crimson.host.ImageJob>
+    replies: std.sync.Channel<crimson.host.ImageReply>
+    start_url: str
+    max_frames: u64
+    extension_dir: str
+    extension_key: str
+    profile: str
 ) -> u8 needs { ui.WindowHost, std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } {
     let hosts: Vec<crimson.host.ExtensionHost> = []
     if !extension_dir.is_empty() {
@@ -1799,6 +1841,7 @@ pub fn run_browser(
         let source = if hosts[0u64].signed() { "Signature verified" } else { "Unsigned local extension" }
         update_extension_status(mut state, true, false, "$source  |  Version ${hosts[0u64].version()}")
     }
+    refresh_images(mut state, jobs, replies)
     upload_page_frame(mut state, mut sh)
     let scene = ui.Scene.open<Msg>(128, INIT_W, INIT_H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -1843,29 +1886,7 @@ pub fn run_browser(
             let source = std.mem.replace(mut state.pending_request, .None)
             let loaded = load_url_into_page(next_url, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h, source)
             let final_url = loaded.page.url.clone()
-            let final_title = loaded.page.title.clone()
-            state.history_log.record(final_title, final_url)
-            state.tabs[ti].console = seed_tab_console(loaded.page)
-            state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
-            reset_viewport_input(mut state)
-            state.tabs[ti].extension_doc = crimson.host.ExtensionDocument.new()
-            state.tabs[ti].extension_action = false
-            state.tabs[ti].page = move loaded.page
-            state.tabs[ti].script_policy = move loaded.script_policy
-            state.tabs[ti].saved_page = .None
-            state.tabs[ti].reader_mode = false
-            state.tabs[ti].has_web_fonts = loaded.has_web_fonts
-            state.tabs[ti].web_fonts = move loaded.web_fonts
-            state.tabs[ti].web_font_count = loaded.web_font_count
-            state.tabs[ti].hsts_active = loaded.hsts_active
-            state.tabs[ti].csp_active = loaded.csp_active
-            state.tabs[ti].cross_origin_isolated = loaded.cross_origin_isolated
-            state.tabs[ti].url_input = displayed_address(final_url)
-            state.tabs[ti].start_query = ""
-            state.tabs[ti].hover_url = ""
-            state.tabs[ti].status_msg = if final_url == "about:neterror" { "Load failed" } else { "Loaded" }
-            state.dom_scroll = 0u64
-            state.styles_scroll = 0u64
+            install_document(mut state, ti, move loaded, final_url)
             if state.tabs[ti].history[state.tabs[ti].history_idx] != final_url {
                 while state.tabs[ti].history.len() > state.tabs[ti].history_idx + 1u64 {
                     let _ = state.tabs[ti].history.pop() ?? ""
@@ -1891,29 +1912,7 @@ pub fn run_browser(
             let source = std.mem.replace(mut state.pending_request, .None)
             let loaded = post_form_into_page(post_req, source, mut state.fonts, mut state.cache, mut state.jar, mut state.net_log, css_w, css_h)
             let final_url = loaded.page.url.clone()
-            let final_title = loaded.page.title.clone()
-            state.history_log.record(final_title, final_url)
-            state.tabs[ti].console = seed_tab_console(loaded.page)
-            state.tabs[ti].selected_node = default_selected_node(loaded.page.doc)
-            reset_viewport_input(mut state)
-            state.tabs[ti].extension_doc = crimson.host.ExtensionDocument.new()
-            state.tabs[ti].extension_action = false
-            state.tabs[ti].page = move loaded.page
-            state.tabs[ti].script_policy = move loaded.script_policy
-            state.tabs[ti].saved_page = .None
-            state.tabs[ti].reader_mode = false
-            state.tabs[ti].has_web_fonts = loaded.has_web_fonts
-            state.tabs[ti].web_fonts = move loaded.web_fonts
-            state.tabs[ti].web_font_count = loaded.web_font_count
-            state.tabs[ti].hsts_active = loaded.hsts_active
-            state.tabs[ti].csp_active = loaded.csp_active
-            state.tabs[ti].cross_origin_isolated = loaded.cross_origin_isolated
-            state.tabs[ti].url_input = displayed_address(final_url)
-            state.tabs[ti].start_query = ""
-            state.tabs[ti].hover_url = ""
-            state.tabs[ti].status_msg = if final_url == "about:neterror" { "Load failed" } else { "Loaded" }
-            state.dom_scroll = 0u64
-            state.styles_scroll = 0u64
+            install_document(mut state, ti, move loaded, final_url)
             state.compositor.invalidate()
             state.anim_start_ns = std.sys.Clock.now()
             state.last_anim_tick_ns = 0u64
@@ -1986,7 +1985,7 @@ pub fn run_browser(
         if !hosts.is_empty() && visit_extension(mut state, mut hosts[0u64], false) {
             scene.invalidate()
         }
-        refresh_images(mut state)
+        refresh_images(mut state, jobs, replies)
         if state.frame_dirty {
             upload_page_frame(mut state, mut sh)
             scene.invalidate()

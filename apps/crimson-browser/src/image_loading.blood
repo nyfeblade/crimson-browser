@@ -1,0 +1,54 @@
+/// Limit the combined number of waiting, running and completed jobs. This
+/// bounds decoded buffers even if the UI stops draining responses.
+namespace crimson.browser
+
+priv const IMAGE_WORKERS: u64 = 2u64
+
+priv fn receive_image(mut s: BrowserState, move reply: crimson.host.ImageReply) {
+    for i in 0..s.tabs.len() {
+        if s.tabs[i].image_document != reply.document { continue }
+        if s.tabs[i].reader_mode {
+            let saved = std.mem.replace(mut s.tabs[i].saved_page, .None)
+            if move saved is .Some(original) {
+                let _ = crimson.host.deliver_image(move reply, mut original, mut s.cache, mut s.jar, mut s.net_log)
+                s.tabs[i].saved_page = .Some(move original)
+            }
+        } else {
+            let changed = crimson.host.deliver_image(move reply, mut s.tabs[i].page, mut s.cache, mut s.jar, mut s.net_log)
+            if changed && s.active_tab == i {
+                s.compositor.invalidate()
+                s.frame_dirty = true
+            }
+        }
+        return
+    }
+    // The document was closed or replaced, even if the same URL was reloaded.
+}
+
+/// Only nonblocking channel operations on the UI thread. A completed job
+/// also frees a slot for a tab that became active while the queue was full.
+priv fn refresh_images(
+    mut s: BrowserState, jobs: std.sync.Channel<crimson.host.ImageJob>, replies: std.sync.Channel<crimson.host.ImageReply>
+) {
+    let check = s.frame_dirty
+    while s.image_count > 0u64 {
+        let .Ok(reply) = move replies.try_recv() else { break }
+        s.image_count -= 1u64
+        receive_image(mut s, move reply)
+        check = true
+    }
+    let ti = s.active_tab
+    if !check || s.image_count >= IMAGE_WORKERS || s.tabs[ti].reader_mode { return }
+    let .Some(policy) = s.tabs[ti].script_policy else { return }
+    let requests = s.tabs[ti].page.take_image_loads(IMAGE_WORKERS - s.image_count)
+    if requests.is_empty() { return }
+    if s.tabs[ti].image_document == 0u64 {
+        s.image_serial += 1u64
+        s.tabs[ti].image_document = s.image_serial
+    }
+    for request in move requests {
+        let job = crimson.host.plan_image(s.tabs[ti].image_document, move request, policy, mut s.cache, s.jar)
+        if move jobs.try_send(move job) is .Err(_) { break }
+        s.image_count += 1u64
+    }
+}

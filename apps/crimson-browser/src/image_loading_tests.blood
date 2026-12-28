@@ -1,0 +1,194 @@
+namespace crimson.browser
+
+priv fn image_fixture(html: str) -> BrowserState {
+    let s = selection_fixture(html)
+    s.tabs[0u64].script_policy = .Some(crimson.net.SecurityContext.new("https://example.org/"))
+    s.frame_dirty = true
+    move s
+}
+
+priv fn finish_image(jobs: std.sync.Channel<crimson.host.ImageJob>, replies: std.sync.Channel<crimson.host.ImageReply>) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let .Ok(job) = move jobs.try_recv() else {
+        assert false
+        return
+    }
+    assert replies.try_send(crimson.host.run_image(move job)).is_ok()
+}
+
+test "an image follows its document through tab changes and reader mode" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let s = image_fixture("""
+            <article><p>Original</p>
+            <img src="data:image/svg+xml,%3Csvg%20width='12'%20height='10'/%3E">
+            <img src="data:image/svg+xml,%3Csvg%20width='16'%20height='10'/%3E"></article>
+        """)
+        let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
+        let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+        refresh_images(mut s, jobs, replies)
+        assert s.image_count == 2u64
+        viewport_send(mut s, .NewTab)
+        s.frame_dirty = false
+        finish_image(jobs, replies)
+        refresh_images(mut s, jobs, replies)
+        assert s.tabs[0u64].page.images.len() == 1u64 && !s.frame_dirty
+        assert s.tabs[1u64].page.images.len() == 0u64
+        viewport_send(mut s, .SelectTab { idx: 0u64 })
+        viewport_send(mut s, .ToggleReaderMode)
+        assert s.tabs[0u64].reader_mode
+        finish_image(jobs, replies)
+        refresh_images(mut s, jobs, replies)
+        assert s.image_count == 0u64 && s.tabs[0u64].page.images.len() == 0u64
+        viewport_send(mut s, .ToggleReaderMode)
+        assert s.tabs[0u64].page.images.len() == 2u64
+        jobs.release()
+        replies.release()
+    }
+}
+
+test "same URL reload and tab close discard late pixels, cookies, cache and log entries" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let headers = http.ClientHeaders.new()
+        let _ = try { headers.append("Set-Cookie", "stale=1; Path=/")? }
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/logo.svg" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move headers, body: std.bytes.of_str("<svg width='10' height='10'/>") }
+        })
+        let url = "https://example.org/"
+        let html = "<img src='/logo.svg'>"
+        let s = image_fixture(html)
+        let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
+        let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+        refresh_images(mut s, jobs, replies)
+        let first = s.tabs[0u64].image_document
+        finish_image(jobs, replies)
+        let loaded = LoadedPageResult {
+            page: crimson.engine.Page.load_html(url, html, [], 480.0, 200.0)
+            has_web_fonts: false, web_fonts: crimson.font.FontSet.empty(), web_font_count: 0u64
+            script_policy: .Some(crimson.net.SecurityContext.new(url))
+        }
+        install_document(mut s, 0u64, move loaded, url)
+        refresh_images(mut s, jobs, replies)
+        assert s.image_count == 1u64 && s.tabs[0u64].image_document != first
+        assert s.tabs[0u64].page.images.len() == 0u64 && s.net_log.entries.is_empty()
+        viewport_send(mut s, .NewTab)
+        viewport_send(mut s, .CloseTab { idx: 0u64 })
+        finish_image(jobs, replies)
+        refresh_images(mut s, jobs, replies)
+        jobs.release()
+        replies.release()
+        assert s.tabs.len() == 1u64 && s.image_count == 0u64
+        assert s.net_log.entries.is_empty() && s.jar.len() == 0u64
+        assert s.cache.get("https://example.org/logo.svg").is_none()
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "desktop paints and scrolls with a pending image and bounds decoded replies" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let s = image_fixture("""
+            <img src="data:image/svg+xml,%3Csvg%20width='10'%20height='10'/%3E">
+            <img src="data:image/svg+xml,%3Csvg%20width='12'%20height='10'/%3E">
+            <img src="data:image/svg+xml,%3Csvg%20width='14'%20height='10'/%3E">
+            <div style="height:900px"></div>
+        """)
+        let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
+        let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+        refresh_images(mut s, jobs, replies)
+        assert s.image_count == IMAGE_WORKERS
+        let held = jobs.try_recv()
+        let _ = scope {
+            let worker = fork { crimson.host.image_worker(jobs, replies) }
+            let frame = s.tabs[0u64].page.render()
+            assert frame.width == 480u32
+            viewport_send(mut s, .ScrollPage { dy: 120.0 })
+            assert s.tabs[0u64].page.scroll_y > 0.0 && s.net_log.entries.is_empty()
+            for i in 0..2u64 {
+                let response = replies.recv_timeout(5000000000u64)
+                assert response.is_ok()
+                if move response is .Ok(reply) {
+                    assert replies.try_send(move reply).is_ok()
+                    refresh_images(mut s, jobs, replies)
+                    assert s.image_count == IMAGE_WORKERS - i
+                }
+            }
+            jobs.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        if move held is .Ok(job) {
+            assert replies.try_send(crimson.host.run_image(move job)).is_ok()
+        }
+        refresh_images(mut s, jobs, replies)
+        jobs.release()
+        replies.release()
+        assert s.image_count == 0u64 && s.tabs[0u64].page.images.len() == 3u64
+        assert s.net_log.entries.len() == 3u64 && http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "desktop scroll does not wait for late images or blocked requests" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let s = image_fixture("""
+            <div style="height:800px"></div>
+            <img loading="lazy" src="https://localhost/no.png">
+            <img loading="lazy" src="data:image/svg+xml,%3Csvg%20viewBox='0%200%2010%2010'%3E%3Crect%20width='10'%20height='10'/%3E%3C/svg%3E">
+            <div style="height:800px"></div>
+        """)
+        let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
+        let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+        refresh_images(mut s, jobs, replies)
+        assert s.image_count == 0u64 && s.net_log.entries.is_empty()
+        viewport_send(mut s, .ScrollPage { dy: 720.0 })
+        refresh_images(mut s, jobs, replies)
+        assert s.image_count == 2u64 && s.net_log.entries.is_empty()
+        s.frame_dirty = false
+        for _ in 0..2u64 {
+            finish_image(jobs, replies)
+            refresh_images(mut s, jobs, replies)
+        }
+        jobs.release()
+        replies.release()
+        assert s.net_log.entries.len() == 2u64 && s.net_log.entries[0u64].status == 403u16
+        assert s.frame_dirty && s.tabs[0u64].page.images.len() == 1u64
+        assert s.image_count == 0u64 && http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "image delivery merges cookies, reuses a response and checks policy before a cache hit" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()), std.sys.Clock.Live } {
+        let headers = http.ClientHeaders.new()
+        let _ = try { headers.append("Set-Cookie", "asset=loaded; Path=/; Secure")? }
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            method: .Some(http.Method.Get)
+            matcher: http.StubMatch.Exact { path: "/icon.svg" }
+            reply: http.StubReply.Ok { status: 200u16, headers: move headers, body: std.bytes.of_str("<svg width='10' height='10'/>") }
+        })
+        let html = "<img src='/icon.svg'>"
+        let url = "https://example.org/"
+        let s = image_fixture(html)
+        let jobs = std.sync.Channel.new<crimson.host.ImageJob>(IMAGE_WORKERS)
+        let replies = std.sync.Channel.new<crimson.host.ImageReply>(IMAGE_WORKERS)
+        refresh_images(mut s, jobs, replies)
+        finish_image(jobs, replies)
+        s.jar.store_set_cookie(url, "session=current; Secure")
+        refresh_images(mut s, jobs, replies)
+        assert s.jar.len() == 2u64 && s.tabs[0u64].page.images.len() == 1u64
+        for policy in ["img-src 'self'", "img-src 'none'"] {
+            let loaded = LoadedPageResult {
+                page: crimson.engine.Page.load_html(url, html, [], 480.0, 200.0)
+                has_web_fonts: false, web_fonts: crimson.font.FontSet.empty(), web_font_count: 0u64
+                script_policy: .Some(crimson.net.SecurityContext.for_child(url, policy))
+            }
+            install_document(mut s, 0u64, move loaded, url)
+            s.frame_dirty = true
+            refresh_images(mut s, jobs, replies)
+            finish_image(jobs, replies)
+            refresh_images(mut s, jobs, replies)
+        }
+        jobs.release()
+        replies.release()
+        assert s.net_log.entries.len() == 3u64 && s.net_log.entries[1u64].from_cache
+        assert s.net_log.entries[2u64].status == 403u16 && s.tabs[0u64].page.images.len() == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64 && s.cache.hits == 1u64
+    }
+}

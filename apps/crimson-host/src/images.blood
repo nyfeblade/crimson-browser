@@ -27,6 +27,15 @@ pub fn record_network_response(target: str, resp: crimson.net.FetchResponse, t0:
     })
 }
 
+priv fn decode_response(request: crimson.engine.ImageRequest, r: crimson.net.FetchResponse) -> Option<crimson.paint.DecodedImage> {
+    if r.error.is_some() || r.status < 200u16 || r.status >= 300u16 || r.body.is_empty() { return .None }
+    if crimson.core.ascii_lower(r.content_type).contains("svg") || request.url.starts_with("data:image/svg+xml") ||
+        crimson.core.ascii_lower(request.url).ends_with(".svg") {
+        return request.decode_svg(r.body.view_of())
+    }
+    crimson.paint.decode_encoded(r.body.view_of())
+}
+
 pub fn dispatch_images(
     mut page: crimson.engine.Page
     policy: crimson.net.SecurityContext
@@ -35,20 +44,80 @@ pub fn dispatch_images(
     mut log: crimson.devtools.NetworkLog
     batch: u64 = crimson.engine.IMAGE_LIMIT
 ) -> bool needs { std.sys.Fs, http.Client, std.sys.Clock } {
-    let requests = page.take_image_requests(batch)
+    let requests = page.take_image_loads(batch)
     let changed = false
-    for pair in requests {
-        let (key, url) = pair
-        let r = passive_resource(policy, url, .Image, mut cache, mut jar, mut log)
-        if r.error.is_some() || r.status < 200u16 || r.status >= 300u16 || r.body.is_empty() { continue }
-        let svg = crimson.core.ascii_lower(r.content_type).contains("svg") ||
-            url.starts_with("data:image/svg+xml") || crimson.core.ascii_lower(url).ends_with(".svg")
-        let decoded = if svg {
-            page.add_svg_image(key, r.body.view_of())
-        } else {
-            page.add_image_bytes(key, r.body.view_of())
+    for request in requests {
+        let r = passive_resource(policy, request.url, .Image, mut cache, mut jar, mut log)
+        if move decode_response(request, r) is .Some(img) {
+            if page.install_image(request.key, move img) { changed = true }
         }
-        if decoded { changed = true }
     }
     changed
+}
+
+/// Neither half of a job contains a Page, a window, or the shared cache.
+pub struct ImageJob {
+    priv document: u64
+    priv request: crimson.engine.ImageRequest
+    priv fetch: crimson.net.PassiveRequest
+    priv jar: crimson.net.CookieJar
+}
+
+pub struct ImageReply {
+    pub document: u64
+    priv key: str
+    priv url: str
+    priv response: crimson.net.FetchResponse
+    priv updates: crimson.net.CookieUpdates
+    priv pixels: Option<crimson.paint.DecodedImage>
+    priv duration_us: u64
+}
+
+pub fn plan_image(
+    document: u64, move request: crimson.engine.ImageRequest, policy: crimson.net.SecurityContext
+    mut cache: crimson.net.ResourceCache, jar: crimson.net.CookieJar
+) -> ImageJob {
+    let fetch = policy.plan_passive(request.url, .Image, mut cache)
+    ImageJob { document, request: move request, fetch: move fetch, jar: jar.request_copy() }
+}
+
+pub fn run_image(move job: ImageJob) -> ImageReply needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let r = crimson.net.PassiveRequest.execute(move job.fetch, mut job.jar)
+    let end = std.sys.Clock.now()
+    let pixels = decode_response(job.request, r)
+    ImageReply {
+        document: job.document
+        key: move job.request.key
+        url: move job.request.url
+        response: move r
+        pixels: move pixels
+        updates: crimson.net.CookieJar.finish_request(move job.jar)
+        duration_us: if end >= start { (end - start) / 1000u64 } else { 0u64 }
+    }
+}
+
+pub fn image_worker(
+    jobs: std.sync.Channel<ImageJob>, replies: std.sync.Channel<ImageReply>
+) needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => break }
+        let reply = run_image(move job)
+        if move replies.send(move reply) is .Err(_) { break }
+    }
+}
+
+/// The host must identify the owning document before delivering any side effects.
+pub fn deliver_image(
+    move reply: ImageReply, mut page: crimson.engine.Page, mut cache: crimson.net.ResourceCache
+    mut jar: crimson.net.CookieJar, mut log: crimson.devtools.NetworkLog
+) -> bool {
+    log.record(crimson.devtools.NetworkLogEntry {
+        url: move reply.url, status: reply.response.status, bytes: reply.response.body.len()
+        from_cache: reply.response.from_cache, duration_us: reply.duration_us
+    })
+    jar.apply_updates(reply.updates)
+    cache.accept_passive(move reply.response)
+    let .Some(img) = move reply.pixels else { return false }
+    page.install_image(reply.key, move img)
 }
