@@ -158,13 +158,10 @@ python3 tools/conformance/scorecard.py
 
 ## Quick Start
 
-Requires **[Blood `v0.0.25`](https://blood-lang.org)** (macOS Apple Silicon, Linux x86-64/arm64, Windows x86-64):
+Install [Blood v0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) for your operating system. Verify the release archive against its published SHA-256 digest before extraction. Keep the extracted toolchain together and add its directory to your `PATH`. The [CI workflow](.github/workflows/ci.yml) contains the exact archive hashes used for Apple Silicon and Linux x86-64.
 
 ```sh
-# Install Blood (macOS & Linux)
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
-export PATH="$HOME/.blood/bin:$PATH"
-
+blood --version
 git clone https://github.com/nyfeblade/crimson-browser.git
 cd crimson-browser
 # For this development checkpoint
@@ -172,6 +169,8 @@ git switch phase10/integration
 
 # Verify typecheck, 1,650 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
+git diff --exit-code -- package.lock
+blood pkg fetch --frozen
 blood check
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test
 blood lint
@@ -214,7 +213,7 @@ python3 tools/conformance/scorecard.py --conformance
 
 ---
 
-## Architecture (26 Packages, 23 Strictly `caps: []`)
+## Architecture (28 packages, 24 with `caps: []`)
 
 See [ARCHITECTURE.md](ARCHITECTURE.md), [SECURITY.md](SECURITY.md), [SWARM_PLAYBOOK.md](SWARM_PLAYBOOK.md), and [AGENTS.md](AGENTS.md).
 
