@@ -85,6 +85,14 @@ The style cascade resolves animation targets to their base computed style and wi
 
 Layout supplies the same fixed and sticky offsets to painting, lazy image scheduling and hit testing. Paint and pointer traversal use the same sibling order in opposite directions. Backgrounds separate their positioning area from the visible paint bounds. The document canvas propagates root or body backgrounds, and fixed backgrounds use the viewport.
 
+#### Control sizing
+
+The cascade sets defaults for controls before applying author declarations. Layout measures text fields using the current font and column count. Buttons measure their actual children. In a flex row, a percentage width may depend on the parent width it helps determine. Crimson resolves this cycle against zero for a compressible control’s minimum contribution, retaining padding and borders. An auto width with only a percentage maximum is a deliberate compatibility choice. Chromium 161 retained the natural minimum in our tests, so Crimson applies the cap after the parent resolves its width. See the [CSS Sizing rules for cyclic percentages](https://www.w3.org/TR/css-sizing-3/#cyclic-percentage-contribution) and the [control tests](tools/oracle/controls.py).
+
+Flex layout counts outer sizes when computing the space to recover. It weights each item’s share by its shrink factor times its inner basis, excluding borders and padding, following [CSS Flexbox §9.7](https://www.w3.org/TR/css-flexbox-1/#resolve-flexible-lengths). Collapsed whitespace between items creates no gap.
+
+Fields paint the live value with the same positioned text runs used by the insertion caret. Passwords use masked runs. Empty fields position the caret at the start of the placeholder. Edits currently append or erase at the end. Text clips to the content box. Root scrolling rounds the final extent to a CSS pixel and preserves fractional intermediate positions.
+
 #### Flexible grid tracks
 
 A bare `fr` track and `minmax(auto, …fr)` use the same automatic minimum. An explicit zero keeps the minimum fixed at zero. For a single flexible column, layout measures the item’s minimum contribution, including margins, borders and padding. A declared minimum or scrollable overflow can allow content to shrink. Clipping alone retains the automatic minimum.

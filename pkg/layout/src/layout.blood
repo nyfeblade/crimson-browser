@@ -165,6 +165,21 @@ priv fn shift_subtree(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId, dx: f32
         boxes[idx].sticky_min_y += dy
         boxes[idx].sticky_max_y += dy
     }
+    shift_contents(mut boxes, idx, dx, dy)
+}
+
+priv fn stretch_item(mut boxes: Vec<LayoutBox>, id: crimson.core.BoxId, delta: f32) {
+    let idx = id.index()
+    boxes[idx].content_rect.h += delta
+    boxes[idx].padding_rect.h += delta
+    boxes[idx].border_rect.h += delta
+    boxes[idx].margin_rect.h += delta
+    if boxes[idx].tag == "button" || boxes[idx].tag == "input" || boxes[idx].tag == "select" {
+        shift_contents(mut boxes, idx, 0.0, delta * 0.5)
+    }
+}
+
+priv fn shift_contents(mut boxes: Vec<LayoutBox>, idx: u64, dx: f32, dy: f32) {
     let rn = boxes[idx].text_runs.len()
     for i in 0..rn {
         boxes[idx].text_runs[i].x += dx
@@ -285,7 +300,7 @@ priv fn layout_node_with_floats(
     avail_y: f32
     avail_w: f32
     avail_h: f32
-    shrink_to_fit: bool
+    shrink_requested: bool
     ctx: LayoutCtx
     ov: LayoutOverrides
     mut parent_floats: Vec<FloatRect>
@@ -311,6 +326,8 @@ priv fn layout_node_with_floats(
     if ov.ignore_explicit_height { st.height = .Auto }
 
     let tag = doc.nodes[node_id.index()].tag
+    // A block-level button still sizes its auto width to its contents.
+    let shrink_to_fit = shrink_requested || tag == "button"
     // CSS 2.1 §8.3, §10.3.1, §10.6.1: vertical margins and explicit width/height do not apply to in-flow non-replaced `display: inline` boxes
     if st.display is .Inline && (st.float_mode is .None) && !is_out_of_flow(st) && !is_inline_atomic_tag(tag) {
         st.margin_top = 0.0
@@ -503,7 +520,9 @@ priv fn layout_node_with_floats(
             }
             if !disp_txt.is_empty() {
                 let tw = measure_text_ls(fonts, disp_txt, font, st.letter_spacing)
-                let tx = if st.text_align is .Center && tw < final_w {
+                let tx = if !is_btn && !is_placeholder && doc.is_focused(node_id) && tw > final_w {
+                    cx + final_w - tw
+                } else if st.text_align is .Center && tw < final_w {
                     cx + (final_w - tw) * 0.5
                 } else if st.text_align is .Right && tw < final_w {
                     cx + (final_w - tw)
@@ -528,11 +547,17 @@ priv fn layout_node_with_floats(
         } else {
             clamp_content_width(st, crimson.core.min_f32(cw, iw), avail_w)
         }
-        let body_txt = doc.text_content(node_id)
+        let body_txt = doc.input_value(node_id)
         let is_ph = body_txt.is_empty()
         let show_txt = if !is_ph { body_txt } else { doc.get_attr(node_id, "placeholder") ?? "" }
+        let final_h = if ov.has_forced_bh {
+            crimson.core.max_f32(0.0, ov.forced_bh - vert_extra)
+        } else {
+            resolve_height(st, ih, avail_h)
+        }
         let text_h: f32 = 0.0
         if !show_txt.is_empty() {
+            let trailing_break = show_txt.ends_with("\n")
             let t_st = st
             if is_ph { t_st.color = crimson.core.Color.rgb(130u8, 130u8, 140u8) }
             let items: Vec<InlineItem> = [InlineItem { kind: .Text, node: node_id, text: show_txt, style: t_st }]
@@ -540,16 +565,14 @@ priv fn layout_node_with_floats(
             let runs: Vec<TextFragment> = []
             let res = layout_inline_items(doc, styles, fonts, mut boxes, items, mut empty_fl, cx, cy, final_w, avail_h, t_st, ctx, depth, mut runs)
             text_h = res.height
-            for r in runs {
-                boxes[box_id.index()].text_runs.push(TextFragment {
-                    node: r.node, text: r.text.clone(), x: r.x, y: r.y, w: r.w, h: r.h, color: r.color, font: r.font, underline: r.underline, strike: r.strike
-                })
+            // A final newline opens an empty line which has no glyph run.
+            if trailing_break {
+                text_h += if st.line_height >= 0.0 { st.line_height } else { fonts.line_height_px(st.font_spec()) }
             }
-        }
-        let final_h = if ov.has_forced_bh {
-            crimson.core.max_f32(0.0, ov.forced_bh - vert_extra)
-        } else {
-            resolve_height(st, crimson.core.max_f32(ih, text_h), avail_h)
+            if !is_ph && doc.is_focused(node_id) && text_h > final_h {
+                for i in 0..runs.len() { runs[i].y -= text_h - final_h }
+            }
+            boxes[box_id.index()].text_runs = move runs
         }
         set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
         if st.overflow is .Scroll {
@@ -573,7 +596,7 @@ priv fn layout_node_with_floats(
         let shown = if has_sel { sel_lbl } else if !labels.is_empty() { labels[0u64].clone() } else { "" }
         let font = st.font_spec()
         let lh = if st.line_height >= 0.0 { st.line_height } else { fonts.line_height_px(font) }
-        let display_s = shown
+        let display_s = apply_text_transform(shown, st.text_transform)
         let tw = measure_text_ls(fonts, display_s, font, st.letter_spacing)
         let ty = cy + crimson.core.max_f32(0.0, (final_h - lh) * 0.5)
         boxes[box_id.index()].text_runs.push(TextFragment {
@@ -694,13 +717,6 @@ priv fn layout_node_with_floats(
             content_h = bh
             max_used_w = bw
         }
-        // Guarantee non-zero Chrome-like intrinsic floor for empty <button>
-        if tag == "button" {
-            let font = st.font_spec()
-            let lh = if st.line_height >= 0.0 { st.line_height } else { fonts.line_height_px(font) }
-            if content_h < lh { content_h = lh }
-            if max_used_w < 24.0 { max_used_w = 24.0 }
-        }
     }
 
     let final_w = if ov.has_forced_bw || has_ar_width {
@@ -757,6 +773,9 @@ priv fn layout_node_with_floats(
         resolve_height(st, eff_content_h, avail_h)
     }
     set_box_rects(mut boxes, box_id, cx, cy, final_w, final_h)
+    if tag == "button" && is_ifc_container && final_h > content_h {
+        shift_contents(mut boxes, box_id.index(), 0.0, (final_h - content_h) * 0.5)
+    }
     if outside { position_outside_marker(mut boxes, box_id, fonts) }
     if !ov.has_forced_bw && !ov.suppress_auto_margins && st.margin_left_auto && st.margin_right_auto && final_w < cw {
         let final_outer = final_w + horiz_extra

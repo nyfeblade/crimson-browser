@@ -65,10 +65,10 @@ node tools/oracle/scroll.cjs out/next-scroll out/scroll/report.json
 | Chromium 161, tolerance 8 | Previous matches | Current matches | Pixels outside tolerance, before → after |
 | --- | ---: | ---: | ---: |
 | 14 focused layouts × 2 widths × 5 positions | 92/140 | 140/140 | 1,168,166 → 0 |
-| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 791,151 |
+| 11 broader pages × 2 widths × 3 positions | 0/66 | 0/66 | 1,384,502 → 650,280 |
 | Below the top on the broader pages, included above | 0/44 | 0/44 | 1,018,612 → 586,196 |
 
-The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Against that baseline 46 broader views improved, 17 were unchanged and three worsened. The largest increase was 863 pixels on the narrow flex page. At 320 px the modern colors page now reaches the full 275 px. The flex example at 768 px stopped at 65.8 px versus 66 px. The reports retain the requested and actual offset for every case.
+The previous build used the `c762b94` engine with the same scroll and content capture options backported. Both widths use a 240 px viewport height. Focused offsets are 0, 140, 360, 720 and 1,100 px. The broader set uses the top, midpoint and end measured by Chromium. Against that baseline 56 broader views improved and 10 were unchanged. All 66 reached the requested position. The reports retain the requested and actual offset for every case.
 
 ### Flexible grid tracks
 
@@ -85,7 +85,7 @@ CHROME=/path/to/chromium python3 -B tools/oracle/grid_fractions.py --out out/gri
 
 The 480 cases use container sizes of 160, 300 and 480 px, with gaps of 0 and 8 px. They exercise fixed and automatic minimums, fractional weights, competing constraints, nested content, overflow, padding, borders and margins. The matrix checks geometry on one axis at a time. It excludes text, spanning items and subgrid.
 
-Compared with `038313d`, the combined grid, font and inline changes reduced pixels outside tolerance from 1,127,833 to 791,151 across the 66 broader views. Below the top the count fell from 860,798 to 586,196. Of the 66 views, 36 improved and 30 held steady. Only one scroll offset differed, by 0.2 CSS pixels.
+At `744ec41`, compared with `038313d`, the combined grid, font and inline changes reduced pixels outside tolerance from 1,127,833 to 791,151 across the 66 broader views. Below the top the count fell from 860,798 to 586,196. Of the 66 views, 36 improved and 30 held steady. Only one scroll offset differed, by 0.2 CSS pixels.
 
 The following warm CLI timings compare `038313d` and `744ec41` on macOS arm64. Each row uses 40 alternating pairs. The medians include parsing, scripting, style, layout and 1× software paint. The percentage is the median change within each pair. Negative values mean less time. The two fractional grid stress tests use 32 grids of 12 items and ran again with longer batches. These small local documents exclude network time and desktop startup.
 
@@ -104,11 +104,11 @@ The following warm CLI timings compare `038313d` and `744ec41` on macOS arm64. E
 
 ### Generated CSS content
 
-Crimson now skips unused `::before` and `::after` tables. The release CLI produced byte-identical captures to `744ec41` for the 240 generated pages, 63 background cases, 140 focused scroll views and 66 broader views. The isolated desktop renderer also matched the CLI on all 66 broader views. None of those 66 matched Chromium at tolerance 8.
+Crimson now skips unused `::before` and `::after` tables. The release CLI at `a9ae6fa` produced byte-identical captures to `744ec41` for the 240 generated pages, 63 background cases, 140 focused scroll views and 66 broader views. The isolated desktop renderer also matched the CLI on all 66 broader views. None of those 66 matched Chromium at tolerance 8.
 
 The memory comparison uses a local page containing 2,000 copies of `<p>item</p>` with zero margins. The four runs vary whether each paragraph generates a single character before its text, after it, both or neither. For each variant, `/usr/bin/time -l` measured peak resident memory for 10 alternating pairs of fresh CLI layout processes at 768 × 240. Each layout dump matched the previous build byte for byte. When both pseudo-elements generate content, the engine still allocates both tables.
 
-| Generated content | Peak MiB at `744ec41`, median | Peak MiB now, median |
+| Generated content | Peak MiB at `744ec41`, median | Peak MiB at `a9ae6fa`, median |
 | --- | ---: | ---: |
 | None | 27.09 | 19.05 |
 | Before | 27.37 | 23.15 |
@@ -117,7 +117,7 @@ The memory comparison uses a local page containing 2,000 copies of `<p>item</p>`
 
 The timing comparison repeats the 40-pair method above. The last two rows compare directly with the build before the flexible grid changes. Both stress documents contain 32 grids of 12 items. The middle half of the paired changes shows how much timings varied across runs. The fixed grid still took 1.32% longer than before the grid correction.
 
-| Workload | Baseline | Prior µs | Current µs | Paired change | Middle 50% |
+| Workload | Baseline | Prior µs | `a9ae6fa` µs | Paired change | Middle 50% |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Nested cards (12 iterations) | `744ec41` | 536.5 | 522.0 | -0.73% | -5.67% to +4.70% |
 | Grid areas (12 iterations) | `744ec41` | 734.0 | 724.0 | -1.12% | -3.66% to +3.59% |
@@ -135,6 +135,34 @@ To repeat the two 60-iteration jobs, use a saved release CLI from `038313d` and 
 ```sh
 python3 -B tools/oracle/compare_speed.py --dense /path/to/old/crimson-cli bin/crimson-cli --pairs 40 --out out/dense.json
 ```
+
+### Form controls and flex sizing
+
+The [control comparison](../tools/oracle/controls.py) measures the x and y offsets, width and height of every direct child of a test container. At a tolerance of 0.05 CSS pixels, Chromium 161 and the macOS arm64 release CLI agreed on all 33 standalone controls, 96 percentage layouts and 24 button rows. At `a9ae6fa`, none of these 153 cases matched on all four measurements. The cases cover intrinsic sizing, inherited fonts, whitespace, gaps, line breaking and the [percentage cap choice](../ARCHITECTURE.md#control-sizing).
+
+```sh
+mkdir -p out
+CHROME=/path/to/chrome-headless-shell python3 -B tools/oracle/controls.py --out out/controls.json
+```
+
+Against `a9ae6fa`, 14 broader views improved and 52 were unchanged. Pixels outside tolerance fell from 791,151 to 650,280 across all 66 views and from 586,196 to 476,369 in the 44 below the top. The six forms views went from 148,707 to 27,545. The six flex views went from 87,540 to 68,396. The 768 px flex page now reaches the requested 66 px instead of stopping at 65.8 px.
+
+The desktop renderer matched the CLI exactly on all 66 views. All 128 retained scroll frames matched full redraws. In separate desktop checks at 1× and 2×, live edits matched fresh loads on 48 text and password captures and 48 textarea captures across resize and zoom. Matching a fresh Crimson frame checks consistency. Chromium still differs on all 66 broader views.
+
+The table compares warm 1× CLI renders against `a9ae6fa` using 40 alternating pairs per workload. A negative paired change means less time. The range shows the middle half of paired changes. These measurements exclude network and startup time.
+
+| Workload | Iterations per build per pair | Prior µs | Current µs | Paired change | Middle 50% |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| forms ui | 24 | 643.0 | 631.5 | -2.49% | -7.78% to +2.20% |
+| flex cascade | 24 | 415.0 | 400.0 | -3.27% | -9.42% to +4.13% |
+| grid areas | 24 | 727.0 | 731.5 | +0.73% | -3.11% to +4.95% |
+| es2025 dashboard | 24 | 495.0 | 491.0 | +0.32% | -6.92% to +3.84% |
+| 32 grids, 384 items | 16 | 991.0 | 985.5 | -0.91% | -4.51% to +4.67% |
+| about:crimson | 24 | 1,537.0 | 1,541.5 | -0.65% | -3.47% to +3.95% |
+| Typography article | 24 | 720.0 | 712.5 | -0.36% | -2.85% to +2.33% |
+| Financial table | 24 | 640.5 | 643.0 | +0.31% | -4.62% to +4.09% |
+| 384 fixed items | 60 | 1,252.5 | 1,249.0 | +0.36% | -2.68% to +1.70% |
+| 384 text cards | 60 | 2,530.0 | 2,536.0 | -0.06% | -0.99% to +1.70% |
 
 ### Text wrapping
 
@@ -266,7 +294,7 @@ The inspector check filters Elements to an input, selects it by document-local h
 
 ## Local verification
 
-All 1,777 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The flexible grid and inline text changes reduced the total from 286,517 to 262,134. Eight fixtures improved and three were unchanged. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
+All 1,783 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 at `b085212` to 262,134 at `a9ae6fa` and then to 224,446. The latest change reduced form mismatches from 45,412 to 8,622 and flex mismatches from 18,101 to 17,203. The other nine held steady. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
