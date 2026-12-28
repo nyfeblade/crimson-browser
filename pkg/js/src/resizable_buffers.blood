@@ -1,0 +1,152 @@
+/// Live view bounds derive from the current buffer. A fixed view that falls out
+/// of range reports zero elements until a later growth puts the whole view back.
+namespace crimson.js
+
+priv const NAT_RESIZE_BUFFER: u32 = 4620u32
+priv const NAT_BIGINT64_ARRAY: u32 = 4621u32
+priv const NAT_BIGUINT64_ARRAY: u32 = 4622u32
+priv const NAT_TA_BYTE_LENGTH: u32 = 4623u32
+priv const TA_BIGINT64: u8 = 11u8
+priv const TA_BIGUINT64: u8 = 12u8
+priv const MAX_BUFFER_BYTES: u64 = 67108864u64
+
+priv fn init_buffer_views(mut vm: Vm) {
+    vm.heap.set_prop_non_enum(vm.array_buffer_proto_oid, "resize", .NativeFn { id: NAT_RESIZE_BUFFER })
+    let typed_proto = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    vm.heap.objects[typed_proto.index()].props.push(PropEntry {
+        key: "byteLength", val: .Undefined, is_accessor: true, enumerable: false
+        getter: .NativeFn { id: NAT_TA_BYTE_LENGTH }
+    })
+    for i in 1..11 {
+        let proto = ta_proto_for_kind(vm, i.to_u8())
+        if proto.is_some() { let _ = vm.heap.set_proto_checked(proto, typed_proto) }
+    }
+    for nid in [NAT_BIGINT64_ARRAY, NAT_BIGUINT64_ARRAY] {
+        let proto = vm.heap.alloc_object_with_proto(false, typed_proto)
+        let name = if nid == NAT_BIGINT64_ARRAY { "BigInt64Array" } else { "BigUint64Array" }
+        let ctor = install_constructor(mut vm, name, nid, proto)
+        if nid == NAT_BIGINT64_ARRAY { vm.bigint64_proto_oid = proto } else { vm.biguint64_proto_oid = proto }
+        vm.heap.set_prop_non_enum(ctor, "BYTES_PER_ELEMENT", .Num { v: 8.0 })
+        vm.heap.set_prop_non_enum(proto, "BYTES_PER_ELEMENT", .Num { v: 8.0 })
+        vm.heap.set_sym_prop_non_enum(proto, SYM_ITERATOR, .NativeFn { id: NAT_TA_ITER })
+        let label = vm.heap.intern_str(name)
+        vm.heap.set_sym_prop_non_enum(proto, SYM_TO_STRING_TAG, label)
+    }
+}
+
+priv fn buffer_index(mut vm: Vm, val: JsVal, depth: u64) -> u64 {
+    let n = vm_to_number(mut vm, val, depth + 1u64)
+    if vm.has_exception || std.f64.is_nan(n) { return 0u64 }
+    let index = std.f64.trunc(n)
+    if !std.f64.is_finite(index) || index < 0.0 || index > MAX_BUFFER_BYTES.to_f64() {
+        vm_throw_error(mut vm, "RangeError", "Invalid array buffer length")
+        return 0u64
+    }
+    index.to_u64()
+}
+
+priv fn construct_array_buffer(mut vm: Vm, args: Vec<JsVal>, depth: u64) -> JsVal {
+    let size = if args.is_empty() { 0u64 } else { buffer_index(mut vm, args[0u64], depth) }
+    if vm.has_exception { return .Undefined }
+    let maximum: Option<u64> = .None
+    if args.len() > 1u64 && args[1u64] is .Obj { .. } {
+        let opts = args[1u64]
+        let raw = vm_get_property(mut vm, opts, PropKey.from_str("maxByteLength"), opts, depth + 1u64)
+        if vm.has_exception { return .Undefined }
+        if !(raw is .Undefined) {
+            let limit = buffer_index(mut vm, raw, depth)
+            if vm.has_exception { return .Undefined }
+            if limit < size {
+                vm_throw_error(mut vm, "RangeError", "Maximum buffer size is below initial length")
+                return .Undefined
+            }
+            maximum = .Some(limit)
+        }
+    }
+    let id = alloc_array_buffer_obj(mut vm, size)
+    vm.heap.objects[id.index()].buf_maximum = maximum
+    .Obj { id }
+}
+
+priv fn resize_array_buffer(mut vm: Vm, receiver: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if receiver is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len()
+        && vm.heap.objects[id.index()].obj_kind == OBJ_ARRAY_BUFFER
+        && vm.heap.objects[id.index()].buf_maximum is .Some(limit) {
+        let size = if args.is_empty() { 0u64 } else { buffer_index(mut vm, args[0u64], depth) }
+        if vm.has_exception { return .Undefined }
+        if size > limit {
+            vm_throw_error(mut vm, "RangeError", "ArrayBuffer resize exceeds maximum")
+            return .Undefined
+        }
+        let old = vm.heap.objects[id.index()].buf_data.len()
+        if old != size {
+            let retained = if size < old { size } else { old }
+            let bytes = Vec.filled<u8>(size, 0u8)
+            for i in 0..retained { bytes[i] = vm.heap.objects[id.index()].buf_data[i] }
+            vm.heap.objects[id.index()].buf_data = move bytes
+            vm.steps += size / 256u64
+        }
+        return .Undefined
+    }
+    vm_throw_error(mut vm, "TypeError", "ArrayBuffer.resize requires a resizable buffer")
+    .Undefined
+}
+
+priv fn view_bounds(heap: JsHeap, oi: u64) -> Option<u64> {
+    let buffer = heap.objects[oi].buf_oid
+    if buffer.is_none() || buffer.index() >= heap.objects.len() { return .None }
+    let offset = heap.objects[oi].view_byte_offset
+    let size = heap.objects[buffer.index()].buf_data.len()
+    if offset > size { return .None }
+    let available = size - offset
+    if heap.objects[oi].view_tracking {
+        let unit = ta_bpe(heap.objects[oi].ta_kind)
+        return .Some(available - available % unit)
+    }
+    let fixed = heap.objects[oi].view_byte_length
+    if fixed > available { return .None }
+    .Some(fixed)
+}
+
+priv fn view_byte_size(heap: JsHeap, oi: u64) -> u64 {
+    view_bounds(heap, oi) ?? 0u64
+}
+
+priv fn view_offset(heap: JsHeap, oi: u64) -> u64 {
+    if view_bounds(heap, oi).is_none() { 0u64 } else { heap.objects[oi].view_byte_offset }
+}
+
+priv fn ta_bigint_elem(heap: JsHeap, oi: u64, index: u64) -> BigIntVal {
+    let bi = heap.objects[oi].buf_oid.index()
+    let off = heap.objects[oi].view_byte_offset + index * 8u64
+    let raw = BigIntVal.from_u64(buf_read_u64(heap.objects[bi].buf_data.view_of(), off, true))
+    if heap.objects[oi].ta_kind == TA_BIGINT64 { bigint_as_int_n(64u64, raw) } else { raw }
+}
+
+priv fn ta_is_bigint(kind: u8) -> bool {
+    kind == TA_BIGINT64 || kind == TA_BIGUINT64
+}
+
+priv fn ta_read_value(mut heap: JsHeap, oid: crimson.core.ObjId, index: u64) -> Option<JsVal> {
+    if oid.is_none() || oid.index() >= heap.objects.len() { return .None }
+    if !ta_is_bigint(heap.objects[oid.index()].ta_kind) { return ta_get_elem(heap, oid, index) }
+    if index >= ta_length(heap, oid) { return .None }
+    let value = ta_bigint_elem(heap, oid.index(), index)
+    .Some(heap.intern_bigint(value))
+}
+
+priv fn ta_store_value(mut vm: Vm, oid: crimson.core.ObjId, index: u64, val: JsVal, depth: u64) {
+    if ta_is_bigint(vm.heap.objects[oid.index()].ta_kind) {
+        let primitive = vm_to_primitive(mut vm, val, "number", depth + 1u64)
+        if vm.has_exception { return }
+        if primitive is .Num { .. } {
+            vm_throw_error(mut vm, "TypeError", "Cannot mix Number and BigInt array elements")
+            return
+        }
+        let v = call_bigint_fn(mut vm, [primitive], depth + 1u64)
+        if !vm.has_exception { ta_set_elem(mut vm.heap, oid, index, v) }
+    } else {
+        let n = vm_to_number(mut vm, val, depth + 1u64)
+        if !vm.has_exception { ta_set_elem(mut vm.heap, oid, index, .Num { v: n }) }
+    }
+}

@@ -1,0 +1,230 @@
+/// Guarded register tier for hot, side-effect-free numeric loops.
+/// Rebuild the plan per activation so a shape change or different input type
+/// can never reuse stale environment slots. No machine code or host calls.
+namespace crimson.js
+
+@derive(Copy)
+priv struct BackEdge {
+    pc: u64
+    hits: u64
+}
+
+priv fn edge_is_hot(mut edges: Vec<BackEdge>, pc: u64) -> bool {
+    for i in 0..edges.len() {
+        if edges[i].pc == pc {
+            if edges[i].hits >= 8u64 { return false }
+            edges[i].hits += 1u64
+            return edges[i].hits == 8u64
+        }
+    }
+    if edges.len() < 32u64 { edges.push(BackEdge { pc, hits: 1u64 }) }
+    false
+}
+
+@derive(Copy)
+priv struct LoopBinding {
+    name: u32
+    reg: u64
+    scope: u64
+    env: u32
+    slot: u64
+    active: bool = true
+}
+
+@derive(Copy)
+priv struct NumberOp {
+    op: Op
+    dst: u64
+    lhs: u64
+    rhs: u64 = 0u64
+}
+
+priv struct NumberLoop {
+    code: Vec<NumberOp> = []
+    values: Vec<f64> = []
+    bindings: Vec<LoopBinding> = []
+    cost: u64 = 0u64
+    exit_cost: u64 = 0u64
+    exit_pc: u64 = 0u64
+}
+
+priv fn loop_binding(mut plan: NumberLoop, heap: JsHeap, env: u32, name: u32) -> Option<u64> {
+    let i = plan.bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if plan.bindings[i].active && plan.bindings[i].name == name { return .Some(plan.bindings[i].reg) }
+    }
+    let key = heap.get_str(name)
+    let current = env
+    for _ in 0..256 {
+        if current == 0u32 { break }
+        let ei = (current - 1u32).to_u64()
+        if ei >= heap.envs.len() { break }
+        for slot in 0..heap.envs[ei].bindings.len() {
+            if heap.envs[ei].bindings[slot].key == key {
+                if heap.envs[ei].bindings[slot].val is .Num { v } {
+                    let reg = plan.values.len()
+                    plan.values.push(v)
+                    plan.bindings.push(LoopBinding { name, reg, scope: 0u64, env: current, slot })
+                    return .Some(reg)
+                }
+                return .None
+            }
+        }
+        current = heap.envs[ei].parent
+    }
+    .None
+}
+
+/// Follow the unconditional edges of one iteration, including the compiler's
+/// lexical scope copies. The only allowed conditional is a comparison at an
+/// empty stack boundary. Unsupported bytecode declines before changing JS state.
+priv fn lower_number_loop(vm: Vm, cid: u64, start: u64, env: u32) -> Option<NumberLoop> {
+    let plan = NumberLoop {}
+    let stack: Vec<u64> = []
+    let pc = start
+    let scope: u64 = 0u64
+    let n = vm.chunks[cid].code.len()
+    while pc < n && plan.cost < 128u64 {
+        let op = vm.chunks[cid].code[pc]
+        plan.cost += 1u64
+        pc += 1u64
+        match op {
+            .PushConst { idx } => {
+                if idx.to_u64() >= vm.chunks[cid].consts.len() { return .None }
+                if vm.chunks[cid].consts[idx.to_u64()] is .Num { v } {
+                    stack.push(plan.values.len())
+                    plan.values.push(v)
+                } else { return .None }
+            }
+            .LoadVar { name_id } => {
+                let lhs = match loop_binding(mut plan, vm.heap, env, name_id) {
+                    .Some(reg) => reg
+                    .None => return .None
+                }
+                // Take a snapshot, even if a later operand overwrites this binding.
+                let dst = plan.values.len()
+                plan.values.push(0.0)
+                stack.push(dst)
+                plan.code.push(NumberOp { op, lhs, dst })
+            }
+            .StoreVar { name_id } | .StorePopVar { name_id } => {
+                if stack.is_empty() { return .None }
+                let lhs = stack[stack.len() - 1u64]
+                if op is .StorePopVar { .. } { let _ = stack.pop() ?? 0u64 }
+                let dst = match loop_binding(mut plan, vm.heap, env, name_id) {
+                    .Some(reg) => reg
+                    .None => return .None
+                }
+                plan.code.push(NumberOp { op, lhs, dst })
+            }
+            .PushScope => { scope += 1u64 }
+            .PopScope => {
+                if scope == 0u64 { return .None }
+                for i in 0..plan.bindings.len() {
+                    if plan.bindings[i].scope == scope { plan.bindings[i].active = false }
+                }
+                scope -= 1u64
+            }
+            .DefineVar { name_id } => {
+                if scope == 0u64 || stack.is_empty() { return .None }
+                let lhs = stack.pop() ?? 0u64
+                let dst = plan.values.len()
+                plan.values.push(0.0)
+                plan.bindings.push(LoopBinding { name: name_id, reg: dst, scope, env: 0u32, slot: 0u64 })
+                plan.code.push(NumberOp { op, lhs, dst })
+            }
+            .Dup => {
+                if stack.is_empty() { return .None }
+                let top = stack[stack.len() - 1u64]
+                stack.push(top)
+            }
+            .Pop => {
+                if stack.is_empty() { return .None }
+                let _ = stack.pop() ?? 0u64
+            }
+            .ToNumeric | .ToNum | .Pos => { if stack.is_empty() { return .None } }
+            .AddOne | .SubOne | .Neg => {
+                if stack.is_empty() { return .None }
+                let lhs = stack.pop() ?? 0u64
+                let dst = plan.values.len()
+                plan.values.push(0.0)
+                plan.code.push(NumberOp { op, lhs, dst })
+                stack.push(dst)
+            }
+            .Add | .Sub | .Mul => {
+                if stack.len() < 2u64 { return .None }
+                let rhs = stack.pop() ?? 0u64
+                let lhs = stack.pop() ?? 0u64
+                let dst = plan.values.len()
+                plan.values.push(0.0)
+                plan.code.push(NumberOp { op, lhs, rhs, dst })
+                stack.push(dst)
+            }
+            .Lt | .Lte | .Gt | .Gte => {
+                if stack.len() != 2u64 || scope != 0u64 || pc >= n || plan.exit_cost != 0u64 { return .None }
+                if vm.chunks[cid].code[pc] is .JumpIfFalse { target } {
+                    let rhs = stack.pop() ?? 0u64
+                    let lhs = stack.pop() ?? 0u64
+                    plan.code.push(NumberOp { op, lhs, rhs, dst: 0u64 })
+                    plan.cost += 1u64
+                    plan.exit_cost = plan.cost
+                    plan.exit_pc = target.to_u64()
+                    pc += 1u64
+                } else { return .None }
+            }
+            .Jump { target } => pc = target.to_u64()
+            _ => return .None
+        }
+        if pc == start {
+            if !stack.is_empty() || scope != 0u64 || plan.exit_cost == 0u64 { return .None }
+            return .Some(move plan)
+        }
+    }
+    .None
+}
+
+priv fn run_number_loop(mut vm: Vm, cid: u64, start: u64, env: u32) -> u64 {
+    let plan = match lower_number_loop(vm, cid, start, env) {
+        .Some(p) => p
+        .None => return start
+    }
+    let resume = start
+    let taken = true
+    // Charge every original bytecode, including jumps, before the next cycle.
+    // A partial final iteration returns to the normal interpreter at its entry.
+    while vm.steps + plan.cost <= 2000000u64 {
+        for instr in plan.code {
+            let a = plan.values[instr.lhs]
+            let b = plan.values[instr.rhs]
+            match instr.op {
+                .Add => plan.values[instr.dst] = a + b
+                .Sub => plan.values[instr.dst] = a - b
+                .Mul => plan.values[instr.dst] = a * b
+                .Neg => plan.values[instr.dst] = -a
+                .AddOne => plan.values[instr.dst] = a + 1.0
+                .SubOne => plan.values[instr.dst] = a - 1.0
+                .Lt => taken = a < b
+                .Lte => taken = a <= b
+                .Gt => taken = a > b
+                .Gte => taken = a >= b
+                _ => plan.values[instr.dst] = a
+            }
+            if !taken { break }
+        }
+        if !taken {
+            vm.steps += plan.exit_cost
+            resume = plan.exit_pc
+            break
+        }
+        vm.steps += plan.cost
+        vm.fast_loop_iterations += 1u64
+    }
+    for binding in plan.bindings {
+        if binding.env != 0u32 {
+            let ei = (binding.env - 1u32).to_u64()
+            vm.heap.envs[ei].bindings[binding.slot].val = .Num { v: plan.values[binding.reg] }
+        }
+    }
+    resume
+}

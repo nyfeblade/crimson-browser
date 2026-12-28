@@ -53,6 +53,10 @@ priv struct Vm {
     heap: JsHeap
     chunks: Vec<FnChunk>
     global_env_id: u32
+    global_oid: crimson.core.ObjId = crimson.core.ObjId.none()
+    bigint64_proto_oid: crimson.core.ObjId = crimson.core.ObjId.none()
+    biguint64_proto_oid: crimson.core.ObjId = crimson.core.ObjId.none()
+    primitive_protos: Vec<crimson.core.ObjId> = []
     stack: Vec<JsVal>
     active_envs: Vec<u32>
     temp_roots: Vec<JsVal>
@@ -125,6 +129,8 @@ priv struct Vm {
     has_exception: bool
     exception_val: JsVal
     steps: u64
+    fast_loop_iterations: u64 = 0u64
+    enable_numeric_loops: bool = true
     total_steps: u64
     perf_calls: u64
     next_brand_id: u32
@@ -202,13 +208,20 @@ priv fn vm_exec_chunk_entry(
     if depth > 64u64 || chunk_id >= vm.chunks.len() { return .Undefined }
     let is_top_script = vm.chunks[chunk_id].is_script
     let fn_env = if is_top_script {
-        vm.global_env_id
+        if parent_env != 0u32 { parent_env } else { vm.global_env_id }
     } else {
         vm.heap.alloc_env(parent_env)
     }
     if !is_top_script {
         if !vm.chunks[chunk_id].is_arrow {
-            vm.heap.env_define(fn_env, "this", this_val)
+            let receiver: JsVal = if vm.chunks[chunk_id].strict || this_val is .Obj { .. } || vm.heap.is_callable(this_val) {
+                this_val
+            } else if this_val is .Null || this_val is .Undefined {
+                .Obj { id: vm.global_oid }
+            } else {
+                .Obj { id: vm_box_primitive(mut vm, this_val) }
+            }
+            vm.heap.env_define(fn_env, "this", receiver)
             // Materialize only when referenced. Arrow functions inherit this binding.
             if vm.chunks[chunk_id].uses_arguments {
                 let values = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
@@ -242,6 +255,20 @@ priv fn vm_exec_chunk_entry(
             }
             vm.heap.env_define(fn_env, rname, .Obj { id: r_arr })
         }
+    }
+    // Declaration instantiation precedes execution and preserves function identity.
+    for i in 0..vm.chunks[chunk_id].var_names.len() {
+        let name = vm.chunks[chunk_id].var_names[i].clone()
+        let found = for binding in vm.heap.envs[(fn_env - 1u32).to_u64()].bindings {
+            if binding.key == name { break true }
+        } else { false }
+        if !found { vm.heap.env_define(fn_env, name, .Undefined) }
+    }
+    for i in 0..vm.chunks[chunk_id].declarations.len() {
+        let fid = vm.chunks[chunk_id].declarations[i]
+        let f = vm_make_closure(mut vm, fid, fn_env)
+        let name = vm.chunks[fid.to_u64()].name.clone()
+        vm.heap.env_define(fn_env, name, .Obj { id: f })
     }
     if vm.chunks[chunk_id].is_generator {
         let gen_oid = vm.heap.alloc_generator_object(chunk_id, fn_env, vm.generator_proto_oid)
@@ -420,6 +447,7 @@ priv fn vm_exec_chunk_loop_inner(
     let pc = start_pc
     let code_len = vm.chunks[chunk_id].code.len()
 
+    let edges: Vec<BackEdge> = []
     while pc < code_len && vm.steps < 2000000u64 {
         vm.steps += 1u64
         let op_pc = pc
@@ -468,7 +496,19 @@ priv fn vm_exec_chunk_loop_inner(
             }
             .LoadVar { name_id } => {
                 let name = vm.heap.get_str(name_id)
-                let v = vm.heap.env_get(cur_env, name) ?? .Undefined
+                let lookup = vm.heap.env_get(cur_env, name)
+                if lookup.is_none() {
+                    vm_throw_error(mut vm, "ReferenceError", "$name is not defined")
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm_unwind_exception(mut vm, base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    }
+                    return vm_finish_uncaught_in_frame(mut vm, err, async_promise, gen_oid, bp, base_try, base_env_len)
+                }
+                let v = lookup ?? .Undefined
                 vm.stack.push(v)
             }
             .DefineVar { name_id } => {
@@ -498,7 +538,19 @@ priv fn vm_exec_chunk_loop_inner(
             }
             .LoadGetProp { var_id, prop_id } => {
                 let var_name = vm.heap.get_str(var_id)
-                let obj = vm.heap.env_get(cur_env, var_name) ?? .Undefined
+                let lookup = vm.heap.env_get(cur_env, var_name)
+                if lookup.is_none() {
+                    vm_throw_error(mut vm, "ReferenceError", "$var_name is not defined")
+                    let err = vm.exception_val
+                    vm.has_exception = false
+                    if vm_unwind_exception(mut vm, base_try, cur_env_slot, err) is .Some(target) {
+                        cur_env = vm.active_envs[cur_env_slot]
+                        pc = target
+                        continue
+                    }
+                    return vm_finish_uncaught_in_frame(mut vm, err, async_promise, gen_oid, bp, base_try, base_env_len)
+                }
+                let obj = lookup ?? .Undefined
                 if vm_try_ic_get_prop(mut vm, chunk_id, op_pc, obj, prop_id) is .Some(fast_v) {
                     vm.stack.push(fast_v)
                 } else {
@@ -817,7 +869,12 @@ priv fn vm_exec_chunk_loop_inner(
                 }
                 vm.stack.push(.Bool { v: res })
             }
-            .Jump { target } => pc = target.to_u64()
+            .Jump { target } => {
+                pc = target.to_u64()
+                if vm.enable_optimizer && vm.enable_numeric_loops && pc < op_pc && vm.stack.len() == bp && edge_is_hot(mut edges, op_pc) {
+                    pc = run_number_loop(mut vm, chunk_id, pc, cur_env)
+                }
+            }
             .JumpIfFalse { target } => {
                 let cond = vm.stack.pop() ?? .Undefined
                 if !vm.heap.is_truthy(cond) { pc = target.to_u64() }
@@ -858,12 +915,7 @@ priv fn vm_exec_chunk_loop_inner(
                 vm_maybe_gc(mut vm)
             }
             .MakeClosure { fn_id } => {
-                let oid = vm.heap.alloc_fn_object(fn_id, cur_env, vm.func_proto_oid)
-                let fname = vm.chunks[fn_id.to_u64()].name.clone()
-                if !fname.is_empty() && fname != "<arrow>" {
-                    let nv = vm.heap.intern_str(fname)
-                    vm.heap.set_prop_non_enum(oid, "name", nv)
-                }
+                let oid = vm_make_closure(mut vm, fn_id, cur_env)
                 vm.stack.push(.Obj { id: oid })
                 vm_maybe_gc(mut vm)
             }

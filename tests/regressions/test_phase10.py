@@ -54,6 +54,30 @@ class Phase10(unittest.TestCase):
             </script>""")
         self.assertIn('"abc"', tree)
 
+    def test_xhr_host_and_response_metadata(self):
+        tree = self.run_page("""
+            <p id="out">untouched</p><script>
+            var req = new XMLHttpRequest();
+            req.open("GET", "data:text/plain,blue");
+            req.onload = function() {
+                document.getElementById("out").textContent =
+                    req.status + "/" + req.responseText + "/" + req.getResponseHeader("Content-Type");
+            };
+            req.send();
+            </script>""")
+        self.assertIn('"200/blue/text/plain"', tree)
+
+    def test_xhr_abort_does_not_execute_load(self):
+        tree = self.run_page("""
+            <p id="out">untouched</p><script>
+            var req = new XMLHttpRequest();
+            req.open("GET", "data:text/plain,blue");
+            req.onload = function() { document.getElementById("out").textContent = "loaded" };
+            req.onabort = function() { document.getElementById("out").textContent = "cancelled" };
+            req.send(); req.abort();
+            </script>""")
+        self.assertIn('\n        "cancelled"', tree)
+
     def test_frames_distinguish_pending_children(self):
         result = json.loads(self.run_page("""
             <iframe srcdoc="&lt;title&gt;Nested&lt;/title&gt;&lt;iframe src='about:blank'&gt;&lt;/iframe&gt;"></iframe>

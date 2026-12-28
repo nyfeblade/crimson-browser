@@ -1,0 +1,86 @@
+/// Apply the document's transport and origin policy to each request hop.
+/// The same-origin policy is conservative until CORS preflights are available.
+namespace crimson.net
+
+@derive(Copy, Eq, Show)
+pub enum ResourcePurpose {
+    Script
+    Worker
+    Frame
+    Connect
+}
+
+pub fn SecurityContext.prepare_resource(ctx: SecurityContext, url: str, purpose: ResourcePurpose) -> Result<str, str> {
+    if purpose is .Script { return ctx.prepare_script(url) }
+    if url.starts_with("file://") {
+        if !ctx.page_url.starts_with("file://") || purpose is .Connect { return .Err("Refused local target") }
+        return .Ok(url.clone())
+    }
+    if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("data:") {
+        return .Err("Unsupported URL scheme")
+    }
+    let result = match purpose {
+        .Frame => ctx.prepare_request_url(url, .Iframe)
+        .Worker => ctx.prepare_request_url(url, .Worker)
+        .Connect => ctx.prepare_request_url(url, .Fetch)
+        .Script => ctx.prepare_script(url)
+    }
+    let target = match result {
+        .Ok(u) => u
+        .Err(reason) => return .Err(reason)
+    }
+    if target.starts_with("data:") {
+        if purpose is .Connect { return .Ok(target) }
+        return .Err("Opaque subdocument origin")
+    }
+    if is_private_target(target) { return .Err("Blocked private target") }
+    if !(purpose is .Frame) {
+        let origin = url_origin_key(ctx.page_url)
+        if origin.is_empty() || origin != url_origin_key(target) { return .Err("Cross-origin resource denied") }
+    }
+    .Ok(target)
+}
+
+priv fn permitted_request_header(name: str, value: str) -> bool {
+    if name.is_empty() || name.len() > 256u64 || value.len() > 8192u64 { return false }
+    if name.starts_with("sec-") || name.starts_with("proxy-") { return false }
+    if value.contains("\n") || value.contains("\r") { return false }
+    for key in ["accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+        "connection", "content-length", "cookie", "cookie2", "date", "dnt", "expect", "host", "keep-alive",
+        "origin", "permissions-policy", "referer", "te", "trailer", "transfer-encoding", "upgrade", "via",
+        "x-http-method", "x-http-method-override", "x-method-override"] {
+        if name == key { return false }
+    }
+    true
+}
+
+pub fn SecurityContext.request_resource(
+    ctx: SecurityContext
+    url: str
+    purpose: ResourcePurpose
+    options: RequestOptions
+    mut jar: CookieJar
+) -> FetchResponse needs { std.sys.Fs, http.Client } {
+    let approved = match ctx.prepare_resource(url, purpose) {
+        .Ok(u) => u
+        .Err(why) => return refused_script(url, why)
+    }
+    let .Some((_, method)) = parse_http_method(options.method) else { return refused_script(url, "Unsupported method") }
+    if approved.starts_with("file://") || approved.starts_with("data:") {
+        if method != "GET" { return refused_script(url, "Only GET is supported for this URL") }
+        return fetch(approved)
+    }
+    let safe = RequestOptions {
+        method
+        body: options.body.clone()
+        content_type: options.content_type.clone()
+        timeout_ms: options.timeout_ms
+    }
+    for h in options.headers {
+        let name = crimson.core.ascii_lower(h.name.trim())
+        if permitted_request_header(name, h.value) {
+            safe.headers.push(HeaderPair { name, value: h.value.clone() })
+        }
+    }
+    fetch_http_with_policy(approved, safe, mut jar, ctx, .Some(purpose))
+}

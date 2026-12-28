@@ -1,0 +1,268 @@
+/// Asynchronous XMLHttpRequest over the existing host-driven fetch queue.
+/// No network capabilities enter the VM. Only a matching request can settle a
+/// sender. A handler may abort or reopen it during any ready-state transition.
+namespace crimson.js
+
+priv const OBJ_XHR: u8 = 88u8
+priv const XHR_CONSTRUCT: u32 = 5100u32
+priv const XHR_OPEN: u32 = 5101u32
+priv const XHR_SEND: u32 = 5102u32
+priv const XHR_ABORT: u32 = 5103u32
+priv const XHR_SET_HEADER: u32 = 5104u32
+priv const XHR_GET_HEADER: u32 = 5105u32
+priv const XHR_ALL_HEADERS: u32 = 5106u32
+
+priv struct XhrData {
+    priv method: str = ""
+    priv url: str = ""
+    priv state: u64 = 0u64
+    priv active: u64 = 0u64
+    priv headers: Vec<FetchHeader> = []
+    priv response_headers: Vec<FetchHeader> = []
+}
+
+priv fn xhr_init(mut vm: Vm) {
+    let proto = vm.heap.alloc_object_with_proto(false, vm.event_target_proto_oid)
+    let ctor = vm.heap.alloc_native_fn_object(XHR_CONSTRUCT, vm.func_proto_oid)
+    vm.heap.set_prop_non_enum(ctor, "prototype", .Obj { id: proto })
+    vm.heap.set_prop_non_enum(proto, "constructor", .Obj { id: ctor })
+    vm.heap.set_prop_non_enum(proto, "open", .NativeFn { id: XHR_OPEN })
+    vm.heap.set_prop_non_enum(proto, "send", .NativeFn { id: XHR_SEND })
+    vm.heap.set_prop_non_enum(proto, "abort", .NativeFn { id: XHR_ABORT })
+    vm.heap.set_prop_non_enum(proto, "setRequestHeader", .NativeFn { id: XHR_SET_HEADER })
+    vm.heap.set_prop_non_enum(proto, "getResponseHeader", .NativeFn { id: XHR_GET_HEADER })
+    vm.heap.set_prop_non_enum(proto, "getAllResponseHeaders", .NativeFn { id: XHR_ALL_HEADERS })
+    let names = ["UNSENT", "OPENED", "HEADERS_RECEIVED", "LOADING", "DONE"]
+    for i in 0..names.len() {
+        vm.heap.set_prop_non_enum(proto, names[i], .Num { v: i.to_f64() })
+        vm.heap.set_prop_non_enum(ctor, names[i], .Num { v: i.to_f64() })
+    }
+    vm.heap.env_define(vm.global_env_id, "XMLHttpRequest", .Obj { id: ctor })
+}
+
+priv fn xhr_event(mut vm: Vm, oid: crimson.core.ObjId, name: str, depth: u64) {
+    let event = idb_make_event(mut vm, name, oid)
+    idb_fire_handler_and_event(mut vm, oid, "on$name", name, event, depth + 1u64)
+}
+
+priv fn xhr_state(mut vm: Vm, oid: crimson.core.ObjId, state: u64, depth: u64) {
+    vm.heap.objects[oid.index()].xhr[0u64].state = state
+    vm.heap.set_prop(oid, "readyState", .Num { v: state.to_f64() })
+    if state > 0u64 { xhr_event(mut vm, oid, "readystatechange", depth) }
+}
+
+priv fn xhr_reset_response(mut vm: Vm, oid: crimson.core.ObjId) {
+    let empty = vm.heap.intern_str("")
+    vm.heap.set_prop(oid, "status", .Num { v: 0.0 })
+    vm.heap.set_prop(oid, "responseText", empty)
+    vm.heap.set_prop(oid, "statusText", empty)
+    vm.heap.set_prop(oid, "responseURL", empty)
+    vm.heap.set_prop(oid, "response", .Null)
+    vm.heap.objects[oid.index()].xhr[0u64].response_headers.clear()
+}
+
+priv fn xhr_token(name: str) -> bool {
+    if name.is_empty() || name.len() > 256u64 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) { continue }
+        let extras = "!#$%&'*+-.^_|~"
+        let ok = false
+        for j in 0..extras.len() { if extras.byte(j) == b { ok = true } }
+        if !ok && b != 96u8 { return false }
+    }
+    true
+}
+
+priv fn xhr_cancel(mut vm: Vm, oid: crimson.core.ObjId) {
+    let fid = vm.heap.objects[oid.index()].xhr[0u64].active
+    if fid == 0u64 { return }
+    vm.heap.objects[oid.index()].xhr[0u64].active = 0u64
+    let _ = pop_in_flight_fetch(mut vm, fid)
+    let keep: Vec<PendingFetch> = []
+    for item in vm.pending_fetches {
+        if item.id != fid { keep.push(clone_pending_fetch(item)) }
+    }
+    vm.pending_fetches = move keep
+}
+
+priv fn xhr_native(mut vm: Vm, id: u32, recv: JsVal, args: Vec<JsVal>, depth: u64) -> JsVal {
+    if id == XHR_CONSTRUCT {
+        let .Some(.Obj { id: ctor }) = vm.heap.env_get(vm.global_env_id, "XMLHttpRequest") else { return .Undefined }
+        let .Obj { id: proto } = vm.heap.get_prop(ctor, "prototype") else { return .Undefined }
+        let oid = vm.heap.alloc_object_with_proto(false, proto)
+        vm.heap.objects[oid.index()].obj_kind = OBJ_XHR
+        vm.heap.objects[oid.index()].xhr.push(XhrData {})
+        xhr_reset_response(mut vm, oid)
+        xhr_state(mut vm, oid, 0u64, depth)
+        let empty = vm.heap.intern_str("")
+        vm.heap.set_prop(oid, "responseType", empty)
+        vm.heap.set_prop(oid, "withCredentials", .Bool { v: false })
+        vm.heap.set_prop(oid, "timeout", .Num { v: 0.0 })
+        for key in ["load", "loadstart", "loadend", "readystatechange", "error", "abort", "timeout", "progress"] {
+            vm.heap.set_prop(oid, "on$key", .Null)
+        }
+        return .Obj { id: oid }
+    }
+    let .Obj { id: oid } = recv else {
+        vm_throw_error(mut vm, "TypeError", "Invalid XMLHttpRequest receiver")
+        return .Undefined
+    }
+    let i = oid.index()
+    if i >= vm.heap.objects.len() || vm.heap.objects[i].xhr.is_empty() {
+        vm_throw_error(mut vm, "TypeError", "Invalid XMLHttpRequest receiver")
+        return .Undefined
+    }
+    let state = vm.heap.objects[i].xhr[0u64].state
+    let sending = vm.heap.objects[i].xhr[0u64].active != 0u64
+    if id == XHR_OPEN {
+        if args.len() < 2u64 {
+            vm_throw_error(mut vm, "TypeError", "Expected method and URL")
+            return .Undefined
+        }
+        let method = ascii_upper_str(vm.heap.val_to_string(args[0u64]))
+        if !xhr_token(method) || method == "TRACE" || method == "TRACK" || method == "CONNECT" {
+            vm_throw_error(mut vm, "SecurityError", "Invalid or forbidden HTTP method")
+            return .Undefined
+        }
+        if args.len() > 2u64 && args[2u64] is .Bool { v: false } {
+            vm_throw_error(mut vm, "NotSupportedError", "Synchronous XMLHttpRequest is unavailable")
+            return .Undefined
+        }
+        let url = vm.heap.val_to_string(args[1u64])
+        xhr_cancel(mut vm, oid)
+        xhr_reset_response(mut vm, oid)
+        vm.heap.objects[i].xhr[0u64] = XhrData { method, url, state: 1u64 }
+        if state != 1u64 { xhr_state(mut vm, oid, 1u64, depth) }
+        return .Undefined
+    }
+    if id == XHR_ABORT {
+        xhr_cancel(mut vm, oid)
+        xhr_reset_response(mut vm, oid)
+        if sending {
+            xhr_state(mut vm, oid, 4u64, depth)
+            xhr_event(mut vm, oid, "abort", depth)
+            xhr_event(mut vm, oid, "loadend", depth)
+        }
+        if vm.heap.objects[i].xhr[0u64].state == 4u64 { xhr_state(mut vm, oid, 0u64, depth) }
+        return .Undefined
+    }
+    if id == XHR_GET_HEADER || id == XHR_ALL_HEADERS {
+        let key = if args.is_empty() { "" } else { crimson.core.ascii_lower(vm.heap.val_to_string(args[0u64])) }
+        let out = ""
+        for h in vm.heap.objects[i].xhr[0u64].response_headers {
+            let name = h.name
+            let value = h.value
+            if id == XHR_GET_HEADER && key == name { return vm.heap.intern_str(value) }
+            out.push("$name: $value\r\n")
+        }
+        return if id == XHR_ALL_HEADERS { vm.heap.intern_str(out) } else { .Null }
+    }
+    if state != 1u64 || sending {
+        vm_throw_error(mut vm, "InvalidStateError", "Expected an opened, unsent request")
+        return .Undefined
+    }
+    if id == XHR_SET_HEADER {
+        if args.len() < 2u64 {
+            vm_throw_error(mut vm, "TypeError", "Expected name and value")
+            return .Undefined
+        }
+        let name = crimson.core.ascii_lower(vm.heap.val_to_string(args[0u64]))
+        let raw = vm.heap.val_to_string(args[1u64])
+        if !xhr_token(name) || raw.contains("\r") || raw.contains("\n") || raw.len() > 8192u64 {
+            vm_throw_error(mut vm, "SyntaxError", "Invalid HTTP header")
+            return .Undefined
+        }
+        let value = raw.trim().clone()
+        let count = vm.heap.objects[i].xhr[0u64].headers.len()
+        for j in 0..count {
+            if vm.heap.objects[i].xhr[0u64].headers[j].name == name {
+                let old = vm.heap.objects[i].xhr[0u64].headers[j].value.clone()
+                if old.len() + value.len() + 2u64 <= 8192u64 {
+                    vm.heap.objects[i].xhr[0u64].headers[j] = FetchHeader { name, value: "$old, $value" }
+                }
+                return .Undefined
+            }
+        }
+        if count < 64u64 { vm.heap.objects[i].xhr[0u64].headers.push(FetchHeader { name, value }) }
+        return .Undefined
+    }
+    let method = vm.heap.objects[i].xhr[0u64].method.clone()
+    let url = vm.heap.objects[i].xhr[0u64].url.clone()
+    let body = if method == "GET" || method == "HEAD" || args.is_empty() || args[0u64] is .Null || args[0u64] is .Undefined {
+        ""
+    } else {
+        serialize_body_val(vm, args[0u64])
+    }
+    let content_type = if body.is_empty() { "" } else { "text/plain;charset=UTF-8" }
+    let headers: Vec<FetchHeader> = []
+    for h in vm.heap.objects[i].xhr[0u64].headers {
+        let k = h.name
+        let v = h.value
+        if k == "content-type" { content_type = v.clone() } else { headers.push(FetchHeader { name: k.clone(), value: v.clone() }) }
+    }
+    let fid = vm.next_fetch_id
+    vm.next_fetch_id += 1u64
+    vm.heap.objects[i].xhr[0u64].active = fid
+    let delay = vm.heap.val_to_num(vm.heap.get_prop(oid, "timeout"))
+    let timeout_ms = if delay > 0.0 && delay <= 4294967295.0 { delay.to_u64() } else { 0u64 }
+    vm.pending_fetches.push(PendingFetch { timeout_ms, id: fid, url: url.clone(), method, body, content_type, headers })
+    vm.in_flight_fetches.push(InFlightFetch { id: fid, url, promise_oid: oid })
+    xhr_event(mut vm, oid, "loadstart", depth)
+    .Undefined
+}
+
+priv fn xhr_complete(
+    mut vm: Vm
+    oid: crimson.core.ObjId
+    fid: u64
+    status: u16
+    body: str
+    final_url: str
+    headers: Vec<FetchHeader>
+    failure: str
+) {
+    let i = oid.index()
+    if vm.heap.objects[i].xhr[0u64].active != fid { return }
+    if failure.is_empty() {
+        let url = vm.heap.intern_str(final_url)
+        let text = vm.heap.intern_str(http_status_text(status))
+        vm.heap.set_prop(oid, "status", .Num { v: status.to_f64() })
+        vm.heap.set_prop(oid, "statusText", text)
+        vm.heap.set_prop(oid, "responseURL", url)
+        for h in headers {
+            let n = crimson.core.ascii_lower(h.name)
+            if n != "set-cookie" && n != "set-cookie2" {
+                vm.heap.objects[i].xhr[0u64].response_headers.push(FetchHeader { name: n, value: h.value.clone() })
+            }
+        }
+        xhr_state(mut vm, oid, 2u64, 0u64)
+        if vm.heap.objects[i].xhr[0u64].active != fid { return }
+        let raw = vm.heap.intern_str(body)
+        let kind = vm.heap.val_to_string(vm.heap.get_prop(oid, "responseType"))
+        if kind.is_empty() || kind == "text" {
+            vm.heap.set_prop(oid, "responseText", raw)
+            vm.heap.set_prop(oid, "response", raw)
+        }
+        if !body.is_empty() {
+            xhr_state(mut vm, oid, 3u64, 0u64)
+            if vm.heap.objects[i].xhr[0u64].active != fid { return }
+            xhr_event(mut vm, oid, "progress", 0u64)
+            if vm.heap.objects[i].xhr[0u64].active != fid { return }
+        }
+        if kind == "json" {
+            let parsed: JsVal = match parse_json_str_val(mut vm, body) {
+                .Ok(v) => v
+                .Err(_) => .Null
+            }
+            vm.heap.set_prop(oid, "response", parsed)
+        }
+    } else {
+        xhr_reset_response(mut vm, oid)
+    }
+    vm.heap.objects[i].xhr[0u64].active = 0u64
+    xhr_state(mut vm, oid, 4u64, 0u64)
+    if vm.heap.objects[i].xhr[0u64].state != 4u64 { return }
+    xhr_event(mut vm, oid, if failure.is_empty() { "load" } else { failure }, 0u64)
+    xhr_event(mut vm, oid, "loadend", 0u64)
+}

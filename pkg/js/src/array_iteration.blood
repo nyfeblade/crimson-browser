@@ -40,6 +40,10 @@ priv fn install_array_callback(
     native_id: u32
 ) {
     let f = heap.alloc_native_fn_object(native_id, func_proto)
+    // The callee's realm, rather than the receiver's, owns the default allocation.
+    if heap.get_own_prop(proto, "constructor") is .Some(c) && c is .Obj { id } {
+        heap.objects[f.index()].owner_oid = id
+    }
     let label = heap.intern_str(name)
     heap.objects[f.index()].props.push(PropEntry {
         key: "name"
@@ -58,16 +62,22 @@ priv fn install_array_callback(
 
 /// ToObject on primitive receivers. String indices are exposed to the callback
 /// through the same object for all visits.
-priv fn array_callback_receiver(mut vm: Vm, value: JsVal) -> crimson.core.ObjId {
+priv fn vm_box_primitive(mut vm: Vm, value: JsVal) -> crimson.core.ObjId {
     if value is .Obj { id } { return id }
-    let obj = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    let pi = primitive_prototype_index(value)
+    let proto = if pi < vm.primitive_protos.len() { vm.primitive_protos[pi] } else { vm.object_proto_oid }
+    let obj = vm.heap.alloc_object_with_proto(false, proto)
+    vm.heap.objects[obj.index()].boxed_primitive = value
     if value is .Str { id } {
         let chars = str_to_chars(vm.heap.get_str(id))
         if chars.len() > ARRAY_INDEX_LIMIT {
             vm_throw_error(mut vm, "RangeError", "Array-like string exceeds element budget")
             return crimson.core.ObjId.none()
         }
-        vm.heap.set_prop_non_enum(obj, "length", .Num { v: chars.len().to_f64() })
+        vm.heap.objects[obj.index()].props.push(PropEntry {
+            key: "length", val: .Num { v: chars.len().to_f64() }
+            enumerable: false, writable: false, configurable: false
+        })
         for i in 0..chars.len() {
             let ch = vm.heap.intern_str(chars_slice_to_str(chars.view_of(), i, i + 1u64))
             vm.heap.objects[obj.index()].props.push(PropEntry {
@@ -86,13 +96,14 @@ priv fn array_map_or_filter(
     receiver: JsVal
     args: Vec<JsVal>
     is_map: bool
+    intrinsic: crimson.core.ObjId
     depth: u64
 ) -> JsVal {
     if receiver is .Undefined || receiver is .Null {
         vm_throw_error(mut vm, "TypeError", "Array callback method called on null or undefined")
         return .Undefined
     }
-    let oid = array_callback_receiver(mut vm, receiver)
+    let oid = vm_box_primitive(mut vm, receiver)
     if vm.has_exception || oid.is_none() || oid.index() >= vm.heap.objects.len() { return .Undefined }
     let cb: JsVal = if args.is_empty() { .Undefined } else { args[0u64] }
     let this_arg: JsVal = if args.len() > 1u64 { args[1u64] } else { .Undefined }
@@ -100,7 +111,8 @@ priv fn array_map_or_filter(
     vm.temp_roots.push(.Obj { id: oid })
     vm.temp_roots.push(cb)
     vm.temp_roots.push(this_arg)
-    let result = array_callback_loop(mut vm, oid, cb, this_arg, is_map, receiver is .Str { .. }, depth)
+    vm.temp_roots.push(.Obj { id: intrinsic })
+    let result = array_callback_loop(mut vm, oid, cb, this_arg, is_map, receiver is .Str { .. }, intrinsic, depth)
     vm_truncate_temp_roots(mut vm, saved)
     result
 }
@@ -114,6 +126,7 @@ priv fn array_callback_loop(
     this_arg: JsVal
     is_map: bool
     is_string: bool
+    intrinsic: crimson.core.ObjId
     depth: u64
 ) -> JsVal {
     let source = JsVal.Obj { id: oid }
@@ -131,7 +144,11 @@ priv fn array_callback_loop(
         return .Undefined
     }
     let n = if std.f64.is_nan(num) || num <= 0.0 { 0u64 } else { std.f64.trunc(num).to_u64() }
-    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    let custom = array_species_result(mut vm, source, if is_map { n } else { 0u64 }, intrinsic, depth)
+    if vm.has_exception { return .Undefined }
+    let proto = intrinsic_prototype(vm, intrinsic, vm.array_proto_oid)
+    let out = if custom.is_some() { custom } else { vm.heap.alloc_object_with_proto(true, proto) }
+    let next: u64 = 0u64
     vm.temp_roots.push(.Obj { id: out })
     let si = oid.index()
     for i in 0..n {
@@ -151,7 +168,7 @@ priv fn array_callback_loop(
             let present = vm_has_property(mut vm, oid, key, depth + 1u64)
             if vm.has_exception { return .Undefined }
             if !present {
-                if is_map { array_push_hole(mut vm.heap.objects[out.index()]) }
+                if is_map && custom.is_none() { array_push_hole(mut vm.heap.objects[out.index()]) }
                 continue
             }
             let v = vm_get_property(mut vm, source, key, source, depth + 1u64)
@@ -163,10 +180,15 @@ priv fn array_callback_loop(
         let ret = vm_invoke_val(mut vm, cb, this_arg, [element, .Num { v: i.to_f64() }, source], depth + 1u64)
         vm_truncate_temp_roots(mut vm, base)
         if vm.has_exception { return .Undefined }
-        if is_map {
-            vm.heap.objects[out.index()].elements.push(ret)
-        } else if vm.heap.is_truthy(ret) {
-            vm.heap.objects[out.index()].elements.push(element)
+        if is_map || vm.heap.is_truthy(ret) {
+            let value = if is_map { ret } else { element }
+            if custom.is_some() {
+                array_create_result_index(mut vm, out, if is_map { i } else { next }, value, depth + 1u64)
+                if vm.has_exception { return .Undefined }
+            } else {
+                vm.heap.objects[out.index()].elements.push(value)
+            }
+            next += 1u64
         }
     }
     .Obj { id: out }
@@ -180,4 +202,117 @@ priv fn array_splice_holes(mut obj: JsObject, start: u64, remove: u64, insert: u
     for _ in 0..insert { next.push(false) }
     for i in (start + remove)..obj.elements.len() { next.push(!array_has_element(obj, i)) }
     obj.array_holes = move next
+}
+
+/// IsConstructor follows bound functions and proxies without invoking user code.
+priv fn vm_is_constructor(vm: Vm, val: JsVal) -> bool {
+    let current = val
+    for _ in 0..64 {
+        if current is .Obj { id } && id.is_some() && id.index() < vm.heap.objects.len() {
+            let o = vm.heap.objects[id.index()].obj_kind
+            let fid = vm.heap.objects[id.index()].fn_id
+            if o == OBJ_PROXY {
+                current = .Obj { id: vm.heap.objects[id.index()].proxy_target }
+                continue
+            }
+            if o == OBJ_BOUND_FN {
+                current = vm.heap.objects[id.index()].bound_target
+                continue
+            }
+            if o == OBJ_NATIVE_FN {
+                if fid == NAT_PROXY { return true }
+                if fid == NAT_ARRAY_MAP || fid == NAT_ARRAY_FILTER || fid == NAT_SYMBOL || fid == NAT_BIGINT { return false }
+                return vm.heap.has_own_prop_key(id, PropKey.from_str("prototype"))
+            }
+            return o == OBJ_FN && fid.to_u64() < vm.chunks.len() && !vm.chunks[fid.to_u64()].is_arrow
+                && !vm.chunks[fid.to_u64()].is_generator && !vm.chunks[fid.to_u64()].is_async
+        }
+        return current is .Closure { .. } || current is .Func { .. }
+    }
+    false
+}
+
+/// ArraySpeciesCreate. A missing id means the current realm's intrinsic Array.
+priv fn array_species_result(mut vm: Vm, source: JsVal, size: u64, intrinsic: crimson.core.ObjId, depth: u64) -> crimson.core.ObjId {
+    let none = crimson.core.ObjId.none()
+    let is_array = call_native_fn(mut vm, NAT_ARRAY_IS_ARRAY, .Undefined, [source], depth + 1u64)
+    if vm.has_exception || !vm.heap.is_truthy(is_array) { return none }
+    let ctor = vm_get_property(mut vm, source, PropKey.from_str("constructor"), source, depth + 1u64)
+    if vm.has_exception || ctor is .Undefined { return none }
+    if ctor is .Obj { id } && id.is_some() && id != intrinsic
+        && vm.heap.objects[id.index()].obj_kind == OBJ_NATIVE_FN && vm.heap.objects[id.index()].fn_id == NAT_ARRAY {
+        // A foreign realm's intrinsic Array never controls the current realm's default.
+        return none
+    }
+    if !(ctor is .Obj { .. }) && !vm.heap.is_callable(ctor) {
+        vm_throw_error(mut vm, "TypeError", "Invalid array constructor")
+        return none
+    }
+    vm.temp_roots.push(ctor)
+    let species = vm_get_property(mut vm, ctor, PropKey.from_sym(SYM_SPECIES), ctor, depth + 1u64)
+    if vm.has_exception || species is .Undefined || species is .Null { return none }
+    if species is .Obj { id } && id == intrinsic { return none }
+    if !vm_is_constructor(vm, species) {
+        vm_throw_error(mut vm, "TypeError", "Array species is not a constructor")
+        return none
+    }
+    vm.temp_roots.push(species)
+    let result = vm_construct_val(mut vm, species, [.Num { v: size.to_f64() }], depth + 1u64)
+    if result is .Obj { id } { return id }
+    if !vm.has_exception { vm_throw_error(mut vm, "TypeError", "Array species must produce an object") }
+    none
+}
+
+/// The built-in path can append directly. A custom species may return a sealed
+/// object, a shared array, or a target with pre-existing non-default descriptors.
+priv fn array_create_result_index(mut vm: Vm, out: crimson.core.ObjId, index: u64, value: JsVal, depth: u64) {
+    let oi = out.index()
+    if vm.heap.objects[oi].is_array && vm.heap.objects[oi].extensible
+        && !vm.heap.objects[oi].sealed && !vm.heap.objects[oi].frozen
+        && vm.heap.find_own_prop_idx(out, PropKey.from_str("$index")).is_none() {
+        while vm.heap.objects[oi].elements.len() < index { array_push_hole(mut vm.heap.objects[oi]) }
+        if index == vm.heap.objects[oi].elements.len() { vm.heap.objects[oi].elements.push(value) }
+        else {
+            array_set_hole(mut vm.heap.objects[oi], index, false)
+            vm.heap.objects[oi].elements[index] = value
+        }
+        return
+    }
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(value)
+    let desc = vm.heap.alloc_object(false)
+    vm.temp_roots.push(.Obj { id: desc })
+    vm.heap.set_prop(desc, "value", value)
+    vm.heap.set_prop(desc, "writable", .Bool { v: true })
+    vm.heap.set_prop(desc, "enumerable", .Bool { v: true })
+    vm.heap.set_prop(desc, "configurable", .Bool { v: true })
+    let key = JsVal.Num { v: index.to_f64() }
+    let _ = call_object_define_property(mut vm, [.Obj { id: out }, key, .Obj { id: desc }], depth + 1u64)
+    vm_truncate_temp_roots(mut vm, saved)
+}
+
+priv fn intrinsic_prototype(vm: Vm, ctor: crimson.core.ObjId, fallback: crimson.core.ObjId) -> crimson.core.ObjId {
+    if vm.heap.get_own_prop(ctor, "prototype") is .Some(prototype) && prototype is .Obj { id } { return id }
+    fallback
+}
+
+priv fn install_array_species(mut heap: JsHeap, ctor: crimson.core.ObjId) {
+    heap.objects[ctor.index()].props.push(PropEntry {
+        key: "", is_symbol: true, sym_id: SYM_SPECIES, val: .Undefined
+        enumerable: false, is_accessor: true, getter: .NativeFn { id: NAT_ARRAY_SPECIES }
+    })
+}
+
+priv fn construct_array_in_realm(mut vm: Vm, proto: crimson.core.ObjId, args: Vec<JsVal>) -> JsVal {
+    let arr = vm.heap.alloc_object_with_proto(true, proto)
+    if args.len() == 1u64 && args[0u64] is .Num { v } {
+        if !std.f64.is_finite(v) || v < 0.0 || std.f64.trunc(v) != v || v > ARRAY_INDEX_LIMIT.to_f64() {
+            vm_throw_error(mut vm, "RangeError", "Invalid array length")
+            return .Undefined
+        }
+        for _ in 0..v.to_u64() { array_push_hole(mut vm.heap.objects[arr.index()]) }
+    } else {
+        for a in args { vm.heap.objects[arr.index()].elements.push(a) }
+    }
+    .Obj { id: arr }
 }

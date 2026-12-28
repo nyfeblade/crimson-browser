@@ -366,13 +366,13 @@ def parse_frontmatter(src: str) -> dict:
     return meta
 
 
-def run_js_source(code: str, timeout_s: float = 5.0, cli_path: Path | None = None) -> tuple[int, str, str]:
+def run_js_source(code: str, timeout_s: float = 5.0, cli_path: Path | None = None, *, test_host: bool = False) -> tuple[int, str, str]:
     exe = cli_path or CLI
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
         tf.write(code)
         tf_path = tf.name
     try:
-        p = subprocess.run([str(exe), "js", tf_path], capture_output=True, text=True, timeout=timeout_s)
+        p = subprocess.run([str(exe), "js-test262" if test_host else "js", tf_path], capture_output=True, text=True, timeout=timeout_s)
         return p.returncode, p.stdout.strip(), p.stderr.strip()
     except subprocess.TimeoutExpired:
         return 124, "", "TIMEOUT"

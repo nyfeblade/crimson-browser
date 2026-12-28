@@ -47,10 +47,22 @@ def collect(suite: Path, cli: Path, jobs: int) -> dict:
     cases = tracked_cases(suite)
     harness = suite / "harness"
     prelude = "\n".join((harness / h).read_text(encoding="utf-8") for h in ("assert.js", "sta.js"))
-    for expected, answer in [(0, 5), (1, 6)]:
-        rc, _, _ = run_js_source(f"{prelude}\nassert.sameValue(2 + 3, {answer});", cli_path=cli)
+    controls = (
+        (0, "assert.sameValue(2 + 3, 5)"),
+        (1, "assert.sameValue(2 + 3, 6)"),
+        (1, "assert.throws(TypeError, function () {})"),
+        (1, "assert.sameValue([1,2].map(x => x + 1)[0], 999)"),
+        (1, "assert.sameValue([1,2].filter(x => true).length, 0)"),
+        (0, "assert.notSameValue($262.createRealm().global.Array, Array)"),
+        (1, "assert.sameValue($262.createRealm().global.Array, Array)"),
+    )
+    for expected, check in controls:
+        rc, _, _ = run_js_source(f"{prelude}\n{check};", cli_path=cli, test_host=True)
         if rc != expected:
-            raise ValueError("Test262 harness positive/negative control failed")
+            raise ValueError(f"Test262 harness control failed: {check}")
+    rc, value, _ = run_js_source("typeof $262", cli_path=cli)
+    if rc or value != "undefined":
+        raise ValueError("Test262 host leaked into ordinary script mode")
 
     def evaluate(rel: str) -> bool:
         source = (suite / "test" / rel).read_text(encoding="utf-8")
@@ -59,9 +71,15 @@ def collect(suite: Path, cli: Path, jobs: int) -> dict:
             raise ValueError(f"Unsupported variant in synchronous sample: {rel}")
         includes = [(harness / h).read_text(encoding="utf-8") for h in meta["includes"]]
         code = "\n".join([prelude, *includes, source])
-        rc, _, err = run_js_source(code, timeout_s=5, cli_path=cli)
+        rc, _, err = run_js_source(code, timeout_s=5, cli_path=cli, test_host=True)
         if rc not in (0, 1):
             raise ValueError(f"{rel}: abnormal exit {rc} {err[:120]}")
+        if rc == 0 and "$262" not in code:
+            # All files without a test-host dependency must also pass in
+            # ordinary script mode, with no extra globals.
+            ordinary, _, _ = run_js_source(code, timeout_s=5, cli_path=cli)
+            if ordinary != 0:
+                raise ValueError(f"{rel}: passed only with test host")
         return rc == 0
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
