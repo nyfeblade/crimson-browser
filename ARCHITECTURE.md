@@ -132,7 +132,7 @@ Tile counts describe the 256 × 256 device-pixel tiles touched by repaint. They 
 
 Crimson separates **what to draw** from **where it is shown**:
 
-1. **`crimson.paint.DisplayList`:** Ordered paint commands (`FillRect`, `RoundedRect`, `Border`, `Text`, `Image`, `PushClip`, `PopClip`, `PushOpacity`, `PopOpacity`) sorted by CSS stacking context (`z-index` + paint order).
+1. **Stacking and display lists.** Layout builds a shared paint order after positioning and updates it when animated opacity crosses a stacking boundary. Ordinary parents keep their child list. Parents whose painting differs from layout use an entry in `LayoutTree.paint_orders`. A positioned box with automatic `z-index` can contribute descendants to an enclosing context. Explicit zero on a positioned box, a flex item or a grid item creates a separate context. Overflow clips travel with descendants that paint outside their immediate parent. The display list walks this order forward. Links, form controls and text selection walk it backward. Call `rebuild_stacking()` after constructing a tree by hand. [The offline comparison](tools/oracle/stacking.cjs) checks a sampled color and a link target per document against Chromium.
 2. **`crimson.paint.Rasterizer` (Pure Blood):**
    * Renders any `DisplayList` deterministically into a tightly packed `Framebuffer` (`RGBA8` or `BGRA8`) in pure Blood.
    * Uses a pluggable `FontMetrics` / glyph rasterizer interface: starts with a crisp embedded pure-Blood bitmap/vector font (zero external font dependencies, works identically on any OS/CI/Wasm), with a clean upgrade slot for a pure-Blood TrueType/OpenType/WOFF2 outline rasterizer (`pkg/font` in Phase 3/4).

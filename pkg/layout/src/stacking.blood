@@ -1,0 +1,155 @@
+/// Stacking order is separate from the box tree. Layout, scrolling and DOM
+/// inspection still need the original parents and source order.
+namespace crimson.layout
+
+pub struct PaintOrder {
+    pub children: Vec<crimson.core.BoxId> = []
+    pub below_text: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct Layer {
+    priv id: crimson.core.BoxId
+    priv level: i32
+    priv sequence: u64
+}
+
+priv fn sort_layers(mut layers: Vec<Layer>) {
+    // Ties follow tree order, including negative levels. Avoid sorting
+    // already ordered lists such as a long series of relative siblings.
+    for i in 1..layers.len() {
+        let prev = layers[i - 1u64]
+        let next = layers[i]
+        if next.level < prev.level || (next.level == prev.level && next.sequence < prev.sequence) {
+            layers.sort_by { a, b =>
+                match a.level.cmp(b.level) {
+                    .Equal => a.sequence.cmp(b.sequence),
+                    other => other,
+                }
+            }
+            break
+        }
+    }
+}
+
+// Absolute and fixed children are laid out last, once the containing block
+// has a size. Restore their position among in-flow children for equal levels.
+// Use the flattened child list, since script can reorder nodes after creation.
+priv fn restore_child_order(
+    doc: crimson.dom.Document, mut boxes: Vec<LayoutBox>, parent: u64, kids: Vec<crimson.core.NodeId>
+) {
+    if boxes[parent].children.len() < 2u64 { return }
+    let display = boxes[parent].style.display
+    let ordered = display is .Flex || display is .Grid
+    let ranks = Map.new<u64, u64>()
+    for i in 0..kids.len() { ranks.insert(kids[i].index(), i + 1u64) }
+    let items: Vec<Layer> = []
+    for id in boxes[parent].children {
+        let box = boxes[id.index()]
+        let level = if ordered && !is_out_of_flow(box.style) { box.style.order } else { 0i32 }
+        let sequence = kids.len() + 1u64
+        if box.tag == "::before" { sequence = 0u64 }
+        else if box.tag != "::after" {
+            let node = box.node
+            while doc.is_valid(node) && node != boxes[parent].node {
+                if ranks.lookup(node.index()) is .Some(rank) {
+                    sequence = rank
+                    break
+                }
+                node = doc.nodes[node.index()].parent
+            }
+        }
+        items.push(Layer { id, level, sequence })
+    }
+    sort_layers(mut items)
+    for i in 0..items.len() { boxes[parent].children[i] = items[i].id }
+}
+
+priv fn creates_context(st: crimson.css.ComputedStyle, indexed: bool) -> bool {
+    indexed || st.position is .Fixed || st.position is .Sticky
+        || st.opacity < 1.0 || st.has_transform || st.has_filter || st.has_backdrop_filter
+        || st.isolation || st.inset_clip.active || st.sr_clipped || st.perspective_px > 0.0
+        || st.will_change_layer || !(st.mix_blend_mode is .Normal)
+}
+
+// A context owns the positioned descendants of its ordinary children, even
+// through relative/absolute ancestors whose z-index is auto. Keep a linked
+// chain of overflow clips for the boxes skipped during painting.
+priv fn collect_layers(
+    mut tree: LayoutTree, id: crimson.core.BoxId, context: bool, clip: crimson.core.BoxId, abs_clip: crimson.core.BoxId
+    mut layers: Vec<Layer>
+) {
+    let idx = id.index()
+    let display = tree.boxes[idx].style.display
+    let item = display is .Flex || display is .Grid
+    let filtered = false
+    let flow: Vec<crimson.core.BoxId> = []
+    for i in 0..tree.boxes[idx].children.len() {
+        let k = tree.boxes[idx].children[i]
+        if k.is_none() || k.index() >= tree.boxes.len() { continue }
+        let n = k.index()
+        let st = tree.boxes[n].style
+        let positioned = !(st.position is .Static)
+        let indexed = (positioned || item) && !st.z_index_auto
+        let nested = creates_context(st, indexed)
+        if positioned || nested {
+            if !filtered {
+                for j in 0..i { flow.push(tree.boxes[idx].children[j]) }
+                filtered = true
+            }
+            let level = if indexed { st.z_index } else { 0i32 }
+            let sequence = layers.len()
+            layers.push(Layer { id: k, level, sequence })
+            // Overflow between an absolute box and its containing block
+            // does not clip that box. Fixed descendants use the viewport.
+            tree.boxes[n].paint_clip = if st.position is .Fixed { crimson.core.BoxId.none() }
+                else if st.position is .Absolute { abs_clip } else { clip }
+        } else if filtered { flow.push(k) }
+        if tree.boxes[n].children.is_empty() { continue }
+        if nested {
+            let own: Vec<Layer> = []
+            collect_layers(mut tree, k, true, crimson.core.BoxId.none(), crimson.core.BoxId.none(), mut own)
+        } else {
+            let parent_clip = if positioned { tree.boxes[n].paint_clip } else { clip }
+            if !(st.overflow is .Visible) {
+                tree.boxes[n].outer_clip = parent_clip
+                parent_clip = k
+            }
+            collect_layers(mut tree, k, false, parent_clip, if positioned { parent_clip } else { abs_clip }, mut layers)
+        }
+    }
+    if !filtered && (!context || layers.is_empty()) { return }
+    let order = PaintOrder {}
+    if context {
+        sort_layers(mut layers)
+        for entry in layers {
+            if entry.level >= 0 { break }
+            order.children.push(entry.id)
+        }
+        order.below_text = order.children.len()
+    }
+    if !filtered { flow = tree.boxes[idx].children.clone() }
+    if order.children.is_empty() { order.children = move flow }
+    else { for k in flow { order.children.push(k) } }
+    if context {
+        for i in order.below_text..layers.len() { order.children.push(layers[i].id) }
+    }
+    tree.paint_orders.push(move order)
+    tree.boxes[idx].paint_slot = tree.paint_orders.len().to_u32()
+}
+
+/// Rebuild only on a layout or when an opacity change crosses a context boundary.
+pub fn LayoutTree.rebuild_stacking(mut tree: LayoutTree) {
+    if !tree.paint_orders.is_empty() {
+        tree.paint_orders.clear()
+        for i in 0..tree.boxes.len() {
+            tree.boxes[i].paint_slot = 0u32
+            tree.boxes[i].paint_clip = crimson.core.BoxId.none()
+            tree.boxes[i].outer_clip = crimson.core.BoxId.none()
+        }
+    }
+    let root = tree.root
+    if root.is_none() || root.index() >= tree.boxes.len() { return }
+    let layers: Vec<Layer> = []
+    collect_layers(mut tree, root, true, crimson.core.BoxId.none(), crimson.core.BoxId.none(), mut layers)
+}

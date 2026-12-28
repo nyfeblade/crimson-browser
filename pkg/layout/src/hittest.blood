@@ -39,78 +39,63 @@ pub fn LayoutBox.scroll_offset(b: LayoutBox, viewport_h: f32, scroll_y: f32) -> 
     scroll_y - (doc_y - y0)
 }
 
-// Positioned siblings at stack level zero paint after normal-flow siblings.
-// Preserve source order within each level, including equal negative indices.
-priv fn stack_level(tree: LayoutTree, id: crimson.core.BoxId) -> i64 {
-    if id.is_none() || id.index() >= tree.boxes.len() { return 0i64 }
-    let st = tree.boxes[id.index()].style
-    if st.z_index < 0 { return st.z_index.to_i64() }
-    if st.z_index > 0 { return st.z_index.to_i64() + 1i64 }
-    if st.position is .Static { 0i64 } else { 1i64 }
+// Pointer, form and caret targeting must all stop at the same frontmost
+// surface. A form-only search could otherwise click through a covering box.
+@derive(Copy)
+priv struct BoxHit {
+    priv node: crimson.core.NodeId
+    priv owner: crimson.core.BoxId
+    priv y: f32
+    priv control: crimson.core.NodeId
 }
 
-/// Return an override only for out-of-order siblings. Hit testing walks the
-/// same sequence backwards without cloning child vectors on ordinary pages.
-pub fn LayoutTree.paint_order(tree: LayoutTree, kids: Vec<crimson.core.BoxId>) -> Vec<crimson.core.BoxId> {
-    if kids.len() < 2u64 { return [] }
-    let last = stack_level(tree, kids[0u64])
-    let ordered: Vec<crimson.core.BoxId> = []
-    for i in 1..kids.len() {
-        let key = kids[i]
-        let level = stack_level(tree, key)
-        if level >= last {
-            last = level
-            continue
-        }
-        if ordered.is_empty() { ordered = kids.clone() }
-        let j = i
-        while j > 0u64 && stack_level(tree, ordered[j - 1u64]) > level {
-            ordered[j] = ordered[j - 1u64]
-            j -= 1u64
-        }
-        ordered[j] = key
-    }
-    move ordered
-}
-
-priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, parent_y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
+priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, parent_y: f32, scroll_y: f32,
+    parent_control: crimson.core.NodeId = crimson.core.NodeId.none()) -> Option<BoxHit> {
     if id.is_none() || id.index() >= tree.boxes.len() { return .None }
     let b = tree.boxes[id.index()]
+    let clip = b.paint_clip
+    while clip.is_some() {
+        if !tree.boxes[clip.index()].padding_rect.contains(px, parent_y) { return .None }
+        clip = tree.boxes[clip.index()].outer_clip
+    }
     let offset = b.scroll_offset(tree.viewport_h, scroll_y)
     let py = parent_y + (offset - scroll_y)
-    if b.style.pointer_events_none || b.style.clips_point(b.border_rect, scroll_y, px, py) { return .None }
-    let allow_kids = (b.style.overflow is .Visible) || b.padding_rect.contains(px, py)
-    if allow_kids {
-        let order = tree.paint_order(b.children)
-        let ordered = if order.is_empty() { b.children } else { order }
+    if b.style.sr_clipped || b.style.clips_point(b.border_rect, scroll_y, px, py) { return .None }
+    let visible = !b.style.visibility_hidden && !b.style.pointer_events_none
+    let control = if visible && is_form_control_tag(b.tag) { b.node } else { parent_control }
+    if (b.style.overflow is .Visible) || b.padding_rect.contains(px, py) {
+        let slot = b.paint_slot.to_u64()
+        let ordered = if slot == 0u64 { b.children } else { tree.paint_orders[slot - 1u64].children }
+        let split = if slot == 0u64 { 0u64 } else { tree.paint_orders[slot - 1u64].below_text }
         let ci = ordered.len()
+        while ci > split {
+            ci -= 1u64
+            if hit_test_box(tree, ordered[ci], px, py, offset, control) is .Some(hit) { return .Some(hit) }
+        }
+        if visible {
+            let ri = b.text_runs.len()
+            while ri > 0u64 {
+                ri -= 1u64
+                let run = b.text_runs[ri]
+                if crimson.core.Rect.new(run.x, run.y, run.w, run.h).contains(px, py) {
+                    return .Some(BoxHit { node: run.node, owner: id, y: py, control })
+                }
+            }
+        }
         while ci > 0u64 {
             ci -= 1u64
-            if hit_test_box(tree, ordered[ci], px, py, offset) is .Some(hit) {
-                return .Some(hit)
-            }
-        }
-        // Check text fragments (so links inside a paragraph return the exact text/<a> descendant)
-        let rn = b.text_runs.len()
-        let ri = rn
-        while ri > 0u64 {
-            ri -= 1u64
-            let run = b.text_runs[ri]
-            let r = crimson.core.Rect.new(run.x, run.y, run.w, run.h)
-            if r.contains(px, py) {
-                return .Some(run.node)
-            }
+            if hit_test_box(tree, ordered[ci], px, py, offset, control) is .Some(hit) { return .Some(hit) }
         }
     }
-    if b.border_rect.contains(px, py) {
-        return .Some(b.node)
+    if visible && b.border_rect.contains(px, py) {
+        return .Some(BoxHit { node: b.node, owner: id, y: py, control })
     }
     .None
 }
 
-/// Hit-test a document coordinate `(px, py)` (in scrolled page space) and return the deepest matching `NodeId`.
 priv fn hit_test_tree(tree: LayoutTree, px: f32, py: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
-    hit_test_box(tree, tree.root, px, py, scroll_y)
+    let .Some(hit) = hit_test_box(tree, tree.root, px, py, scroll_y) else { return .None }
+    .Some(hit.node)
 }
 
 /// Return the standard DOM `element.getBoundingClientRect()` border-box geometry for `node`.
@@ -193,23 +178,9 @@ priv fn caret_in_fragment(run: TextFragment, ls: f32, fonts: crimson.font.FontSe
 }
 
 priv fn hit_text_in_box(tree: LayoutTree, fonts: crimson.font.FontSet, id: crimson.core.BoxId, x: f32, parent_y: f32, scroll_y: f32) -> Option<TextHit> {
-    if id.is_none() || id.index() >= tree.boxes.len() { return .None }
-    let b = tree.boxes[id.index()]
-    let offset = b.scroll_offset(tree.viewport_h, scroll_y)
-    let y = parent_y + (offset - scroll_y)
-    if b.style.pointer_events_none || b.style.visibility_hidden || b.style.clips_point(b.border_rect, scroll_y, x, y) { return .None }
-    if !(b.style.overflow is .Visible) && !b.padding_rect.contains(x, y) { return .None }
-
-    let order = tree.paint_order(b.children)
-    let ordered = if order.is_empty() { b.children } else { order }
-    let ci = ordered.len()
-    while ci > 0u64 {
-        ci -= 1u64
-        if hit_text_in_box(tree, fonts, ordered[ci], x, y, offset) is .Some(hit) {
-            return .Some(hit)
-        }
-    }
-
+    let .Some(hit) = hit_test_box(tree, id, x, parent_y, scroll_y) else { return .None }
+    let b = tree.boxes[hit.owner.index()]
+    let y = hit.y
     // Priority 1: Direct hit inside a text fragment's bounds
     let rn = b.text_runs.len()
     let ri = rn
@@ -276,32 +247,9 @@ priv fn is_form_control_tag(tag: str) -> bool {
     tag == "input" || tag == "textarea" || tag == "button" || tag == "select"
 }
 
-priv fn hit_form_in_box(tree: LayoutTree, id: crimson.core.BoxId, x: f32, parent_y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
-    if id.is_none() || id.index() >= tree.boxes.len() { return .None }
-    let b = tree.boxes[id.index()]
-    let offset = b.scroll_offset(tree.viewport_h, scroll_y)
-    let y = parent_y + (offset - scroll_y)
-    if b.style.pointer_events_none || b.style.visibility_hidden || b.style.clips_point(b.border_rect, scroll_y, x, y) { return .None }
-    if !(b.style.overflow is .Visible) && !b.padding_rect.contains(x, y) { return .None }
-
-    let order = tree.paint_order(b.children)
-    let ordered = if order.is_empty() { b.children } else { order }
-    let ci = ordered.len()
-    while ci > 0u64 {
-        ci -= 1u64
-        if hit_form_in_box(tree, ordered[ci], x, y, offset) is .Some(hit) {
-            return .Some(hit)
-        }
-    }
-    if is_form_control_tag(b.tag) && b.border_rect.contains(x, y) {
-        return .Some(b.node)
-    }
-    .None
-}
-
-/// Hit-test `(x, y)` to find the topmost clickable `<input>`, `<textarea>`, `<button>`, or `<select>` control.
 priv fn hit_form_control_tree(tree: LayoutTree, x: f32, y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
-    hit_form_in_box(tree, tree.root, x, y, scroll_y)
+    let .Some(hit) = hit_test_box(tree, tree.root, x, y, scroll_y) else { return .None }
+    if hit.control.is_some() { .Some(hit.control) } else { .None }
 }
 
 priv fn escape_json_str(s: str) -> str {
