@@ -160,6 +160,22 @@ priv fn shape_single_fragment_bidi(
     (res_txt, res_w)
 }
 
+// Strong text in the paragraph direction (with just spaces and combining
+// marks) cannot reorder into separate directional spans. Numbers, punctuation,
+// isolates and overrides always go through the complete BiDi algorithm.
+priv fn single_direction(text: str, dir: crimson.shaper.TextDirection) -> bool {
+    let strong = false
+    for cp in text.chars() {
+        let kind = crimson.shaper.bidi_class(cp)
+        if kind is .WS || (strong && kind is .NSM) { continue }
+        if dir is .Rtl {
+            if !(kind is .R) && !(kind is .AL) { return false }
+        } else if !(kind is .L) { return false }
+        strong = true
+    }
+    strong
+}
+
 priv fn shape_and_reorder_bidi_line(
     fonts: crimson.font.FontSet
     mut runs: Vec<TextFragment>
@@ -190,23 +206,21 @@ priv fn shape_and_reorder_bidi_line(
         return crimson.core.max_f32(0.0, max_right - line_x)
     }
 
-    // Snapshot logical fragments on this line and build combined logical character stream
+    // Borrow the existing fragments until all replacement runs are ready.
     let frag_count = end_run - line_start_run
-    let orig_frags: Vec<TextFragment> = Vec.with_capacity<TextFragment>(frag_count)
-    for ri in line_start_run..end_run {
-        let r = runs[ri]
-        orig_frags.push(TextFragment {
-            node: r.node
-            text: r.text.clone()
-            x: r.x
-            y: r.y
-            w: r.w
-            h: r.h
-            color: r.color
-            font: r.font
-            underline: r.underline
-            strike: r.strike
-        })
+    let orig_frags = runs[line_start_run..end_run]
+    if frag_count == 1u64 {
+        let item = orig_frags[0u64]
+        if single_direction(item.text, base_dir) {
+            if crimson.shaper.position_span(item.text, fonts, item.font, base_dir) is .Some(placed) {
+                let width = placed.total_advance
+                let origin = if base_dir is .Rtl { line_x } else { crimson.core.max_f32(line_x, item.x) }
+                runs[line_start_run].x = origin
+                runs[line_start_run].w = width
+                runs[line_start_run].shaped = move placed
+                return origin - line_x + width
+            }
+        }
     }
 
     let full_bytes = std.bytes.Bytes.new()
@@ -272,12 +286,23 @@ priv fn shape_and_reorder_bidi_line(
                 continue
             }
             let src = orig_frags[sp.owner]
-            let vis_text = shape_logical_cps_to_visual(all_cps[sp.start_char..sp.end_char], br.direction)
-            if vis_text.is_empty() { continue }
-            let vis_w = measure_text_ls(fonts, vis_text, src.font, ls)
+            let span = all_cps[sp.start_char..sp.end_char]
+            let bytes = std.bytes.Bytes.new()
+            for cp in span { push_utf8_cp(mut bytes, cp) }
+            let logical = bytes.to_str() ?? ""
+            let (text, vis_w, shaped) = if crimson.shaper.position_span(logical, fonts, src.font, br.direction) is .Some(resolved) {
+                let width = resolved.total_advance
+                (move logical, width, move resolved)
+            } else {
+                let visual = shape_logical_cps_to_visual(span, br.direction)
+                let width = measure_text_ls(fonts, visual, src.font, src.font.letter_spacing)
+                (move visual, width, crimson.shaper.ShapedRun {})
+            }
+            if text.is_empty() { continue }
             new_runs.push(TextFragment {
                 node: src.node
-                text: vis_text
+                text: move text
+                shaped: move shaped
                 x: vis_x
                 y: src.y
                 w: vis_w
@@ -292,20 +317,7 @@ priv fn shape_and_reorder_bidi_line(
     }
 
     runs.truncate(line_start_run)
-    for nr in new_runs {
-        runs.push(TextFragment {
-            node: nr.node
-            text: nr.text.clone()
-            x: nr.x
-            y: nr.y
-            w: nr.w
-            h: nr.h
-            color: nr.color
-            font: nr.font
-            underline: nr.underline
-            strike: nr.strike
-        })
-    }
+    for nr in move new_runs { runs.push(move nr) }
     crimson.core.max_f32(0.0, vis_x - line_x)
 }
 
@@ -755,6 +767,7 @@ priv fn truncate_line_ellipsis(
     let prefix = (kept.to_str() ?? "").trim()
     let new_txt = if prefix.is_empty() { ell.clone() } else { "${prefix}${ell}" }
     let new_w = measure_text_ls(fonts, new_txt, target.font, letter_spacing)
+    runs[cut_idx].shaped = crimson.shaper.ShapedRun {}
     runs[cut_idx].text = new_txt
     runs[cut_idx].w = new_w
 
@@ -1073,6 +1086,8 @@ priv fn emit_text_chunk(
                 runs[last_idx].text.push(" ")
                 runs[last_idx].w += space_w
             }
+            // Coalescing changes the source range and can introduce a kerning pair.
+            if !runs[last_idx].shaped.glyphs.is_empty() { runs[last_idx].shaped = crimson.shaper.ShapedRun {} }
             runs[last_idx].text.push(text[start..end])
             runs[last_idx].w += w
             return
@@ -1430,7 +1445,13 @@ priv fn layout_inline_items(
                 }
                 // Leading whitespace was consumed above. A break after a hyphen adds no gap.
                 let need_leading_space = start > 1u64 && line_txt.byte(start - 1u64) == 32u8 && cur_x > line_x
-                let word_w = measure_text_ls(fonts, line_txt[start..end], font, ls)
+                // A complete unbreakable ASCII token has its final boundaries
+                // already. Use the same positions for line fitting and drawing.
+                let whole = start == 0u64 && end == line_txt.len() && cursor.boundaries.is_empty()
+                    && !(item.style.word_break is .BreakAll) && !(item.style.word_break is .BreakWord)
+                    && !(container_st.direction is .Rtl) && !item.style.visibility_hidden
+                let positions = if whole { crimson.shaper.position_text(line_txt, fonts, font) } else { crimson.shaper.ShapedRun {} }
+                let word_w = if whole { positions.total_advance } else { measure_text_ls(fonts, line_txt[start..end], font, ls) }
                 let prefix_w: f32 = if need_leading_space { space_w } else { 0.0 }
 
                 // Allow half a 1/64 px layout unit for fractional rounding.
@@ -1519,7 +1540,9 @@ priv fn layout_inline_items(
                 if start < end {
                     cur_x += prefix_w
                     let allow_coalesce = prefix_w > 0.0 && !(effective_text_align(container_st) is .Justify)
+                    let before = runs.len()
                     emit_text_chunk(mut runs, line_start_idx, item.node, line_txt, start, end, cur_x, cur_y, word_w, lh, item.style, font, allow_coalesce, space_w)
+                    if whole && runs.len() > before { runs[before].shaped = move positions }
                     cur_x += word_w
                     if lh > line_h { line_h = lh }
                     any_content = true

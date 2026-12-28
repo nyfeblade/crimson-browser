@@ -375,9 +375,10 @@ priv fn install_face(mut fs: FontSet, slot: FontSlot, move face: FontFace) {
 
 /// Consume a complete font buffer, selecting the first face of a collection.
 /// A bad buffer leaves the old face and all cached glyphs intact.
-pub fn FontSet.load_owned(mut fs: FontSet, slot: FontSlot, move bytes: Vec<u8>) -> bool {
+pub fn FontSet.load_owned(mut fs: FontSet, slot: FontSlot, move bytes: Vec<u8>, prepare: bool = false) -> bool {
     let .Some(face) = parse_face_metadata(bytes.view_of(), 0u64) else { return false }
     face.data = move bytes
+    if prepare { prepare_shaping(mut face) }
     install_face(mut fs, slot, move face)
     true
 }
@@ -563,34 +564,48 @@ priv fn measured_advance(face: FontFace, cp: u32, gid: u16, size_px: f32, scale:
     face.advance_px_for_gid(gid, size_px)
 }
 
-/// Keep the common path on one face per run. Resolve fallback glyphs
-/// only on a cmap miss and never kern across a face boundary.
+/// Shared metric lookup for width probes and resolved text. A missing
+/// character cannot kern across the boundary of the primary face.
+@derive(Copy)
+pub struct AdvanceCursor {
+    scale: f32
+    extra: f32
+    prev: u16 = 0u16
+    missing: u32 = 0u32
+}
+
+@inline
+pub fn FontFace.cursor(face: FontFace, spec: crimson.core.FontSpec) -> AdvanceCursor {
+    AdvanceCursor { scale: face.scale_for_px(spec.size_px), extra: synthetic_advance(face, spec) }
+}
+
+@inline
+pub fn AdvanceCursor.step(mut cur: AdvanceCursor, face: FontFace, fs: FontSet, cp: u32, spec: crimson.core.FontSpec) -> (u16, f32, f32) {
+    let gid = face.glyph_id(cp)
+    let prev = cur.prev
+    cur.prev = gid
+    if gid == 0u16 {
+        let kern = if cur.missing == 0u32 { 0.0f32 } else { fs.kern_advance_px(cur.missing, cp, spec) }
+        cur.missing = cp
+        return (gid, kern, fs.glyph_advance_px(cp, spec))
+    }
+    cur.missing = 0u32
+    let kern = if prev == 0u16 { 0.0f32 } else { face.kern_units(prev, gid).to_f32() * cur.scale }
+    (gid, kern, measured_advance(face, cp, gid, spec.size_px, cur.scale) + cur.extra)
+}
+
 pub fn FontSet.text_width(fs: FontSet, text: str, spec: crimson.core.FontSpec) -> f32 {
     let .Some(primary) = fs.primary(spec) else {
         let width: f32 = 0.0
         for cp in text.chars() { width += fs.glyph_advance_px(cp, spec) }
         return width
     }
-    let scale = primary.scale_for_px(spec.size_px)
-    let extra = synthetic_advance(primary, spec)
+    let cur = primary.cursor(spec)
     let width: f32 = 0.0
-    let prev = 0u16
-    let missing = 0u32
     for cp in text.chars() {
-        let gid = primary.glyph_id(cp)
-        if gid == 0u16 {
-            if missing != 0u32 { width += fs.kern_advance_px(missing, cp, spec) }
-            missing = cp + 0u32
-            width += fs.glyph_advance_px(cp, spec)
-        } else {
-            missing = 0u32
-            if prev != 0u16 {
-                let ku = primary.kern_units(prev, gid)
-                if ku != 0i16 { width += ku.to_f32() * scale }
-            }
-            width += measured_advance(primary, cp, gid, spec.size_px, scale) + extra
-        }
-        prev = gid
+        let (_, kern, advance) = cur.step(primary, fs, cp, spec)
+        width += kern
+        width += advance
     }
     width
 }
@@ -606,14 +621,22 @@ pub fn FontSet.measure_text(fs: FontSet, text: str, spec: crimson.core.FontSpec)
     }
 }
 
-priv fn rasterize_with_fallback_chain(fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32, phase: u8) -> Option<GlyphBitmap> {
-    let .Some(f) = fs.face_for_glyph(spec, cp) else { return .None }
+/// A substituted glyph ID belongs to the face used by the shaper.
+/// Its source code point may be absent from that face's cmap.
+pub fn FontSet.raster_face(fs: FontSet, spec: crimson.core.FontSpec, cp: u32, gid: u16) -> view Option<FontFace> from { fs } {
+    if gid != 0u16 { return fs.primary(spec) }
+    fs.face_for_glyph(spec, cp)
+}
+
+priv fn rasterize_with_fallback_chain(fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32, phase: u8, resolved_gid: u16) -> Option<GlyphBitmap> {
+    let .Some(f) = fs.raster_face(spec, cp, resolved_gid) else { return .None }
     let style = RasterStyle {
         x_phase: phase
         fake_bold: spec.bold && !f.native_bold
         fake_italic: spec.italic && !f.native_italic
     }
-    let gid = f.glyph_id(cp)
+    let gid = if resolved_gid != 0u16 { resolved_gid } else { f.glyph_id(cp) }
+    if gid >= f.num_glyphs { return .None }
     if gid != 0u16 { return .Some(f.rasterize_gid(gid, phys_size_px, style)) }
     .Some(rasterize_missing_glyph(f, cp, phys_size_px, style))
 }
@@ -621,7 +644,7 @@ priv fn rasterize_with_fallback_chain(fs: FontSet, cp: u32, spec: crimson.core.F
 /// Look up or rasterize a cached anti-aliased glyph bitmap at `phys_size_px` (CSS size * dpi_scale).
 /// Returns the cache slot index inside `fs.cache_vals` in O(1) time via `fs.cache_index` with
 /// ZERO heap allocations on warmed cache hits.
-pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32, x_phase: u8 = 0u8) -> Option<u64> {
+pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.FontSpec, phys_size_px: f32, x_phase: u8 = 0u8, resolved_gid: u16 = 0u16) -> Option<u64> {
     if !fs.has_fonts() { return .None }
     let style_bits = face_key(spec)
     // The rasterizer consumes the exact physical size. Sharing a rounded
@@ -629,7 +652,10 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
     if cp > 0x10FFFFu32 { return .None }
     let size = std.f32.to_bits(phys_size_px).to_u64()
     let phase = x_phase & 3u8
-    let key = (size << 32u64) | (style_bits << 23u64) | (cp.to_u64() << 2u64) | phase.to_u64()
+    // Keep glyph IDs and Unicode scalars in separate cache domains.
+    // A shaped glyph is from the primary face. Zero requests normal fallback.
+    let token = if resolved_gid == 0u16 { cp.to_u64() << 2u64 } else { (1u64 << 28u64) | (resolved_gid.to_u64() << 2u64) }
+    let key = (size << 32u64) | (style_bits << 23u64) | token | phase.to_u64()
 
     if fs.cache_index.lookup(key) is .Some(slot) {
         fs.cache_clock += 1u64
@@ -639,7 +665,7 @@ pub fn FontSet.get_or_rasterize(mut fs: FontSet, cp: u32, spec: crimson.core.Fon
         return .Some(slot)
     }
 
-    let .Some(bmp) = rasterize_with_fallback_chain(fs, cp, spec, phys_size_px, phase) else {
+    let .Some(bmp) = rasterize_with_fallback_chain(fs, cp, spec, phys_size_px, phase, resolved_gid) else {
         return .None
     }
 
