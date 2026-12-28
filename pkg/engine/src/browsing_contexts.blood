@@ -1,0 +1,488 @@
+/// A snapshot of a page's child browsing contexts. The root Page retains its DOM.
+/// Each child owns an independent parsed document. This layer never runs child
+/// scripts, fetches resources or grants parent code access to cross-origin DOMs.
+namespace crimson.engine
+
+priv const FRAME_COUNT_LIMIT: u64 = 32u64
+priv const FRAME_DEPTH_LIMIT: u64 = 8u64
+priv const FRAME_DOCUMENT_LIMIT: u64 = 262144u64
+priv const FRAME_TREE_BYTES: u64 = 1048576u64
+priv const FRAME_URL_LIMIT: u64 = 8192u64
+priv const FRAME_MESSAGE_LIMIT: u64 = 65536u64
+priv const FRAME_QUEUE_LIMIT: u64 = 128u64
+priv const FRAME_QUEUE_BYTES: u64 = 1048576u64
+
+/// Document handle scoped to one BrowsingContexts instance. Zero is invalid.
+/// Navigation issues a new handle, even if the replacement URL is identical.
+@derive(Copy, Eq, Show)
+pub struct FrameId {
+    pub raw: u64 = 0u64
+}
+
+pub fn FrameId.root() -> FrameId {
+    FrameId { raw: 1u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameState {
+    Active
+    Pending
+    Blocked
+}
+
+/// Host request for an iframe document. The host must enforce its own
+/// navigation policy, including for every redirect, before committing a body.
+@derive(Eq, Show)
+pub struct FrameLoad {
+    pub id: FrameId
+    pub parent: FrameId
+    pub url: str
+}
+
+@derive(Eq, Show)
+pub struct FrameMessage {
+    pub source: FrameId
+    pub target: FrameId
+    pub origin: str
+    pub data: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum FramePostResult {
+    Queued
+    Inactive
+    InvalidOrigin
+    OriginMismatch
+    TooLarge
+    QueueFull
+}
+
+priv struct FrameSlot {
+    priv id: FrameId
+    priv parent: FrameId
+    priv owner: crimson.core.NodeId
+    priv depth: u64
+    priv url: str
+    priv state: FrameState = .Blocked
+    priv title: str = ""
+    priv origin: str = "null"
+    priv opaque_id: u64 = 0u64
+    priv restrict_origin: bool = false
+    priv body_bytes: u64 = 0u64
+    priv document: Option<crimson.dom.Document> = .None
+}
+
+pub struct BrowsingContexts {
+    priv frames: Vec<FrameSlot> = []
+    priv next_id: u64 = 2u64
+    priv parsed_bytes: u64 = 0u64
+    priv messages: Vec<FrameMessage> = []
+    priv message_bytes: u64 = 0u64
+    priv truncated: bool = false
+}
+
+priv fn frame_index(tree: BrowsingContexts, id: FrameId) -> Option<u64> {
+    if id.raw == 0u64 { return .None }
+    for i in 0..tree.frames.len() {
+        if tree.frames[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn BrowsingContexts.len(tree: BrowsingContexts) -> u64 {
+    let count: u64 = 0u64
+    for f in tree.frames {
+        if f.id.raw != 0u64 { count += 1u64 }
+    }
+    count
+}
+
+pub fn BrowsingContexts.was_truncated(tree: BrowsingContexts) -> bool {
+    tree.truncated
+}
+
+/// Resolve a parent's local DOM node handle to a child document handle.
+pub fn BrowsingContexts.child_for(tree: BrowsingContexts, parent: FrameId, owner: crimson.core.NodeId) -> Option<FrameId> {
+    if parent.raw == 0u64 || owner.is_none() { return .None }
+    for f in tree.frames {
+        if f.parent == parent && f.owner == owner && f.id.raw != 0u64 {
+            return .Some(f.id)
+        }
+    }
+    .None
+}
+
+pub fn BrowsingContexts.children(tree: BrowsingContexts, parent: FrameId) -> Vec<FrameId> {
+    let out: Vec<FrameId> = []
+    if parent.raw == 0u64 { return out }
+    for f in tree.frames {
+        if f.parent == parent && f.id.raw != 0u64 { out.push(f.id) }
+    }
+    out
+}
+
+pub fn BrowsingContexts.state(tree: BrowsingContexts, id: FrameId) -> Option<FrameState> {
+    let .Some(i) = frame_index(tree, id) else { return .None }
+    .Some(tree.frames[i].state)
+}
+
+pub fn BrowsingContexts.origin(tree: BrowsingContexts, id: FrameId) -> Option<str> {
+    let .Some(i) = frame_index(tree, id) else { return .None }
+    if tree.frames[i].state != .Active { return .None }
+    .Some(tree.frames[i].origin.clone())
+}
+
+/// Distinct opaque origins can serialize to the same "null" string.
+pub fn BrowsingContexts.same_origin(tree: BrowsingContexts, a: FrameId, b: FrameId) -> bool {
+    let .Some(i) = frame_index(tree, a) else { return false }
+    let .Some(j) = frame_index(tree, b) else { return false }
+    tree.frames[i].state == .Active && tree.frames[j].state == .Active &&
+        tree.frames[i].origin == tree.frames[j].origin &&
+        tree.frames[i].opaque_id == tree.frames[j].opaque_id
+}
+
+/// Same-origin readback of a selector in a child document. The root DOM is owned by Page.
+pub fn BrowsingContexts.child_text(tree: BrowsingContexts, caller: FrameId, child: FrameId, selector: str) -> Option<str> {
+    if !tree.same_origin(caller, child) { return .None }
+    let .Some(i) = frame_index(tree, child) else { return .None }
+    let .Some(doc) = tree.frames[i].document else { return .None }
+    let .Some(node) = doc.query_selector(selector) else { return .None }
+    .Some(doc.text_content(node))
+}
+
+// Url.parse also accepts bare domains and normalizes invalid ports to zero.
+// Require an explicit HTTP(S) authority and reject ambiguous input before
+// comparing origins or proposing a request to the host.
+priv fn frame_http_url(raw: str) -> Option<crimson.core.Url> {
+    if raw.len() > FRAME_URL_LIMIT { return .None }
+    let s = raw.trim()
+    let lower = crimson.core.ascii_lower(s)
+    let start = if lower.starts_with("https://") { 8u64 } else if lower.starts_with("http://") { 7u64 } else { return .None }
+    let end = s.len()
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 92u8 || b == 127u8 { return .None }
+        if end == s.len() && (b == 47u8 || b == 63u8 || b == 35u8) { end = i }
+    }
+    let .Some(u) = crimson.core.Url.parse(s) else { return .None }
+    if u.host.is_empty() || u.host.starts_with(".") || u.host.contains("..") { return .None }
+    for i in 0..u.host.len() {
+        let b = u.host.byte(i)
+        if !crimson.core.is_ascii_alnum(b) && b != 45u8 && b != 46u8 { return .None }
+    }
+    let origin = u.origin()
+    let prefix = lower[0..end]
+    if prefix != origin && prefix != "$origin:${crimson.core.Url.default_port(u.scheme)}" { return .None }
+    .Some(move u)
+}
+
+priv fn frame_resolve(base_url: str, raw: str) -> Option<str> {
+    if raw.len() > FRAME_URL_LIMIT { return .None }
+    let href = raw.trim()
+    if frame_http_url(href) is .Some(url) { return .Some(url.to_string()) }
+    let .Some(base) = frame_http_url(base_url) else { return .None }
+    if href.starts_with("//") {
+        let .Some(url) = frame_http_url("${base.scheme}:$href") else { return .None }
+        return .Some(url.to_string())
+    }
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b == 58u8 || b == 92u8 || b <= 32u8 { return .None }
+        if b == 47u8 || b == 63u8 || b == 35u8 { break }
+    }
+    let .Some(resolved) = crimson.core.Url.resolve(base, href) else { return .None }
+    let .Some(url) = frame_http_url(resolved.to_string()) else { return .None }
+    .Some(url.to_string())
+}
+
+priv fn frame_base_url(doc: crimson.dom.Document, fallback: str) -> str {
+    if crimson.html.extract_base_href(doc) is .Some(href) {
+        if frame_resolve(fallback, href) is .Some(base) { return base }
+    }
+    fallback.clone()
+}
+
+priv fn frame_restricts_origin(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    let .Some(flags) = doc.get_attr(node, "sandbox") else { return false }
+    for flag in crimson.core.collapse_whitespace(flags).split(" ") {
+        if crimson.core.ascii_lower(flag) == "allow-same-origin" { return false }
+    }
+    true
+}
+
+priv fn inert_frame_owner(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    let ancestor = doc.nodes[node.index()].parent
+    while doc.is_valid(ancestor) {
+        let tag = doc.nodes[ancestor.index()].tag
+        if tag == "template" || tag == "noscript" { return true }
+        ancestor = doc.nodes[ancestor.index()].parent
+    }
+    false
+}
+
+priv fn store_child(mut tree: BrowsingContexts, move frame: FrameSlot) -> u64 {
+    for i in 0..tree.frames.len() {
+        if tree.frames[i].id.raw == 0u64 {
+            tree.frames[i] = move frame
+            return i
+        }
+    }
+    let idx = tree.frames.len()
+    tree.frames.push(move frame)
+    idx
+}
+
+// Parse while the child owns the document locally. Discovery may grow the frame
+// arena, so no views into that arena survive a recursive call.
+priv fn activate_frame(mut tree: BrowsingContexts, idx: u64, html: str, fallback: str) -> bool {
+    if html.len() > FRAME_DOCUMENT_LIMIT || html.len() > FRAME_TREE_BYTES - tree.parsed_bytes {
+        tree.truncated = true
+        tree.frames[idx].state = .Blocked
+        return false
+    }
+    tree.parsed_bytes += html.len()
+    let doc = crimson.html.parse(html)
+    doc.base_url = frame_base_url(doc, fallback)
+    tree.frames[idx].body_bytes = html.len()
+    tree.frames[idx].title = doc.title()
+    tree.frames[idx].state = .Active
+    discover_frames(mut tree, idx, doc, doc.base_url)
+    tree.frames[idx].document = .Some(move doc)
+    true
+}
+
+priv fn discover_frames(mut tree: BrowsingContexts, parent_idx: u64, doc: crimson.dom.Document, base: str) {
+    let depth = tree.frames[parent_idx].depth + 1u64
+    let parent = tree.frames[parent_idx].id
+    for owner in doc.find_all_tag("iframe") {
+        if inert_frame_owner(doc, owner) { continue }
+        if depth > FRAME_DEPTH_LIMIT || tree.len() >= FRAME_COUNT_LIMIT {
+            tree.truncated = true
+            return
+        }
+        let id = FrameId { raw: tree.next_id }
+        tree.next_id += 1u64
+        let restricted = tree.frames[parent_idx].restrict_origin || frame_restricts_origin(doc, owner)
+        let slot = FrameSlot { id, parent, owner, depth, url: "", restrict_origin: restricted }
+        let srcdoc = doc.get_attr(owner, "srcdoc")
+        let src = (doc.get_attr(owner, "src") ?? "").trim()
+        if srcdoc.is_some() || src.is_empty() || crimson.core.ascii_lower(src) == "about:blank" {
+            slot.url = if srcdoc.is_some() { "about:srcdoc" } else { "about:blank" }
+            if restricted {
+                slot.opaque_id = id.raw
+            } else {
+                slot.origin = tree.frames[parent_idx].origin.clone()
+                slot.opaque_id = tree.frames[parent_idx].opaque_id
+            }
+            let idx = store_child(mut tree, move slot)
+            let _ = activate_frame(mut tree, idx, srcdoc ?? "", base)
+        } else {
+            if frame_resolve(base, src) is .Some(url) {
+                slot.url = url.clone()
+                slot.state = .Pending
+            }
+            let _ = store_child(mut tree, move slot)
+        }
+    }
+}
+
+/// Explicit snapshot, so normal pages pay no nested parsing cost unless requested.
+pub fn Page.browsing_contexts(page: Page) -> BrowsingContexts {
+    let tree = BrowsingContexts {}
+    let id = FrameId.root()
+    let root = FrameSlot {
+        id
+        parent: FrameId {}
+        owner: crimson.core.NodeId.none()
+        depth: 0u64
+        url: page.url.clone()
+        title: page.title.clone()
+        state: .Active
+    }
+    if frame_http_url(page.url) is .Some(url) {
+        root.origin = url.origin()
+    } else {
+        root.opaque_id = id.raw
+    }
+    tree.frames.push(move root)
+    discover_frames(mut tree, 0u64, page.doc, frame_base_url(page.doc, page.url))
+    tree
+}
+
+pub fn BrowsingContexts.pending_loads(tree: BrowsingContexts) -> Vec<FrameLoad> {
+    let loads: Vec<FrameLoad> = []
+    for f in tree.frames {
+        if f.state == .Pending {
+            loads.push(FrameLoad { id: f.id, parent: f.parent, url: f.url.clone() })
+        }
+    }
+    loads
+}
+
+priv fn pending_index(tree: BrowsingContexts, request: FrameLoad) -> Option<u64> {
+    let .Some(i) = frame_index(tree, request.id) else { return .None }
+    let f = tree.frames[i]
+    if f.state != .Pending || f.parent != request.parent || f.url != request.url { return .None }
+    .Some(i)
+}
+
+/// Commit only a pending request. The host supplies the final URL after applying
+/// redirect and embedding policies. Never inherit the pre-redirect origin.
+pub fn BrowsingContexts.commit_load(mut tree: BrowsingContexts, request: FrameLoad, final_url: str, html: str) -> bool {
+    let .Some(i) = pending_index(tree, request) else { return false }
+    let .Some(url) = frame_http_url(final_url) else { return false }
+    let base = url.to_string()
+    tree.frames[i].url = base.clone()
+    if tree.frames[i].restrict_origin {
+        tree.frames[i].opaque_id = request.id.raw
+    } else {
+        tree.frames[i].origin = url.origin()
+    }
+    activate_frame(mut tree, i, html, base)
+}
+
+pub fn BrowsingContexts.reject_load(mut tree: BrowsingContexts, request: FrameLoad) -> bool {
+    let .Some(i) = pending_index(tree, request) else { return false }
+    tree.frames[i].state = .Blocked
+    true
+}
+
+priv fn discard_frame(mut tree: BrowsingContexts, idx: u64) {
+    let id = tree.frames[idx].id
+    for i in 0..tree.frames.len() {
+        if tree.frames[i].parent == id { discard_frame(mut tree, i) }
+    }
+    tree.parsed_bytes -= tree.frames[idx].body_bytes
+    tree.frames[idx] = FrameSlot {
+        id: FrameId {}
+        parent: FrameId {}
+        owner: crimson.core.NodeId.none()
+        depth: 0u64
+        url: ""
+    }
+}
+
+/// Replace a child document, invalidate older requests and revoke access to
+/// descendants. The new document receives a fresh handle, never a reused ID.
+pub fn BrowsingContexts.begin_navigation(mut tree: BrowsingContexts, id: FrameId, absolute_url: str) -> Option<FrameLoad> {
+    if id == FrameId.root() { return .None }
+    let .Some(url) = frame_http_url(absolute_url) else { return .None }
+    let .Some(i) = frame_index(tree, id) else { return .None }
+    let next = FrameId { raw: tree.next_id }
+    tree.next_id += 1u64
+    let parent = tree.frames[i].parent
+    let frame = FrameSlot {
+        id: next
+        parent
+        owner: tree.frames[i].owner
+        depth: tree.frames[i].depth
+        url: url.to_string()
+        state: .Pending
+        restrict_origin: tree.frames[i].restrict_origin
+    }
+    discard_frame(mut tree, i)
+    tree.frames[i] = move frame
+    let _ = drain_frame_messages(mut tree, FrameId {})
+    .Some(FrameLoad { id: next, parent, url: url.to_string() })
+}
+
+/// Host-side string postMessage. Source is the caller's current document handle,
+/// never an origin supplied by a script. "/" means same origin, "*" is explicit.
+pub fn BrowsingContexts.post_message(
+    mut tree: BrowsingContexts
+    source: FrameId
+    target: FrameId
+    data: str
+    target_origin: str
+) -> FramePostResult {
+    let .Some(sender) = tree.origin(source) else { return .Inactive }
+    let .Some(recipient) = tree.origin(target) else { return .Inactive }
+    if target_origin == "/" {
+        if !tree.same_origin(source, target) { return .OriginMismatch }
+    } else if target_origin != "*" {
+        let .Some(expected) = frame_http_url(target_origin) else { return .InvalidOrigin }
+        if expected.origin() != recipient { return .OriginMismatch }
+    }
+    if data.len() > FRAME_MESSAGE_LIMIT { return .TooLarge }
+    let bytes = data.len() + sender.len()
+    if tree.messages.len() >= FRAME_QUEUE_LIMIT || bytes > FRAME_QUEUE_BYTES - tree.message_bytes {
+        return .QueueFull
+    }
+    tree.messages.push(FrameMessage { source, target, origin: move sender, data: data.clone() })
+    tree.message_bytes += bytes
+    .Queued
+}
+
+priv fn drain_frame_messages(mut tree: BrowsingContexts, recipient: FrameId) -> Vec<FrameMessage> {
+    let incoming: Vec<FrameMessage> = []
+    let retained: Vec<FrameMessage> = []
+    let bytes: u64 = 0u64
+    let queued = std.mem.take(mut tree.messages)
+    for m in queued {
+        // Origins are immutable for each active ID. A replaced source or target
+        // can no longer be resolved, even after navigating to the original URL.
+        if tree.state(m.source) != .Some(.Active) || tree.state(m.target) != .Some(.Active) { continue }
+        let copy = FrameMessage {
+            source: m.source
+            target: m.target
+            origin: m.origin.clone()
+            data: m.data.clone()
+        }
+        if m.target == recipient {
+            incoming.push(move copy)
+        } else {
+            bytes += m.data.len() + m.origin.len()
+            retained.push(move copy)
+        }
+    }
+    tree.messages = move retained
+    tree.message_bytes = bytes
+    incoming
+}
+
+/// Deliver all messages for one active document in FIFO order, exactly once.
+pub fn BrowsingContexts.take_messages(mut tree: BrowsingContexts, recipient: FrameId) -> Vec<FrameMessage> {
+    if tree.state(recipient) != .Some(.Active) { return [] }
+    drain_frame_messages(mut tree, recipient)
+}
+
+/// Host diagnostics only. Cross-origin metadata must never be exposed as a script API.
+pub fn BrowsingContexts.to_json(tree: BrowsingContexts) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"frames\":[")
+    let first = true
+    for f in tree.frames {
+        if f.id.raw == 0u64 { continue }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{\"id\":")
+        out.push_u64(f.id.raw)
+        out.push_str(",\"parent\":")
+        out.push_u64(f.parent.raw)
+        out.push_str(",\"owner\":")
+        out.push_u64(f.owner.raw.to_u64())
+        out.push_str(",\"depth\":")
+        out.push_u64(f.depth)
+        out.push_str(",\"url\":")
+        std.json.push_str(mut out, f.url)
+        out.push_str(",\"origin\":")
+        if f.state == .Active {
+            std.json.push_str(mut out, f.origin)
+        } else {
+            out.push_str("null")
+        }
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, f.title)
+        out.push_str(",\"state\":")
+        let name = match f.state {
+            .Active => "active"
+            .Pending => "pending"
+            .Blocked => "blocked"
+        }
+        std.json.push_str(mut out, name)
+        out.push_str("}")
+    }
+    out.push_str("],\"truncated\":")
+    out.push_str(if tree.truncated { "true}" } else { "false}" })
+    out.to_str() ?? "{}"
+}

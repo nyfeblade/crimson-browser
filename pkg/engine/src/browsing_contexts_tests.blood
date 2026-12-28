@@ -1,0 +1,183 @@
+namespace crimson.engine
+
+test "frame snapshot resolves nested srcdoc with independent DOMs and inherited base URLs" {
+    let page = Page.load_html("https://EXAMPLE.test:443/docs/index", """
+        <base href="/assets/">
+        <p id="name">outside</p>
+        <iframe id="box" src="ignored" srcdoc="<title>Quoted &quot;title&quot;</title><p id='name'>inside</p><iframe src='deep.html'></iframe>"></iframe>
+        <iframe srcdoc="" src="/ignored"></iframe>
+        <iframe></iframe>
+        <template><iframe src="/inactive"></iframe></template>
+    """, [], 640.0, 480.0)
+    let tree = page.browsing_contexts()
+    let root = FrameId.root()
+    assert tree.len() == 5u64
+    assert !tree.was_truncated()
+    let .Some(owner) = page.doc.find_by_id("box") else { assert false; return }
+    let .Some(box) = tree.child_for(root, owner) else { assert false; return }
+    assert tree.origin(box) == .Some("https://example.test")
+    assert tree.child_text(root, box, "#name") == .Some("inside")
+    let .Some(outer) = page.doc.find_by_id("name") else { assert false; return }
+    assert page.doc.text_content(outer) == "outside"
+    let children = tree.children(root)
+    assert children.len() == 3u64
+    assert tree.same_origin(children[1u64], children[2u64])
+    let loads = tree.pending_loads()
+    assert loads.len() == 1u64
+    assert loads[0u64].parent == box
+    assert loads[0u64].url == "https://example.test/assets/deep.html"
+    assert tree.state(loads[0u64].id) == .Some(.Pending)
+    let json = tree.to_json()
+    assert json.contains("Quoted \\\"title\\\"")
+    let cursor = std.json.Cursor.new(json)
+    assert (try { cursor.field("truncated")?.as_bool()? }) == .Ok(false)
+}
+
+test "frame commit uses final origin and queues target-checked messages exactly once" {
+    let page = Page.load_html("https://site.test/a", "<iframe src='/widget'></iframe>", [], 500.0, 400.0)
+    let tree = page.browsing_contexts()
+    let root = FrameId.root()
+    let loads = tree.pending_loads()
+    assert loads.len() == 1u64
+    let child = loads[0u64].id
+    assert tree.post_message(root, child, "early", "*") == .Inactive
+    assert tree.commit_load(loads[0u64], "https://widget.test:8080/path/index", "<base href='child/'><p id='note'>Hello</p><iframe src='inset'></iframe>")
+    assert !tree.commit_load(loads[0u64], "https://site.test/a", "replay")
+    assert tree.origin(child) == .Some("https://widget.test:8080")
+    let nested = tree.pending_loads()
+    assert nested.len() == 1u64
+    assert nested[0u64].url == "https://widget.test:8080/path/child/inset"
+    assert tree.child_text(root, child, "#note").is_none()
+    assert tree.child_text(child, child, "#note") == .Some("Hello")
+    assert tree.post_message(root, child, "same-origin only", "/") == .OriginMismatch
+    assert tree.post_message(root, child, "wrong port", "https://widget.test") == .OriginMismatch
+    assert tree.post_message(root, child, "first", "https://WIDGET.test:8080/path") == .Queued
+    assert tree.post_message(child, root, "reply", "https://site.test:443") == .Queued
+    assert tree.post_message(root, child, "second", "*") == .Queued
+    let events = tree.take_messages(child)
+    assert events.len() == 2u64
+    assert events[0u64].origin == "https://site.test"
+    assert events[0u64].source == root && events[0u64].target == child
+    assert events[0u64].data == "first" && events[1u64].data == "second"
+    assert tree.take_messages(child).is_empty()
+    let replies = tree.take_messages(root)
+    assert replies.len() == 1u64
+    assert replies[0u64].origin == "https://widget.test:8080"
+    assert replies[0u64].data == "reply"
+}
+
+test "frame opaque origins are per-document, sandbox is inherited, blank follows its creator" {
+    let page = Page.load_html("about:test", """
+        <iframe sandbox srcdoc="<p>isolated</p><iframe sandbox='allow-same-origin'></iframe>"></iframe>
+        <iframe sandbox="allow-scripts"></iframe>
+        <iframe sandbox="ALLOW-SAME-ORIGIN allow-scripts"></iframe>
+    """, [], 400.0, 200.0)
+    let tree = page.browsing_contexts()
+    let root = FrameId.root()
+    let children = tree.children(root)
+    assert children.len() == 3u64
+    let a = children[0u64]
+    let b = children[1u64]
+    let c = children[2u64]
+    assert tree.origin(a) == .Some("null") && tree.origin(b) == .Some("null")
+    assert !tree.same_origin(a, b)
+    assert tree.same_origin(root, c)
+    assert tree.child_text(root, a, "p").is_none()
+    let nested = tree.children(a)
+    assert nested.len() == 1u64
+    assert !tree.same_origin(root, nested[0u64])
+    assert tree.post_message(a, b, "denied", "/") == .OriginMismatch
+    assert tree.post_message(root, a, "denied", "null") == .InvalidOrigin
+    assert tree.post_message(a, c, "opaque", "*") == .Queued
+    let events = tree.take_messages(c)
+    assert events.len() == 1u64 && events[0u64].origin == "null"
+    assert tree.post_message(root, c, "inherited", "/") == .Queued
+}
+
+test "frame navigation revokes both message directions, invalidates nested requests and preserves siblings" {
+    let page = Page.load_html("https://site.test", """
+        <iframe srcdoc="<iframe src='/old'></iframe>"></iframe>
+        <iframe></iframe>
+    """, [], 400.0, 200.0)
+    let tree = page.browsing_contexts()
+    let root = FrameId.root()
+    let children = tree.children(root)
+    assert children.len() == 2u64
+    let old = children[0u64]
+    let sibling = children[1u64]
+    let nested = tree.pending_loads()
+    assert nested.len() == 1u64
+    assert tree.post_message(old, root, "old sender", "/") == .Queued
+    assert tree.post_message(root, old, "old target", "*") == .Queued
+    assert tree.post_message(sibling, root, "valid", "/") == .Queued
+    let .Some(first) = tree.begin_navigation(old, "https://site.test/next") else { assert false; return }
+    assert tree.len() == 3u64
+    assert tree.state(old).is_none()
+    assert !tree.commit_load(nested[0u64], "https://site.test/old", "late")
+    let .Some(next) = tree.begin_navigation(first.id, first.url) else { assert false; return }
+    assert first.id != next.id
+    assert !tree.commit_load(first, first.url, "late")
+    assert tree.commit_load(next, next.url, "<iframe></iframe>")
+    assert tree.len() == 4u64
+    assert tree.post_message(old, root, "stale source", "*") == .Inactive
+    assert tree.take_messages(next.id).is_empty()
+    let events = tree.take_messages(root)
+    assert events.len() == 1u64 && events[0u64].data == "valid"
+    assert tree.children(next.id).len() == 1u64
+}
+
+test "frame invalid schemes and ambiguous authorities fail closed" {
+    let page = Page.load_html("https://site.test/a", """
+        <iframe src="javascript:alert(1)"></iframe>
+        <iframe src="file:///data"></iframe>
+        <iframe src="https://site.test:99999/a"></iframe>
+        <iframe src="https://site.test:invalid/a"></iframe>
+        <iframe src="//other.test/page"></iframe>
+    """, [], 400.0, 200.0)
+    let tree = page.browsing_contexts()
+    let root = FrameId.root()
+    let loads = tree.pending_loads()
+    assert loads.len() == 1u64 && loads[0u64].url == "https://other.test/page"
+    assert !tree.commit_load(loads[0u64], "data:text/plain,no", "")
+    assert tree.reject_load(loads[0u64])
+    assert !tree.reject_load(loads[0u64])
+    assert tree.pending_loads().is_empty()
+    for child in tree.children(root) {
+        assert tree.state(child) == .Some(.Blocked)
+        assert tree.post_message(child, root, "inactive", "*") == .Inactive
+    }
+    assert tree.post_message(root, root, "no", "site.test") == .InvalidOrigin
+    assert tree.post_message(root, root, "no", "https://site.test:0") == .InvalidOrigin
+    assert tree.post_message(root, root, "no", "https://site.test:bad") == .InvalidOrigin
+    assert tree.post_message(root, root, "no", "https://guest@site.test") == .InvalidOrigin
+}
+
+test "frame count, depth, document and message budgets are enforced" {
+    let root = FrameId.root()
+    let many = ""
+    for _ in 0..40u64 { many.push("<iframe></iframe>") }
+    let page = Page.load_html("https://site.test", many, [], 300.0, 100.0)
+    let tree = page.browsing_contexts()
+    assert tree.len() == FRAME_COUNT_LIMIT && tree.was_truncated()
+    let over = "0123456789abcdef"
+    for _ in 0..15u64 { over.push(over.clone()) }
+    assert tree.post_message(root, root, over, "/") == .TooLarge
+    for _ in 0..FRAME_QUEUE_LIMIT { assert tree.post_message(root, root, "a", "/") == .Queued }
+    assert tree.post_message(root, root, "b", "/") == .QueueFull
+    assert tree.take_messages(root).len() == FRAME_QUEUE_LIMIT
+    assert tree.post_message(root, root, "c", "/") == .Queued
+    let html = "<iframe src='/recursive'></iframe>"
+    let deep = Page.load_html("https://site.test", html, [], 300.0, 100.0)
+    let nested = deep.browsing_contexts()
+    for _ in 0..FRAME_DEPTH_LIMIT {
+        let pending = nested.pending_loads()
+        assert pending.len() == 1u64
+        assert nested.commit_load(pending[0u64], pending[0u64].url, html)
+    }
+    assert nested.was_truncated()
+    assert nested.pending_loads().is_empty()
+    let large = deep.browsing_contexts()
+    let pending = large.pending_loads()
+    assert !large.commit_load(pending[0u64], pending[0u64].url, over)
+    assert large.was_truncated() && large.pending_loads().is_empty()
+}

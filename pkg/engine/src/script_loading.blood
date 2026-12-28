@@ -1,0 +1,153 @@
+/// Inert discovery pass. The host supplies responses by URL slot, including
+/// an empty string for a blocked/failed request, before any JS is executed.
+namespace crimson.engine
+
+priv const MAX_EXTERNAL_SCRIPTS: u64 = 16u64
+priv const MAX_DYNAMIC_SCRIPTS: u64 = 8u64
+
+pub struct PreparedDocument {
+    priv doc: crimson.dom.Document
+    priv url: str
+    pub stylesheets: Vec<str>
+    pub scripts: Vec<str>
+}
+
+pub fn PreparedDocument.parse(url: str, html_src: str) -> PreparedDocument {
+    let doc = crimson.html.parse(html_src)
+    let base = if crimson.html.extract_base_href(doc) is .Some(href) {
+        resolve_href_against(url, href)
+    } else { "" }
+    doc.base_url = if base.is_empty() { url.clone() } else { base }
+    let stylesheets = document_stylesheets(doc, doc.base_url)
+    let scripts = document_script_urls(doc)
+    PreparedDocument { doc: move doc, url: url.clone(), stylesheets, scripts }
+}
+
+priv fn executable_script(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    let kind = crimson.core.ascii_lower((doc.get_attr(node, "type") ?? "").trim())
+    if kind != "module" && doc.has_attribute(node, "nomodule") { return false }
+    if !kind.is_empty() && kind != "module" && kind != "text/javascript" && kind != "application/javascript"
+        && kind != "text/ecmascript" && kind != "application/ecmascript" {
+        return false
+    }
+    active_document_node(doc, node)
+}
+
+priv fn active_document_node(doc: crimson.dom.Document, node: crimson.core.NodeId) -> bool {
+    let parent = doc.nodes[node.index()].parent
+    let depth: u64 = 0u64
+    while doc.is_valid(parent) && depth < 256u64 {
+        if parent.raw == doc.root.raw { return true }
+        let tag = doc.nodes[parent.index()].tag
+        if tag == "template" || tag == "noscript" { return false }
+        parent = doc.nodes[parent.index()].parent
+        depth += 1u64
+    }
+    false
+}
+
+priv fn resource_slot(urls: Vec<str>, url: str) -> Option<u64> {
+    for i in 0..urls.len() {
+        if urls[i] == url { return .Some(i) }
+    }
+    .None
+}
+
+priv fn document_script_urls(doc: crimson.dom.Document) -> Vec<str> {
+    let urls: Vec<str> = []
+    for node in doc.find_all_tag("script") {
+        if urls.len() >= MAX_EXTERNAL_SCRIPTS { break }
+        let .Some(src) = doc.get_attr(node, "src") else { continue }
+        if !executable_script(doc, node) { continue }
+        let url = resolve_href_against(doc.base_url, src)
+        if !url.is_empty() && resource_slot(urls, url).is_none() { urls.push(url) }
+    }
+    urls
+}
+
+@derive(Copy)
+priv struct ScriptStep {
+    priv node: crimson.core.NodeId
+    priv slot: Option<u64>
+    priv is_module: bool
+}
+
+/// Blocking scripts interleave with inline code. With all host responses
+/// already available async scripts are ready at discovery. Deferred classic
+/// scripts and modules share a second, document-ordered queue.
+priv fn script_schedule(doc: crimson.dom.Document, urls: Vec<str>) -> Vec<ScriptStep> {
+    let ready: Vec<ScriptStep> = []
+    let deferred: Vec<ScriptStep> = []
+    let modules: Vec<u64> = []
+    let external_count: u64 = 0u64
+    for node in doc.find_all_tag("script") {
+        if ready.len() + deferred.len() >= 256u64 { break }
+        if !executable_script(doc, node) { continue }
+        let is_module = crimson.core.ascii_lower((doc.get_attr(node, "type") ?? "").trim()) == "module"
+        let slot: Option<u64> = .None
+        if doc.get_attr(node, "src") is .Some(src) {
+            slot = resource_slot(urls, resolve_href_against(doc.base_url, src))
+            let .Some(index) = slot else { continue }
+            if external_count >= 64u64 { continue }
+            if is_module {
+                let seen = for previous in modules {
+                    if previous == index { break true }
+                } else { false }
+                if seen { continue }
+                modules.push(index)
+            }
+            external_count += 1u64
+        }
+        let step = ScriptStep { node, slot, is_module }
+        if !doc.has_attribute(node, "async") && (is_module || (slot.is_some() && doc.has_attribute(node, "defer"))) {
+            deferred.push(step)
+        } else {
+            ready.push(step)
+        }
+    }
+    for d in deferred {
+        ready.push(d)
+    }
+    ready
+}
+
+/// Only JS-created script elements are eligible. Never activate markup parsed
+/// through innerHTML. Each element gets at most one host request per page.
+priv struct ScriptQueue {
+    priv candidates: Vec<crimson.core.NodeId> = []
+    priv issued: u64 = 0u64
+    priv last_checked: Option<u64> = .None
+}
+
+priv fn track_script(mut queue: ScriptQueue, tag: str, node: crimson.core.NodeId) {
+    if queue.issued < MAX_DYNAMIC_SCRIPTS && queue.candidates.len() < 64u64 && crimson.core.ascii_lower(tag) == "script" {
+        queue.candidates.push(node)
+        queue.last_checked = .None
+    }
+}
+
+pub fn Page.take_script_requests(mut page: Page) -> Vec<str> {
+    let urls: Vec<str> = []
+    if page.script_queue.candidates.is_empty() || page.script_queue.last_checked == .Some(page.doc.revision) {
+        return urls
+    }
+    page.script_queue.last_checked = .Some(page.doc.revision)
+    let waiting: Vec<crimson.core.NodeId> = []
+    for node in page.script_queue.candidates {
+        if page.script_queue.issued >= MAX_DYNAMIC_SCRIPTS { break }
+        if !page.doc.is_valid(node) { continue }
+        let src = page.doc.get_attr(node, "src") ?? ""
+        if src.trim().is_empty() || !executable_script(page.doc, node) {
+            waiting.push(node)
+            continue
+        }
+        if crimson.core.ascii_lower((page.doc.get_attr(node, "type") ?? "").trim()) == "module" { continue }
+        let url = resolve_href_against(effective_base_url(page), src)
+        if !url.is_empty() {
+            urls.push(url)
+            page.script_queue.issued += 1u64
+        }
+    }
+    page.script_queue.candidates = move waiting
+    urls
+}

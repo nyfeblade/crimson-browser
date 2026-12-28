@@ -196,30 +196,36 @@ priv fn load_page(target: str, mut fonts: crimson.font.FontSet, mut cache: crims
     }
     let raw_bytes = std.bytes.Bytes.from_vec(resp.body.clone())
     let html_src = crimson.html.decode_html_bytes(raw_bytes, resp.content_type)
-    let page = crimson.engine.Page.load_full(resp.url, html_src, [], [], fonts, w, h)
-    let css_urls = page.stylesheet_urls()
-    let js_urls = page.script_urls()
-    if !css_urls.is_empty() || !js_urls.is_empty() {
-        let ext_css: Vec<str> = []
-        let css_limit = if css_urls.len() > 32u64 { 32u64 } else { css_urls.len() }
-        for i in 0..css_limit {
-            if crimson.net.fetch_stylesheet_with_imports(css_urls[i], 4u64, mut cache) is .Ok(inlined_css) {
-                ext_css.push(inlined_css)
-            }
+    let source = crimson.engine.PreparedDocument.parse(resp.url, html_src)
+    let policy = crimson.net.SecurityContext.for_response(resp)
+    let ext_css: Vec<str> = []
+    for url in source.stylesheets {
+        if crimson.net.fetch_stylesheet_with_imports(url, 4u64, mut cache) is .Ok(inlined_css) {
+            ext_css.push(inlined_css)
         }
-        let ext_js: Vec<str> = []
-        let js_limit = if js_urls.len() > 4u64 { 4u64 } else { js_urls.len() }
-        for i in 0..js_limit {
-            let jr = crimson.net.fetch_cached(js_urls[i], mut cache)
-            if jr.error.is_none() && jr.status >= 200u16 && jr.status < 400u16 {
-                ext_js.push(jr.body_text())
-            }
-        }
-        page = crimson.engine.Page.load_full(resp.url, html_src, ext_css, ext_js, fonts, w, h)
     }
-    if page.has_pending_fetches() {
-        let fjar = crimson.net.CookieJar.new()
-        drain_cli_fetches(mut page, mut fonts, mut fjar)
+    let jar = crimson.net.CookieJar.new()
+    let ext_js: Vec<str> = []
+    for url in source.scripts {
+        let response = policy.fetch_script(url, mut cache, mut jar)
+        ext_js.push(response.script_text())
+    }
+    let page = crimson.engine.Page.from_document(move source, ext_css, ext_js, fonts, w, h)
+    // A response callback can insert another script, and a script can fetch.
+    // Bound the number of turns even if the page keeps scheduling work.
+    let fetch_turns: u64 = 0u64
+    for _turn in 0..8u64 {
+        let scripts = page.take_script_requests()
+        if scripts.is_empty() && (!page.has_pending_fetches() || fetch_turns >= 1u64) { break }
+        for url in scripts {
+            let response = policy.fetch_script(url, mut cache, mut jar)
+            let code = response.script_text()
+            if !code.is_empty() { let _ = page.eval_in_session(code, fonts) }
+        }
+        if page.has_pending_fetches() && fetch_turns == 0u64 {
+            drain_cli_fetches(mut page, mut fonts, mut jar)
+            fetch_turns += 1u64
+        }
     }
     let _ = page.rerender_canvases(mut fonts)
     // Fetch and decode page images (PNG/JPEG/GIF/WebP/SVG + data: URIs + CSS background-image) into ImageBank
@@ -806,6 +812,7 @@ Usage:
   crimson-cli render   <url|file|about:crimson> <out.png> [width] [height] [scale]
   crimson-cli layout   <url|file|about:crimson> [width] [height]
   crimson-cli dom      <url|file|about:crimson>
+  crimson-cli frames   <url|file|about:crimson>     (frame tree JSON, no child fetches)
   crimson-cli md       <url|file|about:crimson>     (zero-paint Markdown)
   crimson-cli article  <url|file|about:crimson>     (Readability main-content Markdown)
   crimson-cli chunks   <url|file|about:crimson> [max_chars] (semantic Markdown chunks JSON)
@@ -1003,6 +1010,14 @@ pub fn main() -> u8 {
             let fonts = load_system_fonts()
             let page = load_page(target, mut fonts, mut cache, w, h)
             let _ = std.sys.Stdio.write_out("${page.layout.to_json()}\n") ?? ()
+            return 0u8
+        }
+
+        if cmd == "frames" {
+            let (url, html_src) = load_html_only(target, mut cache)
+            let page = crimson.engine.Page.load_html(url, html_src, [], 1024.0, 680.0)
+            let contexts = page.browsing_contexts()
+            let _ = std.sys.Stdio.write_out("${contexts.to_json()}\n") ?? ()
             return 0u8
         }
 

@@ -1,0 +1,183 @@
+/// Generic Array callbacks and sparse element storage. Elements remain plain JsVals so
+/// iteration, spread, and joins can read an absent element as undefined without a sentinel.
+namespace crimson.js
+
+priv const ARRAY_INDEX_LIMIT: u64 = 1000000u64
+
+priv fn array_has_element(obj: JsObject, i: u64) -> bool {
+    i < obj.elements.len() && (i >= obj.array_holes.len() || !obj.array_holes[i])
+}
+
+priv fn array_set_hole(mut obj: JsObject, i: u64, absent: bool) {
+    if absent {
+        if obj.array_holes.len() <= i {
+            obj.array_holes.reserve(i + 1u64 - obj.array_holes.len())
+            while obj.array_holes.len() <= i { obj.array_holes.push(false) }
+        }
+        obj.elements[i] = .Undefined
+    }
+    if i < obj.array_holes.len() { obj.array_holes[i] = absent }
+}
+
+priv fn array_push_hole(mut obj: JsObject) {
+    let i = obj.elements.len()
+    obj.elements.push(.Undefined)
+    array_set_hole(mut obj, i, true)
+}
+
+priv fn array_pop_element(mut obj: JsObject) -> JsVal {
+    if !obj.array_holes.is_empty() && obj.array_holes.len() == obj.elements.len() {
+        let _ = obj.array_holes.pop() ?? false
+    }
+    obj.elements.pop() ?? .Undefined
+}
+
+priv fn install_array_callback(
+    mut heap: JsHeap
+    proto: crimson.core.ObjId
+    func_proto: crimson.core.ObjId
+    name: str
+    native_id: u32
+) {
+    let f = heap.alloc_native_fn_object(native_id, func_proto)
+    let label = heap.intern_str(name)
+    heap.objects[f.index()].props.push(PropEntry {
+        key: "name"
+        val: label
+        enumerable: false
+        writable: false
+    })
+    heap.objects[f.index()].props.push(PropEntry {
+        key: "length"
+        val: .Num { v: 1.0 }
+        enumerable: false
+        writable: false
+    })
+    heap.set_prop_non_enum(proto, name, .Obj { id: f })
+}
+
+/// ToObject on primitive receivers. String indices are exposed to the callback
+/// through the same object for all visits.
+priv fn array_callback_receiver(mut vm: Vm, value: JsVal) -> crimson.core.ObjId {
+    if value is .Obj { id } { return id }
+    let obj = vm.heap.alloc_object_with_proto(false, vm.object_proto_oid)
+    if value is .Str { id } {
+        let chars = str_to_chars(vm.heap.get_str(id))
+        if chars.len() > ARRAY_INDEX_LIMIT {
+            vm_throw_error(mut vm, "RangeError", "Array-like string exceeds element budget")
+            return crimson.core.ObjId.none()
+        }
+        vm.heap.set_prop_non_enum(obj, "length", .Num { v: chars.len().to_f64() })
+        for i in 0..chars.len() {
+            let ch = vm.heap.intern_str(chars_slice_to_str(chars.view_of(), i, i + 1u64))
+            vm.heap.objects[obj.index()].props.push(PropEntry {
+                key: "$i"
+                val: ch
+                writable: false
+                configurable: false
+            })
+        }
+    }
+    obj
+}
+
+priv fn array_map_or_filter(
+    mut vm: Vm
+    receiver: JsVal
+    args: Vec<JsVal>
+    is_map: bool
+    depth: u64
+) -> JsVal {
+    if receiver is .Undefined || receiver is .Null {
+        vm_throw_error(mut vm, "TypeError", "Array callback method called on null or undefined")
+        return .Undefined
+    }
+    let oid = array_callback_receiver(mut vm, receiver)
+    if vm.has_exception || oid.is_none() || oid.index() >= vm.heap.objects.len() { return .Undefined }
+    let cb: JsVal = if args.is_empty() { .Undefined } else { args[0u64] }
+    let this_arg: JsVal = if args.len() > 1u64 { args[1u64] } else { .Undefined }
+    let saved = vm.temp_roots.len()
+    vm.temp_roots.push(.Obj { id: oid })
+    vm.temp_roots.push(cb)
+    vm.temp_roots.push(this_arg)
+    let result = array_callback_loop(mut vm, oid, cb, this_arg, is_map, receiver is .Str { .. }, depth)
+    vm_truncate_temp_roots(mut vm, saved)
+    result
+}
+
+/// Snapshot length before validating callback. Check presence at each visit so a
+/// getter or callback may insert or remove later indices, including inherited ones.
+priv fn array_callback_loop(
+    mut vm: Vm
+    oid: crimson.core.ObjId
+    cb: JsVal
+    this_arg: JsVal
+    is_map: bool
+    is_string: bool
+    depth: u64
+) -> JsVal {
+    let source = JsVal.Obj { id: oid }
+    let raw_len = vm_get_property(mut vm, source, PropKey.from_str("length"), source, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    vm.temp_roots.push(raw_len)
+    let num = vm_to_number(mut vm, raw_len, depth + 1u64)
+    if vm.has_exception { return .Undefined }
+    if !vm.heap.is_callable(cb) {
+        vm_throw_error(mut vm, "TypeError", "Array callback must be callable")
+        return .Undefined
+    }
+    if num > ARRAY_INDEX_LIMIT.to_f64() {
+        vm_throw_error(mut vm, "RangeError", "Array-like length exceeds element budget")
+        return .Undefined
+    }
+    let n = if std.f64.is_nan(num) || num <= 0.0 { 0u64 } else { std.f64.trunc(num).to_u64() }
+    let out = vm.heap.alloc_object_with_proto(true, vm.array_proto_oid)
+    vm.temp_roots.push(.Obj { id: out })
+    let si = oid.index()
+    for i in 0..n {
+        if vm.steps >= 2000000u64 {
+            vm_throw_error(mut vm, "RangeError", "Array iteration exceeded step budget")
+            return .Undefined
+        }
+        vm.steps += 1u64
+        let element: JsVal = if vm.heap.objects[si].is_array && array_has_element(vm.heap.objects[si], i) {
+            vm.heap.objects[si].elements[i]
+        } else if is_string && i + 1u64 < vm.heap.objects[si].props.len()
+            && vm.heap.objects[si].props[i + 1u64].key == "$i" {
+            // Fixed, non-configurable string indices follow the length descriptor.
+            vm.heap.objects[si].props[i + 1u64].val
+        } else {
+            let key = PropKey.from_str("$i")
+            let present = vm_has_property(mut vm, oid, key, depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            if !present {
+                if is_map { array_push_hole(mut vm.heap.objects[out.index()]) }
+                continue
+            }
+            let v = vm_get_property(mut vm, source, key, source, depth + 1u64)
+            if vm.has_exception { return .Undefined }
+            v
+        }
+        let base = vm.temp_roots.len()
+        vm.temp_roots.push(element)
+        let ret = vm_invoke_val(mut vm, cb, this_arg, [element, .Num { v: i.to_f64() }, source], depth + 1u64)
+        vm_truncate_temp_roots(mut vm, base)
+        if vm.has_exception { return .Undefined }
+        if is_map {
+            vm.heap.objects[out.index()].elements.push(ret)
+        } else if vm.heap.is_truthy(ret) {
+            vm.heap.objects[out.index()].elements.push(element)
+        }
+    }
+    .Obj { id: out }
+}
+
+/// Keep the optional hole mask aligned when shift, unshift or splice moves elements.
+priv fn array_splice_holes(mut obj: JsObject, start: u64, remove: u64, insert: u64) {
+    if obj.array_holes.is_empty() { return }
+    let next: Vec<bool> = []
+    for i in 0..start { next.push(!array_has_element(obj, i)) }
+    for _ in 0..insert { next.push(false) }
+    for i in (start + remove)..obj.elements.len() { next.push(!array_has_element(obj, i)) }
+    obj.array_holes = move next
+}

@@ -108,6 +108,17 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                             return vm.heap.intern_str(ascii_upper_str(t))
                         }
                     }
+                    if k.name == "type" && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "script" {
+                        let kind = vm_dom_get_attr(vm, dom_id, "type") ?? ""
+                        return vm.heap.intern_str(kind)
+                    }
+                    if k.name == "src" && crimson.core.ascii_lower(vm.heap.objects[oi].dom_tag) == "script" {
+                        if vm_dom_get_attr(vm, dom_id, "src") is .Some(raw) {
+                            let resolved = resolve_url_against_location(vm, raw)
+                            return vm.heap.intern_str(resolved)
+                        }
+                        return vm.heap.intern_str("")
+                    }
                     if k.name == "width" {
                         if vm.heap.get_own_prop(id, "width") is .Some(ov) { return ov }
                         if !dom_id.is_empty() {
@@ -218,11 +229,8 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                     let kf = parse_js_num_str(k.name)
                     if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf {
                         let idx = kf.to_u64()
-                        if "$idx" == k.name {
-                            if idx < vm.heap.objects[oi].elements.len() {
-                                return vm.heap.objects[oi].elements[idx]
-                            }
-                            return .Undefined
+                        if "$idx" == k.name && array_has_element(vm.heap.objects[oi], idx) {
+                            return vm.heap.objects[oi].elements[idx]
                         }
                     }
                 }
@@ -243,6 +251,13 @@ priv fn vm_get_property(mut vm: Vm, obj_val: JsVal, k: PropKey, receiver: JsVal,
                 if ci >= vm.heap.objects.len() { return .Undefined }
                 if cur != id && vm.heap.objects[ci].obj_kind == OBJ_PROXY {
                     return proxy_get(mut vm, cur, k, receiver, depth + 1u64)
+                }
+                if cur != id && !k.is_sym && vm.heap.objects[ci].is_array {
+                    if k.name == "length" { return .Num { v: vm.heap.objects[ci].elements.len().to_f64() } }
+                    let i = std.num.parse_u64(k.name) ?? ARRAY_INDEX_LIMIT
+                    if array_has_element(vm.heap.objects[ci], i) && "$i" == k.name {
+                        return vm.heap.objects[ci].elements[i]
+                    }
                 }
                 if vm.heap.find_own_prop_idx(cur, k) is .Some(pi) {
                     if vm.heap.objects[ci].props[pi].is_accessor {
@@ -337,6 +352,31 @@ priv fn vm_set_property(
     if vm.heap.objects[idx].obj_kind == OBJ_PROXY {
         return proxy_set(mut vm, id, k, val, receiver, depth + 1u64)
     }
+    if !k.is_sym && (k.name == "src" || k.name == "type") && vm.heap.objects[idx].dom_kind == 1u8
+        && crimson.core.ascii_lower(vm.heap.objects[idx].dom_tag) == "script" {
+        let key = vm.heap.objects[idx].dom_id.clone()
+        let saved = vm.temp_roots.len()
+        vm.temp_roots.push(receiver)
+        let raw = vm_to_string_strict(mut vm, val, depth + 1u64)
+        vm_truncate_temp_roots(mut vm, saved)
+        if vm.has_exception { return false }
+        let previous = vm_dom_get_attr(vm, key, k.name)
+        vm_dom_set_attr(mut vm, key, k.name, raw)
+        // An attached script emits a live mutation. Detached scripts send their
+        // attributes with CreateElement when their subtree is first appended.
+        if dom_find_node_idx(vm, key) is .Some(ni) && vm.dom_nodes[ni].attached {
+            vm.mutations.push(.SetAttrById { element_id: key.clone(), name: k.name.clone(), value: raw })
+        }
+        vm_notify_mutation_observers(mut vm, DomMutationNotice {
+            kind: .Attributes
+            target_id: key
+            attr_name: .Some(k.name.clone())
+            old_value: move previous
+            added_ids: []
+            removed_ids: []
+        })
+        return true
+    }
     if !k.is_sym && k.name == "__proto__" {
         let new_proto: crimson.core.ObjId = match val {
             .Null => crimson.core.ObjId.none()
@@ -359,19 +399,24 @@ priv fn vm_set_property(
             }
         }
     }
-    if !k.is_sym && vm.heap.objects[idx].is_array {
+    if !k.is_sym && vm.heap.objects[idx].is_array && vm.heap.find_own_prop_idx(id, k).is_none() {
         let kf = parse_js_num_str(k.name)
-        if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf && kf < 1000000.0 {
+        if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf && kf < ARRAY_INDEX_LIMIT.to_f64() {
             let ai = kf.to_u64()
             if "$ai" == k.name {
                 if vm.heap.objects[idx].frozen { return false }
-                if ai >= vm.heap.objects[idx].elements.len() && (!vm.heap.objects[idx].extensible || vm.heap.objects[idx].sealed) {
+                if !array_has_element(vm.heap.objects[idx], ai) && (!vm.heap.objects[idx].extensible || vm.heap.objects[idx].sealed) {
                     return false
                 }
-                while vm.heap.objects[idx].elements.len() <= ai {
-                    vm.heap.objects[idx].elements.push(.Undefined)
+                while vm.heap.objects[idx].elements.len() < ai {
+                    array_push_hole(mut vm.heap.objects[idx])
                 }
-                vm.heap.objects[idx].elements[ai] = val
+                if ai == vm.heap.objects[idx].elements.len() {
+                    vm.heap.objects[idx].elements.push(val)
+                } else {
+                    array_set_hole(mut vm.heap.objects[idx], ai, false)
+                    vm.heap.objects[idx].elements[ai] = val
+                }
                 return true
             }
         }
@@ -506,9 +551,9 @@ priv fn vm_delete_property(mut vm: Vm, id: crimson.core.ObjId, k: PropKey, depth
         let kf = parse_js_num_str(k.name)
         if !std.f64.is_nan(kf) && kf >= 0.0 && std.f64.trunc(kf) == kf {
             let idx = kf.to_u64()
-            if "$idx" == k.name && idx < vm.heap.objects[oi].elements.len() {
+            if "$idx" == k.name && array_has_element(vm.heap.objects[oi], idx) {
                 if vm.heap.objects[oi].sealed || vm.heap.objects[oi].frozen { return false }
-                vm.heap.objects[oi].elements[idx] = .Undefined
+                array_set_hole(mut vm.heap.objects[oi], idx, true)
                 return true
             }
         }
@@ -532,7 +577,9 @@ priv fn vm_own_keys(mut vm: Vm, id: crimson.core.ObjId, depth: u64) -> Vec<PropK
     }
     if vm.heap.objects[oi].is_array {
         let en = vm.heap.objects[oi].elements.len()
-        for i in 0..en { out.push(PropKey.from_str("$i")) }
+        for i in 0..en {
+            if array_has_element(vm.heap.objects[oi], i) { out.push(PropKey.from_str("$i")) }
+        }
     } else if vm.heap.objects[oi].obj_kind == OBJ_TYPED_ARRAY {
         let en = ta_length(vm.heap, id)
         for i in 0..en { out.push(PropKey.from_str("$i")) }
@@ -633,7 +680,8 @@ priv fn vm_to_primitive(mut vm: Vm, val: JsVal, hint: str, depth: u64) -> JsVal 
         if vm.has_exception { return .Undefined }
         if !(r2 is .Obj { .. }) { return r2 }
     }
-    vm.heap.intern_str(vm.heap.val_to_string(val))
+    vm_throw_error(mut vm, "TypeError", "Cannot convert object to primitive value")
+    .Undefined
 }
 
 priv fn vm_to_number(mut vm: Vm, val: JsVal, depth: u64) -> f64 {
@@ -1083,7 +1131,7 @@ priv fn vm_eval_bin_op(mut vm: Vm, op: Op, raw_a: JsVal, raw_b: JsVal, depth: u6
         .Div => {
             let res = if nb == 0.0 {
                 if na == 0.0 || std.f64.is_nan(na) { std.f64.NAN }
-                else if na > 0.0 { std.f64.INFINITY }
+                else if (na > 0.0) == (std.f64.to_bits(nb) == 0u64) { std.f64.INFINITY }
                 else { std.f64.NEG_INFINITY }
             } else {
                 na / nb
@@ -1135,6 +1183,7 @@ priv fn vm_adopt_super_result(mut vm: Vm, this_v: JsVal, res: JsVal) -> JsVal {
             heap_record_prop_dictionary(mut vm.heap, ti)
         }
         vm.heap.objects[ti].elements = vm.heap.objects[ri].elements.clone()
+        vm.heap.objects[ti].array_holes = vm.heap.objects[ri].array_holes.clone()
         vm.heap.objects[ti].map_keys = vm.heap.objects[ri].map_keys.clone()
         vm.heap.objects[ti].map_vals = vm.heap.objects[ri].map_vals.clone()
         vm.heap.objects[ti].aux_id = vm.heap.objects[ri].aux_id

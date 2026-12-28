@@ -1,5 +1,7 @@
 # Crimson Architecture
 
+See the [Phase 10 implementation notes](docs/phase-10.md) for script loading, browsing context boundaries, desktop input and verified coverage.
+
 **Crimson** is a portable, human-usable web browser engine written from scratch in **Blood**, architected from day one for:
 
 1. **Enjoyable human browsing** — real visual layout (BFC, IFC, Flexbox, Grid, positioning, stacking contexts), interactive DOM + ES2023 JavaScript, forms, scrolling, tabs, and DevTools (not a scraping-only headless stub).
