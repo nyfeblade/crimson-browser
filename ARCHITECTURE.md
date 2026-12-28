@@ -77,6 +77,7 @@ Traditional C++ browser engines rely heavily on raw cyclic pointer graphs (`Node
 
 ### 2.2 Arena Style & Layout (`crimson.css`, `crimson.layout`)
 * `StyleSheet` rules and `ComputedStyle` values are plain value structs stored in indexed tables (`StyleTable` keyed by `NodeId`).
+* The cascade allocates node-indexed style and text tables independently for `::before` and `::after`. The first generated value on each side creates its tables. An empty string generates a box, while `content: none` leaves the tables unused. Use the `StyleTable` accessors for lookups.
 * `LayoutTree` stores `LayoutBox` nodes in a flat `Vec<LayoutBox>` addressed by `BoxId`, with explicit `content_rect`, `padding_rect`, `border_rect`, `margin_rect`, plus inline `TextRun` fragments.
 * Layout emits a deterministic JSON layout-rect dump (`LayoutTree.to_json()`) so the differential oracle can compare Crimson's computed coordinates box-for-box against headless Chromium.
 

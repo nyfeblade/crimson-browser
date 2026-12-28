@@ -4,7 +4,7 @@
 
 **A cross-platform browser engine written from scratch in [Blood](https://blood-lang.org) (`v0.0.25`).**
 
-**203,807 lines of Blood** across **352 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
+**203,853 lines of Blood** across **352 files** and **28 packages**. All 24 core packages declare `caps: []`. The workspace scan found zero uses of `unsafe`.
 
 The engine and its optional [extension host](docs/extensions.md) are written in Blood. The native browser and headless CLI are reference applications. **For development only.** See [security limits](SECURITY.md) before browsing.
 
@@ -13,9 +13,9 @@ The engine and its optional [extension host](docs/extensions.md) are written in 
 [Generated rendering cases](docs/phase-10.md#generated-rendering-cases) matched Chromium on **192/240** pages at tolerance 8. The focused scroll suite matched **140/140** captures and the broader scroll suite matched **0/66**. A separate [flexible grid comparison](docs/phase-10.md#flexible-grid-tracks) matched **480/480** layouts within 0.05 CSS pixels. General browsing readiness remains unmeasured.
 
 [![Blood v0.0.25](https://img.shields.io/badge/Blood-v0.0.25-dc143c?style=flat-square)](https://blood-lang.org)
-[![Pure Blood LOC](https://img.shields.io/badge/LOC-203.8K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
+[![Pure Blood LOC](https://img.shields.io/badge/LOC-203.9K%20Blood-0f172a?style=flat-square)](tools/conformance/scorecard.py)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20lines-16a34a?style=flat-square)](SECURITY.md)
-[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C776%2F1%2C776-16a34a?style=flat-square)](.github/workflows/ci.yml)
+[![Tests](https://img.shields.io/badge/scrubbed%20tests-1%2C777%2F1%2C777-16a34a?style=flat-square)](.github/workflows/ci.yml)
 [![Built-in checks](https://img.shields.io/badge/built--in%20checks-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(24%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
@@ -132,7 +132,7 @@ The desktop browser and headless CLI share the same engine. The following sectio
   - **CSS Cascade L5, Color 4, `@import`, `@keyframes` & Layout (`pkg/css`, `pkg/cssom`, `pkg/layout`):** Recursive `@import` parsing (`url()`, media, `layer()`, `supports()`), live W3C cubic-bezier/`steps()` `@keyframes` style evaluator, Shadow DOM `:host` & `<slot>` flat-tree layout, space-separated `rgb(R G B / A)` & Color 4/5 (`oklch`/`oklab`/`color-mix`), `@layer`, CSS Nesting `&`, `@supports`, `@container`, `:has()`, Media Queries L4 `or`/`calc()`, `display: contents`, named Grid lines & `min/max/fit-content` tracks, Flexbox §4.5/`inline-flex`, CSS 2.1 §10.8.1 inline-block baseline alignment, live **UAX #9 BiDi / Arabic / Devanagari / UAX #14 CJK Kinsoku & Emoji ZWJ** shaping (**`120/120`** WPT Layout checks).
   - **Retained Compositor, Bilinear Paint, Canvas2D, OpenType & Media (`pkg/gpu`, `pkg/paint`, `pkg/canvas`, `pkg/font`, `pkg/woff2`, `pkg/shaper`, `pkg/media`):** CPU viewport reuse on scroll, 256×256 damage accounting in `FrameCompositor` + `DamageTracker` + `Mat4` 3D + validated WebGPU Command-Buffer IR, premultiplied 2×2 bilinear image sampling, arbitrary-angle `linear-gradient` & `conic-gradient`, `box-shadow` spread, `TransformOrigin2D` 2D `rotate`/`scale`, `filter`/`backdrop-filter`/`mix-blend-mode`, `COLR`/`CPAL` color emoji + 1000-UPM analytical AA Unicode symbol fallback glyphs (`⚡→←•✓` with zero tofu), Canvas2D `draw_image`/shadows/conic/`ellipse`/`lineDash`, and unified `decode_audio_auto` (WAV/FLAC/QOA/IMA-ADPCM) + WebAudio DSP/FFT + `AnimatedImageTimeline`.
   - **Protocols, Live WebSocket, Persistent Storage & Multi-Process Sandbox (`pkg/http2`, `pkg/net`, `pkg/ipc`, `pkg/sandbox`):** Recursive `@import` stylesheet fetcher, live RFC 6455 `ws://`/`wss://` client, atomic disk-backed `OriginStorageStore` (5 MB/origin quota, separate from the desktop session), GZIP/DEFLATE/Brotli, `POST`/`PUT`/`DELETE` + `multipart/form-data`, per-hop SSRF guard, HPACK+HTTP/2, wired **HSTS / CSP L3 / Mixed-Content L2 / COOP / COEP / CORP**, CRC32 binary `WorkerProtocol` (`WorkerRequest`/`WorkerResponse`), and live OS-sandboxed `--renderer-worker` execution (verified under strict macOS Seatbelt `(deny default)` + Linux/Windows specs).
-- **Headless CLI, Interactive Agent Refs, Multi-Process Worker & Visual Oracle (`crimson-cli` — 7.38 MiB):** **`12 µs`** zero-paint Markdown, Readability `article`, `structured`, `a11y`, `wasm`, `--renderer-worker` + `worker-check`, `refs`/`refs-json` (`@e1..@eN` + diff), `ax` JSON, `chunks`, `tables`, `batch`, **CDP & WebDriver BiDi**, SSRF-hardened **MCP**, and Chromium visual diff oracle.
+- **Headless CLI, Interactive Agent Refs, Multi-Process Worker & Visual Oracle (`crimson-cli` — 7.38 MiB):** **`15 µs`** zero-paint Markdown, Readability `article`, `structured`, `a11y`, `wasm`, `--renderer-worker` + `worker-check`, `refs`/`refs-json` (`@e1..@eN` + diff), `ax` JSON, `chunks`, `tables`, `batch`, **CDP & WebDriver BiDi**, SSRF-hardened **MCP**, and Chromium visual diff oracle.
 
 ---
 
@@ -142,12 +142,12 @@ Apple Silicon release build. The table shows the median run by total time across
 
 | Pipeline stage | Mean per operation |
 |---|---:|
-| HTML parse | 61 µs |
-| Markdown extraction | 12 µs |
-| Parse, JavaScript, CSS and layout | 668 µs |
-| Software paint 1× (1024 × 680) | 1,114 µs |
-| Software paint 2× (2048 × 1360) | 3,998 µs |
-| Layout pipeline and 1× paint | 1,782 µs |
+| HTML parse | 53 µs |
+| Markdown extraction | 15 µs |
+| Parse, JavaScript, CSS and layout | 553 µs |
+| Software paint 1× (1024 × 680) | 944 µs |
+| Software paint 2× (2048 × 1360) | 3,184 µs |
+| Layout pipeline and 1× paint | 1,497 µs |
 
 The five batches ranged from 1,590 to 1,626 µs for the layout pipeline and 1× paint. The [text wrapping measurements](docs/phase-10.md#text-wrapping) compare this build with `7df1a42` across 40 alternating pairs per workload.
 
@@ -175,7 +175,7 @@ cd crimson-browser
 # For this development checkpoint
 git switch phase10/integration
 
-# Verify typecheck, 1,776 memory-scrubbed tests, and zero-finding lint
+# Verify typecheck, 1,777 memory-scrubbed tests, and zero-finding lint
 blood pkg fetch
 git diff --exit-code -- package.lock
 blood pkg fetch --frozen

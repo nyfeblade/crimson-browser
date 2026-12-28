@@ -87,9 +87,9 @@ The 480 cases use container sizes of 160, 300 and 480 px, with gaps of 0 and 8 p
 
 Compared with `038313d`, the combined grid, font and inline changes reduced pixels outside tolerance from 1,127,833 to 791,151 across the 66 broader views. Below the top the count fell from 860,798 to 586,196. Of the 66 views, 36 improved and 30 held steady. Only one scroll offset differed, by 0.2 CSS pixels.
 
-The following warm CLI timings compare `038313d` and this build on macOS arm64. Each row uses 40 alternating pairs. The medians include parsing, scripting, style, layout and 1× software paint. The percentage is the median change within each pair. Negative values mean less time. The two fractional grid stress tests use 32 grids of 12 items and ran again with longer batches. These small local documents exclude network time and desktop startup.
+The following warm CLI timings compare `038313d` and `744ec41` on macOS arm64. Each row uses 40 alternating pairs. The medians include parsing, scripting, style, layout and 1× software paint. The percentage is the median change within each pair. Negative values mean less time. The two fractional grid stress tests use 32 grids of 12 items and ran again with longer batches. These small local documents exclude network time and desktop startup.
 
-| Workload | Iterations per build per pair | Prior µs | Current µs | Paired change |
+| Workload | Iterations per build per pair | Prior µs | `744ec41` µs | Paired change |
 | --- | ---: | ---: | ---: | ---: |
 | Nested cards | 12 | 619.5 | 595.5 | -4.91% |
 | Grid areas | 12 | 893.0 | 872.5 | -3.87% |
@@ -101,6 +101,40 @@ The following warm CLI timings compare `038313d` and this build on macOS arm64. 
 | Financial table | 24 | 821.5 | 774.0 | -5.17% |
 | 384 fixed items (60 iterations) | 60 | 1,468.5 | 1,502.5 | +2.38% |
 | 384 text cards (60 iterations) | 60 | 3,187.5 | 3,226.0 | +1.21% |
+
+### Generated CSS content
+
+Crimson now skips unused `::before` and `::after` tables. The release CLI produced byte-identical captures to `744ec41` for the 240 generated pages, 63 background cases, 140 focused scroll views and 66 broader views. The isolated desktop renderer also matched the CLI on all 66 broader views. None of those 66 matched Chromium at tolerance 8.
+
+The memory comparison uses a local page containing 2,000 copies of `<p>item</p>` with zero margins. The four runs vary whether each paragraph generates a single character before its text, after it, both or neither. For each variant, `/usr/bin/time -l` measured peak resident memory for 10 alternating pairs of fresh CLI layout processes at 768 × 240. Each layout dump matched the previous build byte for byte. When both pseudo-elements generate content, the engine still allocates both tables.
+
+| Generated content | Peak MiB at `744ec41`, median | Peak MiB now, median |
+| --- | ---: | ---: |
+| None | 27.09 | 19.05 |
+| Before | 27.37 | 23.15 |
+| After | 27.27 | 23.18 |
+| Both | 27.66 | 28.16 |
+
+The timing comparison repeats the 40-pair method above. The last two rows compare directly with the build before the flexible grid changes. Both stress documents contain 32 grids of 12 items. The middle half of the paired changes shows how much timings varied across runs. The fixed grid still took 1.32% longer than before the grid correction.
+
+| Workload | Baseline | Prior µs | Current µs | Paired change | Middle 50% |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Nested cards (12 iterations) | `744ec41` | 536.5 | 522.0 | -0.73% | -5.67% to +4.70% |
+| Grid areas (12 iterations) | `744ec41` | 734.0 | 724.0 | -1.12% | -3.66% to +3.59% |
+| 384 fixed items (12 iterations) | `744ec41` | 1,309.5 | 1,306.5 | -0.42% | -2.99% to +3.76% |
+| 384 text cards (4 iterations) | `744ec41` | 3,056.5 | 2,708.0 | -9.77% | -17.06% to -5.79% |
+| 32 grids, 384 items (16 iterations) | `744ec41` | 988.0 | 961.5 | -3.04% | -5.72% to -0.08% |
+| about:crimson (24 iterations) | `744ec41` | 1,538.5 | 1,522.5 | -0.72% | -3.91% to +2.47% |
+| Typography article (24 iterations) | `744ec41` | 723.5 | 715.5 | +0.41% | -3.04% to +3.47% |
+| Financial table (24 iterations) | `744ec41` | 642.5 | 633.5 | -1.02% | -2.65% to +0.51% |
+| 384 fixed items (60 iterations) | `038313d` | 1,215.0 | 1,231.0 | +1.32% | +0.12% to +2.32% |
+| 384 text cards (60 iterations) | `038313d` | 2,592.5 | 2,479.0 | -4.99% | -5.83% to -3.31% |
+
+To repeat the two 60-iteration jobs, use a saved release CLI from `038313d` and a fresh output path.
+
+```sh
+python3 -B tools/oracle/compare_speed.py --dense /path/to/old/crimson-cli bin/crimson-cli --pairs 40 --out out/dense.json
+```
 
 ### Text wrapping
 
@@ -187,9 +221,11 @@ blood profile --bin "$PWD/bin/crimson-cli" --alloc --runs 1 --warmup 0 -- render
 
 ## Desktop navigation and rendering
 
-The native window keeps the current document interactive while a Blood worker loads the next document. The worker handles stylesheets, fonts, initial layout and the first batch of queued scripts. A tab switch preserves the target tab. Escape, editing the address, replacing a request or closing its tab invalidates its pending reply. The worker handles one navigation at a time. Stopping a load does not abort its network I/O. Launching with an explicit URL, dispatching later script tasks and painting can still block the UI.
+The [desktop process boundary](../ARCHITECTURE.md#desktop-process-boundary) covers startup URLs, form submissions and subsequent navigation. A background task fetches the top-level response. The window passes its bytes to a new renderer process for parsing, scripting, layout and paint. Child frames and dedicated web workers share that process. The window owns the tabs, navigation state, local pages and presentation. Cancellation discards pending replies. A network request can still run to completion.
 
-An instrumented offscreen release build loaded a public page twice at 1,220 × 704 CSS pixels with same-host GET requests only. The harness waited up to 16 ms for each worker reply and scrolled the existing synthetic page one pixel after each timeout. It recorded 153/153 and 152/152 scroll offsets advancing during loads of 2.731 s and 2.762 s. Each run logged 27 requests and ten JavaScript errors. This checks event processing during loading. No frames were presented, so these measurements cannot establish frame rate or input-to-display latency.
+On macOS arm64, `./bin/crimson-browser --renderer-check` verified separate process IDs for the broker and two renderers. It checked navigation, resize, text entry, form data, scroll updates, DevTools and recovery after a rejected request. In a separate offscreen test build, terminating a renderer left the window state intact and reloading opened a fresh renderer. All 128 frame reconstructions matched full redraws, including 84 partial updates. These checks do not measure visible frame rate or native input latency.
+
+Before process isolation, an instrumented offscreen release build loaded a public page twice at 1,220 × 704 CSS pixels with same-host GET requests only. The harness waited up to 16 ms for each worker reply and scrolled the existing synthetic page one pixel after each timeout. It recorded 153/153 and 152/152 scroll offsets advancing during loads of 2.731 s and 2.762 s. Each run logged 27 requests and ten JavaScript errors. This checks event processing during loading. No frames were presented, so these measurements cannot establish frame rate or input-to-display latency.
 
 Nested flex columns now position their children after resolving their own width. A two-child example at 320, 900 and 1,220 px with automatic height, fixed height or a minimum width matched all 18 horizontal positions from Chromium. At 900 px, the two left edges moved from 740 and 770 px to 370 and 400 px. The regression cases use only local HTML and CSS.
 
@@ -230,7 +266,7 @@ The inspector check filters Elements to an input, selects it by document-local h
 
 ## Local verification
 
-All 1,776 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The flexible grid and inline text changes reduced the total from 286,517 to 262,134. Eight fixtures improved and three were unchanged. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
+All 1,777 memory-scrubbed tests, 515 built-in checks, 18 CLI smoke checks, 10 host tests and 12 extension tests passed. Type checking, zero-finding lint, both release builds and the sandboxed CLI renderer round trip passed. All 11 broader fixtures at 960 × 600 still differ from Chromium at tolerance 8. Each had fewer differing pixels than at `b085212`. The total fell from 951,720 to 445,580 at `c762b94` and then to 299,912 at `868c8de`. Correcting the baseline for text entering and leaving the viewport removed 705 more mismatches on the editorial page, bringing the total to 299,207 at `f0bd07f`. The list changes brought it to 288,209. Typography improved by 9,483 pixels and grid areas by 1,515. The remaining nine totals held steady. Shared line breaking reduced the total to 286,517 across the 11 pages. Canvas, editorial floats, nested selectors and typography improved, and the other seven totals stayed the same. The flexible grid and inline text changes reduced the total from 286,517 to 262,134. Eight fixtures improved and three were unchanged. The background changes at `cc16267` reduced the CSS effects count from 100,436 to 20,756 and modern colors from 86,193 to 20,205. The other nine totals were unchanged at `cc16267`. The reference images in the upstream sample exercise different cases.
 
 After the [release build](../README.md#quick-start), run the local checks from the repository root.
 
