@@ -265,3 +265,59 @@ test "worker replacement respects the LRU byte budget and keeps moved entries ad
     }
     assert hit.body_text() == "33333" && hit.from_cache
 }
+
+test "stylesheet window admits only allowed misses, preserves slots and checks redirect destinations" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.for_child("https://app.example.org/", "style-src 'self'")
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        let urls = [
+            "https://app.example.org/first", "https://app.example.org/cached", "https://cdn.example.net/denied"
+            "https://app.example.org/redirect", "https://app.example.org/missing", "https://app.example.org/last"
+            "https://app.example.org/seventh"
+        ]
+        http.ClientStubCtrl.on_get("/cached", 200u16, "cached")
+        http.ClientStubCtrl.on_get("/first", 200u16, "first")
+        http.ClientStubCtrl.add_route(policy_redirect("/redirect", "https://cdn.example.net/blocked"))
+        http.ClientStubCtrl.on_get("/missing", 404u16, "")
+        http.ClientStubCtrl.on_get("/last", 200u16, "last")
+        assert ctx.fetch_passive(urls[1u64], .Stylesheet, mut cache, mut jar).status == 200u16
+        let plans = ctx.plan_stylesheets(urls, mut cache, jar)
+        assert plans.len() == 6u64 && http.ClientStubCtrl.request_count() == 5u64
+        let results: Vec<FetchResponse> = []
+        for plan in move plans { results.push(PassiveRequest.complete(move plan, mut cache, mut jar)) }
+        assert results[0u64].body_text() == "first"
+        assert results[1u64].from_cache && results[1u64].body_text() == "cached"
+        assert results[2u64].status == 403u16 && results[3u64].status == 403u16
+        assert results[4u64].status == 404u16
+        assert results[5u64].body_text() == "last" && results[5u64].url == urls[5u64]
+        assert ctx.fetch_passive(urls[5u64], .Stylesheet, mut cache, mut jar).from_cache
+        assert http.ClientStubCtrl.request_count() == 5u64
+    }
+}
+
+test "buffered stylesheet redirects can fetch a second hop and leave validators on the normal path" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let ctx = SecurityContext.for_child("https://app.example.org/", "style-src 'self'")
+        let cache = ResourceCache.default()
+        let jar = CookieJar.new()
+        let urls = ["https://app.example.org/alias", "https://app.example.org/stale", "https://app.example.org/other"]
+        http.ClientStubCtrl.add_route(policy_redirect("/alias", "/folder/done.css"))
+        http.ClientStubCtrl.on_get("/folder/done.css", 200u16, "theme")
+        http.ClientStubCtrl.on_get("/stale", 304u16, "")
+        http.ClientStubCtrl.on_get("/other", 200u16, "other")
+        cache.put(urls[1u64], FetchResponse {
+            url: urls[1u64].clone(), status: 200u16, content_type: "text/css", body: std.bytes.of_str("old")
+            error: .None, cache_control: "no-cache", etag: "v1"
+        })
+        let plans = ctx.plan_stylesheets(urls, mut cache, jar)
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let results: Vec<FetchResponse> = []
+        for plan in move plans { results.push(PassiveRequest.complete(move plan, mut cache, mut jar)) }
+        assert results[0u64].body_text() == "theme" && results[0u64].url == "https://app.example.org/folder/done.css"
+        assert results[1u64].not_modified && results[1u64].body_text() == "old"
+        assert results[2u64].body_text() == "other"
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 4u64 && (requests[3u64].headers.get("if-none-match") ?? "") == "v1"
+    }
+}

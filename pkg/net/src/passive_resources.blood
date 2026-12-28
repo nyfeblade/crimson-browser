@@ -8,6 +8,7 @@ pub struct PassiveRequest {
     priv target: str
     priv denied: Option<str> = .None
     priv cached: Option<FetchResponse> = .None
+    priv first_hop: Option<Result<http.ClientResponse, http.ClientError>> = .None
 }
 
 pub fn SecurityContext.plan_passive(
@@ -34,6 +35,51 @@ pub fn SecurityContext.plan_passive(
     move plan
 }
 
+pub const STYLESHEET_WINDOW: u64 = 6u64
+
+/// Plan up to STYLESHEET_WINDOW entries. Buffer just the first HTTP
+/// response of each eligible miss. Complete plans in document order before
+/// passing the remaining URLs. Cache validators use the single request path.
+pub fn SecurityContext.plan_stylesheets(
+    ctx: SecurityContext, urls: [str], mut cache: ResourceCache, jar: CookieJar
+) -> Vec<PassiveRequest> needs { http.Client } {
+    let plans: Vec<PassiveRequest> = []
+    if urls.len == 1u64 {
+        plans.push(ctx.plan_passive(urls[0u64], .Stylesheet, mut cache))
+        return move plans
+    }
+    let slots: Vec<u64> = []
+    let requests: Vec<http.ClientRequest> = []
+    for i in 0..urls.len {
+        if i == STYLESHEET_WINDOW { break }
+        let plan = ctx.plan_passive(urls[i], .Stylesheet, mut cache)
+        let url = plan.target
+        if plan.denied.is_none() && plan.cached.is_none() && url.len() <= 8192u64 &&
+            (url.starts_with("https://") || url.starts_with("http://")) {
+            let site = crimson.sandbox.SiteKey.from_url(ctx.page_url, .RegistrableSite)
+            let dest = crimson.sandbox.SiteKey.from_url(url, .RegistrableSite)
+            let cookie = jar.cookie_header_for_context(url, CookieRequestContext {
+                is_cross_site: !site.is_same_site(dest), is_top_level_get: false
+            })
+            requests.push(build_hop_request(.Get, url, [], [], HopMeta {
+                content_type: "", if_none_match: "", if_modified_since: "", cookie_hdr: cookie
+                cross_origin: false, drop_body_headers: false
+            }))
+            slots.push(i)
+        }
+        plans.push(move plan)
+    }
+    if requests.len() > 1u64 {
+        let results = http.Client.execute_all(requests.view_of(), STYLESHEET_WINDOW)
+        let index = 0u64
+        for result in move results {
+            plans[slots[index]].first_hop = .Some(move result)
+            index += 1u64
+        }
+    }
+    move plans
+}
+
 pub fn PassiveRequest.execute(move plan: PassiveRequest, mut jar: CookieJar) -> FetchResponse needs { std.sys.Fs, http.Client } {
     let approved = move plan.target
     if plan.denied is .Some(reason) { return refused_script(approved, reason) }
@@ -48,7 +94,7 @@ pub fn PassiveRequest.execute(move plan: PassiveRequest, mut jar: CookieJar) -> 
         opts.if_modified_since = hit.last_modified.clone()
         prior = .Some(move hit)
     }
-    let response = fetch_http_with_policy(approved, opts, mut jar, plan.policy, .Some(plan.purpose))
+    let response = fetch_http_with_policy(approved, opts, mut jar, plan.policy, .Some(plan.purpose), "", move plan.first_hop)
     if response.status == 304u16 && response.url == approved &&
         (!opts.if_none_match.is_empty() || !opts.if_modified_since.is_empty()) {
         if move prior is .Some(cached) {
@@ -81,6 +127,12 @@ pub fn SecurityContext.fetch_passive(
     ctx: SecurityContext, url: str, purpose: ResourcePurpose, mut cache: ResourceCache, mut jar: CookieJar
 ) -> FetchResponse needs { std.sys.Fs, http.Client } {
     let request = ctx.plan_passive(url, purpose, mut cache)
+    PassiveRequest.complete(move request, mut cache, mut jar)
+}
+
+pub fn PassiveRequest.complete(
+    move request: PassiveRequest, mut cache: ResourceCache, mut jar: CookieJar
+) -> FetchResponse needs { std.sys.Fs, http.Client } {
     let response = PassiveRequest.execute(move request, mut jar)
     if store_passive(cache, response) { insert_response(mut cache, response.url, response.clone_resp()) }
     move response

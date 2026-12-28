@@ -7,6 +7,25 @@ priv fn broker_error() -> http.ClientError {
     .Request { method: .Get, url: "", kind: .Transport { detail: "Desktop resource unavailable" } }
 }
 
+priv fn wire_headers(rows: Vec<WireHeader>) -> http.ClientHeaders fails { http.ClientError } {
+    let headers = http.ClientHeaders.new()
+    for row in rows {
+        if (try { headers.append(row.name, row.value)? }).is_err() { fail broker_error() }
+    }
+    move headers
+}
+
+priv fn read_sheet(url: str) -> http.ClientResponse needs { std.sys.Stdio } fails { http.ClientError } {
+    let .Some(meta) = move child_input() else { fail broker_error() }
+    if meta.kind != "resource" || meta.size > RESOURCE_LIMIT { fail broker_error() }
+    let body = std.bytes.Bytes.with_capacity(meta.size)
+    if !child_read(mut body, meta.size) || meta.url != url || meta.status == 0u16 { fail broker_error() }
+    http.ClientResponse {
+        url: url.clone(), status: meta.status, headers: wire_headers(meta.headers)?
+        body: std.bytes.Bytes.into_vec(move body)
+    }
+}
+
 priv layer DocumentTransport: http.Client needs { std.sys.Stdio } {
     let cap: http.BodyMintCap = http.next_client_issuer()
 
@@ -15,10 +34,7 @@ priv layer DocumentTransport: http.Client needs { std.sys.Stdio } {
         if !child_output(DesktopPacket { kind: "get", url: req.url.clone() }) { fail broker_error() }
         let .Some(r) = move child_input() else { fail broker_error() }
         if r.kind != "resource" || r.status == 0u16 || r.size > RESOURCE_LIMIT { fail broker_error() }
-        let headers = http.ClientHeaders.new()
-        for row in r.headers {
-            if (try { headers.append(row.name, row.value)? }).is_err() { fail broker_error() }
-        }
+        let headers = wire_headers(r.headers)?
         http.OpenedResponse.new(r.status, move headers, http.BodyHandle.mint(cap, r.size.to_u32(), 1u32))
     }
 
@@ -43,52 +59,122 @@ priv layer DocumentTransport: http.Client needs { std.sys.Stdio } {
 
     fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
         let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
-        for _ in reqs { out.push(.Err(broker_error())) }
+        // Only the renderer's stylesheet planner issues buffered batches.
+        // Forward URLs only. A reply is consumed for every slot, even errors.
+        let packet = DesktopPacket { kind: "stylesheets" }
+        if reqs.len > 0u64 && reqs.len <= crimson.net.STYLESHEET_WINDOW && reqs.len <= max_in_flight {
+            for req in reqs {
+                if !(req.method is .Get) || req.url.len() > 8192u64 { break }
+                packet.stylesheets.push(req.url.clone())
+            }
+        }
+        let sent = !packet.stylesheets.is_empty() && packet.stylesheets.len() == reqs.len && child_output(packet)
+        for req in reqs {
+            if sent { out.push(try { read_sheet(req.url)? }) }
+            else { out.push(.Err(broker_error())) }
+        }
         move out
     }
 }
 
-priv fn resource_destination(policy: crimson.net.SecurityContext, url: str) -> bool {
+priv fn resource_destination(policy: crimson.net.SecurityContext, url: str, stylesheet: bool = false) -> bool {
     if url.len() > 8192u64 || direct_address(url).is_none() || crimson.net.is_private_target(url) { return false }
     if !url.starts_with("https://") && !url.starts_with("http://") { return false }
     if policy.page_url.starts_with("https://") && url.starts_with("http://") { return false }
+    if stylesheet { return policy.prepare_resource(url, .Stylesheet) is .Ok(safe) && safe == url }
     for purpose in [crimson.net.ResourcePurpose.Stylesheet, .Image, .Font, .Script, .Connect] {
         if policy.prepare_resource(url, purpose) is .Ok(safe) && safe == url { return true }
     }
     false
 }
 
-priv fn serve_resource(
-    mut pipe: std.sys.PipeChild, url: str, policy: crimson.net.SecurityContext, mut budget: u64
-    mut requests: Vec<crimson.devtools.NetworkLogEntry>
-) -> bool needs { std.sys.Process, http.Client, std.sys.Clock } {
-    if budget > 0u64 && resource_destination(policy, url) {
-        let cap = if budget < RESOURCE_LIMIT { budget } else { RESOURCE_LIMIT }
-        let request = http.ClientRequest.get(url)
-            .with_timeout(http.ClientTimeout { total_ms: 12000u64 })
-            .with_max_response_bytes(cap)
-        let start = std.sys.Clock.now()
-        let response = try { http.Client.execute(request)? }
-        let elapsed = (std.sys.Clock.now() - start) / 1000u64
-        let entry = crimson.devtools.NetworkLogEntry {
-            url: url.clone(), status: 0u16, bytes: 0u64, from_cache: false, duration_us: elapsed
+// Limit the sum of all outstanding body allowances, even near the end
+// of the document budget. A final partial allowance can fund one request.
+priv fn resource_width(bytes: u64) -> u64 {
+    let slots = bytes / RESOURCE_LIMIT
+    if slots == 0u64 { 1u64 }
+    else if slots < crimson.net.STYLESHEET_WINDOW { slots }
+    else { crimson.net.STYLESHEET_WINDOW }
+}
+
+priv fn resource_packet(url: str, response: http.ClientResponse) -> DesktopPacket {
+    let meta = DesktopPacket { kind: "resource", url: url.clone(), status: response.status, size: response.body.len() }
+    for pair in response.headers.entries() {
+        let name = crimson.core.ascii_lower(pair.name)
+        if name != "set-cookie" && name != "set-cookie2" {
+            meta.headers.push(WireHeader { name, value: std.text.from_utf8_slice(pair.value.view_of()) ?? "" })
         }
-        if move response is .Ok(r) {
-            let meta = DesktopPacket { kind: "resource", status: r.status, size: r.body.len() }
-            for pair in r.headers.entries() {
-                let name = crimson.core.ascii_lower(pair.name)
-                if name != "set-cookie" && name != "set-cookie2" {
-                    meta.headers.push(WireHeader { name, value: std.text.from_utf8_slice(pair.value.view_of()) ?? "" })
-                }
-            }
-            if r.body.len() > budget { return false }
-            entry.status = r.status
-            entry.bytes = r.body.len()
-            requests.push(move entry)
-            budget -= r.body.len()
-            return send_packet(mut pipe, meta, r.body.view_of())
-        }
-        requests.push(move entry)
     }
-    send_packet(mut pipe, DesktopPacket { kind: "resource" }, [])
+    move meta
+}
+
+// Host transport returns results in input order. Leave a slot for each
+// refusal so a successful response cannot be attached to another URL.
+priv fn request_resources(
+    urls: [str], sheets: bool, policy: crimson.net.SecurityContext, budget: u64
+) -> Vec<Option<Result<http.ClientResponse, http.ClientError>>> needs { http.Client } {
+    let cap = if budget < RESOURCE_LIMIT { budget } else { RESOURCE_LIMIT }
+    let inputs: Vec<http.ClientRequest> = []
+    let slots: Vec<u64> = []
+    let out: Vec<Option<Result<http.ClientResponse, http.ClientError>>> = []
+    for i in 0..urls.len {
+        out.push(.None)
+        if cap == 0u64 || !resource_destination(policy, urls[i], sheets) { continue }
+        slots.push(i)
+        inputs.push(http.ClientRequest.get(urls[i])
+            .with_timeout(http.ClientTimeout { total_ms: 12000u64 })
+            .with_max_response_bytes(cap))
+    }
+    if inputs.len() == 1u64 {
+        out[slots[0u64]] = .Some(try { http.Client.execute(inputs[0u64])? })
+    } else if !inputs.is_empty() {
+        let results = http.Client.execute_all(inputs.view_of(), inputs.len())
+        let next = 0u64
+        for result in move results {
+            out[slots[next]] = .Some(move result)
+            next += 1u64
+        }
+    }
+    move out
+}
+
+priv fn serve_resources(
+    mut pipe: std.sys.PipeChild, urls: [str], sheets: bool, policy: crimson.net.SecurityContext
+    mut budget: ResourceBudget, mut requests: Vec<crimson.devtools.NetworkLogEntry>
+    jobs: std.sync.Channel<SurfaceJob>, started: u64
+) -> bool needs { std.sys.Process, http.Client, std.sys.Clock } {
+    if !reserve_resources(mut budget, urls.len) { return false }
+    let index = 0u64
+    while index < urls.len {
+        if surface_cancelled(jobs, started) { return false }
+        let end = index + resource_width(budget.bytes)
+        if end > urls.len { end = urls.len }
+        let start = std.sys.Clock.now()
+        let results = request_resources(urls[index..end], sheets, policy, budget.bytes)
+        // Responses become available together. Each duration includes
+        // the batch wait and must not be summed to estimate page time.
+        let elapsed = (std.sys.Clock.now() - start) / 1000u64
+        for slot in move results {
+            if surface_cancelled(jobs, started) { return false }
+            let url = urls[index]
+            index += 1u64
+            if move slot is .Some(response) {
+                let entry = crimson.devtools.NetworkLogEntry {
+                    url: url.clone(), status: 0u16, bytes: 0u64, from_cache: false, duration_us: elapsed
+                }
+                if move response is .Ok(r) {
+                    if r.body.len() > budget.bytes || r.body.len() > RESOURCE_LIMIT { return false }
+                    entry.status = r.status
+                    entry.bytes = r.body.len()
+                    requests.push(move entry)
+                    budget.bytes -= r.body.len()
+                    if !send_packet(mut pipe, resource_packet(url, r), r.body.view_of()) { return false }
+                    continue
+                }
+                requests.push(move entry)
+            }
+            if !send_packet(mut pipe, DesktopPacket { kind: "resource", url: url.clone() }, []) { return false }
+        }
+    }
+    true
 }
