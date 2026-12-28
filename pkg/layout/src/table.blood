@@ -52,19 +52,334 @@ priv fn parse_rowspan(doc: crimson.dom.Document, cell_id: crimson.core.NodeId, m
     let clamped = if v > 64u64 { 64u64 } else { v }
     if clamped > max_rem_rows && max_rem_rows > 0u64 { max_rem_rows } else { clamped }
 }
-@derive(Copy, Eq, Show)
-priv enum TableWidthMode {
-    Auto
-    Explicit
-}
 
 @derive(Copy)
 priv struct TableCellSlot {
-    node: crimson.core.NodeId
-    row_start: u64
-    row_span: u64
-    col_start: u64
-    col_span: u64
+    priv node: crimson.core.NodeId
+    priv row_start: u64
+    priv row_span: u64
+    priv col_start: u64
+    priv col_span: u64
+    priv left_zero: bool = false
+    priv right_zero: bool = false
+    priv top_zero: bool = false
+    priv bottom_zero: bool = false
+}
+
+@derive(Copy)
+priv struct Column {
+    priv minimum: f32 = 0.0
+    priv preferred: f32 = 0.0
+    priv fraction: f32 = 0.0
+    priv constrained: bool = false
+    priv width: f32 = 0.0
+}
+
+priv struct TableGrid {
+    priv rows: Vec<crimson.core.NodeId> = []
+    priv cells: Vec<TableCellSlot> = []
+    priv cols: Vec<Column> = []
+    priv has_spans: bool = false
+    priv gap_x: f32 = 0.0
+    priv gap_y: f32 = 0.0
+    priv minimum: f32 = 0.0
+    priv preferred: f32 = 0.0
+}
+
+// The last cell covering a column identifies both a continuing rowspan
+// and the neighbor above a shared edge. No rows-by-columns matrix.
+priv fn place_cells(doc: crimson.dom.Document, styles: crimson.css.StyleTable, mut grid: TableGrid, collapse: bool) {
+    let last: Vec<u64> = []
+    for r in 0..grid.rows.len() {
+        let c = 0u64
+        for node in collect_row_cells(doc, styles, grid.rows[r]) {
+            while c < last.len() {
+                let above = grid.cells[last[c]]
+                if above.row_start + above.row_span <= r { break }
+                c += 1u64
+            }
+            let span = parse_colspan(doc, node)
+            if span > 1u64 { grid.has_spans = true }
+            let slot = TableCellSlot {
+                node, row_start: r, row_span: parse_rowspan(doc, node, grid.rows.len() - r)
+                col_start: c, col_span: span
+            }
+            if collapse {
+                let st = styles.get(node)
+                if c > 0u64 && st.border_left > 0.0 {
+                    let i = last[c - 1u64]
+                    let left = grid.cells[i]
+                    if left.row_start + left.row_span > r {
+                        let border = styles.get(left.node).border_right
+                        if border >= st.border_left { slot.left_zero = true }
+                        else if border > 0.0 { grid.cells[i].right_zero = true }
+                    }
+                }
+                if c < last.len() && st.border_top > 0.0 {
+                    let i = last[c]
+                    let above = grid.cells[i]
+                    if above.row_start + above.row_span == r {
+                        let border = styles.get(above.node).border_bottom
+                        if border >= st.border_top { slot.top_zero = true }
+                        else if border > 0.0 { grid.cells[i].bottom_zero = true }
+                    }
+                }
+            }
+            let index = grid.cells.len()
+            grid.cells.push(slot)
+            for i in c..(c + span) {
+                if i < last.len() { last[i] = index } else { last.push(index) }
+            }
+            c += span
+        }
+    }
+    grid.cols = Vec.filled<Column>(last.len(), Column {})
+}
+
+priv fn set_column_hint(mut col: Column, width: crimson.css.Length, fixed: bool) {
+    if width is .Percent { v } {
+        col.fraction = crimson.core.max_f32(col.fraction, v / 100.0)
+    } else if !width.is_auto() {
+        let px = width.resolve_px(0.0, 0.0)
+        col.preferred = crimson.core.max_f32(col.preferred, px)
+        col.constrained = true
+        if fixed { col.minimum = col.preferred }
+    }
+}
+
+priv fn column_hints(
+    doc: crimson.dom.Document, styles: crimson.css.StyleTable, id: crimson.core.NodeId
+    mut cols: Vec<Column>, mut index: u64, fixed: bool, group: crimson.css.Length, root: bool
+) {
+    for k in doc.flat_tree_children(id) {
+        if index == cols.len() { break }
+        if !doc.is_valid(k) { continue }
+        let tag = doc.nodes[k.index()].tag
+        if tag != "col" && !(root && tag == "colgroup") { continue }
+        let st = styles.get(k)
+        if st.display is .None { continue }
+        let width = if st.width.is_auto() { group } else { st.width }
+        if tag == "colgroup" {
+            let start = index
+            column_hints(doc, styles, k, mut cols, mut index, fixed, width, false)
+            if index > start { continue }
+        }
+        let span = std.num.parse_u64((doc.get_attr(k, "span") ?? "1").trim()) ?? 1u64
+        let count = if span == 0u64 { 1u64 } else if span > cols.len() - index { cols.len() - index } else { span }
+        for _ in 0..count {
+            set_column_hint(mut cols[index], width, fixed)
+            index += 1u64
+        }
+    }
+}
+
+// A slot covered only by spanning cells need not introduce another gap.
+// Map logical edges to physical tracks once, before calculating widths.
+priv fn compact_columns(mut grid: TableGrid, declared: u64) {
+    let n = grid.cols.len()
+    let edges = Vec.filled<u64>(n + 1u64, 0u64)
+    for i in 0..declared { edges[i + 1u64] = 1u64 }
+    for slot in grid.cells {
+        if slot.col_span == 1u64 { edges[slot.col_start + 1u64] = 1u64 }
+    }
+    for slot in grid.cells {
+        let first = slot.col_start + 1u64
+        let i = first
+        while i < first + slot.col_span && edges[i] == 0u64 { i += 1u64 }
+        if i == first + slot.col_span { edges[first] = 1u64 }
+    }
+    for i in 1..edges.len() { edges[i] += edges[i - 1u64] }
+    if edges[n] == n { return }
+    grid.cols.truncate(edges[n])
+    for i in 0..grid.cells.len() {
+        let slot = grid.cells[i]
+        grid.cells[i].col_start = edges[slot.col_start]
+        grid.cells[i].col_span = edges[slot.col_start + slot.col_span] - edges[slot.col_start]
+    }
+}
+
+// Span constraints use the same priority order as final track sizing.
+// Subtract only interior gaps. Percentages are tracked independently.
+priv fn include_span(mut cols: Vec<Column>, slot: TableCellSlot, need: Column, gap: f32, fixed: bool) {
+    let start = slot.col_start
+    let end = start + slot.col_span
+    let gaps = gap * (slot.col_span - 1u64).to_f32()
+    let minimum = gaps
+    let preferred = gaps
+    let fraction = 0.0f32
+    let weight = 0.0f32
+    let count = 0u64
+    for i in start..end {
+        let col = cols[i]
+        minimum += col.minimum
+        preferred += col.preferred
+        fraction += col.fraction
+        if col.fraction == 0.0 && !(fixed && col.constrained) {
+            count += 1u64
+            weight += col.preferred
+        }
+    }
+    if fixed && count == 0u64 { return }
+    if need.fraction > fraction && count > 0u64 {
+        for i in start..end {
+            let col = cols[i]
+            if col.fraction > 0.0 || (fixed && col.constrained) { continue }
+            let share = if weight > 0.0 { col.preferred / weight } else { 1.0 / count.to_f32() }
+            cols[i].fraction = (need.fraction - fraction) * share
+        }
+    }
+    if need.minimum > minimum {
+        size_columns(mut cols, start, end, need.minimum - gaps)
+        for i in start..end {
+            cols[i].minimum = cols[i].width
+            cols[i].preferred = crimson.core.max_f32(cols[i].width, cols[i].preferred)
+            if fixed && need.constrained { cols[i].constrained = true }
+        }
+    }
+    if need.preferred > crimson.core.max_f32(preferred, need.minimum) {
+        size_columns(mut cols, start, end, need.preferred - gaps)
+        for i in start..end { cols[i].preferred = crimson.core.max_f32(cols[i].width, cols[i].preferred) }
+    }
+}
+
+priv fn measure_table(
+    doc: crimson.dom.Document, styles: crimson.css.StyleTable, fonts: crimson.font.FontSet
+    id: crimson.core.NodeId, st: crimson.css.ComputedStyle, depth: u64
+) -> TableGrid {
+    let grid = TableGrid {}
+    if !st.border_collapse {
+        grid.gap_x = st.border_spacing_x
+        grid.gap_y = st.border_spacing_y
+    }
+    collect_table_rows(doc, styles, id, mut grid.rows, 0u64)
+    place_cells(doc, styles, mut grid, st.border_collapse)
+    if grid.cols.is_empty() { return move grid }
+    let fixed = st.table_fixed && !st.width.is_auto()
+    let index = 0u64
+    column_hints(doc, styles, id, mut grid.cols, mut index, fixed, .Auto, true)
+    if grid.has_spans && !fixed { compact_columns(mut grid, index) }
+
+    // Resolve non-spanning cells before any deficit from a spanning cell.
+    for pass in 0..2u64 {
+        let spanning = pass == 1u64
+        if spanning && !grid.has_spans { break }
+        for slot in grid.cells {
+            if fixed && slot.row_start != 0u64 { break }
+            if (slot.col_span > 1u64) != spanning { continue }
+            let cell = styles.get(slot.node)
+            let ci = slot.col_start
+            if fixed && !spanning && (grid.cols[ci].constrained || grid.cols[ci].fraction > 0.0) { continue }
+            let border = (if slot.left_zero { cell.border_left } else { 0.0 })
+                + (if slot.right_zero { cell.border_right } else { 0.0 })
+            let extra = cell.padding_left + cell.padding_right + cell.border_left + cell.border_right
+            let col = Column {}
+            if !fixed {
+                let (lo, hi) = estimate_content_min_max_width(doc, styles, fonts, slot.node, depth + 1u64, false)
+                col.minimum = crimson.core.max_f32(lo, clamp_border_width(cell, 0.0, 0.0)) - border
+                col.preferred = crimson.core.max_f32(col.minimum, clamp_border_width(cell, hi, 0.0) - border)
+            }
+            if cell.width is .Percent { v } {
+                col.fraction = crimson.core.max_f32(0.0, v / 100.0)
+            } else if !cell.width.is_auto() {
+                let specified = cell.width.resolve_px(0.0, 0.0) + (if cell.box_sizing is .BorderBox { 0.0 } else { extra })
+                col.preferred = crimson.core.max_f32(col.minimum, clamp_border_width(cell, specified, 0.0) - border)
+                col.constrained = true
+                if fixed { col.minimum = col.preferred }
+            }
+            if spanning {
+                include_span(mut grid.cols, slot, col, grid.gap_x, fixed)
+            } else {
+                let old = grid.cols[ci]
+                col.minimum = crimson.core.max_f32(old.minimum, col.minimum)
+                col.preferred = crimson.core.max_f32(old.preferred, col.preferred)
+                col.fraction = crimson.core.max_f32(old.fraction, col.fraction)
+                col.constrained = old.constrained || col.constrained
+                grid.cols[ci] = col
+            }
+        }
+    }
+    let spacing = grid.gap_x * (grid.cols.len() + 1u64).to_f32()
+    let remaining = 1.0f32
+    let non_percent = 0.0f32
+    let max_ratio = 0.0f32
+    for i in 0..grid.cols.len() {
+        let col = grid.cols[i]
+        col.fraction = crimson.core.min_f32(remaining, col.fraction)
+        remaining -= col.fraction
+        if col.fraction > 0.0 {
+            max_ratio = crimson.core.max_f32(max_ratio, col.preferred / col.fraction)
+        } else { non_percent += col.preferred }
+        grid.minimum += col.minimum
+        grid.preferred += col.preferred
+        grid.cols[i] = col
+    }
+    if remaining > 0.0 { max_ratio = crimson.core.max_f32(max_ratio, non_percent / remaining) }
+    grid.minimum += spacing
+    grid.preferred = spacing + crimson.core.max_f32(grid.preferred, max_ratio)
+    for k in doc.flat_tree_children(id) {
+        if !doc.is_valid(k) || doc.nodes[k.index()].tag != "caption" { continue }
+        let cs = styles.get(k)
+        if cs.display is .None || is_out_of_flow(cs) { continue }
+        let (lo, _) = estimate_min_max_intrinsic_width(doc, styles, fonts, k, depth + 1u64, true)
+        grid.minimum = crimson.core.max_f32(grid.minimum, lo + cs.margin_left + cs.margin_right)
+    }
+    grid.preferred = crimson.core.max_f32(grid.minimum, grid.preferred)
+    move grid
+}
+
+priv fn column_priority(col: Column) -> u64 {
+    if col.fraction > 0.0 { 0u64 } else if col.constrained { 1u64 } else { 2u64 }
+}
+
+// Interpolate from minima to percentage, specified and preferred widths,
+// in that order (CSS Tables 3 §3.9). Never scale a content minimum down.
+priv fn size_columns(mut cols: Vec<Column>, start: u64, end: u64, available: f32) {
+    let left = available
+    let needs = [0.0f32, 0.0f32, 0.0f32]
+    let weights = [0.0f32, 0.0f32, 0.0f32]
+    let counts = [0u64, 0u64, 0u64]
+    for i in start..end {
+        let col = cols[i]
+        let rank = column_priority(col)
+        counts[rank] += 1u64
+        let target = if rank == 0u64 { crimson.core.max_f32(col.minimum, available * col.fraction) } else { col.preferred }
+        cols[i].width = target
+        left -= col.minimum
+        needs[rank] += target - col.minimum
+        weights[rank] += if rank == 0u64 { col.fraction } else { target }
+    }
+    let level = 0u64
+    while level < 3u64 {
+        if left < needs[level] { break }
+        left -= needs[level]
+        level += 1u64
+    }
+    let grow = if counts[2u64] > 0u64 { 2u64 }
+        else if counts[1u64] > 0u64 { 1u64 } else { 0u64 }
+    // Round only the distributed surplus to 1/64 CSS px. Return the
+    // remainder to the last eligible column so no space is lost.
+    let recipient = if level == 3u64 { grow } else { level }
+    left = crimson.core.max_f32(0.0, left)
+    let balance = left
+    let last = end
+    for i in start..end {
+        let col = cols[i]
+        let rank = column_priority(col)
+        if rank > level { cols[i].width = col.minimum }
+        if rank != recipient { continue }
+        let share = if level < 3u64 {
+            if col.width <= col.minimum { continue }
+            cols[i].width = col.minimum
+            (col.width - col.minimum) / needs[rank]
+        } else if weights[rank] > 0.0 {
+            (if rank == 0u64 { col.fraction } else { col.width }) / weights[rank]
+        } else { 1.0 / counts[rank].to_f32() }
+        let delta = (left * share * 64.0).to_i64().to_f32() / 64.0
+        cols[i].width += delta
+        balance -= delta
+        last = i
+    }
+    if last < end { cols[last].width += balance }
 }
 
 // Top captions occupy the table wrapper width and precede all rows, even
@@ -103,290 +418,38 @@ priv fn layout_table_container(
     cy: f32
     cw: f32
     avail_h: f32
-    width_mode: TableWidthMode
+    min_w: f32
+    stretch: bool
     child_ctx: LayoutCtx
     depth: u64
 ) -> (f32, f32) {
-    let rows: Vec<crimson.core.NodeId> = []
-    collect_table_rows(doc, styles, node_id, mut rows, 0u64)
-    let rn = rows.len()
-    if rn == 0u64 {
-        let caption_h = layout_top_captions(doc, styles, fonts, mut boxes, box_id, node_id, cx, cy, cw, avail_h, child_ctx, depth)
-        return (caption_h, if caption_h > 0.0 { cw } else { 0.0 })
-    }
-
-    let cell_pad = parse_html_dim(doc.get_attr(node_id, "cellpadding") ?? "0")
-    let is_collapsed = st.border_collapse
-    let spacing: f32 = if is_collapsed {
-        0.0
-    } else if doc.get_attr(node_id, "cellspacing") is .Some(cs) {
-        parse_html_dim(cs)
-    } else {
-        st.gap
-    }
-
-    // Pass 1: Assign every <td>/<th> to 2D grid slots honoring both rowspan and colspan
-    let occ: Vec<Vec<bool>> = []
-    for _ in 0..rn {
-        let empty_row: Vec<bool> = []
-        occ.push(move empty_row)
-    }
-    let slots: Vec<TableCellSlot> = []
-    let num_cols: u64 = 0
-
-    for ri in 0..rn {
-        let cells = collect_row_cells(doc, styles, rows[ri])
-        let col_cursor: u64 = 0
-        for c_node in cells {
-            while col_cursor < occ[ri].len() && occ[ri][col_cursor] {
-                col_cursor += 1u64
-            }
-            let cspan = parse_colspan(doc, c_node)
-            let rspan = parse_rowspan(doc, c_node, rn - ri)
-            let end_col = col_cursor + cspan
-            if end_col > num_cols { num_cols = end_col }
-            for r in ri..(ri + rspan) {
-                while occ[r].len() < end_col {
-                    occ[r].push(false)
-                }
-                for c in col_cursor..end_col {
-                    occ[r][c] = true
-                }
-            }
-            slots.push(TableCellSlot {
-                node: c_node
-                row_start: ri
-                row_span: rspan
-                col_start: col_cursor
-                col_span: cspan
-            })
-            col_cursor = end_col
-        }
-    }
-
+    let grid = measure_table(doc, styles, fonts, node_id, st, 0u64)
+    let rn = grid.rows.len()
+    let sn = grid.cells.len()
+    let num_cols = grid.cols.len()
     if num_cols == 0u64 {
         let caption_h = layout_top_captions(doc, styles, fonts, mut boxes, box_id, node_id, cx, cy, cw, avail_h, child_ctx, depth)
-        return (caption_h, if caption_h > 0.0 { cw } else { 0.0 })
-    }
-    let sn = slots.len()
-
-    // Pass 2: Resolve `border-collapse: collapse` shared interior edges
-    let col_left_zero: Vec<bool> = Vec.filled<bool>(sn, false)
-    let col_right_zero: Vec<bool> = Vec.filled<bool>(sn, false)
-    let col_top_zero: Vec<bool> = Vec.filled<bool>(sn, false)
-    let col_bot_zero: Vec<bool> = Vec.filled<bool>(sn, false)
-    if is_collapsed {
-        let cell_grid: Vec<Vec<i64>> = []
-        for _ in 0..rn {
-            cell_grid.push(Vec.filled<i64>(num_cols, -1))
-        }
-        for si in 0..sn {
-            let sl = slots[si]
-            for r in sl.row_start..(sl.row_start + sl.row_span) {
-                for c in sl.col_start..(sl.col_start + sl.col_span) {
-                    cell_grid[r][c] = si.to_i64()
-                }
-            }
-        }
-        for si in 0..sn {
-            let sl = slots[si]
-            let cst = styles.get(sl.node)
-            if sl.col_start > 0u64 {
-                let left_idx = cell_grid[sl.row_start][sl.col_start - 1u64]
-                if left_idx >= 0 {
-                    let lsi = left_idx.to_u64()
-                    let lst = styles.get(slots[lsi].node)
-                    if lst.border_right > 0.0 && cst.border_left > 0.0 {
-                        if lst.border_right >= cst.border_left {
-                            col_left_zero[si] = true
-                        } else {
-                            col_right_zero[lsi] = true
-                        }
-                    }
-                }
-            }
-            if sl.row_start > 0u64 {
-                let up_idx = cell_grid[sl.row_start - 1u64][sl.col_start]
-                if up_idx >= 0 {
-                    let usi = up_idx.to_u64()
-                    let ust = styles.get(slots[usi].node)
-                    if ust.border_bottom > 0.0 && cst.border_top > 0.0 {
-                        if ust.border_bottom >= cst.border_top {
-                            col_top_zero[si] = true
-                        } else {
-                            col_bot_zero[usi] = true
-                        }
-                    }
-                }
-            }
-        }
+        return (caption_h, if stretch || caption_h > 0.0 { cw } else { min_w })
     }
 
-    // Pass 3: Automatic Table Column-Width Distribution (intrinsic min/max content widths)
-    let col_min: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let col_max: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let col_explicit: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let col_has_exp: Vec<bool> = Vec.filled<bool>(num_cols, false)
-
-    // 3a: Single-column cells
-    for si in 0..sn {
-        let sl = slots[si]
-        if sl.col_span != 1u64 { continue }
-        let ci = sl.col_start
-        let cst = styles.get(sl.node)
-        let pad_extra = crimson.core.max_f32(cell_pad, cst.padding_left)
-            + crimson.core.max_f32(cell_pad, cst.padding_right)
-            - (cst.padding_left + cst.padding_right)
-        let collapsed_horiz: f32 = (if col_left_zero[si] { cst.border_left } else { 0.0 })
-            + (if col_right_zero[si] { cst.border_right } else { 0.0 })
-
-        let exp_w: f32 = 0.0
-        if !cst.width.is_auto() {
-            exp_w = cst.width.resolve_px(cw, 0.0)
-            if !(cst.box_sizing is .BorderBox) {
-                exp_w += cst.padding_left + cst.padding_right + cst.border_left + cst.border_right + pad_extra - collapsed_horiz
-            } else {
-                exp_w = crimson.core.max_f32(0.0, exp_w - collapsed_horiz)
-            }
-        } else if doc.get_attr(sl.node, "width") is .Some(cw_attr) {
-            exp_w = parse_html_width_px(cw_attr, cw)
-        }
-        if exp_w > 0.0 {
-            col_has_exp[ci] = true
-            if exp_w > col_explicit[ci] { col_explicit[ci] = exp_w }
-        }
-
-        let (raw_min, raw_max) = estimate_min_max_intrinsic_width(doc, styles, fonts, sl.node, 0u64, false)
-        let cmin = crimson.core.max_f32(0.0, raw_min + pad_extra - collapsed_horiz)
-        let cmax = crimson.core.max_f32(cmin, raw_max + pad_extra - collapsed_horiz)
-        if cmin > col_min[ci] { col_min[ci] = cmin }
-        if cmax > col_max[ci] { col_max[ci] = cmax }
+    let available = if stretch { cw } else { crimson.core.min_f32(cw, grid.preferred) }
+    let total_table_w = crimson.core.max_f32(available, crimson.core.max_f32(grid.minimum, min_w))
+    let spacing = grid.gap_x
+    let vgap = grid.gap_y
+    let tracks = total_table_w - spacing * (num_cols + 1u64).to_f32()
+    size_columns(mut grid.cols, 0u64, num_cols, crimson.core.max_f32(0.0, tracks))
+    let col_x: Vec<f32> = []
+    let x = cx + spacing
+    for col in grid.cols {
+        col_x.push(x)
+        x += col.width + spacing
     }
 
-    // 3b: Multi-column spanning cells distribute min/max deficit across spanned columns
-    for si in 0..sn {
-        let sl = slots[si]
-        if sl.col_span <= 1u64 { continue }
-        let cst = styles.get(sl.node)
-        let pad_extra = crimson.core.max_f32(cell_pad, cst.padding_left)
-            + crimson.core.max_f32(cell_pad, cst.padding_right)
-            - (cst.padding_left + cst.padding_right)
-        let collapsed_horiz: f32 = (if col_left_zero[si] { cst.border_left } else { 0.0 })
-            + (if col_right_zero[si] { cst.border_right } else { 0.0 })
-        let (raw_min, raw_max) = estimate_min_max_intrinsic_width(doc, styles, fonts, sl.node, 0u64, false)
-        let cmin = crimson.core.max_f32(0.0, raw_min + pad_extra - collapsed_horiz)
-        let cmax = crimson.core.max_f32(cmin, raw_max + pad_extra - collapsed_horiz)
-        let span_gap = spacing * (sl.col_span - 1u64).to_f32()
-        let cur_min = span_gap
-        let cur_max = span_gap
-        let non_exp_cnt: u64 = 0
-        for ci in sl.col_start..(sl.col_start + sl.col_span) {
-            cur_min += col_min[ci]
-            cur_max += crimson.core.max_f32(col_max[ci], col_explicit[ci])
-            if !col_has_exp[ci] { non_exp_cnt += 1u64 }
-        }
-        let target_cnt = if non_exp_cnt > 0u64 { non_exp_cnt } else { sl.col_span }
-        if cmin > cur_min {
-            let add = (cmin - cur_min) / target_cnt.to_f32()
-            for ci in sl.col_start..(sl.col_start + sl.col_span) {
-                if non_exp_cnt == 0u64 || !col_has_exp[ci] {
-                    col_min[ci] += add
-                    if col_max[ci] < col_min[ci] { col_max[ci] = col_min[ci] }
-                }
-            }
-        }
-        if cmax > cur_max {
-            let add = (cmax - cur_max) / target_cnt.to_f32()
-            for ci in sl.col_start..(sl.col_start + sl.col_span) {
-                if non_exp_cnt == 0u64 || !col_has_exp[ci] {
-                    col_max[ci] += add
-                }
-            }
-        }
-    }
-
-    // 3c: Distribute available width across columns (CSS 2.1 §17.5.2.2)
-    let total_spacing = spacing * (num_cols - 1u64).to_f32()
-    let avail_cols_w = crimson.core.max_f32(1.0, cw - total_spacing)
-    let col_widths: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let col_pref: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let eff_min: Vec<f32> = Vec.filled<f32>(num_cols, 0.0)
-    let sum_min: f32 = 0.0
-    let sum_pref: f32 = 0.0
-    let sum_exp_and_other_min: f32 = 0.0
-    let auto_col_cnt: u64 = 0
-
-    for ci in 0..num_cols {
-        let base_min = if col_min[ci] > 0.0 { col_min[ci] } else { 12.0 }
-        let pref = if col_has_exp[ci] {
-            crimson.core.max_f32(base_min, col_explicit[ci])
-        } else {
-            auto_col_cnt += 1u64
-            crimson.core.max_f32(base_min, col_max[ci])
-        }
-        eff_min[ci] = base_min
-        col_pref[ci] = pref
-        sum_min += base_min
-        sum_pref += pref
-        sum_exp_and_other_min += if col_has_exp[ci] { pref } else { base_min }
-    }
-
-    // Honor explicit column widths as floors whenever explicit + auto minimums fit
-    if sum_exp_and_other_min <= avail_cols_w + 0.5 {
-        sum_min = 0.0
-        for ci in 0..num_cols {
-            if col_has_exp[ci] { eff_min[ci] = col_pref[ci] }
-            sum_min += eff_min[ci]
-        }
-    }
-
-    if sum_pref <= avail_cols_w + 0.5 {
-        for ci in 0..num_cols { col_widths[ci] = col_pref[ci] }
-        if width_mode is .Explicit && avail_cols_w - sum_pref > 0.5 {
-            let extra = avail_cols_w - sum_pref
-            if auto_col_cnt > 0u64 {
-                let sum_auto_pref: f32 = 0.0
-                for ci in 0..num_cols {
-                    if !col_has_exp[ci] { sum_auto_pref += col_pref[ci] }
-                }
-                for ci in 0..num_cols {
-                    if !col_has_exp[ci] {
-                        let share = if sum_auto_pref > 0.01 { col_pref[ci] / sum_auto_pref } else { 1.0 / auto_col_cnt.to_f32() }
-                        col_widths[ci] += extra * share
-                    }
-                }
-            } else if sum_pref > 0.01 {
-                for ci in 0..num_cols {
-                    col_widths[ci] += extra * (col_pref[ci] / sum_pref)
-                }
-            }
-        }
-    } else if sum_min <= avail_cols_w + 0.5 {
-        // Interpolate between eff_min and col_pref so compact columns stay compact and wide text columns expand
-        let rem = crimson.core.max_f32(0.0, avail_cols_w - sum_min)
-        let total_flex = crimson.core.max_f32(0.0, sum_pref - sum_min)
-        for ci in 0..num_cols {
-            let flex = crimson.core.max_f32(0.0, col_pref[ci] - eff_min[ci])
-            col_widths[ci] = eff_min[ci] + (if total_flex > 0.01 { rem * (flex / total_flex) } else { 0.0 })
-        }
-    } else {
-        let scale = if sum_min > 0.01 { avail_cols_w / sum_min } else { 1.0 }
-        for ci in 0..num_cols {
-            col_widths[ci] = crimson.core.max_f32(12.0, eff_min[ci] * scale)
-        }
-    }
-
-    let col_x: Vec<f32> = Vec.filled<f32>(num_cols, cx)
-    for ci in 1..num_cols {
-        col_x[ci] = col_x[ci - 1u64] + col_widths[ci - 1u64] + spacing
-    }
-    let total_table_w = (col_x[num_cols - 1u64] + col_widths[num_cols - 1u64]) - cx
-
-    // Pass 4: Allocate <tr> boxes and lay out all cells, computing row heights with rowspan support
+    // Allocate <tr> boxes and lay out all cells, computing row heights with rowspan support
     let row_boxes: Vec<crimson.core.BoxId> = []
     let row_h: Vec<f32> = Vec.filled<f32>(rn, 0.0)
     for ri in 0..rn {
-        let r_node = rows[ri]
+        let r_node = grid.rows[ri]
         let rst = styles.get(r_node)
         let rb = alloc_box(mut boxes, styles, r_node, doc.nodes[r_node.index()].tag, rst)
         row_boxes.push(rb)
@@ -398,18 +461,17 @@ priv fn layout_table_container(
 
     let slot_boxes: Vec<crimson.core.BoxId> = Vec.filled<crimson.core.BoxId>(sn, crimson.core.BoxId.none())
     for si in 0..sn {
-        let sl = slots[si]
+        let sl = grid.cells[si]
         let cell_x = col_x[sl.col_start]
         let end_col = sl.col_start + sl.col_span - 1u64
-        let cell_w = (col_x[end_col] + col_widths[end_col]) - cell_x
+        let cell_w = (col_x[end_col] + grid.cols[end_col].width) - cell_x
         let cell_ov = LayoutOverrides {
             has_forced_bw: true
             forced_bw: cell_w
-            min_cell_pad: cell_pad
-            collapse_border_top: col_top_zero[si]
-            collapse_border_left: col_left_zero[si]
-            collapse_border_right: col_right_zero[si]
-            collapse_border_bottom: col_bot_zero[si]
+            collapse_border_top: sl.top_zero
+            collapse_border_left: sl.left_zero
+            collapse_border_right: sl.right_zero
+            collapse_border_bottom: sl.bottom_zero
         }
         let cell_floats: Vec<FloatRect> = []
         let cell_avail_h = if sl.row_span == 1u64 && row_h[sl.row_start] > 0.0 { row_h[sl.row_start] } else { avail_h }
@@ -428,13 +490,13 @@ priv fn layout_table_container(
     for si in 0..sn {
         let cb = slot_boxes[si]
         if cb.is_none() { continue }
-        let sl = slots[si]
+        let sl = grid.cells[si]
         if sl.row_span <= 1u64 { continue }
         let ch = boxes[cb.index()].border_rect.h
         let span_h: f32 = 0.0
         for r in sl.row_start..(sl.row_start + sl.row_span) {
             span_h += row_h[r]
-            if r + 1u64 < sl.row_start + sl.row_span { span_h += spacing }
+            if r + 1u64 < sl.row_start + sl.row_span { span_h += vgap }
         }
         if ch > span_h {
             let add_each = (ch - span_h) / sl.row_span.to_f32()
@@ -446,16 +508,16 @@ priv fn layout_table_container(
 
     // Compute final row Y positions
     let caption_h = layout_top_captions(doc, styles, fonts, mut boxes, box_id, node_id, cx, cy, total_table_w, avail_h, child_ctx, depth)
-    let row_y: Vec<f32> = Vec.filled<f32>(rn, cy + caption_h)
+    let row_y: Vec<f32> = Vec.filled<f32>(rn, cy + caption_h + vgap)
     for ri in 1..rn {
-        row_y[ri] = row_y[ri - 1u64] + row_h[ri - 1u64] + spacing
+        row_y[ri] = row_y[ri - 1u64] + row_h[ri - 1u64] + vgap
     }
 
     // Shift every cell to its final row Y and stretch to full spanned height
     for si in 0..sn {
         let cb = slot_boxes[si]
         if cb.is_none() { continue }
-        let sl = slots[si]
+        let sl = grid.cells[si]
         let target_y = row_y[sl.row_start]
         let dy = target_y - boxes[cb.index()].margin_rect.y
         if dy > 0.01 || dy < -0.01 {
@@ -466,6 +528,12 @@ priv fn layout_table_container(
         let bh = boxes[cb.index()].border_rect.h
         if bh < span_h {
             let delta = span_h - bh
+            let shift = match boxes[cb.index()].style.vertical_align {
+                .Middle => delta * 0.5
+                .Bottom => delta
+                _ => 0.0
+            }
+            if shift > 0.0 { shift_contents(mut boxes, cb.index(), 0.0, shift) }
             boxes[cb.index()].content_rect.h += delta
             boxes[cb.index()].padding_rect.h += delta
             boxes[cb.index()].border_rect.h += delta
@@ -474,10 +542,10 @@ priv fn layout_table_container(
     }
 
     for ri in 0..rn {
-        set_box_rects(mut boxes, row_boxes[ri], cx, row_y[ri], total_table_w, row_h[ri])
+        set_box_rects(mut boxes, row_boxes[ri], cx + spacing, row_y[ri], total_table_w - 2.0 * spacing, row_h[ri])
         boxes[box_id.index()].children.push(row_boxes[ri])
     }
 
-    let total_table_h = (row_y[rn - 1u64] + row_h[rn - 1u64]) - cy
+    let total_table_h = (row_y[rn - 1u64] + row_h[rn - 1u64]) - cy + vgap
     (total_table_h, total_table_w)
 }
