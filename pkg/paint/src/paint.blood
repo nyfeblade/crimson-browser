@@ -34,6 +34,7 @@ pub enum DisplayCommand {
     }
     DrawText {
         text: str
+        shaped: crimson.shaper.ShapedRun = crimson.shaper.ShapedRun {}
         x: f32
         y: f32
         w: f32
@@ -1940,10 +1941,11 @@ priv fn resolve_color_glyph(
     spec: crimson.core.FontSpec
     phys_size: f32
     fg_color: crimson.core.Color
+    resolved_gid: u16
 ) -> Option<crimson.font.ColorGlyphBitmap> {
-    let .Some(f) = fonts.face_for_glyph(spec, cp) else { return .None }
+    let .Some(f) = fonts.raster_face(spec, cp, resolved_gid) else { return .None }
     if !face_has_colr_tables(f) { return .None }
-    let gid = f.glyph_id(cp)
+    let gid = if resolved_gid != 0u16 { resolved_gid } else { f.glyph_id(cp) }
     if gid == 0u16 || !f.has_color_glyph(gid) { return .None }
     f.rasterize_color_glyph(gid, phys_size, fg_color)
 }
@@ -2013,6 +2015,7 @@ priv fn blit_color_glyph(
 priv fn draw_ttf_text_run(
     mut fb: Framebuffer
     text: str
+    shaped: crimson.shaper.ShapedRun
     x: f32
     y: f32
     w: f32
@@ -2046,7 +2049,6 @@ priv fn draw_ttf_text_run(
     let baseline = (y * scale).to_f64() + (offset * scale).to_f64()
     let baseline_px = std.f64.floor(baseline + 0.5).to_i64()
     let baseline_y = baseline.to_f32()
-    let cur_x = x * scale
     let stride = fb.width.to_u64() * 4u64
 
     let c0 = if fb.bgra_order { color.b } else { color.r }
@@ -2060,21 +2062,38 @@ priv fn draw_ttf_text_run(
     let eff_x0_f = eff_x0.to_f32()
     let eff_x1_f = eff_x1.to_f32()
 
-    let prev_cp: u32 = 0u32
-    for cp in text.chars() {
-        let cp_val: u32 = cp + 0u32
-        if prev_cp != 0u32 {
-            cur_x += (fonts.kern_advance_px(prev_cp, cp_val, font) + font.letter_spacing) * scale
+    // Layout supplies all positions. Stream raw, manually built display
+    // commands one scalar at a time so a warm repaint never allocates.
+    let raw = shaped.glyphs.is_empty()
+    let cursor = 0u64
+    let prev = 0u32
+    let pen: f32 = 0.0
+    let limit = if raw { text.len() } else { shaped.glyphs.len() }
+    while cursor < limit {
+        let glyph = if raw {
+            let c = for ch in text[cursor..].chars() { break ch + 0u32 } else { 0u32 }
+            let kern = if prev == 0u32 { 0.0f32 } else { fonts.kern_advance_px(prev, c, font) }
+            let advance = fonts.glyph_advance_px(c, font) + font.letter_spacing + kern
+            let g = crimson.shaper.ShapedGlyph { codepoint: c, x_offset: pen + kern, x_advance: advance, cluster_byte: cursor }
+            pen += advance
+            cursor += std.text.scalar_len(text.byte(cursor))
+            prev = c
+            g
+        } else {
+            cursor += 1u64
+            shaped.glyphs[cursor - 1u64]
         }
-        prev_cp = cp_val
-        let adv = fonts.glyph_advance_px(cp, font) * scale
-        if cur_x - phys_size >= eff_x1_f {
-            break
+        let cp = glyph.codepoint
+        let cur_x = (x + glyph.x_offset) * scale
+        let adv = glyph.x_advance * scale
+        if cur_x - phys_size >= eff_x1_f { continue }
+        let glyph_y = if glyph.y_offset == 0.0 { baseline_px } else {
+            std.f64.floor(baseline - (glyph.y_offset * scale).to_f64() + 0.5).to_i64()
         }
         if cp > 32u32 && cur_x + adv + phys_size > eff_x0_f {
             let drew_color = if has_colr {
-                if resolve_color_glyph(fonts, cp_val, font, phys_size, color) is .Some(cbmp) {
-                    blit_color_glyph(mut fb, cbmp, cur_x, baseline_px, eff_x0, eff_y0, eff_x1, eff_y1, rc)
+                if resolve_color_glyph(fonts, cp, font, phys_size, color, glyph.glyph_id) is .Some(cbmp) {
+                    blit_color_glyph(mut fb, cbmp, cur_x, glyph_y, eff_x0, eff_y0, eff_x1, eff_y1, rc)
                     true
                 } else {
                     false
@@ -2084,12 +2103,12 @@ priv fn draw_ttf_text_run(
             }
             if !drew_color {
                 let (origin_x, phase) = crimson.font.glyph_origin(cur_x)
-                if fonts.get_or_rasterize(cp, font, phys_size, phase) is .Some(cache_idx) {
+                if fonts.get_or_rasterize(cp, font, phys_size, phase, glyph.glyph_id) is .Some(cache_idx) {
                     let gw = fonts.cache_vals[cache_idx].w.to_i64()
                     let gh = fonts.cache_vals[cache_idx].h.to_i64()
                     if gw > 0 && gh > 0 {
                         let gx0 = origin_x + fonts.cache_vals[cache_idx].offset_x.to_i64()
-                        let gy0 = baseline_px + fonts.cache_vals[cache_idx].offset_y.to_i64()
+                        let gy0 = glyph_y + fonts.cache_vals[cache_idx].offset_y.to_i64()
 
                         // Pre-clip glyph rect once per glyph so the inner pixel loop has ZERO bounds checks
                         let dy_start = if gy0 < eff_y0 { eff_y0 - gy0 } else { 0 }
@@ -2165,7 +2184,6 @@ priv fn draw_ttf_text_run(
                 }
             }
         }
-        cur_x += adv
     }
 
     let thick = crimson.core.max_f32(1.0 * scale, phys_size * 0.065)
@@ -2180,6 +2198,8 @@ priv fn draw_ttf_text_run(
 priv fn draw_text_run(
     mut fb: Framebuffer
     text: str
+    shaped: crimson.shaper.ShapedRun
+    scale: f32
     x: f32
     y: f32
     w: f32
@@ -2197,11 +2217,22 @@ priv fn draw_text_run(
     let glyph_h = size * 0.82
     let top = y.to_f64() + ((h - glyph_h) * 0.45).to_f64()
     let top_y = top.to_f32()
-    let py0 = std.f64.floor(top).to_i64()
     let cur_x = x
-
-    for cp in text.chars() {
-        let adv = crimson.core.glyph_advance_px(cp, font)
+    let raw = shaped.glyphs.is_empty()
+    let limit = if raw { text.len() } else { shaped.glyphs.len() }
+    let i = 0u64
+    while i < limit {
+        let (cp, adv, dy_px) = if raw {
+            let c = for ch in text[i..].chars() { break ch + 0u32 } else { 0u32 }
+            i += std.text.scalar_len(text.byte(i))
+            (c, crimson.core.glyph_advance_px(c, font), 0.0f32)
+        } else {
+            let glyph = shaped.glyphs[i]
+            i += 1u64
+            cur_x = x + glyph.x_offset * scale
+            (glyph.codepoint, glyph.x_advance * scale - font.letter_spacing, glyph.y_offset * scale)
+        }
+        let py0 = std.f64.floor(top - dy_px.to_f64()).to_i64()
         if cur_x - size >= clip.x + clip.w {
             break
         }
@@ -2255,7 +2286,7 @@ priv fn draw_text_run(
                 dy += 1
             }
         }
-        cur_x += adv + font.letter_spacing
+        if raw { cur_x += adv + font.letter_spacing }
     }
 
     if underline {
@@ -2450,6 +2481,7 @@ priv fn emit_text_runs(b: crimson.layout.LayoutBox, eff_scroll: f32, eff_op: f32
         }
         cmds.push(.DrawText {
             text: run.text.clone()
+            shaped: run.shaped.snapshot()
             x: run.x
             y: run.y - eff_scroll
             w: run.w
@@ -2795,7 +2827,7 @@ priv fn rasterize_commands_range(
                     }
                 }
             }
-            .DrawText { text, x, y, w, h, color, font, underline, strike } => {
+            .DrawText { text, shaped, x, y, w, h, color, font, underline, strike } => {
                 let phys_size = (if font.size_px < 4.0 { 4.0 } else { font.size_px }) * s
                 let px = x * s - off_x
                 let py = y * s - off_y
@@ -2806,7 +2838,7 @@ priv fn rasterize_commands_range(
                 let culled_h = tx0 >= cur_clip.x + cur_clip.w || (w > 0.0 && px + w * s + phys_size <= cur_clip.x)
                 if !culled_v && !culled_h && cur_clip.w > 0.0 && cur_clip.h > 0.0 {
                     if use_ttf {
-                        draw_ttf_text_run(mut fb, text, x - log_off_x, y - log_off_y, w, h, s, color, font, underline, strike, cur_clip, rclip, mut fonts)
+                        draw_ttf_text_run(mut fb, text, shaped, x - log_off_x, y - log_off_y, w, h, s, color, font, underline, strike, cur_clip, rclip, mut fonts)
                     } else {
                         let scaled_font = crimson.core.FontSpec {
                             size_px: font.size_px * s
@@ -2817,7 +2849,7 @@ priv fn rasterize_commands_range(
                             serif: font.serif
                             generic_family: font.generic_family
                         }
-                        draw_text_run(mut fb, text, px, py, w * s, h * s, color, scaled_font, underline, strike, cur_clip, rclip)
+                        draw_text_run(mut fb, text, shaped, s, px, py, w * s, h * s, color, scaled_font, underline, strike, cur_clip, rclip)
                     }
                 }
             }

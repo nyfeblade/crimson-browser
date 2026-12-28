@@ -14,12 +14,13 @@ pub struct ShapedGlyph {
     pub x_advance: f32
     pub cluster_byte: u64
     pub glyph_id: u16 = 0u16
+    pub y_offset: f32 = 0.0
 }
 
 pub struct ShapedRun {
-    pub direction: TextDirection
-    pub glyphs: Vec<ShapedGlyph>
-    pub total_advance: f32
+    pub direction: TextDirection = .Ltr
+    pub glyphs: Vec<ShapedGlyph> = []
+    pub total_advance: f32 = 0.0
 }
 
 /// Look up OpenType `GPOS` Format 1 / Format 2 horizontal pair kerning in CSS pixels.
@@ -483,15 +484,15 @@ priv fn shape_script_slice_with_face(
                 raw_gids.push(face.glyph_id(slice_cps[k]))
                 per_feats.push(arabic_form_feature_tag(forms[k]))
             }
-            let global_feats: Vec<u32> = [crimson.font.OT_TAG_RLIG, crimson.font.OT_TAG_LIGA, crimson.font.OT_TAG_CLIG]
-            let shaped_gids = crimson.font.apply_gsub_lookups_per_glyph(
+            let global_feats: Vec<u32> = [crimson.font.OT_TAG_CCMP, crimson.font.OT_TAG_RLIG, crimson.font.OT_TAG_LIGA, crimson.font.OT_TAG_CLIG]
+            let (shaped_gids, sources) = crimson.font.substitute_glyphs(
                 gt,
                 raw_gids.view_of(),
                 per_feats.view_of(),
                 global_feats.view_of()
             )
             for k in 0..shaped_gids.len() {
-                let ci = if k < run_len { k } else { run_len - 1u64 }
+                let ci = sources[k]
                 work_cps.push(slice_cps[ci])
                 work_gids.push(shaped_gids[k])
                 work_bytes.push(slice_bytes[ci])
@@ -516,18 +517,20 @@ priv fn shape_script_slice_with_face(
         for rc in reordered {
             raw_gids.push(face.glyph_id(rc.codepoint))
         }
-        let final_gids = if gsub_opt is .Some(gt) && !gt.features.is_empty() {
-            let feats: Vec<u32> = [crimson.font.OT_TAG_RLIG, crimson.font.OT_TAG_LIGA, crimson.font.OT_TAG_CLIG]
-            crimson.font.apply_gsub_lookups(gt, raw_gids.view_of(), feats.view_of())
+        if gsub_opt is .Some(gt) && !gt.features.is_empty() {
+            let feats: Vec<u32> = [crimson.font.OT_TAG_CCMP, crimson.font.OT_TAG_RLIG, crimson.font.OT_TAG_LIGA, crimson.font.OT_TAG_CLIG]
+            let (ids, sources) = crimson.font.substitute_glyphs(gt, raw_gids.view_of(), [], feats.view_of())
+            for i in sources {
+                work_cps.push(reordered[i].codepoint)
+                work_bytes.push(slice_bytes[reordered[i].source_index])
+            }
+            work_gids = move ids
         } else {
-            move raw_gids
-        }
-        let rn = reordered.len()
-        for k in 0..final_gids.len() {
-            let ri = if k < rn { k } else { rn - 1u64 }
-            work_cps.push(reordered[ri].codepoint)
-            work_gids.push(final_gids[k])
-            work_bytes.push(slice_bytes[reordered[ri].source_index])
+            for item in reordered {
+                work_cps.push(item.codepoint)
+                work_bytes.push(slice_bytes[item.source_index])
+            }
+            work_gids = move raw_gids
         }
     } else {
         // Latin / Hebrew / CJK / Emoji / Common
@@ -535,10 +538,10 @@ priv fn shape_script_slice_with_face(
         for c in slice_cps { raw_gids.push(face.glyph_id(c)) }
         let applied_ot = false
         if gsub_opt is .Some(gt) && !gt.features.is_empty() {
-            let feats: Vec<u32> = [crimson.font.OT_TAG_LIGA, crimson.font.OT_TAG_CLIG]
-            let out_gids = crimson.font.apply_gsub_lookups(gt, raw_gids.view_of(), feats.view_of())
+            let feats: Vec<u32> = [crimson.font.OT_TAG_CCMP, crimson.font.OT_TAG_LIGA, crimson.font.OT_TAG_CLIG]
+            let (out_gids, sources) = crimson.font.substitute_glyphs(gt, raw_gids.view_of(), [], feats.view_of())
             for k in 0..out_gids.len() {
-                let ci = if k < run_len { k } else { run_len - 1u64 }
+                let ci = sources[k]
                 work_cps.push(slice_cps[ci])
                 work_gids.push(out_gids[k])
                 work_bytes.push(slice_bytes[ci])
@@ -584,12 +587,15 @@ priv fn shape_script_slice_with_face(
     for g in work_gids {
         pos_glyphs.push(crimson.font.PositionedGlyph { glyph_id: g })
     }
+    let legacy_kern = face.kern_num_pairs > 0u64
     if gpos_opt is .Some(gp) {
+        if gp.has_feature(crimson.font.OT_TAG_KERN) { legacy_kern = false }
         crimson.font.apply_gpos_lookups(gp, mut pos_glyphs)
     }
 
     let scale = face.scale_for_px(spec.size_px)
     let staged: Vec<StagedGlyph> = Vec.with_capacity<StagedGlyph>(gn)
+    let carry: f32 = 0.0
     for k in 0..gn {
         let gid = work_gids[k]
         let cp = work_cps[k]
@@ -599,13 +605,19 @@ priv fn shape_script_slice_with_face(
         } else {
             fonts.glyph_advance_px(cp, spec)
         }
-        // Fallback TrueType `kern` when GPOS is absent
-        let kern_delta: f32 = if gpos_opt.is_none() && face.kern_num_pairs > 0u64 && k + 1u64 < gn && gid != 0u16 && work_gids[k + 1u64] != 0u16 {
-            face.kern_units(gid, work_gids[k + 1u64]).to_f32() * scale
-        } else {
-            0.0
+        // Fonts can carry GPOS mark anchors and a separate kern table.
+        // Split legacy pair spacing across the advances on either side
+        // of a caret. The right share also moves the second glyph.
+        let offset = carry
+        carry = 0.0
+        let adjust: f32 = 0.0
+        if legacy_kern && k + 1u64 < gn && gid != 0u16 && work_gids[k + 1u64] != 0u16 {
+            let pair = face.kern_units(gid, work_gids[k + 1u64], false).to_f32()
+            let before = std.f64.floor(pair.to_f64() * 0.5).to_f32()
+            adjust = before * scale
+            carry = (pair - before) * scale
         }
-        let x_adv = base_adv + pg.x_advance_delta.to_f32() * scale + kern_delta
+        let x_adv = base_adv + pg.x_advance_delta.to_f32() * scale + adjust + offset
         let y_adv = pg.y_advance_delta.to_f32() * scale
         staged.push(StagedGlyph {
             cp
@@ -613,7 +625,7 @@ priv fn shape_script_slice_with_face(
             cluster_byte: work_bytes[k]
             x_adv_px: x_adv
             y_adv_px: y_adv
-            rel_x_px: pg.x_offset.to_f32() * scale
+            rel_x_px: pg.x_offset.to_f32() * scale + offset
             rel_y_px: pg.y_offset.to_f32() * scale
             attached_base: pg.attached_base_index
         })

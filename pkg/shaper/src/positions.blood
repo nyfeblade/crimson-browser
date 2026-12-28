@@ -1,0 +1,168 @@
+namespace crimson.shaper
+
+/// Display lists outlive the layout that produced them. Copy the resolved
+/// positions in one operation, without font lookups or re-running shaping.
+pub fn ShapedRun.snapshot(run: ShapedRun) -> ShapedRun {
+    let glyphs: Vec<ShapedGlyph> = []
+    glyphs.append_copy(run.glyphs)
+    ShapedRun { direction: run.direction, glyphs: move glyphs, total_advance: run.total_advance }
+}
+
+pub fn ShapedRun.same_positions(run: ShapedRun, other: ShapedRun) -> bool {
+    if run.direction != other.direction || run.total_advance != other.total_advance ||
+        run.glyphs.len() != other.glyphs.len() { return false }
+    for i in 0..run.glyphs.len() {
+        if run.glyphs[i] != other.glyphs[i] { return false }
+    }
+    true
+}
+
+/// Convert a visual x coordinate to a logical UTF-8 boundary and visual caret.
+/// Expansions share a source cluster. A ligature can contain several graphemes.
+pub fn ShapedRun.caret(run: ShapedRun, text: str, x: f32) -> (u64, f32) {
+    let rtl = run.direction is .Rtl
+    let edge = if rtl { text.len() } else { 0u64 }
+    let pen: f32 = 0.0
+    let i: u64 = 0u64
+    while i < run.glyphs.len() {
+        let start = run.glyphs[i].cluster_byte
+        let next = pen
+        while i < run.glyphs.len() && run.glyphs[i].cluster_byte == start {
+            next += run.glyphs[i].x_advance
+            i += 1u64
+        }
+        let limit = if rtl { start } else if i < run.glyphs.len() { run.glyphs[i].cluster_byte } else { text.len() }
+        if x <= next && next > pen {
+            let lo = if rtl { limit } else { edge }
+            let hi = if rtl { edge } else { limit }
+            if hi > lo && hi <= text.len() && text.is_char_boundary(lo) && text.is_char_boundary(hi) {
+                let count = std.text.grapheme_count(text[lo..hi])
+                if count > 1u64 {
+                    let step = (next - pen) / count.to_f32()
+                    let at = lo
+                    for k in 0u64..count {
+                        let stop = if rtl { next - k.to_f32() * step } else { pen + k.to_f32() * step }
+                        if (!rtl && x < stop + 0.5 * step) || (rtl && x > stop - 0.5 * step) { return (at, stop) }
+                        at = std.text.next_grapheme(text, at)
+                    }
+                    return (hi, if rtl { pen } else { next })
+                }
+            }
+            if x < (pen + next) * 0.5 { return (edge, pen) }
+            return (limit, next)
+        }
+        pen = next
+        edge = limit
+    }
+    (edge, run.total_advance)
+}
+
+/// Fast visual run for ordinary text. Keep glyph zero for a character that
+/// uses the fallback chain, so it cannot index the primary face by mistake.
+pub fn position_text(text: str, fonts: crimson.font.FontSet, spec: crimson.core.FontSpec) -> ShapedRun {
+    let glyphs = Vec.with_capacity<ShapedGlyph>(text.len())
+    let pen: f32 = 0.0
+    let at = 0u64
+    let cluster = 0u64
+    let boundary = 0u64
+    let ascii = text.is_ascii()
+    if fonts.primary(spec) is .Some(face) {
+        let cur = face.cursor(spec)
+        for cp in text.chars() {
+            if !ascii && at >= boundary {
+                cluster = at
+                boundary = std.text.next_grapheme(text, at)
+            }
+            let (gid, kern, width) = cur.step(face, fonts, cp, spec)
+            let advance = width + spec.letter_spacing + kern
+            glyphs.push(ShapedGlyph {
+                codepoint: cp + 0u32, glyph_id: gid, x_offset: pen + kern, x_advance: advance
+                cluster_byte: if ascii { at } else { cluster }
+            })
+            pen += advance
+            at += if ascii { 1u64 } else { std.text.scalar_len(text.byte(at)) }
+        }
+    } else {
+        for cp in text.chars() {
+            if at >= boundary {
+                cluster = at
+                boundary = std.text.next_grapheme(text, at)
+            }
+            let advance = fonts.glyph_advance_px(cp, spec) + spec.letter_spacing
+            glyphs.push(ShapedGlyph {
+                codepoint: cp + 0u32, x_offset: pen, x_advance: advance, cluster_byte: cluster
+            })
+            pen += advance
+            at += std.text.scalar_len(text.byte(at))
+        }
+    }
+    ShapedRun { direction: .Ltr, glyphs: move glyphs, total_advance: crimson.core.max_f32(0.0, pen) }
+}
+
+/// Resolve one directional span after line breaking. The caller has already
+/// resolved BiDi levels. Feed logical grapheme offsets into substitution so
+/// marking, reordering and ligatures preserve the original selection stops.
+pub fn position_span(text: str, fonts: crimson.font.FontSet, spec: crimson.core.FontSpec, dir: TextDirection) -> Option<ShapedRun> {
+    let .Some(face) = fonts.primary(spec) else { return .None }
+    if text.is_empty() || (dir is .Ltr && text.is_ascii()) { return .None }
+    let needs = dir is .Rtl
+    let cps: Vec<u32> = []
+    let clusters: Vec<u64> = []
+    let at = 0u64
+    let boundary = 0u64
+    let start = 0u64
+    for cp in text.chars() {
+        if at >= boundary {
+            start = at
+            boundary = std.text.next_grapheme(text, at)
+        } else {
+            needs = true
+        }
+        if is_devanagari_codepoint(cp) || is_arabic_codepoint(cp) { needs = true }
+        if face.glyph_id(cp) == 0u16 { return .None }
+        cps.push(cp + 0u32)
+        clusters.push(start)
+        at += std.text.scalar_len(text.byte(at))
+    }
+    if !needs { return .None }
+    clusters.push(text.len())
+    if face.shaping is .Some(tables) {
+        return position_slices(face, fonts, spec, dir, cps.view_of(), clusters.view_of(), tables.substitutions, tables.positioning)
+    }
+    position_slices(face, fonts, spec, dir, cps.view_of(), clusters.view_of(), face.parse_gsub(), face.parse_gpos())
+}
+
+priv fn position_slices(
+    face: crimson.font.FontFace, fonts: crimson.font.FontSet, spec: crimson.core.FontSpec,
+    dir: TextDirection, cps: [u32], clusters: [u64],
+    gsub: Option<crimson.font.GsubTable>, gpos: Option<crimson.font.GposTable>
+) -> Option<ShapedRun> {
+    let slices = split_script_runs(cps, 0u64, cps.len())
+    let rtl = dir is .Rtl
+    let glyphs = Vec.with_capacity<ShapedGlyph>(cps.len())
+    let pen: f32 = 0.0
+    for i in 0..slices.len() {
+        let si = if rtl { slices.len() - 1u64 - i } else { i }
+        let part = shape_script_slice_with_face(
+            face, fonts, spec, cps, clusters, slices[si], dir,
+            if rtl { 1u8 } else { 0u8 }, gsub, gpos, .None, .None
+        )
+        let origin = pen
+        let tracking: f32 = 0.0
+        for k in 0..part.glyphs.len() {
+            let g = part.glyphs[k]
+            if g.glyph_id == 0u16 || g.glyph_id >= face.num_glyphs { return .None }
+            let last = k + 1u64 == part.glyphs.len() || part.glyphs[k + 1u64].cluster_byte != g.cluster_byte
+            let spacing = if last { spec.letter_spacing } else { 0.0 }
+            glyphs.push(ShapedGlyph {
+                codepoint: g.codepoint, glyph_id: g.glyph_id, cluster_byte: g.cluster_byte,
+                x_offset: origin + g.x_offset + tracking, y_offset: g.y_offset,
+                x_advance: g.x_advance + spacing
+            })
+            tracking += spacing
+        }
+        pen += part.total_advance + tracking
+    }
+    if glyphs.is_empty() { return .None }
+    .Some(ShapedRun { direction: dir, glyphs: move glyphs, total_advance: crimson.core.max_f32(0.0, pen) })
+}
