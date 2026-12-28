@@ -1,0 +1,162 @@
+/// Host inputs are borrowed for one synchronous turn, including microtasks.
+/// The VM retains only owned measurements after the host resumes.
+namespace crimson.js
+
+pub enum PageTurn {
+    Evaluate { code: view str }
+    Module { sources: view Vec<ModuleSource>, entry: view str }
+    Timers { now: u64 }
+    Dispatch { target: view str, event: view str }
+    ScriptResult { key: view str, success: bool }
+    Message { worker: u64, source: u64, origin: view str, payload: view str, failed: bool }
+    Response { id: u64, status: u16, body: view str, ok: bool, url: view str, headers: view Vec<FetchHeader> }
+    Rejected { id: u64, reason: view str }
+}
+
+@derive(Copy)
+pub struct PageLayout {
+    pub doc: view crimson.dom.Document
+    pub fonts: view crimson.font.FontSet
+    pub styles: Option<view crimson.css.StyleTable> = .None
+    pub tree: Option<view crimson.layout.LayoutTree> = .None
+    pub replay: fn(mut crimson.dom.Document, mut Map<str, crimson.core.NodeId>, DomMutation) -> crimson.core.NodeId
+}
+
+priv service ScriptLayout {
+    fn refresh(mut vm: Vm, measure: bool)
+}
+
+// A pure, synchronous input to operations which can re-enter script. Blood
+// keeps views in the turn frame, outside the storable JS heap and sessions.
+pub layer ScriptLayout.Current(move inputs: Option<PageLayout>): ScriptLayout {
+    fn refresh(mut vm: Vm, measure: bool) {
+        if inputs is .Some(host) {
+            read_page_layout(mut vm, host, measure)
+        } else {
+            read_portable_layout(mut vm, measure)
+        }
+    }
+}
+
+priv fn execute_turn(mut sess: JsSession, turn: PageTurn) -> EvalResult needs { ScriptLayout } {
+    match turn {
+        .Evaluate { code } => eval_turn(mut sess, code)
+        .Module { sources, entry } => eval_module_graph_turn(mut sess, sources, entry)
+        .Timers { now } => tick_timers_turn(mut sess, now)
+        .Dispatch { target, event } => dispatch_event_turn(mut sess, target.to_owned(), event.to_owned())
+        .ScriptResult { key, success } => dispatch_script_result_turn(mut sess, key.to_owned(), success)
+        .Message { worker, source, origin, payload, failed } => deliver_realm_event_turn(mut sess, worker, source, origin.to_owned(), payload.to_owned(), failed)
+        .Response { id, status, body, ok, url, headers } => resolve_fetch_response_turn(mut sess, id, status, body.to_owned(), ok, url.to_owned(), headers)
+        .Rejected { id, reason } => reject_fetch_turn(mut sess, id, reason.to_owned())
+    }
+}
+
+pub fn JsSession.run_page_turn(mut sess: JsSession, layout: PageLayout, turn: PageTurn) -> EvalResult {
+    let inputs: Option<PageLayout> = .Some(layout)
+    provide { ScriptLayout.Current(move inputs) } {
+        execute_turn(mut sess, turn)
+    }
+}
+
+pub fn JsSession.notify_page_layout(mut sess: JsSession, layout: PageLayout, samples: Vec<LayoutSample>) -> Option<EvalResult> {
+    let inputs: Option<PageLayout> = .Some(layout)
+    provide { ScriptLayout.Current(move inputs) } { deliver_layout_observers_turn(mut sess, samples) }
+}
+
+priv fn read_portable_layout(mut vm: Vm, measure: bool) {
+    if vm.style_surface.cached_doc.is_none() || vm.style_surface.cached_mutations != vm.mutations.len() {
+        rebuild_computed_cache(mut vm)
+    }
+    if !measure { return }
+    let .Some(styles) = vm.style_surface.cached_styles else { return }
+    let .Some(doc) = vm.style_surface.cached_doc else { return }
+    vm.steps += 128u64 + doc.nodes.len() * 16u64
+    let tree = crimson.layout.layout_document(doc, styles, vm.style_surface.width, vm.style_surface.height)
+    vm.style_surface.geometry.view = .Some(tree.view_geometry(doc, styles, vm.style_surface.geometry.viewport))
+    vm.style_surface.cached_doc = .None
+    vm.style_surface.geometry.committed = false
+    vm.style_surface.geometry.mutations = vm.mutations.len()
+    vm.style_surface.geometry.flushes += 1u64
+}
+
+priv fn read_page_layout(mut vm: Vm, host: PageLayout, measure: bool) {
+    // An unchanged page already has a final box tree. Index it lazily, even
+    // when the first read occurs in a timer or an input callback.
+    let count = vm.mutations.len()
+    let viewport = vm.style_surface.geometry.viewport
+    if measure && count == 0u64 && !vm.style_surface.changed {
+        if host.tree is .Some(tree) && host.styles is .Some(styles) {
+            vm.style_surface.geometry.view = .Some(tree.view_geometry(host.doc, styles, viewport))
+            vm.style_surface.geometry.mutations = 0u64
+            vm.style_surface.geometry.committed = true
+            return
+        }
+    }
+    if vm.style_surface.cached_styles.is_none() || vm.style_surface.cached_mutations != count {
+        sync_live_sheets(mut vm)
+        let sheets = cascade_sheets(vm)
+        let w = vm.style_surface.width
+        let h = vm.style_surface.height
+        if count == 0u64 {
+            vm.style_surface.cached_nodes = current_handles(vm)
+            let styles = crimson.css.compute_styles_vp(host.doc, sheets, w, h)
+            if host.styles is .Some(live) { styles.image_sizes = live.image_sizes.clone() }
+            vm.style_surface.cached_styles = .Some(move styles)
+        } else {
+            // Start from the actual mixed text, ancestors and control state.
+            // Keep a single private document across interleaved writes and
+            // reads. A commit or stylesheet invalidation drops the copy.
+            let start = 0u64
+            let copy = match move std.mem.replace(mut vm.style_surface.cached_doc, .None) {
+                .Some(previous) => {
+                    start = vm.style_surface.cached_mutations
+                    move previous
+                }
+                .None => {
+                    vm.style_surface.cached_nodes = current_handles(vm)
+                    host.doc.to_owned()
+                }
+            }
+            let replay = host.replay
+            for i in start..count {
+                let _ = replay(mut copy, mut vm.style_surface.cached_nodes, vm.mutations[i])
+            }
+            let styles = crimson.css.compute_styles_vp(copy, sheets, w, h)
+            if host.styles is .Some(live) && !live.image_sizes.is_empty() {
+                for (index, size) in live.image_sizes.entries() {
+                    let node = crimson.core.NodeId.from_index(index)
+                    if copy.get_attr(node, "src") == host.doc.get_attr(node, "src")
+                        && copy.get_attr(node, "srcset") == host.doc.get_attr(node, "srcset")
+                        && copy.get_attr(node, "sizes") == host.doc.get_attr(node, "sizes") {
+                        styles.image_sizes.insert(index, size)
+                    }
+                }
+            }
+            vm.style_surface.cached_doc = .Some(move copy)
+            vm.style_surface.cached_styles = .Some(move styles)
+        }
+        vm.style_surface.cached_mutations = count
+    }
+    if !measure { return }
+    let .Some(styles) = vm.style_surface.cached_styles else { return }
+    let w = vm.style_surface.width
+    let h = vm.style_surface.height
+    vm.steps += 128u64 + host.doc.nodes.len() * 16u64
+    let view = if vm.style_surface.cached_doc is .Some(copy) {
+        measure_document(copy, styles, host.fonts, w, h, viewport)
+    } else {
+        measure_document(host.doc, styles, host.fonts, w, h, viewport)
+    }
+    vm.style_surface.geometry.view = .Some(move view)
+    vm.style_surface.geometry.committed = false
+    vm.style_surface.geometry.mutations = count
+    vm.style_surface.geometry.flushes += 1u64
+}
+
+priv fn measure_document(
+    doc: crimson.dom.Document, styles: crimson.css.StyleTable, fonts: crimson.font.FontSet,
+    w: f32, h: f32, viewport: crimson.core.Point
+) -> crimson.layout.ViewGeometry {
+    let tree = crimson.layout.layout_document_with_fonts(doc, styles, fonts, w, h)
+    tree.view_geometry(doc, styles, viewport)
+}
