@@ -1,66 +1,65 @@
 /// Hit-testing (box, caret text offset, form controls), `getBoundingClientRect`, and JSON layout tree export (`crimson.layout`).
 namespace crimson.layout
 
-/// Compute effective scroll offset for a `position: sticky` box, clamped strictly inside
-/// its containing parent block's `[sticky_min_y, sticky_max_y]` bounds (CSS Positioned Layout §3.4).
-/// Vertical offset inherited by descendants in paint, hit testing and viewport discovery.
-pub fn LayoutBox.scroll_offset(b: LayoutBox, viewport_h: f32, scroll_y: f32) -> f32 {
-    let st = b.style
-    if st.position is .Fixed { return 0.0 }
-    if !(st.position is .Sticky) { return scroll_y }
-    let y0 = b.border_rect.y
-    let bh = b.border_rect.h
-    let doc_y = y0
-    if !st.top.is_auto() {
-        let sticky_top = st.top.resolve_px(viewport_h, 0.0)
-        let desired = scroll_y + sticky_top
-        if desired > doc_y {
-            doc_y = desired
-        }
-        if b.has_sticky_bounds {
-            let max_doc_y = crimson.core.max_f32(y0, b.sticky_max_y - bh)
-            if doc_y > max_doc_y {
-                doc_y = max_doc_y
-            }
-        }
-    } else if !st.bottom.is_auto() && viewport_h > 0.0 {
-        let sticky_bot = st.bottom.resolve_px(viewport_h, 0.0)
-        let desired = scroll_y + viewport_h - sticky_bot - bh
-        if desired < doc_y {
-            doc_y = desired
-        }
-        if b.has_sticky_bounds {
-            let min_doc_y = crimson.core.min_f32(y0, b.sticky_min_y)
-            if doc_y < min_doc_y {
-                doc_y = min_doc_y
-            }
-        }
+// Subtract the displacement of a sticky box from the inherited viewport
+// offset. The containing block bounds travel with the parent, not the box.
+priv fn sticky_axis(
+    scroll: f32, viewport: f32, start: f32, size: f32, before: crimson.css.Length, after: crimson.css.Length
+    bounded: bool, low: f32, high: f32
+) -> f32 {
+    if !before.is_auto() {
+        let pos = crimson.core.max_f32(start, scroll + before.resolve_px(viewport, 0.0))
+        if bounded { pos = crimson.core.min_f32(pos, crimson.core.max_f32(start, high - size)) }
+        return scroll - (pos - start)
     }
-    scroll_y - (doc_y - y0)
+    if !after.is_auto() && viewport > 0.0 {
+        let pos = crimson.core.min_f32(start, scroll + viewport - after.resolve_px(viewport, 0.0) - size)
+        if bounded { pos = crimson.core.max_f32(pos, crimson.core.min_f32(start, low)) }
+        return scroll - (pos - start)
+    }
+    scroll
+}
+
+pub fn LayoutBox.scroll_offset(b: LayoutBox, viewport_h: f32, scroll_y: f32) -> f32 {
+    if b.style.position is .Fixed { return 0.0 }
+    if !(b.style.position is .Sticky) { return scroll_y }
+    sticky_axis(scroll_y, viewport_h, b.border_rect.y, b.border_rect.h, b.style.top, b.style.bottom,
+        b.has_sticky_bounds, b.sticky_min_y, b.sticky_max_y)
+}
+
+/// Shared projection for painting, input and viewport-dependent resources.
+pub fn LayoutBox.viewport_offset(b: LayoutBox, tree: LayoutTree, parent: crimson.core.Point) -> crimson.core.Point {
+    if b.style.position is .Fixed { return crimson.core.Point {} }
+    if !(b.style.position is .Sticky) { return parent }
+    let x = sticky_axis(parent.x, tree.viewport_w, b.border_rect.x, b.border_rect.w, b.style.left, b.style.right,
+        b.has_sticky_bounds, b.sticky_min_x, b.sticky_max_x)
+    crimson.core.Point.new(x, b.scroll_offset(tree.viewport_h, parent.y))
 }
 
 // Pointer, form and caret targeting must all stop at the same frontmost
 // surface. A form-only search could otherwise click through a covering box.
 @derive(Copy)
-priv struct BoxHit {
-    priv node: crimson.core.NodeId
+pub struct BoxHit {
+    pub node: crimson.core.NodeId
     priv owner: crimson.core.BoxId
-    priv y: f32
-    priv control: crimson.core.NodeId
+    pub x: f32
+    pub y: f32
+    pub control: crimson.core.NodeId
 }
 
-priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, parent_y: f32, scroll_y: f32,
+priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, vx: f32, vy: f32, scroll: crimson.core.Point,
     parent_control: crimson.core.NodeId = crimson.core.NodeId.none()) -> Option<BoxHit> {
     if id.is_none() || id.index() >= tree.boxes.len() { return .None }
     let b = tree.boxes[id.index()]
     let clip = b.paint_clip
     while clip.is_some() {
-        if !tree.boxes[clip.index()].padding_rect.contains(px, parent_y) { return .None }
+        if !tree.boxes[clip.index()].padding_rect.contains(vx + scroll.x, vy + scroll.y) { return .None }
         clip = tree.boxes[clip.index()].outer_clip
     }
-    let offset = b.scroll_offset(tree.viewport_h, scroll_y)
-    let py = parent_y + (offset - scroll_y)
-    if b.style.sr_clipped || b.style.clips_point(b.border_rect, scroll_y, px, py) { return .None }
+    let offset = b.viewport_offset(tree, scroll)
+    let px = vx + offset.x
+    let py = vy + offset.y
+    if b.style.sr_clipped || b.style.clips_point(b.border_rect, scroll.y, px, py) { return .None }
     let visible = !b.style.visibility_hidden && !b.style.pointer_events_none
     let control = if visible && is_form_control_tag(b.tag) { b.node } else { parent_control }
     if (b.style.overflow is .Visible) || b.padding_rect.contains(px, py) {
@@ -70,7 +69,7 @@ priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, parent_y
         let ci = ordered.len()
         while ci > split {
             ci -= 1u64
-            if hit_test_box(tree, ordered[ci], px, py, offset, control) is .Some(hit) { return .Some(hit) }
+            if hit_test_box(tree, ordered[ci], vx, vy, offset, control) is .Some(hit) { return .Some(hit) }
         }
         if visible {
             let ri = b.text_runs.len()
@@ -78,23 +77,29 @@ priv fn hit_test_box(tree: LayoutTree, id: crimson.core.BoxId, px: f32, parent_y
                 ri -= 1u64
                 let run = b.text_runs[ri]
                 if crimson.core.Rect.new(run.x, run.y, run.w, run.h).contains(px, py) {
-                    return .Some(BoxHit { node: run.node, owner: id, y: py, control })
+                    return .Some(BoxHit { node: run.node, owner: id, x: px, y: py, control })
                 }
             }
         }
         while ci > 0u64 {
             ci -= 1u64
-            if hit_test_box(tree, ordered[ci], px, py, offset, control) is .Some(hit) { return .Some(hit) }
+            if hit_test_box(tree, ordered[ci], vx, vy, offset, control) is .Some(hit) { return .Some(hit) }
         }
     }
     if visible && b.border_rect.contains(px, py) {
-        return .Some(BoxHit { node: b.node, owner: id, y: py, control })
+        return .Some(BoxHit { node: b.node, owner: id, x: px, y: py, control })
     }
     .None
 }
 
-priv fn hit_test_tree(tree: LayoutTree, px: f32, py: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
-    let .Some(hit) = hit_test_box(tree, tree.root, px, py, scroll_y) else { return .None }
+/// Resolve a viewport point once. Returned coordinates are in the hit
+/// box's original layout space, including for nested frame dispatch.
+pub fn LayoutTree.viewport_hit(tree: LayoutTree, vx: f32, vy: f32, scroll: crimson.core.Point) -> Option<BoxHit> {
+    hit_test_box(tree, tree.root, vx, vy, scroll)
+}
+
+priv fn hit_test_tree(tree: LayoutTree, px: f32, py: f32, scroll: crimson.core.Point) -> Option<crimson.core.NodeId> {
+    let .Some(hit) = tree.viewport_hit(px - scroll.x, py - scroll.y, scroll) else { return .None }
     .Some(hit.node)
 }
 
@@ -177,9 +182,10 @@ priv fn caret_in_fragment(run: TextFragment, ls: f32, fonts: crimson.font.FontSe
     (base_offset + char_count, run.x + run.w)
 }
 
-priv fn hit_text_in_box(tree: LayoutTree, fonts: crimson.font.FontSet, id: crimson.core.BoxId, x: f32, parent_y: f32, scroll_y: f32) -> Option<TextHit> {
-    let .Some(hit) = hit_test_box(tree, id, x, parent_y, scroll_y) else { return .None }
+priv fn hit_text_in_box(tree: LayoutTree, fonts: crimson.font.FontSet, id: crimson.core.BoxId, parent_x: f32, parent_y: f32, scroll: crimson.core.Point) -> Option<TextHit> {
+    let .Some(hit) = hit_test_box(tree, id, parent_x - scroll.x, parent_y - scroll.y, scroll) else { return .None }
     let b = tree.boxes[hit.owner.index()]
+    let x = hit.x
     let y = hit.y
     // Priority 1: Direct hit inside a text fragment's bounds
     let rn = b.text_runs.len()
@@ -233,22 +239,22 @@ priv fn hit_text_in_box(tree: LayoutTree, fonts: crimson.font.FontSet, id: crims
 }
 
 /// Hit-test `(x, y)` against laid-out text fragments using explicit `fonts` for caret & selection positioning.
-priv fn hit_text_offset_with_fonts_tree(tree: LayoutTree, fonts: crimson.font.FontSet, x: f32, y: f32, scroll_y: f32) -> Option<TextHit> {
-    hit_text_in_box(tree, fonts, tree.root, x, y, scroll_y)
+priv fn hit_text_offset_with_fonts_tree(tree: LayoutTree, fonts: crimson.font.FontSet, x: f32, y: f32, scroll: crimson.core.Point) -> Option<TextHit> {
+    hit_text_in_box(tree, fonts, tree.root, x, y, scroll)
 }
 
 /// Hit-test `(x, y)` against laid-out text fragments to obtain character offset and caret geometry.
-priv fn hit_text_offset_tree(tree: LayoutTree, x: f32, y: f32, scroll_y: f32) -> Option<TextHit> {
+priv fn hit_text_offset_tree(tree: LayoutTree, x: f32, y: f32, scroll: crimson.core.Point) -> Option<TextHit> {
     let empty_fonts = crimson.font.FontSet.empty()
-    hit_text_in_box(tree, empty_fonts, tree.root, x, y, scroll_y)
+    hit_text_in_box(tree, empty_fonts, tree.root, x, y, scroll)
 }
 
 priv fn is_form_control_tag(tag: str) -> bool {
     tag == "input" || tag == "textarea" || tag == "button" || tag == "select"
 }
 
-priv fn hit_form_control_tree(tree: LayoutTree, x: f32, y: f32, scroll_y: f32) -> Option<crimson.core.NodeId> {
-    let .Some(hit) = hit_test_box(tree, tree.root, x, y, scroll_y) else { return .None }
+priv fn hit_form_control_tree(tree: LayoutTree, x: f32, y: f32, scroll: crimson.core.Point) -> Option<crimson.core.NodeId> {
+    let .Some(hit) = tree.viewport_hit(x - scroll.x, y - scroll.y, scroll) else { return .None }
     if hit.control.is_some() { .Some(hit.control) } else { .None }
 }
 
@@ -289,7 +295,7 @@ priv fn write_box_json(tree: LayoutTree, id: crimson.core.BoxId, mut out: std.by
 /// Serialize computed layout rectangles to JSON for differential comparison against Chromium.
 priv fn layout_tree_to_json(tree: LayoutTree) -> str {
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"viewport\":{\"w\":${tree.viewport_w},\"h\":${tree.viewport_h}},\"content_height\":${tree.content_height},\"root\":")
+    out.push_str("{\"viewport\":{\"w\":${tree.viewport_w},\"h\":${tree.viewport_h}},\"content_width\":${tree.content_width},\"content_height\":${tree.content_height},\"root\":")
     if tree.root.is_some() {
         write_box_json(tree, tree.root, mut out)
     } else {

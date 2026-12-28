@@ -111,7 +111,7 @@ pub enum Msg {
     ViewportPaste
     ViewportText { text: str }
     ViewportHover { x: f32, y: f32 }
-    ViewportScroll { dy: f32 }
+    ViewportScroll { dx: f32, dy: f32 }
     ViewportBackspace
     ViewportTab
     FocusUrlBar
@@ -684,10 +684,18 @@ priv fn jump_to_current_find_match(mut s: BrowserState) {
     }
     let m = s.find_matches[s.find_idx]
     let ti = s.active_tab
-    let (_, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
+    let (css_w, css_h) = css_viewport_size(s.vp_w, s.vp_h, s.zoom)
     let target_y = crimson.core.max_f32(0.0, m.y_px - css_h * 0.25)
-    let max_scroll = s.tabs[ti].page.max_scroll_y()
-    s.tabs[ti].page.scroll_y = crimson.core.clamp_f32(target_y, 0.0, max_scroll)
+    let dx = 0.0f32
+    if m.box_id.is_some() && m.box_id.index() < s.tabs[ti].page.layout.boxes.len() {
+        let box = s.tabs[ti].page.layout.boxes[m.box_id.index()]
+        let x = box.border_rect.x - s.tabs[ti].page.scroll_x
+        if x < 0.0 || x + box.border_rect.w > css_w {
+            dx = x - css_w * 0.1
+        }
+    }
+    let fonts = if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode { s.tabs[ti].web_fonts } else { s.fonts }
+    s.tabs[ti].page.pan_by(dx, target_y - s.tabs[ti].page.scroll_y, fonts)
     s.frame_dirty = true
 }
 
@@ -1075,6 +1083,7 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         if is_start(cur_tab) {
             draw_start(mut v, s)
         } else {
+            let editing = if cur_tab.remote.id != 0u64 { cur_tab.remote.focused } else { cur_tab.page.can_insert_text() }
             v.image("viewport", ui.Size { w: s.vp_w, h: s.vp_h }, s.vp_image)
             v.on_input({ move e =>
                 match e.kind {
@@ -1083,8 +1092,8 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
                     .Cancel | .Blur => .Send(Msg.ViewportCancel)
                     .Text { text } => .Send(Msg.ViewportText { text: text.clone() })
                     .Move => .Send(Msg.ViewportHover { x: e.x, y: e.y })
-                    .Wheel { dy, .. } => .Send(Msg.ViewportScroll { dy: dy * 3.0 })
-                    .Key { key, repeat } => viewport_key(key, e.mods, repeat)
+                    .Wheel { dx, dy, .. } => .Send(viewport_wheel(dx, dy, e.mods.shift))
+                    .Key { key, repeat } => viewport_key(key, e.mods, repeat, editing)
                     _ => .Pass
                 }
             })
@@ -1134,13 +1143,21 @@ priv fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn scroll_active_page(mut s: BrowserState, dy: f32) {
+priv fn viewport_wheel(dx: f32, dy: f32, shift: bool) -> Msg {
+    // Some platforms already convert Shift+wheel into a horizontal delta.
+    if shift && dx == 0.0 { return .ViewportScroll { dx: dy * 3.0, dy: 0.0 } }
+    .ViewportScroll { dx: dx * 3.0, dy: dy * 3.0 }
+}
+
+priv fn scroll_active_page(mut s: BrowserState, dy: f32, dx: f32 = 0.0) {
     let i = s.active_tab
+    let old_x = s.tabs[i].page.scroll_x
     let before = s.tabs[i].page.scroll_y
     let rev = s.tabs[i].page.layout_revision
     let fonts = if s.tabs[i].has_web_fonts && !s.tabs[i].reader_mode { s.tabs[i].web_fonts } else { s.fonts }
-    s.tabs[i].page.scroll_by_with_fonts(dy / crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX), fonts)
-    if s.tabs[i].page.scroll_y != before || s.tabs[i].page.layout_revision != rev {
+    let z = crimson.core.clamp_f32(s.zoom, ZOOM_MIN, ZOOM_MAX)
+    s.tabs[i].page.pan_by(dx / z, dy / z, fonts)
+    if s.tabs[i].page.scroll_x != old_x || s.tabs[i].page.scroll_y != before || s.tabs[i].page.layout_revision != rev {
         s.frame_dirty = true
     }
 }
@@ -1497,7 +1514,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
             if selection_range(s.reading).is_some() { s.frame_dirty = true }
             s.reading = ReadingSelection {
                 pressed: true
-                down_x: x / z
+                down_x: x / z + s.tabs[ti].page.scroll_x
                 down_y: y / z + s.tabs[ti].page.scroll_y
                 revision: s.tabs[ti].page.doc.revision
                 layout_revision: s.tabs[ti].page.layout_revision
@@ -1518,10 +1535,11 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 return move cmds
             }
             // Defer link activation until release so selecting a link never navigates.
-            let vx = s.reading.down_x
+            let vx = s.reading.down_x - s.tabs[ti].page.scroll_x
             let vy = s.reading.down_y - s.tabs[ti].page.scroll_y
-            let doc_y = vy + s.tabs[ti].page.scroll_y
-            if crimson.devtools.select_node_at(s.tabs[ti].page.layout, vx, doc_y) is .Some(hit_node) {
+            let scroll = crimson.core.Point.new(s.tabs[ti].page.scroll_x, s.tabs[ti].page.scroll_y)
+            if s.tabs[ti].page.layout.viewport_hit(vx, vy, scroll) is .Some(hit) {
+                let hit_node = hit.node
                 s.tabs[ti].selected_node = crimson.devtools.resolve_element_node(s.tabs[ti].page.doc, hit_node) ?? hit_node
                 s.styles_scroll = 0u64
             }
@@ -1609,7 +1627,7 @@ priv fn on_browser_msg(mut s: BrowserState, move msg: Msg, move cmds: ui.Cmds<Ms
                 s.tabs[ti].hover_url = s.tabs[ti].page.hit_link_at(x / z, y / z) ?? ""
             }
         }
-        .ViewportScroll { dy } => scroll_active_page(mut s, dy)
+        .ViewportScroll { dx, dy } => scroll_active_page(mut s, dy, dx)
         .ScrollPage { dy } => scroll_active_page(mut s, dy)
         .Quit => cmds.quit()
     }
@@ -1629,7 +1647,8 @@ priv fn upload_page_frame(mut s: BrowserState, mut sh: ui.Window) needs { ui.Win
     }
     raster_page(mut s)
     let tree = s.tabs[ti].page.layout
-    s.scrollbar.draw(mut s.fb, tree.viewport_w, tree.viewport_h, tree.content_height, s.tabs[ti].page.scroll_y, s.dpi_scale * s.zoom)
+    s.scrollbar.draw(mut s.fb, tree.viewport_w, tree.viewport_h, tree.content_height, s.tabs[ti].page.scroll_y, s.dpi_scale * s.zoom,
+        tree.content_width, s.tabs[ti].page.scroll_x)
     upload_frame_pixels(mut s, mut sh)
     s.scrollbar.restore(mut s.fb)
     s.frame_dirty = false
@@ -1648,16 +1667,17 @@ priv fn raster_page(mut s: BrowserState) needs { std.sys.Clock } {
         s.reading.layout_revision = s.tabs[ti].page.layout_revision
     }
     paint_selection(s.reading, s.tabs[ti].page, mut dl)
+    let scroll_x = s.tabs[ti].page.scroll_x
     let scroll_y = s.tabs[ti].page.scroll_y
     // Measure incremental 256x256 tiled compositor latency in microseconds
     let t0 = std.sys.Clock.now()
     let stats = if s.tabs[ti].has_web_fonts && !s.tabs[ti].reader_mode {
         let wf = std.mem.replace(mut s.tabs[ti].web_fonts, crimson.font.FontSet.empty())
-        let st = s.compositor.composite_frame_with_bg(dl, mut s.fb, mut wf, s.tabs[ti].page.images, w, h, eff_scale, bg, want_bgra, scroll_y)
+        let st = s.compositor.composite_frame_with_bg(dl, mut s.fb, mut wf, s.tabs[ti].page.images, w, h, eff_scale, bg, want_bgra, scroll_y, scroll_x)
         s.tabs[ti].web_fonts = move wf
         st
     } else {
-        s.compositor.composite_frame_with_bg(dl, mut s.fb, mut s.fonts, s.tabs[ti].page.images, w, h, eff_scale, bg, want_bgra, scroll_y)
+        s.compositor.composite_frame_with_bg(dl, mut s.fb, mut s.fonts, s.tabs[ti].page.images, w, h, eff_scale, bg, want_bgra, scroll_y, scroll_x)
     }
     let t1 = std.sys.Clock.now()
     let paint_us = if t1 >= t0 { (t1 - t0) / 1000u64 } else { 0u64 }
