@@ -13,6 +13,7 @@
 [![Conformance](https://img.shields.io/badge/Test262%20%7C%20html5lib%20%7C%20WPT%20%7C%20Wasm-515%2F515-16a34a?style=flat-square)](tools/conformance/scorecard.py)
 [![Core Capabilities](https://img.shields.io/badge/core%20caps-%5B%5D%20(23%20pkgs)-2563eb?style=flat-square)](ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-334155?style=flat-square)](LICENSE)
+[![BloodPkg](https://bloodpkg.org/badge/nyfeblade/crimson-browser.svg)](https://bloodpkg.org/pkg/nyfeblade/crimson-browser/)
 
 <br />
 
